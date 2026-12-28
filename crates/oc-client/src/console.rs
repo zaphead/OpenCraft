@@ -180,7 +180,9 @@ impl Console {
         }
 
         if input.mouse_pressed[0]
-            && let Some(i) = layout.suggestion_at(input.cursor, self.suggestions.items.len()) {
+            && self.cycle.is_none()
+            && let Some(i) = layout.suggestion_at(input.cursor, self.suggestion_window())
+        {
                 let item = self.suggestions.items[i].clone();
                 self.apply(item.from, &item.text);
                 self.cycle = None;
@@ -224,6 +226,14 @@ impl Console {
         self.edit.set(&text);
         self.cycle = None;
         self.refresh(ctx);
+    }
+
+    /// The slice of suggestions on screen: (first index, count). The list
+    /// scrolls to keep the selection visible.
+    fn suggestion_window(&self) -> (usize, usize) {
+        let n = self.suggestions.items.len();
+        let first = self.selected.saturating_sub(VISIBLE_SUGGESTIONS - 1);
+        (first, n.saturating_sub(first).min(VISIBLE_SUGGESTIONS))
     }
 
     pub fn draw(&self, batch: &mut UiBatch, layout: &ConsoleLayout, cursor: (f32, f32)) {
@@ -305,17 +315,17 @@ impl Console {
         // Suggestions, or the usage hint / error.
         let items = &self.suggestions.items;
         if !items.is_empty() && self.cycle.is_none() {
-            let first_visible = self.selected.saturating_sub(VISIBLE_SUGGESTIONS - 1);
-            let shown: Vec<(usize, &Suggestion)> =
-                items.iter().enumerate().skip(first_visible).take(VISIBLE_SUGGESTIONS).collect();
+            let (first_visible, count) = self.suggestion_window();
+            let shown: Vec<(usize, &Suggestion)> = items.iter().enumerate().skip(first_visible).take(count).collect();
             let from = items[0].from;
             let x = tx + (from.saturating_sub(first)) as f32 * glyph - 2.0 * s;
             let text_cols = shown.iter().map(|(_, i)| i.text.len()).max().unwrap_or(0);
             let detail_cols = shown.iter().filter_map(|(_, i)| i.detail.as_ref().map(|d| d.len())).max().unwrap_or(0);
             let w = (text_cols as f32 + if detail_cols > 0 { detail_cols as f32 + 3.0 } else { 0.0 }) * glyph + 4.0 * s;
             let x = x.min(r.x + r.w - w).max(r.x);
-            for (row, (i, item)) in shown.iter().enumerate() {
-                let rect = layout.suggestion_rect(row, x, w);
+            // Top-down, like any dropdown: Down moves the highlight down.
+            for (j, (i, item)) in shown.iter().enumerate() {
+                let rect = layout.suggestion_rect(ConsoleLayout::item_row(j, count), x, w);
                 let selected = *i == self.selected;
                 let hover = rect.contains(cursor);
                 batch.rect(rect.x, rect.y, rect.w, rect.h, if selected { [40, 56, 84, 235] } else if hover { [30, 34, 44, 235] } else { [8, 9, 12, 225] });
@@ -326,7 +336,7 @@ impl Console {
                 }
             }
             if items.len() > VISIBLE_SUGGESTIONS {
-                let rect = layout.suggestion_rect(shown.len(), x, w);
+                let rect = layout.suggestion_rect(count, x, w);
                 batch.text(rect.x + 2.0 * s, rect.y + s, s, gui::MUTED, &format!("{} of {}", self.selected + 1, items.len()));
             }
         } else if let Some(err) = &self.suggestions.error {
@@ -364,14 +374,18 @@ impl ConsoleLayout {
         Rect::new(x, self.input.y - (row + 1) as f32 * h - self.s, w, h)
     }
 
-    /// Row under the cursor in the suggestion list (approximate horizontal
-    /// extent: anywhere over the input's width).
-    fn suggestion_at(&self, p: (f32, f32), count: usize) -> Option<usize> {
-        let shown = count.min(VISIBLE_SUGGESTIONS);
-        (0..shown).find(|&row| {
-            let r = self.suggestion_rect(row, self.input.x, self.input.w);
-            r.contains(p)
-        })
+    /// Rows count up from the input line; the first shown item sits on the
+    /// top row so the list reads top to bottom.
+    fn item_row(j: usize, count: usize) -> usize {
+        count - 1 - j
+    }
+
+    /// Suggestion index under the cursor (approximate horizontal extent:
+    /// anywhere over the input's width), given the visible window.
+    fn suggestion_at(&self, p: (f32, f32), (first, count): (usize, usize)) -> Option<usize> {
+        (0..count)
+            .find(|&j| self.suggestion_rect(Self::item_row(j, count), self.input.x, self.input.w).contains(p))
+            .map(|j| first + j)
     }
 }
 
@@ -454,6 +468,13 @@ mod tests {
         press(&mut c, KeyCode::ArrowDown, false);
         assert_eq!(c.selected, 1);
         press(&mut c, KeyCode::ArrowUp, false);
+        assert_eq!(c.selected, 0);
+        // Up from the top wraps to the bottom; the list scrolls to follow.
+        press(&mut c, KeyCode::ArrowUp, false);
+        assert_eq!(c.selected, c.suggestions.items.len() - 1);
+        assert_eq!(c.suggestion_window().0 + c.suggestion_window().1, c.suggestions.items.len());
+        press(&mut c, KeyCode::ArrowDown, false);
+        assert_eq!(c.selected, 0);
         press(&mut c, KeyCode::Tab, false);
         assert_eq!(c.edit.text, format!("/{first}"));
 
@@ -465,6 +486,18 @@ mod tests {
         c.open("", &ctx());
         press(&mut c, KeyCode::ArrowUp, false);
         assert_eq!(c.edit.text, "hello");
+    }
+
+    #[test]
+    fn suggestion_list_reads_top_down_and_clicks_follow_scroll() {
+        let layout = ConsoleLayout::new(2.0, 1280.0, 720.0);
+        // Top row is the first shown item; the next one is drawn below it.
+        let top = layout.suggestion_rect(ConsoleLayout::item_row(0, 8), 0.0, 100.0);
+        let next = layout.suggestion_rect(ConsoleLayout::item_row(1, 8), 0.0, 100.0);
+        assert!(next.y > top.y, "item 1 must be below item 0");
+        // Clicking a row maps through the scrolled window.
+        let p = (layout.input.x + 4.0, next.y + next.h * 0.5);
+        assert_eq!(layout.suggestion_at(p, (5, 8)), Some(6));
     }
 
     #[test]

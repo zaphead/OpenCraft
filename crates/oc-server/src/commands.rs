@@ -111,7 +111,7 @@ impl Server {
                 Ok(Some(msg))
             }
             "gamemode" => {
-                let mode = match p.literals.get(1).copied() {
+                let mode = match p.literals.first().copied() {
                     Some("survival") => GameMode::Survival,
                     Some("creative") => GameMode::Creative,
                     _ => GameMode::Spectator,

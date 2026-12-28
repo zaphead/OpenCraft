@@ -835,6 +835,11 @@ mod tests {
         c.conn.send(ClientMsg::BreakBlock { seq: 1, pos: target });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&1));
         assert_eq!(run_teleport(&mut c, "spectator").mode, GameMode::Creative, "toggles back");
+        // Every mode by name, including the alias.
+        assert_eq!(run_teleport(&mut c, "gamemode survival").mode, GameMode::Survival);
+        assert_eq!(run_teleport(&mut c, "gm creative").mode, GameMode::Creative);
+        assert_eq!(run_teleport(&mut c, "gm spectator").mode, GameMode::Spectator);
+        assert_eq!(run_teleport(&mut c, "gamemode creative").mode, GameMode::Creative);
 
         // Fill a 3x3x3 box of glass next to spawn and see every update arrive.
         let before = c.updates.len();
