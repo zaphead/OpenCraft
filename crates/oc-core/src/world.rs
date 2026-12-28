@@ -59,7 +59,7 @@ impl VoxelWorld {
         Self::default()
     }
 
-    pub fn light(&self, p: IVec3) -> Option<u8> {
+    pub fn light(&self, p: IVec3) -> Option<crate::Light> {
         let (c, i) = split_block(p);
         self.chunks.get(&c).map(|ch| ch.light.get(i))
     }

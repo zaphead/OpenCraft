@@ -16,7 +16,7 @@ struct Instance {
     @location(3) kind: u32,
     // Texture layers: top | bottom << 10 | side << 20.
     @location(4) layers: u32,
-    // Sky light | block light << 8 (0..15 each).
+    // Packed light: sky << 12 | red << 8 | green << 4 | blue (0..15 each).
     @location(5) light: u32,
     // u0, v0 (top), u1, v1 (bottom) of the texture rect to show.
     @location(6) uv_rect: vec4<f32>,
@@ -26,8 +26,9 @@ struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) layer: u32,
-    @location(2) light: vec2<f32>,
-    @location(3) shade: f32,
+    // sky, red, green, blue
+    @location(2) light: vec4<f32>,
+    @location(3) normal: vec3<f32>,
     @location(4) rel: vec3<f32>,
 };
 
@@ -45,7 +46,6 @@ const VS = array<vec3<f32>, 6>(
     vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, -1.0),
     vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0),
 );
-const SHADE = array<f32, 6>(0.80, 0.80, 1.0, 0.55, 0.68, 0.68);
 // Two triangles over corners (0,0) (1,0) (1,1) (0,1).
 const CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
@@ -64,7 +64,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     var local: vec3<f32>;
     var corner: vec2<f32>;
     var layer: u32;
-    var shade = 1.0;
+    var normal = vec3<f32>(0.0, 1.0, 0.0);
     if inst.kind == 0u {
         let face = vi / 6u;
         corner = CORNERS[vi % 6u];
@@ -79,8 +79,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
         } else {
             layer = (inst.layers >> 20u) & 1023u;
         }
-        // Directional shading per face, matching the terrain.
-        shade = SHADE[face];
+        normal = n;
     } else {
         corner = CORNERS[vi % 6u];
         let xy = (corner * 2.0 - 1.0) * inst.size;
@@ -95,8 +94,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.clip = g.view_proj * vec4<f32>(rel, 1.0);
     out.uv = vec2<f32>(mix(inst.uv_rect.x, inst.uv_rect.z, corner.x), mix(inst.uv_rect.w, inst.uv_rect.y, corner.y));
     out.layer = layer;
-    out.light = vec2<f32>(f32(inst.light & 255u), f32((inst.light >> 8u) & 255u)) / 15.0;
-    out.shade = shade;
+    let l = inst.light;
+    out.light = vec4<f32>(f32((l >> 12u) & 15u), f32((l >> 8u) & 15u), f32((l >> 4u) & 15u), f32(l & 15u)) / 15.0;
+    out.normal = normal;
     out.rel = rel;
     return out;
 }
@@ -107,7 +107,14 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
     if c.a < 0.5 {
         discard;
     }
-    return vec4<f32>(shade_surface(c.rgb, in.light, in.shade, 1.0, in.rel), 1.0);
+    let n = normalize(in.normal);
+    let sky = in.light.x;
+    var sun_vis = sun_from_sky(sky);
+    if g.shadow.x > 0.5 {
+        sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
+    }
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), length(in.rel));
+    return vec4<f32>(finish(apply_fog(c.rgb * l, in.rel)), 1.0);
 }
 
 // Multiplied over the framebuffer: white leaves it alone, cracks darken.

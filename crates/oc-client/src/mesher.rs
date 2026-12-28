@@ -1,25 +1,43 @@
 //! Chunk meshing.
 //!
 //! Produces greedy-merged quads with per-vertex ambient occlusion and smooth
-//! lighting. Each quad is packed into 12 bytes and expanded on the GPU by
-//! vertex pulling (see `render/shaders/world.wgsl`), so vertex memory is a
-//! fraction of a conventional vertex buffer.
+//! coloured lighting. Each quad is packed into 16 bytes and expanded on the
+//! GPU by vertex pulling (see `render/shaders/world.wgsl`), so vertex memory
+//! is a fraction of a conventional vertex buffer.
 //!
-//! Quad layout (3 × u32):
+//! Quad layout (4 × u32), block quads:
 //! * w0: origin x,y,z (6 bits each, 0..=32) | face (3) | width-1 (5) | height-1 (5) | liquid-top (1)
-//! * w1: AO per corner (4 × 2 bits) | texture layer (12) | diagonal flip (1)
-//! * w2: light per corner (4 × 8 bits: sky << 4 | block)
+//! * w1: AO per corner (4 × 2 bits) | texture layer (12) | diagonal flip (1) | fine = 0 (1) | emissive (1)
+//!
+//! Fine quads (small shapes such as torches), in sixteenths of a block:
+//! * w0: origin x,y,z (10 bits each, 0..=512)
+//! * w1: width-1 (4) | height-1 (4) | texture layer (12) | flip (1) | fine = 1 (1) | face (3) | emissive (1)
+//!
+//! Both: w2 = light of corners 0, 1 and w3 = corners 2, 3, 16 bits each
+//! (sky << 12 | red << 8 | green << 4 | blue).
 
 use std::sync::Arc;
 
-use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, LightStorage, RenderLayer, local_index};
+use oc_core::block::Shape;
+use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, Light, LightStorage, RenderLayer, local_index};
 
 const N: i32 = CHUNK_SIZE;
 const P: i32 = N + 2;
 const P2: i32 = P * P;
 const PADDED_VOLUME: usize = (P * P * P) as usize;
 
-pub type Quad = [u32; 3];
+pub type Quad = [u32; 4];
+
+/// A light-emitting block in a chunk: local x, y, z (5 bits each) | block id << 15.
+pub type Emitter = u32;
+
+pub fn pack_emitter(x: i32, y: i32, z: i32, b: BlockId) -> Emitter {
+    (x as u32) | (y as u32) << 5 | (z as u32) << 10 | (b.0 as u32) << 15
+}
+
+pub fn unpack_emitter(e: Emitter) -> (glam::IVec3, BlockId) {
+    (glam::IVec3::new((e & 31) as i32, ((e >> 5) & 31) as i32, ((e >> 10) & 31) as i32), BlockId((e >> 15) as u16))
+}
 
 /// Groups in upload order: six opaque face directions, cutout, translucent.
 pub const GROUP_COUNT: usize = 8;
@@ -29,14 +47,13 @@ pub const GROUP_TRANSLUCENT: usize = 7;
 #[derive(Default)]
 pub struct MeshData {
     pub groups: [Vec<Quad>; GROUP_COUNT],
+    /// Light sources, for the renderer's point lights.
+    pub emitters: Vec<Emitter>,
 }
 
 impl MeshData {
     pub fn quad_count(&self) -> usize {
         self.groups.iter().map(|g| g.len()).sum()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.quad_count() == 0
     }
 }
 
@@ -69,6 +86,7 @@ impl BlockTable {
             let d = id.def();
             t.layer.push(d.layer);
             t.kind.push(match d.layer {
+                _ if d.shape != Shape::Cube => KIND_MODEL,
                 RenderLayer::Invisible => KIND_INVISIBLE,
                 RenderLayer::Opaque => KIND_OPAQUE,
                 RenderLayer::Cutout => 2,
@@ -97,7 +115,7 @@ fn corner_duv(face: usize, k: usize) -> (i32, i32) {
 
 struct Volume {
     blocks: Vec<BlockId>,
-    light: Vec<u8>,
+    light: Vec<Light>,
     opaque: Vec<bool>,
     /// Render layer class per cell (`KIND_*`), so the face scan reads bytes.
     kind: Vec<u8>,
@@ -105,6 +123,8 @@ struct Volume {
 
 const KIND_INVISIBLE: u8 = 0;
 const KIND_OPAQUE: u8 = 1;
+/// Small shapes: never hide neighbours, meshed separately as fine quads.
+const KIND_MODEL: u8 = 4;
 
 #[inline(always)]
 fn pidx(x: i32, y: i32, z: i32) -> usize {
@@ -118,7 +138,7 @@ impl Volume {
 
         // Centre chunk: bulk unpack then copy rows.
         let mut dense = vec![oc_core::blocks::AIR; CHUNK_VOLUME];
-        let mut dense_light = vec![0u8; CHUNK_VOLUME];
+        let mut dense_light: Vec<Light> = vec![0; CHUNK_VOLUME];
         input.blocks[13].as_ref().expect("centre chunk").fill_dense(&mut dense);
         input.light[13].as_ref().expect("centre light").fill_dense(&mut dense_light);
         for y in 0..N {
@@ -169,7 +189,11 @@ impl Volume {
 pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
     let mut out = MeshData::default();
     // Fast exits for chunks that can't produce faces.
-    if let Some(b) = input.blocks[13].as_ref().and_then(|b| b.uniform()) {
+    let centre = input.blocks[13].as_ref().expect("centre chunk");
+    let has_special = centre.palette().iter().any(|b| b.def().emits() || b.def().shape != Shape::Cube);
+    if let Some(b) = centre.uniform()
+        && !has_special
+    {
         if b.is_air() {
             return out;
         }
@@ -187,7 +211,7 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
     }
 
     let vol = Volume::build(input, table);
-    let mut mask = vec![0u64; (N * N) as usize];
+    let mut mask = vec![0u128; (N * N) as usize];
 
     for face in 0..6 {
         let (axis, ua, va) = FACE_AXES[face];
@@ -215,13 +239,13 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
                 for u in 0..N {
                     let ci = (row_base + u * u_off) as usize;
                     let kind = vol.kind[ci];
-                    let mut key = 0u64;
-                    if kind != KIND_INVISIBLE {
+                    let mut key = 0u128;
+                    if kind != KIND_INVISIBLE && kind != KIND_MODEL {
                         let fi = (ci as i32 + normal_off) as usize;
                         let nk = vol.kind[fi];
                         let visible = match nk {
                             KIND_OPAQUE => false,
-                            KIND_INVISIBLE => true,
+                            KIND_INVISIBLE | KIND_MODEL => true,
                             _ => {
                                 let b = vol.blocks[ci];
                                 !(vol.blocks[fi] == b && table.cull_same[b.0 as usize])
@@ -256,25 +280,81 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
             });
         }
     }
+    if has_special {
+        special_blocks(&vol, table, &mut out);
+    }
     out
 }
 
-// Face key bit layout (u64):
-//  0..32  light per corner
-// 32..40  ao per corner
-// 40..52  texture layer
-// 52      liquid top
-// 53..55  render layer
-// 55      mergeable (all corners equal)
-// 56      flip diagonal
-// 63      present
-const KEY_AO_SHIFT: u32 = 32;
-const KEY_TEX_SHIFT: u32 = 40;
-const KEY_LIQUID: u64 = 1 << 52;
-const KEY_LAYER_SHIFT: u32 = 53;
-const KEY_MERGEABLE: u64 = 1 << 55;
-const KEY_FLIP: u64 = 1 << 56;
-const KEY_PRESENT: u64 = 1 << 63;
+/// Emitters and small shapes (torches) of the centre chunk.
+fn special_blocks(vol: &Volume, table: &BlockTable, out: &mut MeshData) {
+    for y in 0..N {
+        for z in 0..N {
+            for x in 0..N {
+                let ci = pidx(x, y, z);
+                let b = vol.blocks[ci];
+                let def = b.def();
+                if def.emits() {
+                    out.emitters.push(pack_emitter(x, y, z, b));
+                }
+                if vol.kind[ci] != KIND_MODEL {
+                    continue;
+                }
+                let l = vol.light[ci];
+                let tex = table.textures[b.0 as usize];
+                for &(lo, hi) in def.shape.boxes() {
+                    for face in 0..6 {
+                        let (axis, ua, va) = FACE_AXES[face];
+                        let positive = face % 2 == 0;
+                        let plane = if positive { hi[axis] } else { lo[axis] };
+                        // Faces flush with the cell boundary against an opaque
+                        // neighbour are hidden (a wall torch's back).
+                        if plane == 0 || plane == 16 {
+                            let d = oc_core::FACE_DIRS[face];
+                            let toward = (positive && plane == 16) || (!positive && plane == 0);
+                            if toward && vol.opaque[pidx(x + d.x, y + d.y, z + d.z)] {
+                                continue;
+                            }
+                        }
+                        let cell = [x, y, z];
+                        let mut origin = [0u32; 3];
+                        for a in 0..3 {
+                            origin[a] = (cell[a] * 16) as u32 + lo[a] as u32;
+                        }
+                        origin[axis] = (cell[axis] * 16) as u32 + plane as u32;
+                        let w = (hi[ua] - lo[ua]) as u32;
+                        let h = (hi[va] - lo[va]) as u32;
+                        let w0 = origin[0] | origin[1] << 10 | origin[2] << 20;
+                        let emissive = def.emits() as u32;
+                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | emissive << 25;
+                        let lw = l as u32 | (l as u32) << 16;
+                        out.groups[GROUP_CUTOUT].push([w0, w1, lw, lw]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Face key bit layout (u128):
+//  0..64  light per corner (16 bits each)
+// 64..72  ao per corner
+// 72..84  texture layer
+// 84      liquid top
+// 85..87  render layer
+// 87      mergeable (all corners equal)
+// 88      flip diagonal
+// 89      emissive
+// 127     present
+type Key = u128;
+const KEY_AO_SHIFT: u32 = 64;
+const KEY_TEX_SHIFT: u32 = 72;
+const KEY_LIQUID: Key = 1 << 84;
+const KEY_LAYER_SHIFT: u32 = 85;
+const KEY_MERGEABLE: Key = 1 << 87;
+const KEY_FLIP: Key = 1 << 88;
+const KEY_EMISSIVE: Key = 1 << 89;
+const KEY_PRESENT: Key = 1 << 127;
 const LAYER_OPAQUE: u8 = 0;
 const LAYER_CUTOUT: u8 = 1;
 const LAYER_TRANSLUCENT: u8 = 2;
@@ -291,10 +371,10 @@ fn face_key(
     u_off: i32,
     v_off: i32,
     cell: usize,
-) -> u64 {
+) -> Key {
     let translucent = layer == RenderLayer::Translucent;
     let mut ao = [3u8; 4];
-    let mut light = [0u8; 4];
+    let mut light: [Light; 4] = [0; 4];
     let f = front as i32;
     for k in 0..4 {
         let (du, dv) = corner_duv(face, k);
@@ -309,13 +389,17 @@ fn face_key(
         if !translucent {
             ao[k] = if o1 && o2 { 0 } else { 3 - (o1 as u8 + o2 as u8 + oc as u8) };
         }
-        // Smooth light: average the non-opaque cells around the vertex.
-        let lf = vol.light[front];
-        let (mut sky, mut blk, mut n) = ((lf >> 4) as u32, (lf & 15) as u32, 1u32);
+        // Smooth light: average the non-opaque cells around the vertex,
+        // each channel on its own. Channels are 4-bit fields, so summing up
+        // to four values in a spread-out u64 cannot carry between them.
+        let spread = |l: Light| -> u64 {
+            let l = l as u64;
+            (l & 0xF) | (l & 0xF0) << 12 | (l & 0xF00) << 24 | (l & 0xF000) << 36
+        };
+        let mut sum = spread(vol.light[front]);
+        let mut n = 1u64;
         let mut add = |i: usize| {
-            let l = vol.light[i];
-            sky += (l >> 4) as u32;
-            blk += (l & 15) as u32;
+            sum += spread(vol.light[i]);
             n += 1;
         };
         if !o1 {
@@ -327,21 +411,23 @@ fn face_key(
         if !(oc || o1 && o2) {
             add(corner);
         }
-        let s = ((sky + n / 2) / n) as u8;
-        let bl = ((blk + n / 2) / n) as u8;
-        light[k] = (s << 4) | bl;
+        let avg = |shift: u32| (((sum >> shift) & 0xFFFF) + n / 2) / n;
+        light[k] = (avg(0) | avg(16) << 4 | avg(32) << 8 | avg(48) << 12) as Light;
     }
 
-    let tex = table.textures[b.0 as usize][face] as u64;
+    let tex = table.textures[b.0 as usize][face] as Key;
     let layer_bits = match layer {
         RenderLayer::Cutout => LAYER_CUTOUT,
         RenderLayer::Translucent => LAYER_TRANSLUCENT,
         _ => LAYER_OPAQUE,
-    } as u64;
+    } as Key;
     let mut key = KEY_PRESENT | (tex << KEY_TEX_SHIFT) | (layer_bits << KEY_LAYER_SHIFT);
+    if b.def().emits() {
+        key |= KEY_EMISSIVE;
+    }
     for k in 0..4 {
-        key |= (light[k] as u64) << (k * 8);
-        key |= (ao[k] as u64) << (KEY_AO_SHIFT + k as u32 * 2);
+        key |= (light[k] as Key) << (k * 16);
+        key |= (ao[k] as Key) << (KEY_AO_SHIFT + k as u32 * 2);
     }
     if translucent && face != 3 {
         let above = cell + P2 as usize;
@@ -353,7 +439,10 @@ fn face_key(
     if uniform {
         key |= KEY_MERGEABLE;
     } else {
-        let bright = |k: usize| ao[k] as u32 * 15 + (light[k] >> 4) as u32 + (light[k] & 15) as u32;
+        let bright = |k: usize| {
+            let l = light[k] as u32;
+            ao[k] as u32 * 15 + (l >> 12) + ((l >> 8) & 15).max((l >> 4) & 15).max(l & 15)
+        };
         if bright(0) + bright(2) < bright(1) + bright(3) {
             key |= KEY_FLIP;
         }
@@ -362,7 +451,7 @@ fn face_key(
 }
 
 /// 2D greedy merge over a 32×32 key mask. Clears the mask.
-fn greedy(mask: &mut [u64], mut emit: impl FnMut(i32, i32, i32, i32, u64)) {
+fn greedy(mask: &mut [Key], mut emit: impl FnMut(i32, i32, i32, i32, Key)) {
     for v in 0..N {
         let mut u = 0;
         while u < N {
@@ -402,7 +491,7 @@ fn greedy(mask: &mut [u64], mut emit: impl FnMut(i32, i32, i32, i32, u64)) {
 }
 
 #[inline(always)]
-fn pack_quad(origin: [i32; 3], face: usize, w: i32, h: i32, key: u64) -> Quad {
+fn pack_quad(origin: [i32; 3], face: usize, w: i32, h: i32, key: Key) -> Quad {
     let w0 = (origin[0] as u32)
         | (origin[1] as u32) << 6
         | (origin[2] as u32) << 12
@@ -413,9 +502,11 @@ fn pack_quad(origin: [i32; 3], face: usize, w: i32, h: i32, key: u64) -> Quad {
     let ao = ((key >> KEY_AO_SHIFT) & 0xFF) as u32;
     let tex = ((key >> KEY_TEX_SHIFT) & 0xFFF) as u32;
     let flip = ((key & KEY_FLIP) != 0) as u32;
-    let w1 = ao | tex << 8 | flip << 20;
+    let emissive = ((key & KEY_EMISSIVE) != 0) as u32;
+    let w1 = ao | tex << 8 | flip << 20 | emissive << 22;
     let w2 = (key & 0xFFFF_FFFF) as u32;
-    [w0, w1, w2]
+    let w3 = ((key >> 32) & 0xFFFF_FFFF) as u32;
+    [w0, w1, w2, w3]
 }
 
 #[cfg(test)]
@@ -435,6 +526,46 @@ mod tests {
         blocks[13] = Some(Arc::new(b));
         light[13] = Some(Arc::new(LightStorage::Uniform(LightStorage::FULL_SKY)));
         MeshInput { pos: ChunkPos::new(0, 0, 0), blocks, light }
+    }
+
+    #[test]
+    fn torches_become_fine_quads_and_emitters() {
+        let m = mesh_chunk(
+            &input_with(|b| {
+                b.set(local_index(5, 5, 5), STONE);
+                b.set(local_index(5, 6, 5), TORCH);
+                b.set(local_index(4, 5, 5), WALL_TORCH_PX);
+            }),
+            &table(),
+        );
+        // The stone keeps all six faces: torches don't hide neighbours.
+        assert_eq!(m.groups[..6].iter().map(|g| g.len()).sum::<usize>(), 6);
+        let fine: Vec<_> = m.groups[GROUP_CUTOUT].iter().filter(|q| (q[1] >> 21) & 1 == 1).collect();
+        // Floor torch: bottom hidden by the stone. Wall torch: back hidden.
+        assert_eq!(fine.len(), 10);
+        let top = fine.iter().find(|q| (q[1] >> 22) & 7 == 2 && (q[0] >> 10) & 1023 == 6 * 16 + 10).expect("torch top");
+        assert_eq!((top[0] & 1023, (top[0] >> 20) & 1023), (5 * 16 + 7, 5 * 16 + 7));
+        assert_eq!((top[1] & 15, (top[1] >> 4) & 15), (1, 1), "2x2 sixteenths");
+        let mut e: Vec<_> = m.emitters.iter().map(|&e| unpack_emitter(e)).collect();
+        e.sort_by_key(|(p, _)| p.x);
+        assert_eq!(e, [(glam::IVec3::new(4, 5, 5), WALL_TORCH_PX), (glam::IVec3::new(5, 6, 5), TORCH)]);
+    }
+
+    #[test]
+    fn corner_light_averages_each_colour_channel() {
+        let mut input = input_with(|b| b.set(local_index(5, 5, 5), STONE));
+        let mut l = LightStorage::Uniform(oc_core::pack_light(15, [0, 0, 0]));
+        // Above the block: red on one side, blue on the other.
+        l.set(local_index(5, 6, 5), oc_core::pack_light(15, [12, 0, 0]));
+        l.set(local_index(6, 6, 5), oc_core::pack_light(15, [0, 0, 8]));
+        input.light[13] = Some(Arc::new(l));
+        let m = mesh_chunk(&input, &table());
+        let top = m.groups[2][0];
+        let corners = [top[2] & 0xFFFF, top[2] >> 16, top[3] & 0xFFFF, top[3] >> 16];
+        // Every corner averages the cell above with its neighbours: some red
+        // everywhere, blue only on the +X side.
+        assert!(corners.iter().all(|c| (c >> 12) == 15 && (c >> 8) & 15 > 0), "{corners:x?}");
+        assert!(corners.iter().any(|c| c & 15 > 0) && corners.iter().any(|c| c & 15 == 0), "{corners:x?}");
     }
 
     fn unpack(q: &Quad) -> ([u32; 3], usize, u32, u32) {

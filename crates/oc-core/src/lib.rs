@@ -23,5 +23,5 @@ pub use inventory::{InvAction, Inventory, ItemStack, Slot, SlotRef, Window};
 pub use item::ItemId;
 pub use physics::GameMode;
 pub use coords::*;
-pub use storage::{BlockStorage, LightStorage};
+pub use storage::{BlockStorage, Light, LightStorage, light_rgb, light_sky, pack_light};
 pub use view::ViewDistance;

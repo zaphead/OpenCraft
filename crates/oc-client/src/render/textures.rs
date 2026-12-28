@@ -204,6 +204,75 @@ fn lamp(x: u32, y: u32) -> Rgba {
     }
 }
 
+/// A stick standing in columns 7..9, rows 6..16, with a flame in rows 6..9.
+/// Torch geometry maps its faces onto exactly this region.
+fn torch(x: u32, y: u32) -> Rgba {
+    if !(7..9).contains(&x) || y < 6 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    match y {
+        6 => [1.0, 0.97, 0.78, 1.0],
+        7 => if x == 7 { [1.0, 0.86, 0.38, 1.0] } else { [1.0, 0.93, 0.6, 1.0] },
+        8 => [0.98, 0.62, 0.18, 1.0],
+        _ => shade([0.42, 0.29, 0.16], if x == 7 { 0.85 } else { 1.0 } * (0.9 + rnd(x, y, 141) * 0.15)),
+    }
+}
+
+fn coal_ore(x: u32, y: u32) -> Rgba {
+    // Dark lumps scattered over stone.
+    let lump = value_noise(x, y, 4, 151) * 0.7 + rnd(x, y, 152) * 0.3;
+    if lump > 0.62 {
+        let k = 0.8 + rnd(x, y, 153) * 0.35;
+        shade([0.13, 0.12, 0.12], k)
+    } else {
+        stone(x, y)
+    }
+}
+
+/// Crystal: large slanted facets of slightly different brightness, split by
+/// darker seams. The bright facets glow; the seams don't.
+fn crystal(x: u32, y: u32, tint: [f32; 3], salt: u32) -> Rgba {
+    let u = x as f32 + y as f32 * 0.5;
+    let facet = (u / 5.0).floor() as u32;
+    let seam = u.rem_euclid(5.0) < 1.0;
+    if seam {
+        return shade(tint, 0.45 + value_noise(x, y, 4, salt) * 0.1);
+    }
+    let core = [tint[0] * 0.6 + 0.4, tint[1] * 0.6 + 0.4, tint[2] * 0.6 + 0.4];
+    let k = 0.78 + rnd(facet, 0, salt) * 0.22 + value_noise(x, y, 8, salt + 1) * 0.08;
+    shade(core, k)
+}
+
+fn azure_crystal(x: u32, y: u32) -> Rgba {
+    crystal(x, y, [0.25, 0.62, 1.0], 161)
+}
+
+fn rose_crystal(x: u32, y: u32) -> Rgba {
+    crystal(x, y, [1.0, 0.32, 0.72], 163)
+}
+
+fn verdant_crystal(x: u32, y: u32) -> Rgba {
+    crystal(x, y, [0.35, 1.0, 0.45], 165)
+}
+
+fn coal(x: u32, y: u32) -> Rgba {
+    // A rounded lump with an outline.
+    let inside = |x: i32, y: i32| {
+        let (dx, dy) = (x as f32 - 7.5, (y as f32 - 8.0) * 1.15);
+        let r = 5.2 + (rnd((x & 15) as u32, (y & 15) as u32, 171) - 0.5) * 1.2;
+        dx * dx + dy * dy < r * r
+    };
+    let (xi, yi) = (x as i32, y as i32);
+    if inside(xi, yi) {
+        let hi = if x + y < 13 { 1.35 } else { 1.0 };
+        shade([0.16, 0.15, 0.15], hi * (0.8 + rnd(x, y, 172) * 0.4))
+    } else if [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| inside(xi + dx, yi + dy)) {
+        [0.05, 0.05, 0.05, 1.0]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
 fn bricks(x: u32, y: u32) -> Rgba {
     let row = y / 4;
     let offset = if row.is_multiple_of(2) { 0 } else { 4 };
@@ -415,7 +484,7 @@ fn missing(x: u32, y: u32) -> Rgba {
 
 /// Textures whose alpha is a hard mask (rendered with alpha test).
 fn is_cutout(name: &str) -> bool {
-    matches!(name, "leaves" | "glass")
+    matches!(name, "leaves" | "glass" | "torch")
         || oc_core::ItemId::all().any(|i| i.def().kind != oc_core::item::ItemKind::Block && i.def().texture == name)
 }
 
@@ -442,6 +511,12 @@ pub fn generate() -> TextureSet {
         ("bricks", bricks),
         ("table_top", table_top),
         ("table_side", table_side),
+        ("torch", torch),
+        ("coal_ore", coal_ore),
+        ("azure_crystal", azure_crystal),
+        ("rose_crystal", rose_crystal),
+        ("verdant_crystal", verdant_crystal),
+        ("coal", coal),
         ("stick", stick),
         ("wooden_pickaxe", wooden_pickaxe),
         ("wooden_axe", wooden_axe),

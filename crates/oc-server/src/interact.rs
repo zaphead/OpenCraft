@@ -109,6 +109,8 @@ impl Server {
                     // Mining must have taken (nearly) as long as it should;
                     // the slack covers tick quantisation and jitter.
                     match (c.dig, item::break_time(block, tool)) {
+                        // Instant blocks (torches) need no dig.
+                        (_, Some(required)) if required <= 0.0 => true,
                         (Some(d), Some(required)) if d.pos == pos => {
                             let elapsed = (self.tick - d.start_tick) as f32 / TICK_RATE as f32;
                             elapsed + 0.15 >= required * 0.8
@@ -138,6 +140,33 @@ impl Server {
                 self.clients[ci].inv.damage_held(mode);
             }
         }
+        self.pop_unsupported(pos, mode == GameMode::Survival);
+    }
+
+    /// Breaks blocks (torches) that hung on the block at `pos`, which just
+    /// stopped supporting them.
+    pub(crate) fn pop_unsupported(&mut self, pos: IVec3, drop: bool) {
+        for d in oc_core::FACE_DIRS {
+            let n = pos + d;
+            let Some(b) = self.world.block(n) else { continue };
+            if b.support() != Some(-d) || self.supported(n, b) {
+                continue;
+            }
+            if self.set_blocks(&[(n, blocks::AIR)]) != 1 {
+                continue;
+            }
+            let chunk = ChunkPos::from_block(n);
+            for c in self.clients.iter_mut().filter(|c| c.sent.contains(&chunk)) {
+                c.send(ServerMsg::BlockBroken { pos: n, block: b });
+            }
+            if drop && let Some(item) = item::drop_for(b, None) {
+                self.drop_block_item(n, oc_core::ItemStack::new(item, 1));
+            }
+        }
+    }
+
+    fn supported(&self, pos: IVec3, block: BlockId) -> bool {
+        block.is_supported(|d| self.world.block(pos + d).unwrap_or(blocks::AIR))
     }
 
     fn broadcast_broken(&mut self, ci: usize, pos: IVec3, block: BlockId) {
@@ -159,7 +188,8 @@ impl Server {
         let valid = mode != GameMode::Spectator
             && block.is_valid()
             && !block.is_air()
-            && held_block == Some(block)
+            && held_block == Some(block.family())
+            && self.supported(pos, block)
             && self.in_reach(ci, pos, REACH)
             && match self.world.block(pos) {
                 Some(cur) => {

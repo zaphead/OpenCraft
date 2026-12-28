@@ -261,11 +261,30 @@ fn log_bits_for(palette_len: usize) -> u32 {
     }
 }
 
-/// Per-voxel light. High nibble: sky light; low nibble: block light.
+/// Packed light of one voxel: sky << 12 | red << 8 | green << 4 | blue, each
+/// 0..=15. Sky light is colourless; block light carries an RGB colour.
+pub type Light = u16;
+
+#[inline(always)]
+pub const fn pack_light(sky: u8, rgb: [u8; 3]) -> Light {
+    ((sky as u16 & 15) << 12) | ((rgb[0] as u16 & 15) << 8) | ((rgb[1] as u16 & 15) << 4) | (rgb[2] as u16 & 15)
+}
+
+#[inline(always)]
+pub const fn light_sky(l: Light) -> u8 {
+    (l >> 12) as u8
+}
+
+#[inline(always)]
+pub const fn light_rgb(l: Light) -> [u8; 3] {
+    [((l >> 8) & 15) as u8, ((l >> 4) & 15) as u8, (l & 15) as u8]
+}
+
+/// Per-voxel light (see [`Light`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LightStorage {
-    Uniform(u8),
-    Dense(Box<[u8]>),
+    Uniform(Light),
+    Dense(Box<[Light]>),
 }
 
 impl Default for LightStorage {
@@ -274,16 +293,11 @@ impl Default for LightStorage {
     }
 }
 
-#[inline(always)]
-pub const fn pack_light(sky: u8, block: u8) -> u8 {
-    (sky << 4) | (block & 0xF)
-}
-
 impl LightStorage {
-    pub const FULL_SKY: u8 = pack_light(15, 0);
+    pub const FULL_SKY: Light = pack_light(15, [0, 0, 0]);
 
     #[inline(always)]
-    pub fn get(&self, i: usize) -> u8 {
+    pub fn get(&self, i: usize) -> Light {
         match self {
             LightStorage::Uniform(v) => *v,
             LightStorage::Dense(d) => d[i],
@@ -291,7 +305,7 @@ impl LightStorage {
     }
 
     #[inline(always)]
-    pub fn set(&mut self, i: usize, v: u8) {
+    pub fn set(&mut self, i: usize, v: Light) {
         match self {
             LightStorage::Uniform(u) => {
                 if *u != v {
@@ -304,7 +318,7 @@ impl LightStorage {
         }
     }
 
-    pub fn dense_mut(&mut self) -> &mut [u8] {
+    pub fn dense_mut(&mut self) -> &mut [Light] {
         if let LightStorage::Uniform(u) = *self {
             *self = LightStorage::Dense(vec![u; CHUNK_VOLUME].into_boxed_slice());
         }
@@ -324,7 +338,7 @@ impl LightStorage {
         }
     }
 
-    pub fn fill_dense(&self, out: &mut [u8]) {
+    pub fn fill_dense(&self, out: &mut [Light]) {
         match self {
             LightStorage::Uniform(v) => out.fill(*v),
             LightStorage::Dense(d) => out.copy_from_slice(d),
@@ -334,7 +348,7 @@ impl LightStorage {
     pub fn heap_bytes(&self) -> usize {
         match self {
             LightStorage::Uniform(_) => 0,
-            LightStorage::Dense(d) => d.len(),
+            LightStorage::Dense(d) => d.len() * std::mem::size_of::<Light>(),
         }
     }
 }
@@ -414,8 +428,9 @@ mod tests {
     #[test]
     fn light_uniform_promotes_and_compacts() {
         let mut l = LightStorage::Uniform(LightStorage::FULL_SKY);
-        l.set(5, pack_light(14, 3));
-        assert_eq!(l.get(5), pack_light(14, 3));
+        l.set(5, pack_light(14, [3, 7, 15]));
+        assert_eq!(l.get(5), pack_light(14, [3, 7, 15]));
+        assert_eq!((light_sky(l.get(5)), light_rgb(l.get(5))), (14, [3, 7, 15]));
         assert_eq!(l.get(6), LightStorage::FULL_SKY);
         l.set(5, LightStorage::FULL_SKY);
         l.compact();

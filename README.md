@@ -1,8 +1,8 @@
 # OpenCraft
 
 A voxel sandbox engine in Rust: infinite cubic-chunk worlds, voxel editing,
-flood-fill lighting, and a client/server split built for multiplayer from day
-one. Custom renderer on wgpu (Metal on macOS).
+coloured light with ray-traced shadows, and a client/server split built for
+multiplayer from day one. Custom renderer on wgpu (Metal on macOS).
 
 ## Run
 
@@ -25,6 +25,7 @@ Useful flags (`--help` for all):
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
 | `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
 | `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync` | override settings for this run |
+| `--lighting <potato\|low\|medium\|high\|ultra>` | lighting preset for this run |
 | `--screenshot <png>` | capture once ready (world meshed, or menu drawn), then exit |
 
 ### Controls (defaults, rebindable in Settings → Controls)
@@ -69,7 +70,47 @@ leave the settings screens. Unknown or missing fields fall back to
 defaults, and an unreadable file is kept as `settings.json.bad`. Brightness
 goes from 0 (true darkness) to 1 (night and caves stay navigable). It
 lifts the light curve in the world shader and leaves full daylight
-unchanged.
+unchanged; with eye adaptation on it also lets exposure open up further in
+the dark.
+
+### Lighting
+
+Settings → Lighting picks a preset or toggles each technique (hover an
+option for what it does and costs). F3 shows the GPU time of every pass.
+
+| Preset | Adds | GPU ms* |
+|---|---|---|
+| Potato | classic forward renderer: smooth flood-fill RGB light, fixed exposure | 4.8 |
+| Low | HDR, glow (bloom), eye adaptation | 5.3 |
+| Medium | deferred lighting, ray-traced sun and moon shadows | 6.0 |
+| High | ray-traced torch and crystal shadows, light shafts | 8.9 |
+| Ultra | full-resolution tracing, finer light shafts | 15.3 |
+
+\* M1 Pro, 2560×1440, outdoors at noon, `--no-vsync`.
+
+How it stays fast:
+
+- **Light values** are 4 bits each of sky, red, green and blue, flood-filled
+  on the client only (the save format and protocol didn't change). Potato
+  shades from them directly; the traced presets use them as the soft fill
+  light, so caves and overhangs never go flat.
+- **Shadows** are ray-traced against a small voxel copy of the world around
+  you rather than shadow maps: a 256×128×256 occupancy texture (1 byte per
+  block, updated in place as chunks change, a few chunks per frame) plus a
+  brick level of 4³ cells so rays skip empty air. Leaves let light through
+  partly, so sunlight dapples. Past the grid, sun rays march a heightmap.
+- **Point lights** come from emitters the mesher records per chunk. The
+  nearest 160 within 55 blocks are culled per 8×8 screen tile in a compute
+  pass; each surviving light traces one shadow ray. Beyond 40 blocks they
+  fade back into the flood-fill light.
+- **Half resolution**: below Ultra the light pass traces one pixel in four
+  and a depth- and normal-aware upsample restores edges.
+- **Light shafts** march the sun's visibility at quarter resolution and are
+  added on top; fog thickens them.
+
+Content that goes with it: coal ore (coal + a stick crafts 4 torches),
+floor and wall torches, and glowing crystals in azure, rose and verdant
+that generate in caves.
 
 ## Gameplay
 
@@ -83,8 +124,8 @@ unchanged.
   over them. They merge, persist in the save, and despawn after 5 minutes.
 - **Crafting**: 2×2 in the inventory, 3×3 at a crafting table (right-click
   it). Recipes live in `oc-core/src/recipe.rs`: log → 4 planks, 2 planks
-  → 4 sticks, 2×2 planks → crafting table, and wooden and stone pickaxe,
-  axe and shovel.
+  → 4 sticks, 2×2 planks → crafting table, coal over a stick → 4
+  torches, and wooden and stone pickaxe, axe and shovel.
 - **Inventory screen**: click and right-click to move or split stacks;
   shift-click for quick transfer; double-click to collect matching items;
   drag to spread; 1–9 over a slot to swap with the hotbar.
@@ -116,9 +157,10 @@ is a new `Connection` impl, not a redesign.
 - Columns (32×32) carry a heightmap of the highest light-blocking block.
   The server owns it and sends it before any chunk in the column; sky light
   derives from it.
-- Lighting: 4-bit sky and block light, BFS with removal and add phases
-  across chunk borders. New chunks are lit on worker threads
-  (`light::compute_internal`) and stitched to neighbours on the main thread.
+- Lighting: 4-bit sky light plus 4-bit red, green and blue block light,
+  BFS with removal and add phases across chunk borders. New chunks are lit
+  on worker threads (`light::compute_internal`) and stitched to neighbours
+  on the main thread.
 
 ### Server
 
@@ -139,7 +181,8 @@ is a new `Connection` impl, not a redesign.
 - Block edits apply immediately and are reconciled by sequence number when
   the server's `EditAck` arrives.
 - The greedy mesher (per-vertex AO plus smooth lighting) runs on worker
-  threads. Each quad packs into 12 bytes. Vertices are pulled from GPU
+  threads. Each quad packs into 16 bytes (position, size, texture, flags
+  and four corner lights). Vertices are pulled from GPU
   storage-buffer pages and drawn with one `multi_draw_indexed_indirect`
   per page and pass.
 - Rendering uses reverse-Z with an infinite far plane and camera-relative

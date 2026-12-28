@@ -46,6 +46,7 @@ pub struct AppOptions {
     pub open_console: Option<String>,
     pub open_screen: Option<String>,
     pub hold_attack: bool,
+    pub debug_overlay: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
 }
@@ -143,7 +144,7 @@ impl App {
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
         let texture_set = textures::generate();
-        let renderer = pollster::block_on(Renderer::new(Arc::clone(&window), self.settings.vsync, &texture_set))?;
+        let renderer = pollster::block_on(Renderer::new(Arc::clone(&window), self.settings.vsync, &texture_set, self.settings.lighting))?;
         let table = BlockTable::new(|name| texture_set.layer(name));
         let art = Arc::new(ItemArt::new(&texture_set));
         let gpu = GpuInfo { present_mode: format!("{:?}", renderer.present_mode()), adapter: renderer.adapter_summary() };
@@ -174,9 +175,10 @@ impl App {
             "create" => Screen::CreateWorld(menu::CreateWorldScreen::new(&self.opts.paths)),
             "settings" => Screen::settings(&self.settings),
             "controls" => Screen::controls(),
+            "lighting" => Screen::Lighting,
             "pause" if self.session.is_some() => Screen::Pause,
             other => {
-                tracing::warn!("unknown menu '{other}' (title, worlds, create, settings, controls, pause)");
+                tracing::warn!("unknown menu '{other}' (title, worlds, create, settings, lighting, controls, pause)");
                 return;
             }
         };
@@ -235,6 +237,7 @@ impl App {
         self.settings.sanitize();
         if let Some(gfx) = &mut self.gfx {
             gfx.renderer.set_vsync(self.settings.vsync);
+            gfx.renderer.set_lighting(self.settings.lighting);
             gfx.gpu.present_mode = format!("{:?}", gfx.renderer.present_mode());
             let is_fs = gfx.window.fullscreen().is_some();
             if is_fs != self.settings.fullscreen && self.capture.is_none() {
@@ -374,6 +377,10 @@ impl App {
             if self.opts.hold_attack {
                 self.input.mouse_held[0] = true;
             }
+            if self.opts.debug_overlay {
+                sess.game.show_debug = true;
+                self.opts.debug_overlay = false;
+            }
         }
         self.ui.clear();
         if let Some(sess) = &mut self.session {
@@ -450,6 +457,8 @@ impl App {
                     selection: None,
                     models: &ModelBatch::default(),
                     ui: &self.ui,
+                    world: None,
+                    held_light: None,
                 };
                 gfx.renderer.render(&frame)?;
             }

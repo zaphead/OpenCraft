@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use glam::{DVec3, IVec3, Vec3};
 use oc_core::item::ItemKind;
-use oc_core::light::Channel;
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{BlockId, ItemId, ItemStack};
 use oc_protocol::EntityId;
@@ -106,8 +105,7 @@ impl ItemArt {
 
 /// Light at a world position, packed for a model instance.
 fn light_at(world: &VoxelWorld, p: DVec3) -> u32 {
-    let l = world.light(p.floor().as_ivec3()).unwrap_or(0xF0);
-    ModelInstance::pack_light(Channel::Sky.get(l), Channel::Block.get(l))
+    world.light(p.floor().as_ivec3()).unwrap_or(oc_core::pack_light(15, [0, 0, 0])) as u32
 }
 
 // ----------------------------------------------------------------------------

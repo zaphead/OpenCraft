@@ -243,6 +243,7 @@ pub struct Settings {
     pub mouse_sensitivity: f32,
     pub invert_y: bool,
     pub bindings: BTreeMap<Action, Binding>,
+    pub lighting: crate::render::LightingConfig,
 }
 
 impl Default for Settings {
@@ -260,6 +261,7 @@ impl Default for Settings {
             mouse_sensitivity: 1.0,
             invert_y: false,
             bindings: Action::ALL.iter().map(|a| (*a, a.default_binding())).collect(),
+            lighting: Default::default(),
         }
     }
 }
@@ -293,6 +295,7 @@ impl Settings {
         for a in Action::ALL {
             self.bindings.entry(a).or_insert_with(|| a.default_binding());
         }
+        self.lighting = self.lighting.detect_preset();
     }
 
     /// Actions sharing a binding with another action.

@@ -44,7 +44,18 @@ pub fn raycast(
     loop {
         let id = world.block(cell)?;
         if hit(id) {
-            return Some(RayHit { block: cell, id, normal, distance: t });
+            let shape = id.def().shape;
+            if shape == crate::block::Shape::Cube {
+                return Some(RayHit { block: cell, id, normal, distance: t });
+            }
+            // Thin shapes: only their box counts.
+            let (lo, hi) = shape.bounds();
+            let base = cell.as_dvec3();
+            if let Some((tb, n)) = ray_box(origin, dir, base + lo.as_dvec3(), base + hi.as_dvec3())
+                && tb <= max_distance
+            {
+                return Some(RayHit { block: cell, id, normal: n, distance: tb });
+            }
         }
         if t_max.x < t_max.y && t_max.x < t_max.z {
             t = t_max.x;
@@ -66,6 +77,35 @@ pub fn raycast(
             return None;
         }
     }
+}
+
+/// Slab test: entry distance and outward normal of the face entered.
+fn ray_box(o: DVec3, d: DVec3, lo: DVec3, hi: DVec3) -> Option<(f64, IVec3)> {
+    let (mut t0, mut t1) = (0.0f64, f64::INFINITY);
+    let mut n = IVec3::ZERO;
+    for a in 0..3 {
+        if d[a].abs() < 1e-12 {
+            if o[a] < lo[a] || o[a] > hi[a] {
+                return None;
+            }
+            continue;
+        }
+        let (mut near, mut far) = ((lo[a] - o[a]) / d[a], (hi[a] - o[a]) / d[a]);
+        let mut face = IVec3::ZERO;
+        face[a] = if d[a] > 0.0 { -1 } else { 1 };
+        if near > far {
+            std::mem::swap(&mut near, &mut far);
+        }
+        if near > t0 {
+            t0 = near;
+            n = face;
+        }
+        t1 = t1.min(far);
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((t0, n))
 }
 
 #[inline]
@@ -94,6 +134,25 @@ mod tests {
         fn block(&self, p: IVec3) -> Option<BlockId> {
             Some(if p == self.0 { STONE } else { AIR })
         }
+    }
+
+    struct TorchAt(IVec3);
+    impl BlockAccess for TorchAt {
+        fn block(&self, p: IVec3) -> Option<BlockId> {
+            Some(if p == self.0 { TORCH } else if p == self.0 + IVec3::X { STONE } else { AIR })
+        }
+    }
+
+    #[test]
+    fn thin_shapes_are_hit_only_on_their_box() {
+        let w = TorchAt(IVec3::ZERO);
+        // Through the stick.
+        let h = raycast(&w, DVec3::new(-3.0, 0.3, 0.5), DVec3::X, 10.0, |b| !b.is_air()).unwrap();
+        assert_eq!((h.block, h.id, h.normal), (IVec3::ZERO, TORCH, IVec3::NEG_X));
+        assert!((h.distance - (3.0 + 6.0 / 16.0)).abs() < 1e-9, "{}", h.distance);
+        // Above the stick the ray passes through to the stone behind.
+        let h = raycast(&w, DVec3::new(-3.0, 0.9, 0.5), DVec3::X, 10.0, |b| !b.is_air()).unwrap();
+        assert_eq!((h.block, h.id), (IVec3::X, STONE));
     }
 
     #[test]

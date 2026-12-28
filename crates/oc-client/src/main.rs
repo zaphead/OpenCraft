@@ -69,6 +69,9 @@ pub struct Args {
     /// Uncapped frame rate.
     #[arg(long)]
     pub no_vsync: bool,
+    /// Lighting quality: potato, low, medium, high or ultra.
+    #[arg(long)]
+    pub lighting: Option<String>,
     #[arg(long)]
     pub name: Option<String>,
 
@@ -82,7 +85,8 @@ pub struct Args {
     /// Seconds to wait once ready before the automatic screenshot.
     #[arg(long, default_value_t = 0.5)]
     pub screenshot_delay: f32,
-    /// Open a menu at startup: title, worlds, create, settings, controls, pause.
+    /// Open a menu at startup: title, worlds, create, settings, lighting,
+    /// controls, pause.
     #[arg(long, hide = true)]
     pub open_menu: Option<String>,
     /// Open the chat/command bar at startup with this text.
@@ -94,6 +98,9 @@ pub struct Args {
     /// Hold the attack button once the world loads (for captures).
     #[arg(long, hide = true)]
     pub hold_attack: bool,
+    /// Show the debug overlay (F3) from the start.
+    #[arg(long, hide = true)]
+    pub debug_overlay: bool,
     /// Run a command after joining, e.g. --exec "time set midnight" (repeatable).
     #[arg(long = "exec", value_name = "COMMAND")]
     pub exec: Vec<String>,
@@ -127,6 +134,12 @@ impl Args {
         }
         if let Some(v) = self.sensitivity {
             s.mouse_sensitivity = v;
+        }
+        if let Some(name) = &self.lighting {
+            match render::config::Preset::ALL.into_iter().find(|p| p.label().eq_ignore_ascii_case(name)) {
+                Some(p) => s.lighting = render::LightingConfig::preset(p),
+                None => tracing::warn!("unknown lighting preset {name:?}"),
+            }
         }
         if let Some(v) = self.brightness {
             s.brightness = v;
@@ -210,6 +223,7 @@ fn main() -> Result<()> {
         open_console: args.open_console.clone(),
         open_screen: args.open_screen.clone(),
         hold_attack: args.hold_attack,
+        debug_overlay: args.debug_overlay,
         exec: args.exec.clone(),
     };
 

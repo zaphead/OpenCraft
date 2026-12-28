@@ -76,7 +76,13 @@ static ITEMS: &[ItemDef] = &[
     block("bricks", "Bricks"),
     block("lamp", "Lamp"),
     block("crafting_table", "Crafting Table"),
+    block("coal_ore", "Coal Ore"),
+    block("azure_crystal", "Azure Crystal"),
+    block("rose_crystal", "Rose Crystal"),
+    block("verdant_crystal", "Verdant Crystal"),
+    ItemDef { name: "torch", display: "Torch", kind: ItemKind::Block, max_stack: 64, texture: "torch" },
     material("stick", "Stick"),
+    material("coal", "Coal"),
     tool("wooden_pickaxe", "Wooden Pickaxe", ToolKind::Pickaxe, 1),
     tool("wooden_axe", "Wooden Axe", ToolKind::Axe, 1),
     tool("wooden_shovel", "Wooden Shovel", ToolKind::Shovel, 1),
@@ -106,6 +112,12 @@ fn tables() -> &'static Tables {
         for (i, b) in item_block.iter().enumerate() {
             if let Some(b) = b {
                 block_item[b.0 as usize] = Some(ItemId(i as u16));
+            }
+        }
+        // Variants (wall torches) share their family's item.
+        for b in BlockId::all() {
+            if b.family() != b {
+                block_item[b.0 as usize] = block_item[b.family().0 as usize];
             }
         }
         Tables { item_block, block_item }
@@ -192,6 +204,7 @@ mod tests {
             if id.def().kind == ItemKind::Block {
                 let b = id.block().unwrap();
                 assert_eq!(ItemId::for_block(b), Some(id));
+                assert_eq!(b.family(), b, "items place a family's base block");
             }
         }
         assert!(ItemId::for_block(AIR).is_none() && ItemId::for_block(WATER).is_none());

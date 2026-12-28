@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 /// Bump when generation output changes, so saves know chunks are not reproducible.
-pub const GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2;
 pub const SEA_LEVEL: i32 = 0;
 
 const PAD: i32 = 3; // tree leaves reach 2 blocks from the trunk; +1 for slope sampling
@@ -29,6 +29,16 @@ pub const TREE_MAX_EXTRA: i32 = 8;
 const CAVE_STEP: i32 = 4;
 const LATTICE: usize = (CHUNK_SIZE / CAVE_STEP + 1) as usize;
 const COLUMN_CACHE_CAPACITY: usize = 8192;
+/// Ore veins: each world-aligned cell of this size may hold one blob.
+const ORE_CELL: i32 = 6;
+/// Crystal clusters: each cell may hold one cluster on its cave surfaces.
+const CRYSTAL_CELL: i32 = 12;
+/// Crystals only grow below this depth.
+const CRYSTAL_MAX_Y: i32 = -24;
+
+fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
+    splitmix64(hash2(seed, x, z) ^ (y as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Surface {
@@ -359,7 +369,80 @@ impl Generator {
                 place_tree(&mut blocks, origin, t);
             }
         }
+        if y0 <= info.max_h {
+            self.place_ores(&mut blocks, origin);
+            if y0 <= CRYSTAL_MAX_Y {
+                self.place_crystals(&mut blocks, origin);
+            }
+        }
         BlockStorage::from_dense(&blocks)
+    }
+
+    /// Coal veins: a blob around a random point in some ore cells. Each
+    /// voxel only consults its own cell, so veins are seamless across chunks.
+    fn place_ores(&self, blocks: &mut [BlockId], origin: IVec3) {
+        for (i, b) in blocks.iter_mut().enumerate() {
+            if *b != STONE {
+                continue;
+            }
+            let p = origin + IVec3::from(oc_core::local_xyz(i));
+            let cell = p.div_euclid(IVec3::splat(ORE_CELL));
+            let h = hash3(self.seed ^ 0xC0A1, cell.x, cell.y, cell.z);
+            // About one cell in five holds a vein.
+            if !h.is_multiple_of(5) {
+                continue;
+            }
+            let c = cell * ORE_CELL + IVec3::new(1 + (h >> 8) as i32 % 4, 1 + (h >> 16) as i32 % 4, 1 + (h >> 24) as i32 % 4);
+            let r2 = 1.2 + unit(h >> 32) * 1.6;
+            let d = (p - c).as_vec3();
+            let jitter = unit(hash3(self.seed ^ 0xC0A2, p.x, p.y, p.z)) as f32 * 0.9;
+            if d.length_squared() + jitter <= r2 as f32 {
+                *b = COAL_ORE;
+            }
+        }
+    }
+
+    /// Glowing crystal clusters on the walls, floors and ceilings of deep
+    /// caves. Exposure is judged inside the chunk, so the result depends only
+    /// on the chunk itself.
+    fn place_crystals(&self, blocks: &mut [BlockId], origin: IVec3) {
+        let n = CHUNK_SIZE;
+        let mut exposed = Vec::new();
+        for (i, b) in blocks.iter().enumerate() {
+            if *b != STONE && *b != DEEPSTONE {
+                continue;
+            }
+            let (lx, ly, lz) = oc_core::local_xyz(i);
+            let open = |x: i32, y: i32, z: i32| {
+                (0..n).contains(&x) && (0..n).contains(&y) && (0..n).contains(&z) && blocks[local_index(x, y, z)] == AIR
+            };
+            if open(lx + 1, ly, lz) || open(lx - 1, ly, lz) || open(lx, ly + 1, lz) || open(lx, ly - 1, lz) || open(lx, ly, lz + 1) || open(lx, ly, lz - 1) {
+                exposed.push(i);
+            }
+        }
+        for i in exposed {
+            let p = origin + IVec3::from(oc_core::local_xyz(i));
+            if p.y > CRYSTAL_MAX_Y {
+                continue;
+            }
+            let cell = p.div_euclid(IVec3::splat(CRYSTAL_CELL));
+            let h = hash3(self.seed ^ 0xC7A5, cell.x, cell.y, cell.z);
+            // Deeper caves glow more often.
+            let chance = (0.025 + (CRYSTAL_MAX_Y - p.y) as f64 * 0.0005).min(0.08);
+            if unit(h) >= chance {
+                continue;
+            }
+            let c = cell * CRYSTAL_CELL + IVec3::splat(CRYSTAL_CELL / 2);
+            let d = (p - c).abs().max_element();
+            if d > 2 || unit(hash3(self.seed ^ 0xC7A6, p.x, p.y, p.z)) > 0.45 {
+                continue;
+            }
+            blocks[i] = match (h >> 40) % 3 {
+                0 => AZURE_CRYSTAL,
+                1 => ROSE_CRYSTAL,
+                _ => VERDANT_CRYSTAL,
+            };
+        }
     }
 
     fn cave_lattice(&self, origin: IVec3) -> CaveLattice {
@@ -573,6 +656,31 @@ mod tests {
         let deep = g.generate(ChunkPos::new(0, -20, 0));
         let solid = (0..CHUNK_VOLUME).filter(|&i| deep.get(i) == DEEPSTONE).count();
         assert!(solid > CHUNK_VOLUME / 2);
+    }
+
+    #[test]
+    fn coal_and_crystals_generate_deterministically() {
+        let g = Generator::new(42);
+        let (mut coal, mut crystals) = (0usize, 0usize);
+        for cy in -6..=0 {
+            for cz in -2..=2 {
+                for cx in -2..=2 {
+                    let pos = ChunkPos::new(cx, cy, cz);
+                    let a = g.generate(pos);
+                    assert_eq!(a, g.generate(pos));
+                    for i in 0..CHUNK_VOLUME {
+                        let b = a.get(i);
+                        coal += (b == COAL_ORE) as usize;
+                        if b.def().emits() {
+                            crystals += 1;
+                            assert!(pos.origin().y + oc_core::local_xyz(i).1 <= CRYSTAL_MAX_Y);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(coal > 500, "{coal} coal");
+        assert!(crystals > 20, "{crystals} crystals");
     }
 
     #[test]

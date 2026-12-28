@@ -1,10 +1,12 @@
-//! Voxel lighting: flood-fill sky light and block light.
+//! Voxel lighting: flood-fill sky light and coloured block light.
 //!
 //! Model:
-//! * Every voxel stores sky light (0..=15) and block light (0..=15).
+//! * Every voxel stores sky light and red, green and blue block light, each
+//!   0..=15 (see [`Light`]).
 //! * Sky light *sources* are voxels above their column's heightmap top; they
-//!   are fixed at 15. Block light sources are emissive blocks.
-//! * Light spreads to the six neighbours losing `1 + opacity(neighbour)`.
+//!   are fixed at 15. Block light sources are emissive blocks, per channel.
+//! * Each channel spreads independently to the six neighbours, losing
+//!   `1 + opacity(neighbour)`, so overlapping coloured lights mix.
 //!
 //! Work is split in two so the expensive part runs off the main thread:
 //! 1. [`compute_internal`] lights a single chunk in isolation (worker thread).
@@ -22,7 +24,7 @@ use std::sync::Arc;
 use glam::IVec3;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::storage::pack_light;
+use crate::storage::{Light, pack_light};
 use crate::world::VoxelWorld;
 use crate::{
     BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, FACE_DIRS, LightStorage,
@@ -40,25 +42,43 @@ pub struct LightChanges {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Channel {
     Sky,
-    Block,
+    Red,
+    Green,
+    Blue,
 }
 
 impl Channel {
-    pub const BOTH: [Channel; 2] = [Channel::Sky, Channel::Block];
+    pub const ALL: [Channel; 4] = [Channel::Sky, Channel::Red, Channel::Green, Channel::Blue];
+    pub const BLOCK: [Channel; 3] = [Channel::Red, Channel::Green, Channel::Blue];
 
     #[inline(always)]
-    pub fn get(self, v: u8) -> u8 {
+    const fn shift(self) -> u32 {
         match self {
-            Channel::Sky => v >> 4,
-            Channel::Block => v & 0xF,
+            Channel::Sky => 12,
+            Channel::Red => 8,
+            Channel::Green => 4,
+            Channel::Blue => 0,
         }
     }
 
     #[inline(always)]
-    pub fn put(self, v: u8, l: u8) -> u8 {
+    pub fn get(self, v: Light) -> u8 {
+        ((v >> self.shift()) & 15) as u8
+    }
+
+    #[inline(always)]
+    pub fn put(self, v: Light, l: u8) -> Light {
+        (v & !(15 << self.shift())) | ((l as Light & 15) << self.shift())
+    }
+
+    /// Emission of `block` on this channel (sky light has no emitters).
+    #[inline(always)]
+    fn emission(self, block: BlockId) -> u8 {
         match self {
-            Channel::Sky => (v & 0x0F) | (l << 4),
-            Channel::Block => (v & 0xF0) | l,
+            Channel::Sky => 0,
+            Channel::Red => block.def().emission[0],
+            Channel::Green => block.def().emission[1],
+            Channel::Blue => block.def().emission[2],
         }
     }
 }
@@ -74,7 +94,7 @@ fn fixed_level(ch: Channel, block: BlockId, wy: i32, top: i32) -> u8 {
                 0
             }
         }
-        Channel::Block => block.def().emission,
+        _ => ch.emission(block),
     }
 }
 
@@ -88,16 +108,16 @@ pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &[i32; CH
     let base = pos.origin().y;
     let top_y = base + CHUNK_MASK;
     let (min_top, max_top) = heights.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)));
-    let has_emitters = blocks.palette().iter().any(|b| b.def().emission > 0);
+    let has_emitters = blocks.palette().iter().any(|b| b.def().emits());
 
     if let Some(u) = blocks.uniform() {
-        if u.opacity() >= MAX_LIGHT && u.def().emission == 0 {
+        if u.opacity() >= MAX_LIGHT && !u.def().emits() {
             return LightStorage::Uniform(0);
         }
         if u.opacity() == 0 && base > max_top {
             return LightStorage::Uniform(LightStorage::FULL_SKY);
         }
-        if u.def().emission == 0 && top_y <= min_top {
+        if !u.def().emits() && top_y <= min_top {
             return LightStorage::Uniform(0);
         }
     }
@@ -143,25 +163,32 @@ pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &[i32; CH
         flood_local(&mut sky, &opacity, &mut queue);
     }
 
-    let mut block = vec![0u8; CHUNK_VOLUME];
+    let mut out: Box<[Light]> = sky.iter().map(|&s| pack_light(s, [0; 3])).collect();
     if has_emitters {
-        for (i, b) in dense.iter().enumerate() {
-            let e = b.def().emission;
-            if e > 0 {
-                block[i] = e;
-                queue.push_back(i as u16);
+        let mut channel = vec![0u8; CHUNK_VOLUME];
+        for ch in Channel::BLOCK {
+            channel.fill(0);
+            for (i, b) in dense.iter().enumerate() {
+                let e = ch.emission(*b);
+                if e > 0 {
+                    channel[i] = e;
+                    queue.push_back(i as u16);
+                }
+            }
+            if queue.is_empty() {
+                continue;
+            }
+            flood_local(&mut channel, &opacity, &mut queue);
+            for (o, &l) in out.iter_mut().zip(channel.iter()) {
+                *o = ch.put(*o, l);
             }
         }
-        flood_local(&mut block, &opacity, &mut queue);
     }
 
-    let mut out: Box<[u8]> = sky.iter().zip(block.iter()).map(|(&s, &b)| pack_light(s, b)).collect();
     let first = out[0];
     if out.iter().all(|&v| v == first) {
         return LightStorage::Uniform(first);
     }
-    // Keep the allocation; compact() above already handled the uniform case.
-    let _ = &mut out;
     LightStorage::Dense(out)
 }
 
@@ -427,7 +454,7 @@ impl Propagator {
 /// Exchanges light between a freshly inserted chunk (already lit internally)
 /// and its six face neighbours.
 pub fn integrate_chunk(world: &mut VoxelWorld, pos: ChunkPos, changes: &mut LightChanges) {
-    for ch in Channel::BOTH {
+    for ch in Channel::ALL {
         let mut prop = Propagator::new(ch);
         let Some(me) = world.chunks.get(&pos) else { return };
         for (d, dir) in FACE_DIRS.iter().enumerate() {
@@ -463,7 +490,7 @@ pub fn integrate_chunk(world: &mut VoxelWorld, pos: ChunkPos, changes: &mut Ligh
 pub fn relight_block(world: &mut VoxelWorld, p: IVec3, _old: BlockId, new: BlockId, changes: &mut LightChanges) {
     let (cpos, i) = split_block(p);
     let top = world.column_top(p.x, p.z).unwrap_or(i32::MAX);
-    for ch in Channel::BOTH {
+    for ch in Channel::ALL {
         let mut prop = Propagator::new(ch);
         let Some(chunk) = world.chunks.get_mut(&cpos) else { return };
         let v = chunk.light.get(i);
@@ -599,7 +626,10 @@ mod tests {
         Channel::Sky.get(world.light(p).unwrap())
     }
     fn blk(world: &VoxelWorld, p: IVec3) -> u8 {
-        Channel::Block.get(world.light(p).unwrap())
+        Channel::Red.get(world.light(p).unwrap())
+    }
+    fn rgb(world: &VoxelWorld, p: IVec3) -> [u8; 3] {
+        crate::storage::light_rgb(world.light(p).unwrap())
     }
 
     #[test]
@@ -623,10 +653,32 @@ mod tests {
         assert_eq!(blk(&world, lamp + IVec3::new(-2, 2, 1)), 10);
         assert_eq!(blk(&world, lamp + IVec3::new(14, 0, 0)), 1);
         assert_eq!(blk(&world, lamp + IVec3::new(15, 0, 0)), 0);
+        // Green and blue fall off from their own (lower) emission.
+        assert_eq!(rgb(&world, lamp + IVec3::new(3, 0, 0)), [12, 11, 8]);
         world.set_block(lamp, AIR, &mut ch);
         for d in [IVec3::ZERO, IVec3::X, IVec3::new(3, 0, 0), IVec3::new(-2, 2, 1)] {
-            assert_eq!(blk(&world, lamp + d), 0, "residual light at {:?}", lamp + d);
+            assert_eq!(rgb(&world, lamp + d), [0, 0, 0], "residual light at {:?}", lamp + d);
         }
+    }
+
+    #[test]
+    fn coloured_lights_mix_and_remove_independently() {
+        let (mut world, mut ch) = flat_world(1, 0);
+        let rose = IVec3::new(0, 4, 0);
+        let azure = IVec3::new(6, 4, 0);
+        world.set_block(rose, ROSE_CRYSTAL, &mut ch);
+        world.set_block(azure, AZURE_CRYSTAL, &mut ch);
+        // Halfway: red from the rose crystal, blue from both, green mostly azure.
+        let mid = IVec3::new(3, 4, 0);
+        assert_eq!(rgb(&world, mid), [8, 3, 8]);
+        // Removing the rose crystal leaves exactly the azure light.
+        world.set_block(rose, AIR, &mut ch);
+        assert_eq!(rgb(&world, mid), [0, 3, 8]);
+        assert_eq!(rgb(&world, rose), [0, 0, 5]);
+        // And the internal (worker) lighting agrees with incremental edits.
+        let pos = ChunkPos::new(0, 0, 0);
+        let internal = compute_internal(pos, &world.chunks[&pos].blocks, &world.columns[&pos.column()].heights);
+        assert_eq!(internal.get(local_index(3, 4, 0)), world.light(mid).unwrap());
     }
 
     #[test]

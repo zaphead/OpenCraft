@@ -187,6 +187,7 @@ pub enum Screen {
     CreateWorld(CreateWorldScreen),
     ConfirmDelete(WorldInfo),
     Settings(SettingsScreen),
+    Lighting,
     Controls(ControlsScreen),
     Pause,
     Message { title: String, body: String },
@@ -264,6 +265,7 @@ pub fn draw(screen: &mut Screen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActi
         Screen::CreateWorld(c) => create_world(c, g, ctx),
         Screen::ConfirmDelete(w) => confirm_delete(w, g, ctx),
         Screen::Settings(s) => settings_screen(s, g, ctx),
+        Screen::Lighting => lighting(g, ctx),
         Screen::Controls(c) => controls(c, g, ctx),
         Screen::Pause => pause(g, ctx),
         Screen::Message { title, body } => message(title, body, g, ctx),
@@ -575,7 +577,16 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
     changed |= g.toggle("fps", cell(x1, y), "Show FPS", &mut st.show_fps);
     y += row_h;
 
-    // Name and controls.
+    let mut action = MenuAction::None;
+    if g.button("lighting", cell(x0, y), &format!("Lighting: {}...", st.lighting.preset.label())) {
+        action = MenuAction::Push(Screen::Lighting);
+    }
+    if g.button("controls", cell(x1, y), "Controls...") {
+        action = MenuAction::Push(Screen::controls());
+    }
+    y += row_h;
+
+    // Name.
     g.label(x0, y + 6.0 * s, "Name", gui::MUTED, 1.0);
     let field = Rect::new(x0 + 40.0 * s, y, col_w - 40.0 * s, BUTTON_H * s);
     let resp = g.text_field("player-name", field, &mut sc.name, "Player");
@@ -589,10 +600,6 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
             changed = true;
         }
     }
-    let mut action = MenuAction::None;
-    if g.button("controls", cell(x1, y), "Controls...") {
-        action = MenuAction::Push(Screen::controls());
-    }
     y += row_h;
     if ctx.in_game {
         g.label_centered(g.w / 2.0, y + 2.0 * s, "Name changes apply when you next join a world.", [110, 116, 128, 255], 1.0);
@@ -603,6 +610,95 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
     }
     ctx.settings_changed |= changed;
     action
+}
+
+/// Lighting quality: a preset, then each heavy technique on its own. Hovering
+/// an option says what it does and roughly what it costs.
+fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    use crate::render::{LightingConfig, Preset, Shafts};
+
+    let s = g.s;
+    heading(g, "Lighting", 16.0 * s);
+    let col_w = 180.0 * s;
+    let gap = 8.0 * s;
+    let x0 = g.w / 2.0 - col_w - gap / 2.0;
+    let x1 = g.w / 2.0 + gap / 2.0;
+    let row_h = (BUTTON_H + GAP) * s;
+    let cell = |x: f32, y: f32| Rect::new(x, y, col_w, BUTTON_H * s);
+    let mut y = (g.h * 0.16).max(40.0 * s);
+    let st = &mut *ctx.settings;
+    let mut cfg = st.lighting;
+    let mut hint: Option<&str> = None;
+
+    let wide = Rect::new(x0, y, col_w * 2.0 + gap, BUTTON_H * s);
+    if g.button("preset", wide, &format!("Quality: {}", cfg.preset.label())) {
+        cfg = LightingConfig::preset(cfg.preset.next());
+    }
+    if g.hovered(wide) {
+        hint = Some("Click to cycle presets. Changing any option below makes it Custom.");
+    }
+    y += row_h;
+    g.label_centered(g.w / 2.0, y + 2.0 * s, cfg.preset.blurb(), gui::MUTED, 1.0);
+    y += 16.0 * s;
+
+    // (label, help, value) for each toggle, two per row.
+    let mut hdr_changed = false;
+    let mut changed = false;
+    {
+        let items: [(&str, &str, &mut bool); 7] = [
+            ("HDR", "Bright and dark beyond what the screen shows, then tonemapped. Cheap.", &mut cfg.hdr),
+            ("Glow", "Bright lights bleed a soft bloom. Cheap.", &mut cfg.bloom),
+            ("Eye Adaptation", "Exposure follows the scene: caves open up, daylight dazzles. Cheap.", &mut cfg.auto_exposure),
+            ("Light in Hand", "Holding a torch or crystal lights the area around you. Cheap.", &mut cfg.held_light),
+            ("Sun Shadows", "Ray-traced sun and moon shadows, leaves dapple. Moderate.", &mut cfg.sun_shadows),
+            ("Torch Shadows", "Torches and crystals near you cast ray-traced shadows. Moderate.", &mut cfg.torch_shadows),
+            ("Full-Res Tracing", "Trace light for every pixel, not one in four. Expensive.", &mut cfg.full_res),
+        ];
+        for (i, (label, help, value)) in items.into_iter().enumerate() {
+            let r = cell(if i % 2 == 0 { x0 } else { x1 }, y + (i / 2) as f32 * row_h);
+            if g.toggle(&format!("light-{i}"), r, label, value) {
+                changed = true;
+                hdr_changed |= i == 0;
+            }
+            if g.hovered(r) {
+                hint = Some(help);
+            }
+        }
+    }
+    // Light shafts fill the last cell of the toggle grid.
+    let r = cell(x1, y + 3.0 * row_h);
+    if g.button("shafts", r, &format!("Light Shafts: {}", cfg.shafts.label())) {
+        cfg.shafts = cfg.shafts.next();
+        changed = true;
+    }
+    if g.hovered(r) {
+        hint = Some(match cfg.shafts {
+            Shafts::Off => "Sunbeams through leaves and openings, and haze in fog. Off.",
+            Shafts::Low => "Sunbeams and haze, 8 samples per ray. Moderate.",
+            Shafts::High => "Sunbeams and haze, 16 samples per ray. Expensive.",
+        });
+    }
+    y += 4.0 * row_h + 4.0 * s;
+    if changed {
+        cfg = cfg.resolve(hdr_changed);
+    }
+
+    let note = hint.unwrap_or(if cfg.preset == Preset::Potato {
+        "Potato uses the classic renderer: smooth block light, no tracing."
+    } else {
+        "Hover an option to see what it does. F3 shows each pass's GPU time."
+    });
+    g.label_centered(g.w / 2.0, y, note, gui::TEXT, 1.0);
+    y += 18.0 * s;
+
+    if cfg != st.lighting {
+        st.lighting = cfg;
+        ctx.settings_changed = true;
+    }
+    if g.button("lighting-done", column(g, y, 0), "Done") {
+        return MenuAction::Pop;
+    }
+    MenuAction::None
 }
 
 fn controls(c: &mut ControlsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {

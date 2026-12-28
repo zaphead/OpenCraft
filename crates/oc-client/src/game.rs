@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use glam::{DVec3, IVec3, Vec3};
 use oc_core::blocks::*;
-use oc_core::light::{Channel, LightChanges};
+use oc_core::light::LightChanges;
 use oc_core::physics::{self, InputCmd, PlayerState, buttons};
 use oc_core::raycast::{RayHit, raycast};
 use oc_core::world::{BlockAccess, VoxelWorld};
@@ -29,7 +29,7 @@ use crate::settings::{Action, Settings};
 use crate::mesher::{MeshInput, neighbor_slot};
 use crate::render::ui::UiBatch;
 use crate::mesher::MeshData;
-use crate::render::{Camera, FrameInput, ModelBatch, RenderStats, Renderer, SkyParams};
+use crate::render::{Camera, FrameInput, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
 use crate::fx::{DroppedItems, ItemArt, Particles, push_crack};
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 
@@ -613,7 +613,16 @@ impl Game {
         FrameInput {
             camera: Camera { pos: eye, yaw: self.yaw, pitch: self.pitch, fov_y: self.settings.fov.to_radians() },
             sky: sky_params(day, self.view, underwater, self.started.elapsed().as_secs_f32(), self.settings.brightness),
-            selection: if self.state.is_spectator() || self.hud_hidden { None } else { self.target.map(|t| t.block) },
+            selection: if self.state.is_spectator() || self.hud_hidden {
+                None
+            } else {
+                self.target.map(|t| {
+                    let (min, max) = t.id.def().shape.bounds();
+                    Selection { block: t.block, min, max }
+                })
+            },
+            world: Some(&self.world),
+            held_light: self.inv.held().and_then(|s| s.item.block()).map(|b| b.def().emission).filter(|e| e.iter().any(|&c| c > 0)),
             models: &self.models,
             ui,
         }
@@ -1029,8 +1038,11 @@ impl Game {
                 return;
             }
             let pos = hit.block + hit.normal;
-            let Some(block) = self.inv.held().and_then(|s| s.item.block()) else { return };
-            let replaceable = self.world.block(pos).is_some_and(|b| b.def().replaceable);
+            let Some(item_block) = self.inv.held().and_then(|s| s.item.block()) else { return };
+            // Torches become wall torches on walls; nothing hangs from ceilings.
+            let Some(block) = item_block.placed_variant(hit.normal) else { return };
+            let supported = block.is_supported(|d| self.world.block(pos + d).unwrap_or(AIR));
+            let replaceable = supported && self.world.block(pos).is_some_and(|b| b.def().replaceable);
             let blocked = block.def().solid && physics::block_intersects_player(&self.state, pos);
             if hit.normal != IVec3::ZERO && replaceable && !blocked {
                 let seq = self.next_seq();
@@ -1323,9 +1335,9 @@ impl Game {
                 self.pitch.to_degrees()
             ),
             format!(
-                "Light sky {} block {}   {}{}{}",
-                Channel::Sky.get(light),
-                Channel::Block.get(light),
+                "Light sky {} block {:?}   {}{}{}",
+                oc_core::light_sky(light),
+                oc_core::light_rgb(light),
                 if self.state.flying { "flying " } else { "" },
                 if self.state.on_ground { "grounded " } else { "" },
                 if self.state.in_water { "swimming" } else { "" }
@@ -1358,6 +1370,16 @@ impl Game {
                 r.mesh_capacity as f64 / 1e6,
                 gpu.adapter
             ),
+            format!(
+                "Lighting {}  {} point lights ({} emitters)  voxel uploads pending {}",
+                r.preset, r.point_lights, r.emitters, r.voxel_pending
+            ),
+            {
+                let passes = &r.gpu[..r.gpu_passes];
+                let total: f32 = passes.iter().map(|p| p.1).sum();
+                let list: Vec<String> = passes.iter().map(|(n, ms)| format!("{n} {ms:.2}")).collect();
+                if passes.is_empty() { "GPU timings unavailable".to_string() } else { format!("GPU {total:.2} ms: {}", list.join(", ")) }
+            },
             format!(
                 "Server {:.2} mspt  {} chunks  {} columns  {} jobs  {} players",
                 ss.mspt(),

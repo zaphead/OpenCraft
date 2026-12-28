@@ -929,6 +929,29 @@ mod tests {
         c.conn.send(ClientMsg::PlaceBlock { seq: 23, pos: head + IVec3::X * 2, block: LAMP });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&23));
         assert!(!c.updates.contains(&(head + IVec3::X * 2, LAMP)));
+
+        // Torches: a wall torch needs its wall, and falls when it's broken.
+        let wall = head + IVec3::X * 2;
+        let spot = head + IVec3::X;
+        run(&mut c, &format!("setblock {} {} {} stone", wall.x, wall.y, wall.z));
+        run(&mut c, &format!("setblock {} {} {} air", spot.x, spot.y, spot.z));
+        run(&mut c, "give torch 3");
+        let torch = ItemId::by_name("torch").unwrap();
+        c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(torch) == 3));
+        let slot = c.inv.as_ref().unwrap().1.slots.iter().position(|s| s.is_some_and(|s| s.item == torch)).unwrap();
+        c.conn.send(ClientMsg::Inventory { seq: 30, action: InvAction::Select(slot as u8) });
+        // Floating floor torch: rejected.
+        c.conn.send(ClientMsg::PlaceBlock { seq: 31, pos: spot + IVec3::Y * 2, block: TORCH });
+        c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&31));
+        // On the wall: accepted, and it lights up.
+        c.conn.send(ClientMsg::PlaceBlock { seq: 32, pos: spot, block: WALL_TORCH_PX });
+        c.pump_until(Duration::from_secs(5), |c| c.updates.last() == Some(&(spot, WALL_TORCH_PX)));
+        assert!(!c.updates.contains(&(spot + IVec3::Y * 2, TORCH)));
+        c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(torch) == 2));
+        run(&mut c, "gamemode creative");
+        c.conn.send(ClientMsg::BreakBlock { seq: 33, pos: wall });
+        c.pump_until(Duration::from_secs(5), |c| c.updates.contains(&(wall, AIR)) && c.updates.last() == Some(&(spot, AIR)));
+        run(&mut c, "gamemode survival");
         handle.shutdown();
 
         // The inventory and the thrown item survive a restart.

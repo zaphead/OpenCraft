@@ -34,6 +34,7 @@ static RECIPES: &[RecipeDef] = &[
     shaped(&["XXX", " S ", " S "], &[('X', "cobblestone"), ('S', "stick")], "stone_pickaxe", 1),
     shaped(&["XX", "XS", " S"], &[('X', "cobblestone"), ('S', "stick")], "stone_axe", 1),
     shaped(&["X", "S", "S"], &[('X', "cobblestone"), ('S', "stick")], "stone_shovel", 1),
+    shaped(&["C", "S"], &[('C', "coal"), ('S', "stick")], "torch", 4),
 ];
 
 /// A recipe resolved to item ids.
