@@ -488,6 +488,11 @@ fn is_cutout(name: &str) -> bool {
         || oc_core::ItemId::all().any(|i| i.def().kind != oc_core::item::ItemKind::Block && i.def().texture == name)
 }
 
+const SKIN_TILE_NAMES: [&str; 16] = [
+    "skin_0", "skin_1", "skin_2", "skin_3", "skin_4", "skin_5", "skin_6", "skin_7", "skin_8", "skin_9", "skin_10", "skin_11",
+    "skin_12", "skin_13", "skin_14", "skin_15",
+];
+
 pub fn generate() -> TextureSet {
     let generators: &[(&'static str, fn(u32, u32) -> Rgba)] = &[
         ("missing", missing),
@@ -545,6 +550,23 @@ pub fn generate() -> TextureSet {
         for y in 0..TEX_SIZE {
             for x in 0..TEX_SIZE {
                 img.push(f(x, y));
+            }
+        }
+        base_levels.push(img);
+    }
+    // The player skin, as 4×4 tiles of 16×16 in row order: "skin_0" is the
+    // first (see `fs_box` in model.wgsl).
+    let skin = crate::body::skin::paint();
+    let tiles = crate::body::skin::SKIN_SIZE / TEX_SIZE;
+    for i in 0..tiles * tiles {
+        let (tx, ty) = (i % tiles * TEX_SIZE, i / tiles * TEX_SIZE);
+        let name: &'static str = SKIN_TILE_NAMES[i as usize];
+        index.insert(name, names.len() as u16);
+        names.push(name);
+        let mut img = Vec::with_capacity((TEX_SIZE * TEX_SIZE) as usize);
+        for y in 0..TEX_SIZE {
+            for x in 0..TEX_SIZE {
+                img.push(skin[((ty + y) * crate::body::skin::SKIN_SIZE + tx + x) as usize]);
             }
         }
         base_levels.push(img);

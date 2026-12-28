@@ -98,6 +98,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
         let sky = textureLoad(flood_tex, full, 0).x;
         if sky > 0.0 {
             sun = trace_sun(p, n);
+            if sun > 0.0 && occluded(p + n * 0.02, g.light_dir.xyz, 1e6) {
+                sun = 0.0;
+            }
         }
     }
 
@@ -131,6 +134,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
             let reach = d - 0.03;
             if reach > 0.0 {
                 vis = trace_grid(o, dir, reach).vis;
+                // The held light moves with the body, so the body can't shadow it.
+                if vis > 0.0 && l.color.w >= 0.0 && occluded(o, dir, reach) {
+                    vis = 0.0;
+                }
             }
             let w = select(traced_share, 1.0, l.color.w < 0.0);
             point += f * lam * vis * w;

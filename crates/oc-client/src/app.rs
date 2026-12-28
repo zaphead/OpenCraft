@@ -46,6 +46,8 @@ pub struct AppOptions {
     pub open_console: Option<String>,
     pub open_screen: Option<String>,
     pub hold_attack: bool,
+    pub hold_forward: bool,
+    pub camera: Option<crate::camera::CameraMode>,
     pub debug_overlay: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
@@ -376,6 +378,14 @@ impl App {
             }
             if self.opts.hold_attack {
                 self.input.mouse_held[0] = true;
+            }
+            if self.opts.hold_forward
+                && let crate::settings::Binding::Key(k) = self.settings.binding(crate::settings::Action::Forward)
+            {
+                self.input.key(k, true, true);
+            }
+            if let Some(mode) = self.opts.camera.take() {
+                sess.game.set_camera_mode(mode);
             }
             if self.opts.debug_overlay {
                 sess.game.show_debug = true;

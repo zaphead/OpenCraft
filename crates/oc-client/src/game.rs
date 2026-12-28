@@ -29,7 +29,9 @@ use crate::settings::{Action, Settings};
 use crate::mesher::{MeshInput, neighbor_slot};
 use crate::render::ui::UiBatch;
 use crate::mesher::MeshData;
-use crate::render::{Camera, FrameInput, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
+use crate::body::{self, Animator, Held};
+use crate::camera::{self, CameraMode, CameraRig};
+use crate::render::{Camera, FrameInput, HeldLight, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
 use crate::fx::{DroppedItems, ItemArt, Particles, push_crack};
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 
@@ -195,6 +197,12 @@ pub struct Game {
     frame_times: FrameTimes,
     last_render: RenderStats,
     screenshot_requested: bool,
+
+    rig: CameraRig,
+    anim: Animator,
+    last_frame: Instant,
+    /// Last frame's camera position and direction, for aiming over the shoulder.
+    view_cam: Option<(DVec3, DVec3)>,
 }
 
 impl Game {
@@ -263,6 +271,17 @@ impl Game {
             frame_times: FrameTimes::default(),
             last_render: RenderStats::default(),
             screenshot_requested: false,
+            rig: CameraRig::default(),
+            anim: Animator::default(),
+            last_frame: Instant::now(),
+            view_cam: None,
+        }
+    }
+
+    /// For `--camera`: start in this mode.
+    pub fn set_camera_mode(&mut self, mode: CameraMode) {
+        while self.rig.mode != mode {
+            self.rig.cycle();
         }
     }
 
@@ -313,6 +332,7 @@ impl Game {
         self.inv.apply(&action, self.state.mode);
         if self.inv.selected != before {
             self.held_changed = Some(Instant::now());
+            self.anim.equip();
         }
         self.pending_inv.push_back((seq, InvOp::Action(action.clone())));
         self.conn.send(ClientMsg::Inventory { seq, action });
@@ -348,6 +368,7 @@ impl Game {
         self.inv = predicted;
         if self.inv.selected != selected {
             self.held_changed = Some(Instant::now());
+            self.anim.equip();
         }
         // The server closed our window (walked away, table broken).
         if self.inv.window == Window::None
@@ -552,6 +573,12 @@ impl Game {
         if input.action_pressed(st, Action::Screenshot) {
             self.screenshot_requested = true;
         }
+        if input.action_pressed(st, Action::CycleCamera) {
+            self.rig.cycle();
+        }
+        if input.action_pressed(st, Action::SwapShoulder) && self.rig.mode == CameraMode::Shoulder {
+            self.rig.swap_shoulder();
+        }
         let toggle_fly = input.action_double_tapped(st, Action::Jump) || input.action_pressed(st, Action::ToggleFly);
         let toggle_spectator = input.action_pressed(st, Action::ToggleSpectator);
         let open_inventory = input.action_pressed(st, Action::Inventory);
@@ -592,26 +619,60 @@ impl Game {
     }
 
     pub fn frame<'a>(&'a mut self, ui: &'a UiBatch) -> FrameInput<'a> {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(1e-4, 0.1);
+        self.last_frame = now;
         let alpha = (self.accumulator / physics::DT).clamp(0.0, 1.0);
         let pos = self.prev_state.pos.lerp(self.state.pos, alpha);
         let eye = pos + DVec3::Y * self.state.eye_height();
-        let underwater = self.world.block(eye.floor().as_ivec3()) == Some(WATER);
+        let spectator = self.state.is_spectator();
+        let fov = self.settings.fov.to_radians();
+        let view = self.rig.update(dt as f64, eye, self.yaw, self.pitch, fov, &self.world, !spectator);
+        let cam = view.camera;
+        self.view_cam = Some((cam.pos, cam.forward().as_dvec3()));
+        // The body faces where you aim whenever you act, and over the
+        // shoulder whenever you move (handled by the animator's speed check).
+        let busy = self.dig.is_some() || self.anim.swinging() || (self.rig.mode == CameraMode::Shoulder && self.target.is_some());
+        self.anim.update(dt, pos, &self.state, self.yaw, busy);
+        let underwater = self.world.block(cam.pos.floor().as_ivec3()) == Some(WATER);
         let day = self.time.day_fraction(self.time_at.elapsed().as_secs_f64()) as f32;
 
         self.models.clear();
         let collector = pos + DVec3::Y * (self.state.eye_height() * 0.6);
-        self.items.draw(&mut self.models, &self.art, &self.world, eye, collector);
-        self.particles.draw(&mut self.models, &self.world, eye);
+        self.items.draw(&mut self.models, &self.art, &self.world, cam.pos, collector);
+        self.particles.draw(&mut self.models, &self.world, cam.pos);
         if let Some(d) = self.dig {
-            push_crack(&mut self.models, &self.art, d.pos, (d.progress * 10.0).clamp(0.0, 9.0) as u8, eye);
+            push_crack(&mut self.models, &self.art, d.pos, (d.progress * 10.0).clamp(0.0, 9.0) as u8, cam.pos);
         }
         for &(p, stage) in self.others_digs.values() {
             if self.dig.is_none_or(|d| d.pos != p) {
-                push_crack(&mut self.models, &self.art, p, stage, eye);
+                push_crack(&mut self.models, &self.art, p, stage, cam.pos);
             }
         }
+
+        // The body (or, in first person, just its shadow) and the arm.
+        let held_stack = self.inv.held();
+        let held = Held::of(held_stack.as_ref(), &self.art);
+        let pose = self.anim.pose(self.yaw, self.pitch);
+        let mut hand = eye;
+        if !spectator {
+            let light = crate::fx::light_at(&self.world, pos + DVec3::Y * 1.2);
+            let feet_rel = (pos - cam.pos).as_vec3();
+            let body_hand = body::push_body(&mut self.models, &pose, feet_rel, light, self.art.skin, held, view.body_visible);
+            hand = cam.pos + body_hand.as_dvec3();
+            if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden {
+                let light = crate::fx::light_at(&self.world, eye);
+                let vm_hand = body::push_viewmodel(&mut self.models, &pose, cam.forward(), light, self.art.skin, held);
+                hand = cam.pos + vm_hand.as_dvec3();
+            }
+        }
+        let held_light = held_stack
+            .and_then(|s| s.item.block())
+            .map(|b| b.def().emission)
+            .filter(|e| e.iter().any(|&c| c > 0))
+            .map(|emission| HeldLight { emission, pos: hand });
         FrameInput {
-            camera: Camera { pos: eye, yaw: self.yaw, pitch: self.pitch, fov_y: self.settings.fov.to_radians() },
+            camera: cam,
             sky: sky_params(day, self.view, underwater, self.started.elapsed().as_secs_f32(), self.settings.brightness),
             selection: if self.state.is_spectator() || self.hud_hidden {
                 None
@@ -622,7 +683,7 @@ impl Game {
                 })
             },
             world: Some(&self.world),
-            held_light: self.inv.held().and_then(|s| s.item.block()).map(|b| b.def().emission).filter(|e| e.iter().any(|&c| c > 0)),
+            held_light,
             models: &self.models,
             ui,
         }
@@ -924,8 +985,12 @@ impl Game {
             return;
         }
         let eye = self.state.eye();
-        let dir = Camera { pos: eye, yaw: self.yaw, pitch: self.pitch, fov_y: 1.0 }.forward().as_dvec3();
-        self.target = raycast(&self.world, eye, dir, REACH, |b| b.def().selectable);
+        let pick = |b: BlockId| b.def().selectable;
+        let dir = match (self.rig.mode, self.view_cam) {
+            (CameraMode::Shoulder, Some((cam, fwd))) => camera::aim_dir(&self.world, eye, cam, fwd, pick),
+            _ => camera::look_dir(self.yaw, self.pitch),
+        };
+        self.target = raycast(&self.world, eye, dir, REACH, pick);
     }
 
     fn handle_hotbar(&mut self, input: &Input) {
@@ -984,6 +1049,9 @@ impl Game {
         let (use_, use_held) = (input.action_pressed(st, Action::Use), input.action_held(st, Action::Use));
         let pick = input.action_pressed(st, Action::PickBlock);
         let sneaking = input.action_held(st, Action::Sneak);
+        if attack && !self.state.is_spectator() {
+            self.anim.swing();
+        }
         let Some(hit) = self.target else {
             self.stop_digging();
             return;
@@ -1002,6 +1070,7 @@ impl Game {
                         self.conn.send(ClientMsg::StartDig { pos: hit.block });
                     }
                     let need = item::break_time(hit.id, self.inv.held_tool()).unwrap_or(f32::INFINITY);
+                    self.anim.swing();
                     let dig = self.dig.as_mut().unwrap();
                     dig.progress += dt / need.max(1e-3);
                     self.chip_timer -= dt;
@@ -1049,6 +1118,7 @@ impl Game {
                 self.predict_edit(seq, pos, block, changes);
                 self.predict_inv(seq, InvOp::Consume);
                 self.conn.send(ClientMsg::PlaceBlock { seq, pos, block });
+                self.anim.swing();
             }
         } else if pick && let Some(item) = ItemId::for_block(hit.id) {
             match self.state.mode {
@@ -1193,7 +1263,8 @@ impl Game {
 
         let spectator = self.state.is_spectator();
         if !spectator && !self.console.open {
-            if self.screen.is_none() {
+            // The front view looks back at you: there's nothing to aim at.
+            if self.screen.is_none() && self.rig.mode != CameraMode::Front {
                 // Crosshair.
                 let (cx, cy) = ((w / 2.0).round(), (h / 2.0).round());
                 let len = 5.0 * s;
@@ -1330,9 +1401,10 @@ impl Game {
             format!("XYZ {:.2} / {:.2} / {:.2}", p.x, p.y, p.z),
             format!("Block {} {} {}   Chunk {} {} {}", b.x, b.y, b.z, c.0.x, c.0.y, c.0.z),
             format!(
-                "Facing {facing}  yaw {:.0} pitch {:.0}",
+                "Facing {facing}  yaw {:.0} pitch {:.0}   Camera: {}",
                 self.yaw.to_degrees(),
-                self.pitch.to_degrees()
+                self.pitch.to_degrees(),
+                self.rig.mode.label()
             ),
             format!(
                 "Light sky {} block {:?}   {}{}{}",

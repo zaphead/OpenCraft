@@ -1,6 +1,7 @@
-// Instanced models: small cubes (dropped block items, crack overlays) and
-// sprites (particles, dropped tools). Vertices are generated from the
-// vertex index: 36 per cube, 6 per sprite.
+// Instanced models: small cubes (dropped block items, crack overlays),
+// sprites (particles, dropped tools) and oriented boxes (the player's body,
+// first-person arm and held items). Vertices are generated from the vertex
+// index: 36 per cube or box, 6 per sprite.
 
 @group(0) @binding(1) var block_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var block_sampler: sampler;
@@ -122,4 +123,141 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
 fn fs_crack(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSampleLevel(block_tex, block_sampler, in.uv, in.layer, 0.0);
     return vec4<f32>(c.rgb, 1.0);
+}
+
+// ----------------------------------------------------------------------------
+// Oriented boxes
+// ----------------------------------------------------------------------------
+
+struct BoxIn {
+    // Camera-relative centre.
+    @location(0) center: vec3<f32>,
+    // Packed light, as for `Instance`.
+    @location(1) light: u32,
+    // The box's local axes scaled by its half extents.
+    @location(2) ax: vec4<f32>,
+    @location(3) ay: vec4<f32>,
+    @location(4) az: vec4<f32>,
+    // x: mode | flags << 8; y: skin texel origin u | v << 8, or block layers
+    // top | bottom << 10 | side << 20; z: skin dims w | h << 8 | d << 16;
+    // w: first skin layer.
+    @location(5) tex: vec4<u32>,
+};
+
+const BOX_SKIN: u32 = 0u;
+const BOX_BLOCK: u32 = 1u;
+const BOX_SPRITE: u32 = 2u;
+const FLAG_VIEWMODEL: u32 = 1u;
+// Skin textures are 64x64, stored as 4x4 tiles of 16x16 array layers.
+const SKIN_TILES: u32 = 4u;
+
+struct BoxOut {
+    @builtin(position) clip: vec4<f32>,
+    // Skin: texel coordinates within the face, clamped in the fragment
+    // shader. Block and sprite: 0..1 UV.
+    @location(0) st: vec2<f32>,
+    // Skin: face origin and size in texels.
+    @location(1) @interpolate(flat) face_rect: vec4<f32>,
+    @location(2) @interpolate(flat) info: vec4<u32>,
+    @location(3) light: vec4<f32>,
+    @location(4) normal: vec3<f32>,
+    @location(5) rel: vec3<f32>,
+};
+
+@vertex
+fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
+    var out: BoxOut;
+    let face = vi / 6u;
+    let corner = CORNERS[vi % 6u];
+    let n = NORMALS[face];
+    let l = n + US[face] * (corner.x * 2.0 - 1.0) + VS[face] * (corner.y * 2.0 - 1.0);
+    let mode = b.tex.x & 255u;
+    let flags = b.tex.x >> 8u;
+    var offset = b.ax.xyz * l.x + b.ay.xyz * l.y + b.az.xyz * l.z;
+    // A flat sprite keeps only its two broad faces.
+    if mode == BOX_SPRITE && face < 4u {
+        offset = vec3<f32>(0.0);
+    }
+    let rel = b.center + offset;
+    var clip = g.view_proj * vec4<f32>(rel, 1.0);
+    if (flags & FLAG_VIEWMODEL) != 0u {
+        // Squeeze into the nearest sliver of depth so walls never cut the
+        // first-person arm (reverse-Z: 1 is nearest).
+        clip.z = clip.w * (0.9 + 0.1 * clip.z / clip.w);
+    }
+    out.clip = clip;
+    out.normal = normalize(b.ax.xyz * n.x + b.ay.xyz * n.y + b.az.xyz * n.z);
+    out.rel = rel;
+    let lt = b.light;
+    out.light = vec4<f32>(f32((lt >> 12u) & 15u), f32((lt >> 8u) & 15u), f32((lt >> 4u) & 15u), f32(lt & 15u)) / 15.0;
+
+    // Viewed from outside a face: s runs left to right, t top to bottom.
+    let st = vec2<f32>(corner.x, 1.0 - corner.y);
+    var layer = 0u;
+    if mode == BOX_SKIN {
+        let w = f32(b.tex.z & 255u);
+        let h = f32((b.tex.z >> 8u) & 255u);
+        let d = f32((b.tex.z >> 16u) & 255u);
+        let o = vec2<f32>(f32(b.tex.y & 255u), f32((b.tex.y >> 8u) & 255u));
+        // Box unwrap: top and bottom above a strip of +X, front (-Z), -X, back.
+        var rect: vec4<f32>;
+        switch face {
+            case 0u: { rect = vec4<f32>(o.x, o.y + d, d, h); }
+            case 1u: { rect = vec4<f32>(o.x + d + w, o.y + d, d, h); }
+            case 2u: { rect = vec4<f32>(o.x + d, o.y, w, d); }
+            case 3u: { rect = vec4<f32>(o.x + d + w, o.y, w, d); }
+            case 4u: { rect = vec4<f32>(o.x + 2.0 * d + w, o.y + d, w, h); }
+            default: { rect = vec4<f32>(o.x + d, o.y + d, w, h); }
+        }
+        out.face_rect = rect;
+        out.st = st * rect.zw;
+        layer = b.tex.w;
+    } else {
+        out.st = st;
+        if face == 2u {
+            layer = b.tex.y & 1023u;
+        } else if face == 3u {
+            layer = (b.tex.y >> 10u) & 1023u;
+        } else {
+            layer = (b.tex.y >> 20u) & 1023u;
+        }
+    }
+    out.info = vec4<u32>(mode, flags, layer, 0u);
+    return out;
+}
+
+@fragment
+fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
+    let mode = in.info.x;
+    // Skin: pick the 16x16 tile, sampling with gradients of the continuous
+    // coordinate so mip selection doesn't jump at tile seams.
+    let texel = in.face_rect.xy + clamp(in.st, vec2<f32>(0.01), in.face_rect.zw - vec2<f32>(0.01));
+    let tiled = texel / 16.0;
+    let dx = dpdx(tiled);
+    let dy = dpdy(tiled);
+    let sdx = dpdx(in.st);
+    let sdy = dpdy(in.st);
+    var c: vec4<f32>;
+    if mode == BOX_SKIN {
+        let tile = vec2<u32>(floor(tiled));
+        let layer = in.info.z + min(tile.y, SKIN_TILES - 1u) * SKIN_TILES + min(tile.x, SKIN_TILES - 1u);
+        c = textureSampleGrad(block_tex, block_sampler, fract(tiled), layer, dx, dy);
+    } else {
+        c = textureSampleGrad(block_tex, block_sampler, in.st, in.info.z, sdx, sdy);
+    }
+    if c.a < 0.5 {
+        discard;
+    }
+    let n = normalize(in.normal);
+    let sky = in.light.x;
+    var sun_vis = sun_from_sky(sky);
+    let p = in.rel + g.cam_frac.xyz;
+    if g.shadow.x > 0.5 {
+        sun_vis = trace_sun(p, n) * sky_gate(sky);
+        if sun_vis > 0.0 && (in.info.y & FLAG_VIEWMODEL) == 0u && occluded(p + n * 0.02, g.light_dir.xyz, 1e6) {
+            sun_vis = 0.0;
+        }
+    }
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), length(in.rel));
+    return vec4<f32>(finish(apply_fog(c.rgb * l, in.rel)), 1.0);
 }

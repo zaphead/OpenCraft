@@ -26,6 +26,7 @@ Useful flags (`--help` for all):
 | `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
 | `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync` | override settings for this run |
 | `--lighting <potato\|low\|medium\|high\|ultra>` | lighting preset for this run |
+| `--camera <first\|shoulder\|front>` | camera to start in |
 | `--screenshot <png>` | capture once ready (world meshed, or menu drawn), then exit |
 
 ### Controls (defaults, rebindable in Settings → Controls)
@@ -41,6 +42,8 @@ Useful flags (`--help` for all):
 | T, / | chat, command bar |
 | V | toggle spectator (noclip flight) |
 | Tab | player list |
+| F5 | camera: first person → over the shoulder → front |
+| X | swap shoulder (over-the-shoulder camera) |
 | F1 / F2 / F3 / F11 | hide HUD / screenshot / debug overlay / fullscreen |
 | Esc | close console or menu, else open the game menu |
 
@@ -130,6 +133,27 @@ that generate in caves.
   shift-click for quick transfer; double-click to collect matching items;
   drag to spread; 1–9 over a slot to swap with the hotbar.
 
+## Body and cameras
+
+- **Body**: an original, blocky explorer (goggles, teal jacket, rust scarf,
+  backpack). The skin is painted in code (`body/skin.rs`) into the block
+  texture array, and each part is one box drawn by a single instanced
+  pipeline. Animation is procedural (`body/mod.rs`): walk cycle, swing on
+  break and place, sneak crouch, a lean when sprinting, and a head that
+  follows the camera, with the body turning to follow once the neck runs
+  out of range. The held item is drawn in the right hand.
+- **First person** draws your arm and held item with a depth remap so they
+  never clip into walls. They bob as you walk and dip when you switch items.
+- **Over the shoulder** puts the camera behind your right shoulder (X swaps
+  sides) so the crosshair has a clear view past you. The crosshair aims
+  where the camera looks: the hit is traced from your eyes towards the
+  point under the crosshair, so you can't reach around corners. Walls pull
+  the camera in, and it eases back out.
+- **Front** looks back at your face, for a screenshot.
+- **Shadows**: on Medium and above the body casts traced sun and torch
+  shadows: up to 16 oriented boxes per frame are tested analytically
+  alongside the voxel trace. In first person you still see your shadow.
+
 ## Layout
 
 ```
@@ -142,7 +166,8 @@ crates/
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,
-               menus (menu.rs on the gui.rs widgets), console, settings
+               menus (menu.rs on the gui.rs widgets), console, settings,
+               player body and animation (body/), cameras (camera.rs)
 ```
 
 The singleplayer client starts an `oc-server` in-process and talks to it over

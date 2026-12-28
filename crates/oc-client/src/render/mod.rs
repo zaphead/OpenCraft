@@ -84,7 +84,12 @@ struct Globals {
     cam_floor: [i32; 4],
     grid_min: [i32; 4],
     height_min: [i32; 4],
+    occ_sphere: [f32; 4],
+    occ: [[[f32; 4]; 3]; MAX_OCCLUDERS],
 }
+
+/// Most boxes that cast traced shadows (see `occluded` in common.wgsl).
+pub const MAX_OCCLUDERS: usize = 16;
 
 /// One instanced model: a small cube or a sprite (see `model.wgsl`).
 #[repr(C)]
@@ -115,6 +120,46 @@ impl ModelInstance {
     }
 }
 
+/// An oriented, textured box (see `vs_box` in model.wgsl): body parts, the
+/// first-person arm and held items.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct BoxInstance {
+    /// Camera-relative centre.
+    pub center: [f32; 3],
+    /// Packed [`oc_core::Light`].
+    pub light: u32,
+    /// Local axes scaled by the half extents (w unused).
+    pub axes: [[f32; 4]; 3],
+    /// mode | flags << 8, texture source, skin dims, first skin layer.
+    pub tex: [u32; 4],
+}
+
+/// Skin-mapped box: `tex[1]` = u | v << 8 (texel origin of its unwrap),
+/// `tex[2]` = w | h << 8 | d << 16 (size in texels), `tex[3]` = first skin layer.
+pub const BOX_SKIN: u32 = 0;
+/// Block-textured box: `tex[1]` = [`ModelInstance::pack_layers`].
+pub const BOX_BLOCK: u32 = 1;
+/// Flat sprite on the box's ±Z faces: `tex[1]` as for blocks.
+pub const BOX_SPRITE: u32 = 2;
+/// Drawn in front of everything (the first-person arm), and not shadowed
+/// by the body.
+pub const BOX_VIEWMODEL: u32 = 1 << 8;
+
+impl BoxInstance {
+    pub fn new(center: Vec3, axes: [Vec3; 3], light: u32, tex: [u32; 4]) -> Self {
+        Self { center: center.to_array(), light, axes: axes.map(|a| a.extend(0.0).to_array()), tex }
+    }
+}
+
+/// A box that casts traced shadows, camera-relative.
+#[derive(Copy, Clone, Debug)]
+pub struct Caster {
+    pub center: Vec3,
+    /// Local axes scaled by the half extents.
+    pub axes: [Vec3; 3],
+}
+
 /// Models to draw this frame, in camera-relative space.
 #[derive(Default)]
 pub struct ModelBatch {
@@ -122,6 +167,10 @@ pub struct ModelBatch {
     pub sprites: Vec<ModelInstance>,
     /// Crack overlays (cubes), multiplied over the scene.
     pub cracks: Vec<ModelInstance>,
+    pub boxes: Vec<BoxInstance>,
+    /// Boxes that cast ray-traced shadows (drawn or not), at most
+    /// [`MAX_OCCLUDERS`].
+    pub casters: Vec<Caster>,
 }
 
 impl ModelBatch {
@@ -129,11 +178,45 @@ impl ModelBatch {
         self.cubes.clear();
         self.sprites.clear();
         self.cracks.clear();
+        self.boxes.clear();
+        self.casters.clear();
     }
 
     pub fn len(&self) -> usize {
         self.cubes.len() + self.sprites.len() + self.cracks.len()
     }
+}
+
+/// A light-emitting block held in the hand.
+#[derive(Clone, Copy, Debug)]
+pub struct HeldLight {
+    pub emission: [u8; 3],
+    /// Where the hand is, in world space.
+    pub pos: DVec3,
+}
+
+/// Rows mapping a point relative to cam_floor into the box's [-1, 1]^3,
+/// plus a bounding sphere of all of them (centre, radius).
+fn occluder_rows(casters: &[Caster], cam_frac: Vec3) -> ([[[f32; 4]; 3]; MAX_OCCLUDERS], [f32; 4], usize) {
+    let mut rows = [[[0.0; 4]; 3]; MAX_OCCLUDERS];
+    let n = casters.len().min(MAX_OCCLUDERS);
+    if n == 0 {
+        return (rows, [0.0; 4], 0);
+    }
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    for (c, out) in casters[..n].iter().zip(rows.iter_mut()) {
+        let center = c.center + cam_frac;
+        let extent = c.axes[0].abs() + c.axes[1].abs() + c.axes[2].abs();
+        lo = lo.min(center - extent);
+        hi = hi.max(center + extent);
+        for (axis, row) in c.axes.iter().zip(out.iter_mut()) {
+            let r = *axis / axis.length_squared().max(1e-8);
+            *row = r.extend(-r.dot(center)).to_array();
+        }
+    }
+    let mid = (lo + hi) * 0.5;
+    (rows, mid.extend((hi - lo).length() * 0.5).to_array(), n)
 }
 
 #[repr(C)]
@@ -187,8 +270,8 @@ pub struct FrameInput<'a> {
     pub ui: &'a UiBatch,
     /// The world, for the voxel copy used by ray-traced lighting.
     pub world: Option<&'a VoxelWorld>,
-    /// Emission of a light-emitting block held in the hand.
-    pub held_light: Option<[u8; 3]>,
+    /// A light-emitting block held in the hand.
+    pub held_light: Option<HeldLight>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -337,11 +420,19 @@ struct Overlays<'a> {
     cubes: u32,
     sprites: u32,
     cracks: u32,
+    boxes: &'a wgpu::Buffer,
+    box_count: u32,
     lines: Option<&'a wgpu::Buffer>,
 }
 
 impl Overlays<'_> {
     fn draw_models(&self, pass: &mut wgpu::RenderPass, p: &Pipelines, stats: &mut RenderStats) {
+        if self.box_count > 0 {
+            pass.set_pipeline(&p.boxes);
+            pass.set_vertex_buffer(0, self.boxes.slice(..));
+            pass.draw(0..36, 0..self.box_count);
+            stats.draws += 1;
+        }
         if self.cubes + self.sprites > 0 {
             pass.set_pipeline(&p.model);
             pass.set_vertex_buffer(0, self.instances.slice(..));
@@ -393,6 +484,7 @@ pub struct Renderer {
     ui_vertices: GrowBuffer,
     ui_indices: GrowBuffer,
     model_instances: GrowBuffer,
+    box_instances: GrowBuffer,
     point_buf: GrowBuffer,
     point_lights: Vec<PointLight>,
     exposure: wgpu::Buffer,
@@ -598,6 +690,7 @@ impl Renderer {
         let ui_vertices = GrowBuffer::new(&device, "ui vertices", wgpu::BufferUsages::VERTEX, 64 * 1024);
         let ui_indices = GrowBuffer::new(&device, "ui indices", wgpu::BufferUsages::INDEX, 32 * 1024);
         let model_instances = GrowBuffer::new(&device, "model instances", wgpu::BufferUsages::VERTEX, 64 * 1024);
+        let box_instances = GrowBuffer::new(&device, "box instances", wgpu::BufferUsages::VERTEX, 16 * 1024);
         let globals_bg = globals_bind_group(&device, &layouts, &globals_buf, &block_view, &block_sampler, &offsets.buffer, &voxels, &point_buf.buffer);
 
         Ok(Self {
@@ -622,6 +715,7 @@ impl Renderer {
             ui_vertices,
             ui_indices,
             model_instances,
+            box_instances,
             point_buf,
             point_lights: Vec::new(),
             exposure,
@@ -826,7 +920,8 @@ impl Renderer {
             self.emitters.gather(cam.pos, cam_floor, POINT_LIGHT_RADIUS + 15.0, max, &mut self.point_lights);
         }
         let held = frame.held_light.filter(|_| cfg.held_light);
-        let hand_rel = right * 0.35 - up * 0.3 + fwd * 0.45;
+        let hand_rel = held.map_or(Vec3::ZERO, |h| (h.pos - cam.pos).as_vec3());
+        let held = held.map(|h| h.emission);
         if let Some(e) = held
             && traced_points
         {
@@ -846,6 +941,9 @@ impl Renderer {
         let fixed_exposure = (2.4 + (1.0 - 2.4) * smoothstep(0.1, 0.9, sky.daylight)) * (1.0 + brightness * 0.6);
         let held_level = held.map_or(0.0, |e| e.iter().copied().max().unwrap_or(0) as f32);
         let held_color = held.map_or([0.0; 4], |e| [e[0] as f32, e[1] as f32, e[2] as f32, 0.0]);
+        // Only traced lighting tests rays against the body.
+        let casters: &[Caster] = if cfg.deferred() { &frame.models.casters } else { &[] };
+        let (occ, occ_sphere, occ_count) = occluder_rows(casters, cam_frac);
         let grid_min = if self.voxels.active { self.voxels.min_block - cam_floor } else { IVec3::splat(1 << 28) };
         let shaft_steps = match cfg.shafts {
             Shafts::Off => 0.0,
@@ -880,7 +978,7 @@ impl Renderer {
                 POINT_LIGHT_RADIUS,
             ],
             post: [dt, if cfg.bloom { 0.05 } else { 0.0 }, 0.45, 2.5 + brightness * 4.0],
-            extra: [if cfg.full_res { 1.0 } else { 2.0 }, shaft_steps, 0.008, 0.0],
+            extra: [if cfg.full_res { 1.0 } else { 2.0 }, shaft_steps, 0.008, occ_count as f32],
             cam_frac: cam_frac.extend(0.0).to_array(),
             cam_floor: [cam_floor.x, cam_floor.y, cam_floor.z, self.frame_index as i32],
             grid_min: [grid_min.x, grid_min.y, grid_min.z, point_count],
@@ -890,6 +988,8 @@ impl Renderer {
                 self.voxels.min_column_block.y - cam_floor.z,
                 self.voxels.max_height.saturating_sub(cam_floor.y),
             ],
+            occ_sphere,
+            occ,
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         if cfg.hdr && (!cfg.auto_exposure || self.exposure_reset) {
@@ -964,6 +1064,9 @@ impl Renderer {
             all.extend_from_slice(&models.cracks);
             self.model_instances.write(&self.device, &self.queue, bytemuck::cast_slice(&all));
         }
+        if !models.boxes.is_empty() {
+            self.box_instances.write(&self.device, &self.queue, bytemuck::cast_slice(&models.boxes));
+        }
 
         // --- ui ------------------------------------------------------------------
         let ui_count = frame.ui.indices.len() as u32;
@@ -985,6 +1088,8 @@ impl Renderer {
             cubes: models.cubes.len() as u32,
             sprites: models.sprites.len() as u32,
             cracks: models.cracks.len() as u32,
+            boxes: &self.box_instances.buffer,
+            box_count: models.boxes.len() as u32,
             lines: frame.selection.is_some().then_some(&self.line_vertices),
         };
         let p = &self.pipelines;

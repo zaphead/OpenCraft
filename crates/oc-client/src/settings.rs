@@ -57,10 +57,12 @@ pub enum Action {
     Screenshot,
     ToggleDebug,
     Fullscreen,
+    CycleCamera,
+    SwapShoulder,
 }
 
 impl Action {
-    pub const ALL: [Action; 21] = [
+    pub const ALL: [Action; 23] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -82,6 +84,8 @@ impl Action {
         Action::Screenshot,
         Action::ToggleDebug,
         Action::Fullscreen,
+        Action::CycleCamera,
+        Action::SwapShoulder,
     ];
 
     pub fn label(self) -> &'static str {
@@ -107,6 +111,8 @@ impl Action {
             Action::Screenshot => "Screenshot",
             Action::ToggleDebug => "Debug overlay",
             Action::Fullscreen => "Fullscreen",
+            Action::CycleCamera => "Change camera",
+            Action::SwapShoulder => "Swap shoulder",
         }
     }
 
@@ -134,6 +140,8 @@ impl Action {
             Action::Screenshot => F2,
             Action::ToggleDebug => F3,
             Action::Fullscreen => F11,
+            Action::CycleCamera => F5,
+            Action::SwapShoulder => KeyX,
         })
     }
 }

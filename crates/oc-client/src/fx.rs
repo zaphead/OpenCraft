@@ -22,6 +22,8 @@ pub struct ItemArt {
     /// Per item: its sprite layer (block items use their faces instead).
     pub sprites: Vec<u16>,
     pub cracks: [u16; CRACK_STAGES],
+    /// First of the player skin's 16 layers.
+    pub skin: u16,
 }
 
 impl ItemArt {
@@ -38,7 +40,7 @@ impl ItemArt {
                 _ => t.layer(i.def().texture),
             })
             .collect();
-        Self { block_faces, sprites, cracks: CRACK_NAMES.map(|n| t.layer(n)) }
+        Self { block_faces, sprites, cracks: CRACK_NAMES.map(|n| t.layer(n)), skin: t.layer("skin_0") }
     }
 
     pub fn faces(&self, b: BlockId) -> [u16; 3] {
@@ -104,7 +106,7 @@ impl ItemArt {
 }
 
 /// Light at a world position, packed for a model instance.
-fn light_at(world: &VoxelWorld, p: DVec3) -> u32 {
+pub fn light_at(world: &VoxelWorld, p: DVec3) -> u32 {
     world.light(p.floor().as_ivec3()).unwrap_or(oc_core::pack_light(15, [0, 0, 0])) as u32
 }
 

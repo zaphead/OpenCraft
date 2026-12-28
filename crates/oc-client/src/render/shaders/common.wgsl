@@ -44,7 +44,7 @@ struct Globals {
     // x: frame time, y: bloom strength, z/w: auto exposure range
     post: vec4<f32>,
     // x: light pass downscale (1 or 2), y: light shaft steps, z: light shaft
-    // density, w: unused
+    // density, w: number of occluder boxes
     extra: vec4<f32>,
     // Camera position minus `cam_floor`.
     cam_frac: vec4<f32>,
@@ -55,6 +55,17 @@ struct Globals {
     // Heightmap window min corner (x, z) relative to cam_floor, y unused;
     // w: highest column top in the window, relative to cam_floor
     height_min: vec4<i32>,
+    // Bounding sphere of the occluder boxes: centre relative to cam_floor, w: radius
+    occ_sphere: vec4<f32>,
+    occ: array<OccBox, 16>,
+};
+
+// An oriented box that casts traced shadows (the player's body), as three
+// rows mapping a point relative to cam_floor into the box's [-1, 1]^3.
+struct OccBox {
+    r0: vec4<f32>,
+    r1: vec4<f32>,
+    r2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -442,6 +453,38 @@ fn trace_sun(p: vec3<f32>, n: vec3<f32>) -> f32 {
         return trace_heights(o, d, r.t, 900.0);
     }
     return 1.0;
+}
+
+// Whether the ray o + d t, 0 < t < max_t, hits one of the occluder boxes
+// (the player's body). `o` is relative to cam_floor, `d` normalised.
+fn occluded(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> bool {
+    let n = u32(g.extra.w);
+    if n == 0u {
+        return false;
+    }
+    // Cheap reject against the bounding sphere first.
+    let oc = o - g.occ_sphere.xyz;
+    let r = g.occ_sphere.w;
+    let b = dot(oc, d);
+    let c = dot(oc, oc) - r * r;
+    let disc = b * b - c;
+    if (c > 0.0 && b > 0.0) || disc < 0.0 || -b - sqrt(disc) > max_t {
+        return false;
+    }
+    for (var i = 0u; i < n; i++) {
+        let bx = g.occ[i];
+        let lo = vec3<f32>(dot(bx.r0.xyz, o) + bx.r0.w, dot(bx.r1.xyz, o) + bx.r1.w, dot(bx.r2.xyz, o) + bx.r2.w);
+        let ld = vec3<f32>(dot(bx.r0.xyz, d), dot(bx.r1.xyz, d), dot(bx.r2.xyz, d));
+        let inv = 1.0 / select(ld, vec3<f32>(1e-8), abs(ld) < vec3<f32>(1e-8));
+        let t1 = (vec3<f32>(-1.0) - lo) * inv;
+        let t2 = (vec3<f32>(1.0) - lo) * inv;
+        let tmin = max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z));
+        let tmax = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
+        if tmax >= max(tmin, 1e-3) && tmin <= max_t {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Interleaved gradient noise, for dithering ray-march offsets.

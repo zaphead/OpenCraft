@@ -3,6 +3,8 @@
 //! authoritative server connected in-process.
 
 mod app;
+mod body;
+mod camera;
 mod console;
 mod fx;
 mod game;
@@ -95,9 +97,15 @@ pub struct Args {
     /// Open an inventory screen once the world loads: inventory, creative.
     #[arg(long, hide = true)]
     pub open_screen: Option<String>,
+    /// Camera to start in: first, shoulder or front (F5 cycles in game).
+    #[arg(long, value_parser = parse_camera)]
+    pub camera: Option<camera::CameraMode>,
     /// Hold the attack button once the world loads (for captures).
     #[arg(long, hide = true)]
     pub hold_attack: bool,
+    /// Hold the walk-forward key once the world loads (for captures).
+    #[arg(long, hide = true)]
+    pub hold_forward: bool,
     /// Show the debug overlay (F3) from the start.
     #[arg(long, hide = true)]
     pub debug_overlay: bool,
@@ -223,6 +231,8 @@ fn main() -> Result<()> {
         open_console: args.open_console.clone(),
         open_screen: args.open_screen.clone(),
         hold_attack: args.hold_attack,
+        hold_forward: args.hold_forward,
+        camera: args.camera,
         debug_overlay: args.debug_overlay,
         exec: args.exec.clone(),
     };
@@ -235,4 +245,8 @@ fn main() -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn parse_camera(s: &str) -> Result<camera::CameraMode, String> {
+    camera::CameraMode::parse(s).ok_or_else(|| format!("unknown camera '{s}' (first, shoulder, front)"))
 }

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use super::LineVertex;
-use super::ModelInstance;
+use super::{BoxInstance, ModelInstance};
 use super::config::LightingConfig;
 use super::ui::UiVertex;
 
@@ -137,6 +137,7 @@ pub struct Pipelines {
     pub cutout: wgpu::RenderPipeline,
     pub translucent: wgpu::RenderPipeline,
     pub model: wgpu::RenderPipeline,
+    pub boxes: wgpu::RenderPipeline,
     pub crack: wgpu::RenderPipeline,
     pub lines: wgpu::RenderPipeline,
     pub ui: wgpu::RenderPipeline,
@@ -318,6 +319,25 @@ impl Pipelines {
             depth_state(true, greater),
             &targets(scene_format, None),
         );
+        let box_layout = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<BoxInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3, 1 => Uint32, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Uint32x4
+            ],
+        })];
+        // Not culled: flat sprites (held tools) are seen from both sides.
+        let boxes = b.render(
+            "boxes",
+            &globals_only,
+            &model_module,
+            "vs_box",
+            "fs_box",
+            &box_layout,
+            tri(None),
+            depth_state(true, greater),
+            &targets(scene_format, None),
+        );
         let multiply = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent::OVER,
@@ -395,7 +415,7 @@ impl Pipelines {
             )
         });
 
-        Self { sky, opaque, cutout, translucent, model, crack, lines, ui, deferred, post, shafts }
+        Self { sky, opaque, cutout, translucent, model, boxes, crack, lines, ui, deferred, post, shafts }
     }
 }
 
