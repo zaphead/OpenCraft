@@ -217,6 +217,198 @@ fn bricks(x: u32, y: u32) -> Rgba {
     }
 }
 
+fn table_top(x: u32, y: u32) -> Rgba {
+    // A work surface: planks framed by a darker rim, with a scored grid.
+    let rim = x == 0 || y == 0 || x == 15 || y == 15;
+    let score = (x == 5 || x == 10 || y == 5 || y == 10) && !rim && (1..15).contains(&x) && (1..15).contains(&y);
+    let base = [0.74, 0.57, 0.35];
+    let grain = value_noise(x, y, 2, 151);
+    if rim {
+        shade([0.42, 0.30, 0.17], 0.9 + grain * 0.2)
+    } else if score {
+        shade(base, 0.66)
+    } else {
+        shade(base, 0.88 + grain * 0.2)
+    }
+}
+
+fn table_side(x: u32, y: u32) -> Rgba {
+    // An overhanging top band, legs at the corners, and a tool rack between.
+    let grain = value_noise(x, y, 2, 161);
+    if y < 3 {
+        return shade([0.42, 0.30, 0.17], if y == 2 { 0.7 } else { 0.95 + grain * 0.15 });
+    }
+    if !(2..=13).contains(&x) {
+        return shade([0.48, 0.34, 0.20], 0.85 + grain * 0.2);
+    }
+    // Rack: a rail with two hanging tools.
+    if y == 5 && (3..13).contains(&x) {
+        return shade([0.35, 0.25, 0.14], 1.0);
+    }
+    let hammer = (x == 5 && (6..13).contains(&y)) || ((4..8).contains(&x) && (6..8).contains(&y));
+    let saw = ((9..12).contains(&x) && (6..12).contains(&y)) || (x == 10 && y == 12);
+    if hammer {
+        return if y < 8 && x != 5 { shade([0.56, 0.57, 0.60], 1.0) } else { shade([0.40, 0.28, 0.16], 1.0) };
+    }
+    if saw {
+        let tooth = x == 11 && y.is_multiple_of(2);
+        return shade([0.70, 0.72, 0.75], if tooth { 0.75 } else { 1.0 });
+    }
+    planks(x, y)
+}
+
+/// Kinds of pixel in an item sprite.
+#[derive(Clone, Copy, PartialEq)]
+enum Px {
+    Empty,
+    Handle,
+    Head,
+}
+
+/// Rasterises an item sprite along the diagonal from the bottom-left
+/// (handle end) to the top-right, then outlines it.
+fn item_sprite(x: u32, y: u32, shape: fn(f32, f32) -> Px, head: [f32; 3], salt: u32) -> Rgba {
+    let classify = |x: i32, y: i32| -> Px {
+        if !(0..16).contains(&x) || !(0..16).contains(&y) {
+            return Px::Empty;
+        }
+        // Coordinates along the handle (from its end) and across it.
+        let (px, py) = (x as f32 + 0.5 - 1.5, 14.5 - (y as f32 + 0.5));
+        let along = (px + py) * std::f32::consts::FRAC_1_SQRT_2;
+        let across = (px - py) * std::f32::consts::FRAC_1_SQRT_2;
+        shape(along, across)
+    };
+    let (xi, yi) = (x as i32, y as i32);
+    match classify(xi, yi) {
+        Px::Handle => {
+            let k = if (xi + yi) % 3 == 0 { 0.82 } else { 1.0 };
+            shade([0.52, 0.37, 0.21], k * (0.9 + rnd(x, y, salt) * 0.15))
+        }
+        Px::Head => speckled(x, y, head, salt + 1, 0.1),
+        Px::Empty => {
+            let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| classify(xi + dx, yi + dy) != Px::Empty);
+            if near { [0.13, 0.10, 0.08, 1.0] } else { [0.0, 0.0, 0.0, 0.0] }
+        }
+    }
+}
+
+fn handle(along: f32, across: f32, len: f32) -> bool {
+    across.abs() < 0.75 && (0.0..len).contains(&along)
+}
+
+fn stick_shape(along: f32, across: f32) -> Px {
+    if handle(along, across, 15.5) { Px::Handle } else { Px::Empty }
+}
+
+fn pickaxe_shape(along: f32, across: f32) -> Px {
+    // A crescent across the end of the handle.
+    let arc = along - 12.0 + 0.09 * across * across;
+    if arc.abs() < 1.1 && across.abs() < 6.8 {
+        Px::Head
+    } else if handle(along, across, 12.5) {
+        Px::Handle
+    } else {
+        Px::Empty
+    }
+}
+
+fn axe_shape(along: f32, across: f32) -> Px {
+    // A blade on one side, flaring towards its edge.
+    let width = 2.0 + (across - 0.5) * 0.35;
+    if (0.5..4.8).contains(&across) && (along - 11.5).abs() < width {
+        Px::Head
+    } else if handle(along, across, 14.0) {
+        Px::Handle
+    } else {
+        Px::Empty
+    }
+}
+
+fn shovel_shape(along: f32, across: f32) -> Px {
+    // A rounded spade at the end.
+    let d = ((along - 12.3) / 2.9).powi(2) + (across / 2.2).powi(2);
+    if d < 1.0 {
+        Px::Head
+    } else if handle(along, across, 11.0) {
+        Px::Handle
+    } else {
+        Px::Empty
+    }
+}
+
+const WOOD_HEAD: [f32; 3] = [0.70, 0.54, 0.32];
+const STONE_HEAD: [f32; 3] = [0.56, 0.56, 0.58];
+
+fn stick(x: u32, y: u32) -> Rgba {
+    item_sprite(x, y, stick_shape, WOOD_HEAD, 170)
+}
+fn wooden_pickaxe(x: u32, y: u32) -> Rgba {
+    item_sprite(x, y, pickaxe_shape, WOOD_HEAD, 171)
+}
+fn wooden_axe(x: u32, y: u32) -> Rgba {
+    item_sprite(x, y, axe_shape, WOOD_HEAD, 172)
+}
+fn wooden_shovel(x: u32, y: u32) -> Rgba {
+    item_sprite(x, y, shovel_shape, WOOD_HEAD, 173)
+}
+fn stone_pickaxe(x: u32, y: u32) -> Rgba {
+    item_sprite(x, y, pickaxe_shape, STONE_HEAD, 174)
+}
+fn stone_axe(x: u32, y: u32) -> Rgba {
+    item_sprite(x, y, axe_shape, STONE_HEAD, 175)
+}
+fn stone_shovel(x: u32, y: u32) -> Rgba {
+    item_sprite(x, y, shovel_shape, STONE_HEAD, 176)
+}
+
+pub const CRACK_STAGES: usize = 10;
+
+/// When each texel cracks, as a fraction of the mining time (> 1: never).
+/// Fissures grow outwards from a few seeds by random walks.
+fn crack_times() -> [f32; 256] {
+    let mut t = [2.0f32; 256];
+    let seeds = [(7i32, 8i32), (4, 4), (11, 11), (12, 4), (3, 12)];
+    for (si, &(sx, sy)) in seeds.iter().enumerate() {
+        let start = si as f32 * 0.12;
+        for branch in 0..3u32 {
+            let (mut x, mut y) = (sx, sy);
+            let mut angle = rnd(si as u32, branch, 180) * std::f32::consts::TAU;
+            for step in 0..9u32 {
+                let when = start + step as f32 * 0.07;
+                let (wx, wy) = (x.rem_euclid(16) as usize, y.rem_euclid(16) as usize);
+                let i = wy * 16 + wx;
+                t[i] = t[i].min(when);
+                angle += (rnd(step, branch + si as u32 * 7, 181) - 0.5) * 1.6;
+                x += angle.cos().round() as i32;
+                y += angle.sin().round() as i32;
+            }
+        }
+    }
+    t
+}
+
+fn crack(stage: usize, x: u32, y: u32) -> Rgba {
+    static TIMES: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let t = TIMES.get_or_init(crack_times)[(y * 16 + x) as usize];
+    let reveal = (stage + 1) as f32 / CRACK_STAGES as f32;
+    if t <= reveal {
+        let k = 0.35 + rnd(x, y, 182) * 0.15;
+        [k, k, k, 1.0]
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    }
+}
+
+macro_rules! crack_fns {
+    ($($name:ident = $stage:expr),*) => {
+        $(fn $name(x: u32, y: u32) -> Rgba { crack($stage, x, y) })*
+    };
+}
+crack_fns!(crack_0 = 0, crack_1 = 1, crack_2 = 2, crack_3 = 3, crack_4 = 4, crack_5 = 5, crack_6 = 6, crack_7 = 7, crack_8 = 8, crack_9 = 9);
+
+pub const CRACK_NAMES: [&str; CRACK_STAGES] =
+    ["crack_0", "crack_1", "crack_2", "crack_3", "crack_4", "crack_5", "crack_6", "crack_7", "crack_8", "crack_9"];
+
 fn missing(x: u32, y: u32) -> Rgba {
     if (x / 8 + y / 8).is_multiple_of(2) { [1.0, 0.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }
 }
@@ -224,6 +416,7 @@ fn missing(x: u32, y: u32) -> Rgba {
 /// Textures whose alpha is a hard mask (rendered with alpha test).
 fn is_cutout(name: &str) -> bool {
     matches!(name, "leaves" | "glass")
+        || oc_core::ItemId::all().any(|i| i.def().kind != oc_core::item::ItemKind::Block && i.def().texture == name)
 }
 
 pub fn generate() -> TextureSet {
@@ -247,6 +440,25 @@ pub fn generate() -> TextureSet {
         ("snow_side", snow_side),
         ("lamp", lamp),
         ("bricks", bricks),
+        ("table_top", table_top),
+        ("table_side", table_side),
+        ("stick", stick),
+        ("wooden_pickaxe", wooden_pickaxe),
+        ("wooden_axe", wooden_axe),
+        ("wooden_shovel", wooden_shovel),
+        ("stone_pickaxe", stone_pickaxe),
+        ("stone_axe", stone_axe),
+        ("stone_shovel", stone_shovel),
+        ("crack_0", crack_0),
+        ("crack_1", crack_1),
+        ("crack_2", crack_2),
+        ("crack_3", crack_3),
+        ("crack_4", crack_4),
+        ("crack_5", crack_5),
+        ("crack_6", crack_6),
+        ("crack_7", crack_7),
+        ("crack_8", crack_8),
+        ("crack_9", crack_9),
     ];
     let mut names = Vec::new();
     let mut index = FxHashMap::default();
@@ -268,6 +480,10 @@ pub fn generate() -> TextureSet {
             let n = id.def().textures.for_face(face);
             debug_assert!(index.contains_key(n), "missing texture {n}");
         }
+    }
+    for id in oc_core::ItemId::all() {
+        let d = id.def();
+        debug_assert!(d.kind == oc_core::item::ItemKind::Block || index.contains_key(d.texture), "missing {}", d.texture);
     }
 
     let mut mips: Vec<Vec<Vec<u8>>> = Vec::new();

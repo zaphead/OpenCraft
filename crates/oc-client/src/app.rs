@@ -19,7 +19,8 @@ use crate::input::Input;
 use crate::menu::{self, MenuAction, MenuContext, PlayRequest, Screen};
 use crate::mesher::BlockTable;
 use crate::render::ui::UiBatch;
-use crate::render::{Camera, FrameInput, Renderer, textures};
+use crate::fx::ItemArt;
+use crate::render::{Camera, FrameInput, ModelBatch, Renderer, textures};
 use crate::settings::{Action, Paths, Settings};
 use crate::workers::Workers;
 
@@ -43,6 +44,8 @@ pub struct AppOptions {
     /// Screens to open on top at startup (for captures and quick access).
     pub open_menu: Option<String>,
     pub open_console: Option<String>,
+    pub open_screen: Option<String>,
+    pub hold_attack: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
 }
@@ -52,7 +55,7 @@ struct Gfx {
     renderer: Renderer,
     gpu: GpuInfo,
     table: BlockTable,
-    icons: Vec<u16>,
+    art: Arc<ItemArt>,
 }
 
 struct Session {
@@ -142,9 +145,9 @@ impl App {
         let texture_set = textures::generate();
         let renderer = pollster::block_on(Renderer::new(Arc::clone(&window), self.settings.vsync, &texture_set))?;
         let table = BlockTable::new(|name| texture_set.layer(name));
-        let icons = oc_core::BlockId::all().map(|b| texture_set.layer(b.def().textures.side)).collect();
+        let art = Arc::new(ItemArt::new(&texture_set));
         let gpu = GpuInfo { present_mode: format!("{:?}", renderer.present_mode()), adapter: renderer.adapter_summary() };
-        self.gfx = Some(Gfx { window, renderer, gpu, table, icons });
+        self.gfx = Some(Gfx { window, renderer, gpu, table, art });
 
         match self.launch.take().unwrap_or(Launch::Title) {
             Launch::Title => self.menus.push(Screen::title(&self.opts.paths)),
@@ -191,9 +194,10 @@ impl App {
             seed: req.seed,
             worker_threads: self.opts.gen_threads,
             autosave_interval: Duration::from_secs(30),
+            game_mode: req.mode,
         })?;
         let workers = Workers::new(self.opts.client_threads, gfx.table.clone());
-        let mut game = Game::new(server.connect(), Arc::clone(&server.stats), &self.settings, workers, gfx.icons.clone());
+        let mut game = Game::new(server.connect(), Arc::clone(&server.stats), &self.settings, workers, Arc::clone(&gfx.art));
         for cmd in self.opts.exec.drain(..) {
             game.run_command(cmd.trim_start_matches('/'));
         }
@@ -278,6 +282,13 @@ impl App {
             s.game.console.close();
             return;
         }
+        if let Some(s) = &mut self.session
+            && s.game.screen_open()
+            && self.menus.is_empty()
+        {
+            s.game.close_screen();
+            return;
+        }
         match self.menus.last() {
             Some(top) if top.captures_escape() => {}
             Some(Screen::Pause) => self.menus.clear(),
@@ -350,14 +361,28 @@ impl App {
         }
 
         // Game first, with controls only when nothing is in front of it.
-        let controls = self.menus.is_empty() && self.grabbed;
+        // Automated captures never grab the mouse but still play.
+        let controls = self.menus.is_empty() && (self.grabbed || self.capture.is_some());
+        if let Some(sess) = &mut self.session
+            && sess.game.is_idle()
+        {
+            if let Some(name) = &self.opts.open_screen
+                && sess.game.open_named_screen(name)
+            {
+                self.opts.open_screen = None;
+            }
+            if self.opts.hold_attack {
+                self.input.mouse_held[0] = true;
+            }
+        }
         self.ui.clear();
         if let Some(sess) = &mut self.session {
             let gfx = self.gfx.as_mut().expect("graphics initialised");
             if self.grabbed && self.input.mouse_delta != (0.0, 0.0) {
                 sess.game.look(self.input.mouse_delta.0, self.input.mouse_delta.1);
             }
-            sess.game.update(dt, &self.input, controls, &mut self.gui.clipboard, (s, wf, hf), &mut gfx.renderer);
+            let screen_input = self.menus.is_empty() && self.focused;
+            sess.game.update(dt, &self.input, controls, screen_input, &mut self.gui.clipboard, (s, wf, hf), &mut gfx.renderer);
             if !sess.reported_loaded && sess.game.is_idle() {
                 sess.reported_loaded = true;
                 tracing::info!(secs = format!("{:.2}", sess.started.elapsed().as_secs_f32()), "view fully loaded and meshed");
@@ -423,6 +448,7 @@ impl App {
                     },
                     sky: game::sky_params(0.06, ViewDistance { horizontal: 12, vertical: 4 }, false, t, 0.0),
                     selection: None,
+                    models: &ModelBatch::default(),
                     ui: &self.ui,
                 };
                 gfx.renderer.render(&frame)?;

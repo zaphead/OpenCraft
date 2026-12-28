@@ -21,6 +21,7 @@ Useful flags (`--help` for all):
 | `--world <name>` | open or create `worlds/<name>` |
 | `--world-dir <path>` | open or create a world in an explicit folder |
 | `--seed <number or text>` | seed for a newly created world |
+| `--mode <survival\|creative>` | game mode for a newly created world (default survival) |
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
 | `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
 | `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync` | override settings for this run |
@@ -30,9 +31,11 @@ Useful flags (`--help` for all):
 
 | | |
 |---|---|
-| WASD, Space | move, jump (double-tap Space or press F to fly) |
+| WASD, Space | move, jump (creative: double-tap Space or press F to fly) |
 | Left Shift / Left Ctrl | sprint / sneak (fly down) |
-| Left / right / middle click | break / place / pick block |
+| Left / right / middle click | break (hold in survival) / place or use / pick block |
+| E | inventory and 2×2 crafting (creative: item palette) |
+| Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
 | V | toggle spectator (noclip flight) |
@@ -50,7 +53,8 @@ its position.
 
 `help [command]`, `tp <x y z | player>`, `spawn`, `setspawn`,
 `time set <day|noon|sunset|night|midnight|ticks>`, `time add <ticks>`,
-`time query`, `gamemode <creative|spectator>` (`gm`), `spectator`,
+`time query`, `gamemode <survival|creative|spectator>` (`gm`), `spectator`,
+`give <item> [count]`, `clear`,
 `setblock <x y z> <block>`, `fill <x1 y1 z1> <x2 y2 z2> <block>`, `seed`,
 `say <message>`, `list`, `save`.
 
@@ -66,6 +70,24 @@ defaults, and an unreadable file is kept as `settings.json.bad`. Brightness
 goes from 0 (true darkness) to 1 (night and caves stay navigable). It
 lifts the light curve in the world shader and leaves full daylight
 unchanged.
+
+## Gameplay
+
+- **Modes**: survival (default for new worlds), creative (instant breaking,
+  flight, infinite item palette) and spectator (noclip, no interaction).
+- **Mining**: each block has a hardness and a preferred tool (pickaxe, axe,
+  shovel). Hold to break; a crack overlay shows progress and chips fly.
+  Stone-like blocks need a pickaxe to drop anything. The server checks
+  the timing, so a fast client can't skip it.
+- **Items**: broken blocks drop floating items that you pick up by walking
+  over them. They merge, persist in the save, and despawn after 5 minutes.
+- **Crafting**: 2×2 in the inventory, 3×3 at a crafting table (right-click
+  it). Recipes live in `oc-core/src/recipe.rs`: log → 4 planks, 2 planks
+  → 4 sticks, 2×2 planks → crafting table, and wooden and stone pickaxe,
+  axe and shovel.
+- **Inventory screen**: click and right-click to move or split stacks;
+  shift-click for quick transfer; double-click to collect matching items;
+  drag to spread; 1–9 over a slot to swap with the hotbar.
 
 ## Layout
 
@@ -141,7 +163,8 @@ cargo test -p oc-client --release -- --ignored --nocapture pipeline_throughput  
 
 ## Extending
 
-- **Blocks**: add a `BlockDef` in `oc-core/src/block.rs` and a texture in
+- **Blocks**: add a `BlockDef` in `oc-core/src/block.rs` (with hardness, tool
+  and drops), an item in `oc-core/src/item.rs`, and a texture in
   `oc-client/src/render/textures.rs`. Saves store block names, so ids
   can be reordered.
 - **Messages**: add variants to `ClientMsg` / `ServerMsg`. The wire roundtrip

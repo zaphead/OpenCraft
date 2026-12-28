@@ -5,6 +5,8 @@
 //! server will accept remote players once a network transport exists.
 
 mod commands;
+mod entities;
+mod interact;
 mod jobs;
 pub mod storage;
 mod world;
@@ -19,10 +21,10 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
-use oc_core::{BlockId, ChunkPos, ColumnPos, ViewDistance};
+use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, Inventory, ViewDistance};
 use oc_protocol::{
-    ChatKind, ClientEndpoint, ClientMsg, Connection, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg, WorldTime,
-    local_pair,
+    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg,
+    WorldTime, local_pair,
 };
 use oc_worldgen::{GENERATOR_VERSION, Generator};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -31,8 +33,6 @@ use world::ServerWorld;
 
 pub const TICK_RATE: u32 = 20;
 pub const DAY_LENGTH_TICKS: u64 = 24_000;
-/// Max distance from the eye to the centre of an edited block.
-const REACH: f64 = 6.0;
 /// Chunks sent to one client per tick.
 const SEND_BUDGET: usize = 192;
 /// How long finished chunk jobs are batched before streaming between ticks.
@@ -47,6 +47,8 @@ pub struct ServerConfig {
     pub seed: Option<u64>,
     pub worker_threads: usize,
     pub autosave_interval: Duration,
+    /// Mode for new players; used only when creating a new world.
+    pub game_mode: GameMode,
 }
 
 /// Live counters for debug overlays.
@@ -113,6 +115,8 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         spawn: [f64::NAN; 3],
         block_names: oc_core::block::registry_names(),
         players: Default::default(),
+        default_mode: config.game_mode,
+        items: Vec::new(),
     })
     .with_context(|| format!("opening world at {}", config.world_dir.display()))?;
     if meta.generator_version != GENERATOR_VERSION {
@@ -123,6 +127,7 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         );
     }
     let generator = Arc::new(Generator::new(meta.seed));
+    let items = entities::Items::load(&meta.items);
     if meta.spawn.iter().any(|v| v.is_nan()) {
         let s = generator.find_spawn();
         meta.spawn = [s.x, s.y, s.z];
@@ -148,6 +153,8 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         tick: 0,
         autosave_interval: config.autosave_interval,
         last_save: Instant::now(),
+        items,
+        dirty_cells: FxHashSet::default(),
     };
     let stop2 = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
@@ -182,6 +189,16 @@ struct Client {
     /// Sent columns with the number of sent chunks in each.
     sent_columns: FxHashMap<ColumnPos, u32>,
     disconnected: bool,
+    inv: Inventory,
+    /// The inventory changed (or a predicted action was processed) since
+    /// the last snapshot.
+    inv_dirty: bool,
+    /// Highest interaction sequence processed.
+    last_seq: u32,
+    dig: Option<interact::Dig>,
+    /// What `/spectator` toggles back to.
+    mode_before_spectator: GameMode,
+    known_entities: FxHashSet<EntityId>,
 }
 
 impl Client {
@@ -196,13 +213,25 @@ impl Client {
     }
 
     fn saved(&self) -> SavedPlayer {
-        SavedPlayer {
+        let mut inv = self.inv.clone();
+        // Whatever sits in a crafting grid or on the cursor goes back into
+        // the inventory, so quitting with a window open loses nothing.
+        let leftovers = inv.close();
+        if !leftovers.is_empty() {
+            tracing::warn!(player = %self.name, n = leftovers.len(), "inventory full on save; dropping overflow");
+        }
+        let mut saved = SavedPlayer {
             pos: self.state.pos.to_array(),
             yaw: self.yaw,
             pitch: self.pitch,
             flying: self.state.flying,
-            spectator: self.state.spectator,
-        }
+            spectator: false,
+            mode: Some(self.state.mode),
+            inventory: Vec::new(),
+            selected: 0,
+        };
+        saved.store_inventory(&inv);
+        saved
     }
 }
 
@@ -218,6 +247,9 @@ struct Server {
     tick: u64,
     autosave_interval: Duration,
     last_save: Instant,
+    items: entities::Items,
+    /// Blocks changed this tick (wakes resting items nearby).
+    dirty_cells: FxHashSet<glam::IVec3>,
 }
 
 impl Server {
@@ -294,6 +326,10 @@ impl Server {
         for ci in 0..self.clients.len() {
             self.stream_chunks(ci);
         }
+        self.tick_digging();
+        self.check_windows();
+        self.tick_items();
+        self.sync_items();
 
         if self.tick.is_multiple_of(TICK_RATE as u64) {
             let time = self.time();
@@ -307,6 +343,11 @@ impl Server {
                 let msg = ServerMsg::PlayerState { ack: c.last_input, state: c.state, teleport: c.teleport };
                 c.state_changed = false;
                 c.teleport = false;
+                c.send(msg);
+            }
+            if c.inv_dirty {
+                c.inv_dirty = false;
+                let msg = ServerMsg::Inventory { ack: c.last_seq, inv: Box::new(c.inv.clone()) };
                 c.send(msg);
             }
         }
@@ -358,13 +399,23 @@ impl Server {
         }
         let id = self.next_player;
         self.next_player += 1;
-        let (state, yaw, pitch) = match self.meta.players.get(&name) {
-            Some(p) => (
-                PlayerState { pos: DVec3::from_array(p.pos), flying: p.flying, spectator: p.spectator, ..Default::default() },
-                p.yaw,
-                p.pitch,
-            ),
-            None => (PlayerState { pos: DVec3::from_array(self.meta.spawn), ..Default::default() }, 0.0, 0.0),
+        let default_mode = self.meta.default_mode;
+        let (state, yaw, pitch, inv) = match self.meta.players.get(&name) {
+            Some(p) => {
+                let mode = p.game_mode();
+                let flying = p.flying && mode.can_fly();
+                let state = PlayerState { pos: DVec3::from_array(p.pos), flying, mode, ..Default::default() };
+                (state, p.yaw, p.pitch, p.load_inventory())
+            }
+            None => {
+                let state = PlayerState {
+                    pos: DVec3::from_array(self.meta.spawn),
+                    mode: default_mode,
+                    flying: default_mode == GameMode::Spectator,
+                    ..Default::default()
+                };
+                (state, 0.0, 0.0, Inventory::default())
+            }
         };
         let view = view.clamped();
         let mut client = Client {
@@ -385,6 +436,12 @@ impl Server {
             sent: FxHashSet::default(),
             sent_columns: FxHashMap::default(),
             disconnected: false,
+            inv,
+            inv_dirty: true,
+            last_seq: 0,
+            dig: None,
+            mode_before_spectator: if default_mode == GameMode::Spectator { GameMode::Creative } else { default_mode },
+            known_entities: FxHashSet::default(),
         };
         client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time() });
         tracing::info!(player = id, %name, "player joined");
@@ -397,16 +454,11 @@ impl Server {
         match msg {
             ClientMsg::Hello { .. } => {}
             ClientMsg::Input(cmd) => self.handle_input(ci, cmd),
-            ClientMsg::BreakBlock { seq, pos } => {
-                self.handle_edit(ci, seq, pos, oc_core::blocks::AIR);
-            }
-            ClientMsg::PlaceBlock { seq, pos, block } => {
-                if block.is_valid() && !block.is_air() {
-                    self.handle_edit(ci, seq, pos, block);
-                } else {
-                    self.reject_edit(ci, seq, pos);
-                }
-            }
+            ClientMsg::StartDig { pos } => self.start_dig(ci, pos),
+            ClientMsg::AbortDig => self.abort_dig(ci),
+            ClientMsg::BreakBlock { seq, pos } => self.handle_break(ci, seq, pos),
+            ClientMsg::PlaceBlock { seq, pos, block } => self.handle_place(ci, seq, pos, block),
+            ClientMsg::Inventory { seq, action } => self.handle_inventory(ci, seq, action),
             ClientMsg::SetViewDistance(v) => {
                 let c = &mut self.clients[ci];
                 c.view = v.clamped();
@@ -440,46 +492,6 @@ impl Server {
         c.state_changed = true;
     }
 
-    fn reject_edit(&mut self, ci: usize, seq: u32, pos: IVec3) {
-        let actual = oc_core::world::BlockAccess::block(&self.world, pos);
-        let c = &mut self.clients[ci];
-        if let Some(b) = actual
-            && c.sent.contains(&ChunkPos::from_block(pos)) {
-                c.send(ServerMsg::BlockUpdates(vec![(pos, b)]));
-            }
-        c.send(ServerMsg::EditAck { seq });
-    }
-
-    fn handle_edit(&mut self, ci: usize, seq: u32, pos: IVec3, block: BlockId) {
-        use oc_core::world::BlockAccess;
-        let c = &self.clients[ci];
-        let center = pos.as_dvec3() + DVec3::splat(0.5);
-        let in_reach = c.state.eye().distance(center) <= REACH + 0.87;
-        let visible = c.sent.contains(&ChunkPos::from_block(pos));
-        let current = self.world.block(pos);
-        let valid = in_reach
-            && visible
-            && !c.state.spectator
-            && match current {
-                None => false,
-                Some(cur) if block.is_air() => cur.def().selectable,
-                Some(cur) => {
-                    cur.def().replaceable
-                        && !(block.def().solid
-                            && self.clients.iter().any(|o| physics::block_intersects_player(&o.state, pos)))
-                }
-            };
-        if !valid {
-            self.reject_edit(ci, seq, pos);
-            return;
-        }
-        if self.set_blocks(&[(pos, block)]) == 1 {
-            self.clients[ci].send(ServerMsg::EditAck { seq });
-        } else {
-            self.reject_edit(ci, seq, pos);
-        }
-    }
-
     /// Applies block changes and sends them, batched, to every client that
     /// has the affected chunks. Returns how many changes were applied.
     fn set_blocks(&mut self, changes: &[(IVec3, BlockId)]) -> usize {
@@ -489,6 +501,7 @@ impl Server {
         for &(pos, block) in changes {
             if let Ok(outcome) = self.world.set_block(pos, block) {
                 applied += 1;
+                self.dirty_cells.insert(pos);
                 blocks.entry(ChunkPos::from_block(pos)).or_default().push((pos, block));
                 if let Some((col, cell, top)) = outcome.height {
                     heights.entry(col).or_default().push((cell, top));
@@ -607,8 +620,18 @@ impl Server {
         let mut i = 0;
         while i < self.clients.len() {
             if self.clients[i].disconnected {
+                // Anything in a crafting grid or on the cursor goes back to
+                // the inventory, or onto the ground if it's full.
+                let leftovers = self.clients[i].inv.close();
+                self.throw_items(i, leftovers);
                 let c = self.clients.swap_remove(i);
                 tracing::info!(player = c.id, name = %c.name, "player left");
+                if let Some(d) = c.dig {
+                    let id = c.id;
+                    for o in &mut self.clients {
+                        o.send(ServerMsg::DigProgress { player: id, pos: d.pos, stage: None });
+                    }
+                }
                 self.meta.players.insert(c.name.clone(), c.saved());
                 self.storage.save_level(&self.meta);
                 self.broadcast_chat(ChatKind::Info, format!("{} left the game", c.name));
@@ -624,6 +647,7 @@ impl Server {
         for c in &self.clients {
             self.meta.players.insert(c.name.clone(), c.saved());
         }
+        self.meta.items = self.items.save();
         self.storage.save_level(&self.meta);
         if flush {
             self.storage.flush();
@@ -646,6 +670,7 @@ impl Server {
 mod tests {
     use super::*;
     use oc_core::blocks::*;
+    use oc_core::{InvAction, ItemId, SlotRef, Window};
 
     fn config(dir: &std::path::Path) -> ServerConfig {
         ServerConfig {
@@ -653,6 +678,7 @@ mod tests {
             seed: Some(12345),
             worker_threads: 4,
             autosave_interval: Duration::from_secs(3600),
+            game_mode: GameMode::Creative,
         }
     }
 
@@ -666,6 +692,10 @@ mod tests {
         chat: Vec<(ChatKind, String)>,
         teleports: Vec<PlayerState>,
         time: Option<WorldTime>,
+        player: PlayerId,
+        inv: Option<(u32, Inventory)>,
+        entities: FxHashMap<EntityId, oc_protocol::EntityKind>,
+        collected: Vec<(EntityId, Option<PlayerId>)>,
     }
 
     impl TestClient {
@@ -682,6 +712,10 @@ mod tests {
                 chat: vec![],
                 teleports: vec![],
                 time: None,
+                player: 0,
+                inv: None,
+                entities: Default::default(),
+                collected: vec![],
             }
         }
 
@@ -690,7 +724,18 @@ mod tests {
             while Instant::now() < deadline && !done(self) {
                 if let Ok(Some(msg)) = self.conn.recv_timeout(Duration::from_millis(20)) {
                     match msg {
-                        ServerMsg::Welcome { state, .. } => self.welcome = Some(state),
+                        ServerMsg::Welcome { state, player, .. } => {
+                            self.welcome = Some(state);
+                            self.player = player;
+                        }
+                        ServerMsg::Inventory { ack, inv } => self.inv = Some((ack, *inv)),
+                        ServerMsg::EntitySpawn { id, kind, .. } => {
+                            self.entities.insert(id, kind);
+                        }
+                        ServerMsg::EntityRemove { id, collector } => {
+                            self.entities.remove(&id);
+                            self.collected.push((id, collector));
+                        }
                         ServerMsg::Column { pos, .. } => {
                             assert!(self.columns.insert(pos), "column sent twice");
                         }
@@ -725,6 +770,8 @@ mod tests {
             let spawn = c.welcome.unwrap();
             // Place a block next to the player's head and expect an update + ack.
             edit_pos = spawn.pos.floor().as_ivec3() + IVec3::new(2, 1, 0);
+            let lamp = oc_core::ItemId::for_block(LAMP).unwrap();
+            c.conn.send(ClientMsg::Inventory { seq: 1, action: InvAction::CreativePick { item: lamp } });
             c.conn.send(ClientMsg::PlaceBlock { seq: 1, pos: edit_pos, block: LAMP });
             c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&1));
             assert!(c.updates.contains(&(edit_pos, LAMP)), "edit was not applied: {:?}", c.updates);
@@ -782,12 +829,12 @@ mod tests {
         let s = run_teleport(&mut c, "/tp ~ ~20 ~");
         assert!((s.pos.y - (spawn.y + 20.0)).abs() < 1.0, "{} vs {}", s.pos.y, spawn.y);
 
-        assert!(run_teleport(&mut c, "gamemode spectator").spectator);
+        assert_eq!(run_teleport(&mut c, "gamemode spectator").mode, GameMode::Spectator);
         // Spectators can't edit.
         let target = spawn.floor().as_ivec3() - IVec3::Y;
         c.conn.send(ClientMsg::BreakBlock { seq: 1, pos: target });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&1));
-        assert!(!run_teleport(&mut c, "spectator").spectator);
+        assert_eq!(run_teleport(&mut c, "spectator").mode, GameMode::Creative, "toggles back");
 
         // Fill a 3x3x3 box of glass next to spawn and see every update arrive.
         let before = c.updates.len();
@@ -800,6 +847,91 @@ mod tests {
 
         let (_, text) = run(&mut c, "seed");
         assert!(text.contains("12345"));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn survival_mining_drops_pickup_and_crafting() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start(ServerConfig { game_mode: GameMode::Survival, ..config(dir.path()) }).unwrap();
+        let view = ViewDistance { horizontal: 2, vertical: 1 };
+        let mut c = TestClient::new(&handle, view);
+        let expected = view.positions_by_distance(ChunkPos::new(0, 0, 0)).len();
+        c.pump_until(Duration::from_secs(30), |c| c.welcome.is_some() && c.chunks.len() >= expected);
+        assert_eq!(c.welcome.unwrap().mode, GameMode::Survival, "new players use the world's mode");
+        let feet = c.welcome.unwrap().pos.floor().as_ivec3();
+        let head = feet + IVec3::Y;
+        let run = |c: &mut TestClient, line: &str| {
+            let before = c.chat.len();
+            c.conn.send(ClientMsg::Command(line.into()));
+            c.pump_until(Duration::from_secs(5), |c| c.chat.len() > before);
+            c.chat.last().unwrap().clone()
+        };
+        let dirt = ItemId::by_name("dirt").unwrap();
+
+        // Breaking too soon is rejected: the block comes back.
+        run(&mut c, "setblock ~ ~1 ~ dirt");
+        c.conn.send(ClientMsg::StartDig { pos: head });
+        c.conn.send(ClientMsg::BreakBlock { seq: 1, pos: head });
+        c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&1));
+        c.pump_until(Duration::from_secs(5), |c| c.updates.last() == Some(&(head, DIRT)));
+
+        // Mining for the full time breaks it and drops an item, which falls
+        // onto the player and is collected.
+        c.conn.send(ClientMsg::StartDig { pos: head });
+        let need = oc_core::item::break_time(DIRT, None).unwrap();
+        std::thread::sleep(Duration::from_secs_f32(need + 0.1));
+        c.conn.send(ClientMsg::BreakBlock { seq: 2, pos: head });
+        c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&2));
+        c.pump_until(Duration::from_secs(5), |c| c.updates.last() == Some(&(head, AIR)));
+        let me = c.player;
+        c.pump_until(Duration::from_secs(5), |c| c.collected.iter().any(|(_, who)| *who == Some(me)));
+        c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(dirt) == 1));
+
+        // Craft planks from a log in the 2×2 grid.
+        run(&mut c, "give log 2");
+        let log = ItemId::by_name("log").unwrap();
+        let planks = ItemId::by_name("planks").unwrap();
+        c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(log) == 2));
+        let slot = c.inv.as_ref().unwrap().1.slots.iter().position(|s| s.is_some_and(|s| s.item == log)).unwrap();
+        let actions = [
+            InvAction::Open(Window::Inventory),
+            InvAction::Click { slot: SlotRef::Inv(slot as u8), button: oc_core::inventory::Button::Left, shift: false },
+            InvAction::Click { slot: SlotRef::Grid(3), button: oc_core::inventory::Button::Left, shift: false },
+            InvAction::Click { slot: SlotRef::Output, button: oc_core::inventory::Button::Left, shift: true },
+            InvAction::Close,
+        ];
+        for (i, a) in actions.into_iter().enumerate() {
+            c.conn.send(ClientMsg::Inventory { seq: 10 + i as u32, action: a });
+        }
+        c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(ack, _)| *ack >= 14));
+        let inv = &c.inv.as_ref().unwrap().1;
+        assert_eq!((inv.count(planks), inv.count(log), inv.window), (8, 0, Window::None));
+
+        // A crafting table can only be opened where one stands.
+        c.conn.send(ClientMsg::Inventory { seq: 20, action: InvAction::Open(Window::CraftingTable(head)) });
+        c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(ack, _)| *ack >= 20));
+        assert_eq!(c.inv.as_ref().unwrap().1.window, Window::None);
+
+        // Throwing items spawns an entity the thrower can't immediately re-collect.
+        let planks_slot = c.inv.as_ref().unwrap().1.slots.iter().position(|s| s.is_some_and(|s| s.item == planks));
+        c.conn.send(ClientMsg::Inventory { seq: 21, action: InvAction::Select(planks_slot.unwrap() as u8) });
+        c.conn.send(ClientMsg::Inventory { seq: 22, action: InvAction::DropHeld { all: false } });
+        c.pump_until(Duration::from_secs(5), |c| !c.entities.is_empty());
+        c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(planks) == 7));
+
+        // Survival can't place what it doesn't hold.
+        c.conn.send(ClientMsg::PlaceBlock { seq: 23, pos: head + IVec3::X * 2, block: LAMP });
+        c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&23));
+        assert!(!c.updates.contains(&(head + IVec3::X * 2, LAMP)));
+        handle.shutdown();
+
+        // The inventory and the thrown item survive a restart.
+        let handle = start(config(dir.path())).unwrap();
+        let mut c = TestClient::new(&handle, view);
+        c.pump_until(Duration::from_secs(30), |c| c.inv.is_some() && c.welcome.is_some() && !c.entities.is_empty());
+        assert_eq!(c.welcome.unwrap().mode, GameMode::Survival);
+        assert_eq!(c.inv.as_ref().unwrap().1.count(planks), 7);
         handle.shutdown();
     }
 }

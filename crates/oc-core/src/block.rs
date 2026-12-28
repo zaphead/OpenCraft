@@ -47,6 +47,24 @@ impl FaceTextures {
     }
 }
 
+/// Tool classes that speed up mining their blocks.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ToolKind {
+    Pickaxe,
+    Axe,
+    Shovel,
+}
+
+/// What breaking a block yields (when it is harvestable).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Drops {
+    /// The block's own item.
+    Itself,
+    /// Another item, by name.
+    Item(&'static str),
+    Nothing,
+}
+
 #[derive(Debug)]
 pub struct BlockDef {
     pub name: &'static str,
@@ -64,6 +82,13 @@ pub struct BlockDef {
     /// Placing a block into this one replaces it (air, water).
     pub replaceable: bool,
     pub textures: FaceTextures,
+    /// Base mining time in seconds; negative means unbreakable in survival.
+    pub hardness: f32,
+    /// Tool class that mines this block faster.
+    pub tool: Option<ToolKind>,
+    /// Without the right tool the block breaks slowly and drops nothing.
+    pub needs_tool: bool,
+    pub drops: Drops,
 }
 
 impl BlockDef {
@@ -78,7 +103,38 @@ impl BlockDef {
             selectable: true,
             replaceable: false,
             textures,
+            hardness: 1.0,
+            tool: None,
+            needs_tool: false,
+            drops: Drops::Itself,
         }
+    }
+
+    /// Unbreakable, unselectable fluid-like block.
+    const fn intangible(name: &'static str, layer: RenderLayer, opacity: u8, textures: FaceTextures) -> Self {
+        Self {
+            name,
+            layer,
+            solid: false,
+            opacity,
+            emission: 0,
+            cull_same: true,
+            selectable: false,
+            replaceable: true,
+            textures,
+            hardness: -1.0,
+            tool: None,
+            needs_tool: false,
+            drops: Drops::Nothing,
+        }
+    }
+
+    const fn mined(self, hardness: f32, tool: Option<ToolKind>, needs_tool: bool) -> Self {
+        Self { hardness, tool, needs_tool, ..self }
+    }
+
+    const fn drops(self, drops: Drops) -> Self {
+        Self { drops, ..self }
     }
 }
 
@@ -100,65 +156,44 @@ pub mod blocks {
     pub const LAMP: BlockId = BlockId(13);
     pub const BRICKS: BlockId = BlockId(14);
     pub const DEEPSTONE: BlockId = BlockId(15);
+    pub const CRAFTING_TABLE: BlockId = BlockId(16);
 }
 
-static BLOCKS: [BlockDef; 16] = [
-    BlockDef {
-        name: "air",
-        layer: RenderLayer::Invisible,
-        solid: false,
-        opacity: 0,
-        emission: 0,
-        cull_same: true,
-        selectable: false,
-        replaceable: true,
-        textures: FaceTextures::all("missing"),
-    },
-    BlockDef::opaque("stone", FaceTextures::all("stone")),
-    BlockDef::opaque("dirt", FaceTextures::all("dirt")),
-    BlockDef::opaque("grass", FaceTextures { top: "grass_top", bottom: "dirt", side: "grass_side" }),
-    BlockDef::opaque("sand", FaceTextures::all("sand")),
-    BlockDef::opaque("gravel", FaceTextures::all("gravel")),
-    BlockDef {
-        name: "water",
-        layer: RenderLayer::Translucent,
-        solid: false,
-        opacity: 1,
-        emission: 0,
-        cull_same: true,
-        selectable: false,
-        replaceable: true,
-        textures: FaceTextures::all("water"),
-    },
-    BlockDef::opaque("log", FaceTextures { top: "log_top", bottom: "log_top", side: "log_side" }),
+static BLOCKS: [BlockDef; 17] = [
+    BlockDef::intangible("air", RenderLayer::Invisible, 0, FaceTextures::all("missing")),
+    BlockDef::opaque("stone", FaceTextures::all("stone"))
+        .mined(1.5, Some(ToolKind::Pickaxe), true)
+        .drops(Drops::Item("cobblestone")),
+    BlockDef::opaque("dirt", FaceTextures::all("dirt")).mined(0.5, Some(ToolKind::Shovel), false),
+    BlockDef::opaque("grass", FaceTextures { top: "grass_top", bottom: "dirt", side: "grass_side" })
+        .mined(0.6, Some(ToolKind::Shovel), false)
+        .drops(Drops::Item("dirt")),
+    BlockDef::opaque("sand", FaceTextures::all("sand")).mined(0.5, Some(ToolKind::Shovel), false),
+    BlockDef::opaque("gravel", FaceTextures::all("gravel")).mined(0.6, Some(ToolKind::Shovel), false),
+    BlockDef::intangible("water", RenderLayer::Translucent, 1, FaceTextures::all("water")),
+    BlockDef::opaque("log", FaceTextures { top: "log_top", bottom: "log_top", side: "log_side" })
+        .mined(2.0, Some(ToolKind::Axe), false),
     BlockDef {
         name: "leaves",
         layer: RenderLayer::Cutout,
-        solid: true,
         opacity: 1,
-        emission: 0,
-        cull_same: false,
-        selectable: true,
-        replaceable: false,
-        textures: FaceTextures::all("leaves"),
+        ..BlockDef::opaque("leaves", FaceTextures::all("leaves")).mined(0.2, None, false).drops(Drops::Nothing)
     },
-    BlockDef::opaque("planks", FaceTextures::all("planks")),
+    BlockDef::opaque("planks", FaceTextures::all("planks")).mined(2.0, Some(ToolKind::Axe), false),
     BlockDef {
-        name: "glass",
         layer: RenderLayer::Cutout,
-        solid: true,
         opacity: 0,
-        emission: 0,
         cull_same: true,
-        selectable: true,
-        replaceable: false,
-        textures: FaceTextures::all("glass"),
+        ..BlockDef::opaque("glass", FaceTextures::all("glass")).mined(0.3, None, false).drops(Drops::Nothing)
     },
-    BlockDef::opaque("cobblestone", FaceTextures::all("cobblestone")),
-    BlockDef::opaque("snow", FaceTextures { top: "snow", bottom: "dirt", side: "snow_side" }),
-    BlockDef { emission: 15, ..BlockDef::opaque("lamp", FaceTextures::all("lamp")) },
-    BlockDef::opaque("bricks", FaceTextures::all("bricks")),
-    BlockDef::opaque("deepstone", FaceTextures::all("deepstone")),
+    BlockDef::opaque("cobblestone", FaceTextures::all("cobblestone")).mined(2.0, Some(ToolKind::Pickaxe), true),
+    BlockDef::opaque("snow", FaceTextures { top: "snow", bottom: "dirt", side: "snow_side" })
+        .mined(0.3, Some(ToolKind::Shovel), false),
+    BlockDef { emission: 15, ..BlockDef::opaque("lamp", FaceTextures::all("lamp")).mined(0.3, None, false) },
+    BlockDef::opaque("bricks", FaceTextures::all("bricks")).mined(2.0, Some(ToolKind::Pickaxe), true),
+    BlockDef::opaque("deepstone", FaceTextures::all("deepstone")).mined(3.0, Some(ToolKind::Pickaxe), true),
+    BlockDef::opaque("crafting_table", FaceTextures { top: "table_top", bottom: "planks", side: "table_side" })
+        .mined(2.5, Some(ToolKind::Axe), false),
 ];
 
 impl BlockId {
@@ -224,6 +259,9 @@ mod tests {
         }
         assert_eq!(blocks::DEEPSTONE.def().name, "deepstone");
         assert_eq!(blocks::LAMP.def().emission, 15);
+        assert_eq!(blocks::CRAFTING_TABLE.def().name, "crafting_table");
+        assert_eq!(blocks::WATER.def().layer, RenderLayer::Translucent);
+        assert!(!blocks::WATER.def().selectable && blocks::GLASS.def().cull_same);
     }
 
     #[test]

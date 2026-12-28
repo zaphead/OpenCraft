@@ -12,9 +12,12 @@ use oc_core::light::{Channel, LightChanges};
 use oc_core::physics::{self, InputCmd, PlayerState, buttons};
 use oc_core::raycast::{RayHit, raycast};
 use oc_core::world::{BlockAccess, VoxelWorld};
-use oc_core::{BlockId, ChunkPos, ColumnPos, FACE_DIRS, ViewDistance, codec, light, split_block};
+use oc_core::{
+    BlockId, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, ViewDistance, Window, codec, item,
+    light, split_block,
+};
 use oc_protocol::commands::SuggestContext;
-use oc_protocol::{ClientEndpoint, ClientMsg, Connection, PROTOCOL_VERSION, ServerMsg, WorldTime};
+use oc_protocol::{ClientEndpoint, ClientMsg, Connection, EntityKind, PROTOCOL_VERSION, PlayerId, ServerMsg, WorldTime};
 use oc_server::ServerStats;
 use rustc_hash::{FxHashMap, FxHashSet};
 use winit::keyboard::KeyCode;
@@ -26,7 +29,9 @@ use crate::settings::{Action, Settings};
 use crate::mesher::{MeshInput, neighbor_slot};
 use crate::render::ui::UiBatch;
 use crate::mesher::MeshData;
-use crate::render::{Camera, FrameInput, RenderStats, Renderer, SkyParams};
+use crate::render::{Camera, FrameInput, ModelBatch, RenderStats, Renderer, SkyParams};
+use crate::fx::{DroppedItems, ItemArt, Particles, push_crack};
+use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 
 /// Where finished chunk meshes go (the GPU renderer, or nothing in tests).
 pub trait MeshSink {
@@ -52,6 +57,10 @@ use crate::workers::{WorkResult, Workers};
 
 const REACH: f64 = 5.0;
 const EDIT_REPEAT: Duration = Duration::from_millis(220);
+/// Pause between breaking one block and starting on the next (survival).
+const BREAK_COOLDOWN: f32 = 0.25;
+/// How long the held item's name shows after switching.
+const HELD_NAME_TIME: Duration = Duration::from_millis(2000);
 /// Main-thread time per frame for integrating newly lit chunks.
 const INTEGRATE_BUDGET: Duration = Duration::from_millis(4);
 /// Main-thread time per frame for network messages.
@@ -61,6 +70,24 @@ const MAX_PREDICTION_HISTORY: usize = 240;
 /// Radians of turn per pixel of mouse motion at 100% sensitivity.
 const BASE_SENSITIVITY: f32 = 0.0025;
 const TOAST_TIME: Duration = Duration::from_millis(2200);
+
+/// An inventory change predicted locally until the server confirms it.
+#[derive(Clone, Debug)]
+enum InvOp {
+    Action(InvAction),
+    /// A block placed from the held stack.
+    Consume,
+    /// A block broken with the held tool.
+    Damage,
+}
+
+/// The block being mined (survival).
+#[derive(Clone, Copy, Debug)]
+struct Dig {
+    pos: IVec3,
+    /// 0..1 of the time needed.
+    progress: f32,
+}
 
 struct PendingChunk {
     id: u64,
@@ -129,14 +156,31 @@ pub struct Game {
     spectator_level: u8,
     ever_ready: bool,
 
+    /// Sequence shared by block edits and inventory actions.
     edit_seq: u32,
     pending_edits: VecDeque<(u32, IVec3)>,
     server_blocks: FxHashMap<IVec3, BlockId>,
-    hotbar: [BlockId; 9],
-    selected: usize,
     target: Option<RayHit>,
     last_break: Option<Instant>,
     last_place: Option<Instant>,
+
+    my_id: PlayerId,
+    /// Predicted inventory: the server's snapshot plus pending actions.
+    inv: Inventory,
+    server_inv: Inventory,
+    pending_inv: VecDeque<(u32, InvOp)>,
+    dig: Option<Dig>,
+    break_cooldown: f32,
+    chip_timer: f32,
+    /// Other players' mining progress.
+    others_digs: FxHashMap<PlayerId, (IVec3, u8)>,
+    items: DroppedItems,
+    particles: Particles,
+    models: ModelBatch,
+    art: Arc<ItemArt>,
+    screen: Option<InvScreen>,
+    held_changed: Option<Instant>,
+    queued_commands: Vec<String>,
 
     time: WorldTime,
     time_at: Instant,
@@ -151,12 +195,11 @@ pub struct Game {
     frame_times: FrameTimes,
     last_render: RenderStats,
     screenshot_requested: bool,
-    icons: Vec<u16>,
 }
 
 impl Game {
-    /// `icons` maps block ids to the texture layer shown in the hotbar.
-    pub fn new(conn: ClientEndpoint, server_stats: Arc<ServerStats>, settings: &Settings, workers: Workers, icons: Vec<u16>) -> Self {
+    /// `art` holds the texture layers for items, particles and cracks.
+    pub fn new(conn: ClientEndpoint, server_stats: Arc<ServerStats>, settings: &Settings, workers: Workers, art: Arc<ItemArt>) -> Self {
         let view = view_of(settings);
         conn.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: settings.player_name.clone(), view });
         Self {
@@ -190,11 +233,24 @@ impl Game {
             edit_seq: 0,
             pending_edits: VecDeque::new(),
             server_blocks: FxHashMap::default(),
-            hotbar: [STONE, DIRT, GRASS, COBBLESTONE, PLANKS, LOG, GLASS, BRICKS, LAMP],
-            selected: 0,
             target: None,
             last_break: None,
             last_place: None,
+            my_id: 0,
+            inv: Inventory::default(),
+            server_inv: Inventory::default(),
+            pending_inv: VecDeque::new(),
+            dig: None,
+            break_cooldown: 0.0,
+            chip_timer: 0.0,
+            others_digs: FxHashMap::default(),
+            items: DroppedItems::default(),
+            particles: Particles::default(),
+            models: ModelBatch::default(),
+            art,
+            screen: None,
+            held_changed: None,
+            queued_commands: Vec::new(),
             time: WorldTime { ticks: 0, day_length: 24_000, tick_rate: 20 },
             time_at: Instant::now(),
             started: Instant::now(),
@@ -207,7 +263,6 @@ impl Game {
             frame_times: FrameTimes::default(),
             last_render: RenderStats::default(),
             screenshot_requested: false,
-            icons,
         }
     }
 
@@ -233,9 +288,113 @@ impl Game {
         self.pitch = (self.pitch - dy as f32 * s).clamp(-limit, limit);
     }
 
-    /// The console wants a visible mouse cursor.
+    /// The console or an inventory screen wants a visible mouse cursor.
     pub fn wants_cursor(&self) -> bool {
-        self.console.open
+        self.console.open || self.screen.is_some()
+    }
+
+    pub fn screen_open(&self) -> bool {
+        self.screen.is_some()
+    }
+
+    // ------------------------------------------------------------------------
+    // Inventory
+    // ------------------------------------------------------------------------
+
+    fn next_seq(&mut self) -> u32 {
+        self.edit_seq += 1;
+        self.edit_seq
+    }
+
+    /// Applies an inventory action locally and sends it to the server.
+    pub fn inv_do(&mut self, action: InvAction) {
+        let seq = self.next_seq();
+        let before = self.inv.selected;
+        self.inv.apply(&action, self.state.mode);
+        if self.inv.selected != before {
+            self.held_changed = Some(Instant::now());
+        }
+        self.pending_inv.push_back((seq, InvOp::Action(action.clone())));
+        self.conn.send(ClientMsg::Inventory { seq, action });
+    }
+
+    fn predict_inv(&mut self, seq: u32, op: InvOp) {
+        Self::apply_op(&mut self.inv, &op, self.state.mode);
+        self.pending_inv.push_back((seq, op));
+    }
+
+    fn apply_op(inv: &mut Inventory, op: &InvOp, mode: GameMode) {
+        match op {
+            InvOp::Action(a) => {
+                inv.apply(a, mode);
+            }
+            InvOp::Consume => inv.consume_held(mode),
+            InvOp::Damage => inv.damage_held(mode),
+        }
+    }
+
+    /// The server's inventory after sequence `ack`: rebase the predictions
+    /// it hasn't seen yet on top of it.
+    fn receive_inventory(&mut self, ack: u32, inv: Inventory) {
+        self.server_inv = inv;
+        while self.pending_inv.front().is_some_and(|(s, _)| *s <= ack) {
+            self.pending_inv.pop_front();
+        }
+        let selected = self.inv.selected;
+        let mut predicted = self.server_inv.clone();
+        for (_, op) in &self.pending_inv {
+            Self::apply_op(&mut predicted, op, self.state.mode);
+        }
+        self.inv = predicted;
+        if self.inv.selected != selected {
+            self.held_changed = Some(Instant::now());
+        }
+        // The server closed our window (walked away, table broken).
+        if self.inv.window == Window::None
+            && self.pending_inv.iter().all(|(_, op)| !matches!(op, InvOp::Action(InvAction::Open(_))))
+            && let Some(sc) = &self.screen
+            && sc.kind != ScreenKind::Creative
+        {
+            self.screen = None;
+        }
+    }
+
+    fn open_screen(&mut self, kind: ScreenKind) {
+        match kind {
+            ScreenKind::Inventory => self.inv_do(InvAction::Open(Window::Inventory)),
+            ScreenKind::Table(pos) => self.inv_do(InvAction::Open(Window::CraftingTable(pos))),
+            ScreenKind::Creative => {
+                if self.inv.window != Window::None {
+                    self.inv_do(InvAction::Close);
+                }
+            }
+        }
+        self.screen = Some(InvScreen::new(kind));
+    }
+
+    /// Opens a screen by name (for captures): inventory, creative, or
+    /// table (the crafting table in view). False while it can't open yet.
+    pub fn open_named_screen(&mut self, name: &str) -> bool {
+        match name {
+            "inventory" => self.open_screen(ScreenKind::Inventory),
+            "creative" => self.open_screen(ScreenKind::Creative),
+            "table" => match self.target {
+                Some(hit) if self.world.block(hit.block) == Some(CRAFTING_TABLE) => {
+                    self.open_screen(ScreenKind::Table(hit.block))
+                }
+                _ => return false,
+            },
+            other => tracing::warn!("unknown screen '{other}' (inventory, creative, table)"),
+        }
+        true
+    }
+
+    /// Closes the open inventory screen, returning crafting grids and the
+    /// carried stack to the inventory.
+    pub fn close_screen(&mut self) {
+        if self.screen.take().is_some() && (self.inv.window != Window::None || self.inv.cursor.is_some()) {
+            self.inv_do(InvAction::Close);
+        }
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -249,9 +408,14 @@ impl Game {
         SuggestContext { players: self.players.clone(), target: self.target.map(|t| t.block) }
     }
 
-    /// Sends a command (without the leading '/') to the server.
+    /// Sends a command (without the leading '/') to the server once the
+    /// terrain around the player has loaded, so positions resolve.
     pub fn run_command(&mut self, line: &str) {
-        self.send_command(line);
+        if self.ever_ready {
+            self.send_command(line);
+        } else {
+            self.queued_commands.push(line.to_string());
+        }
     }
 
     fn send_command(&mut self, line: &str) {
@@ -294,6 +458,7 @@ impl Game {
         dt: f32,
         input: &Input,
         controls: bool,
+        screen_input: bool,
         clipboard: &mut Clipboard,
         ui: (f32, f32, f32),
         renderer: &mut impl MeshSink,
@@ -306,6 +471,9 @@ impl Game {
         self.integrate_prepared(&mut changes);
         if self.terrain_ready() {
             self.ever_ready = true;
+            for line in std::mem::take(&mut self.queued_commands) {
+                self.send_command(&line);
+            }
         }
 
         let console_was_open = self.console.open;
@@ -320,7 +488,20 @@ impl Game {
                 None => {}
             }
         }
-        let controls = controls && !console_was_open;
+        if screen_input
+            && !console_was_open
+            && let Some(screen) = &mut self.screen
+        {
+            let outs = screen.handle(input, &self.settings, &self.inv, self.state.mode, ui.0, ui.1, ui.2);
+            for o in outs {
+                match o {
+                    ScreenOut::Inv(a) => self.inv_do(a),
+                    ScreenOut::Close => self.close_screen(),
+                    ScreenOut::Switch(kind) => self.open_screen(kind),
+                }
+            }
+        }
+        let controls = controls && !console_was_open && self.screen.is_none();
         self.show_players = controls && input.action_held(&self.settings, Action::PlayerList);
         if controls {
             self.handle_actions(input);
@@ -328,9 +509,14 @@ impl Game {
 
         self.simulate(dt as f64, input, controls);
         self.update_target();
-        if controls && !self.state.spectator {
-            self.handle_edits(input, &mut changes);
+        self.break_cooldown = (self.break_cooldown - dt).max(0.0);
+        if controls && !self.state.is_spectator() {
+            self.handle_edits(dt, input, &mut changes);
+        } else {
+            self.stop_digging();
         }
+        self.items.update(dt);
+        self.particles.update(dt, &self.world);
 
         for c in changes.chunks {
             if self.world.has_chunk(c) {
@@ -367,13 +553,28 @@ impl Game {
             self.screenshot_requested = true;
         }
         let toggle_fly = input.action_double_tapped(st, Action::Jump) || input.action_pressed(st, Action::ToggleFly);
-        if input.action_pressed(st, Action::ToggleSpectator) {
+        let toggle_spectator = input.action_pressed(st, Action::ToggleSpectator);
+        let open_inventory = input.action_pressed(st, Action::Inventory);
+        let drop = input.action_pressed(st, Action::Drop);
+        if toggle_spectator {
             self.send_command("spectator");
         }
-        if !self.state.spectator && toggle_fly {
+        if self.state.mode == GameMode::Creative && toggle_fly {
             self.pending_fly_toggle = true;
         }
-        if self.state.spectator {
+        if open_inventory {
+            match self.state.mode {
+                GameMode::Survival => self.open_screen(ScreenKind::Inventory),
+                GameMode::Creative => self.open_screen(ScreenKind::Creative),
+                GameMode::Spectator => {}
+            }
+            return;
+        }
+        if drop && !self.state.is_spectator() {
+            let all = input.modifiers.ctrl || input.modifiers.logo;
+            self.inv_do(InvAction::DropHeld { all });
+        }
+        if self.state.is_spectator() {
             // The wheel sets spectator speed instead of the hotbar slot.
             if input.scroll != 0.0 {
                 let max = physics::SPECTATOR_SPEEDS.len() as i32 - 1;
@@ -390,16 +591,30 @@ impl Game {
         }
     }
 
-    pub fn frame<'a>(&self, ui: &'a UiBatch) -> FrameInput<'a> {
+    pub fn frame<'a>(&'a mut self, ui: &'a UiBatch) -> FrameInput<'a> {
         let alpha = (self.accumulator / physics::DT).clamp(0.0, 1.0);
         let pos = self.prev_state.pos.lerp(self.state.pos, alpha);
         let eye = pos + DVec3::Y * self.state.eye_height();
         let underwater = self.world.block(eye.floor().as_ivec3()) == Some(WATER);
         let day = self.time.day_fraction(self.time_at.elapsed().as_secs_f64()) as f32;
+
+        self.models.clear();
+        let collector = pos + DVec3::Y * (self.state.eye_height() * 0.6);
+        self.items.draw(&mut self.models, &self.art, &self.world, eye, collector);
+        self.particles.draw(&mut self.models, &self.world, eye);
+        if let Some(d) = self.dig {
+            push_crack(&mut self.models, &self.art, d.pos, (d.progress * 10.0).clamp(0.0, 9.0) as u8, eye);
+        }
+        for &(p, stage) in self.others_digs.values() {
+            if self.dig.is_none_or(|d| d.pos != p) {
+                push_crack(&mut self.models, &self.art, p, stage, eye);
+            }
+        }
         FrameInput {
             camera: Camera { pos: eye, yaw: self.yaw, pitch: self.pitch, fov_y: self.settings.fov.to_radians() },
             sky: sky_params(day, self.view, underwater, self.started.elapsed().as_secs_f32(), self.settings.brightness),
-            selection: if self.state.spectator || self.hud_hidden { None } else { self.target.map(|t| t.block) },
+            selection: if self.state.is_spectator() || self.hud_hidden { None } else { self.target.map(|t| t.block) },
+            models: &self.models,
             ui,
         }
     }
@@ -431,7 +646,8 @@ impl Game {
                 }
             };
             match msg {
-                ServerMsg::Welcome { state, yaw, pitch, view, time, .. } => {
+                ServerMsg::Welcome { player, state, yaw, pitch, view, time, .. } => {
+                    self.my_id = player;
                     self.joined = true;
                     self.state = state;
                     self.prev_state = state;
@@ -462,6 +678,25 @@ impl Game {
                 ServerMsg::Time(t) => self.set_time(t),
                 ServerMsg::Chat { kind, text } => self.console.push(kind, text),
                 ServerMsg::PlayerList(names) => self.players = names,
+                ServerMsg::Inventory { ack, inv } => self.receive_inventory(ack, *inv),
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Item(stack), pos, .. } => self.items.spawn(id, stack, pos),
+                ServerMsg::EntityMoves(moves) => {
+                    for (id, pos) in moves {
+                        self.items.moved(id, pos);
+                    }
+                }
+                ServerMsg::EntityRemove { id, collector } => {
+                    self.items.remove(id, collector.is_some() && collector == Some(self.my_id));
+                }
+                ServerMsg::DigProgress { player, pos, stage } => match stage {
+                    Some(stage) => {
+                        self.others_digs.insert(player, (pos, stage));
+                    }
+                    None => {
+                        self.others_digs.remove(&player);
+                    }
+                },
+                ServerMsg::BlockBroken { pos, block } => self.particles.burst(pos, block, &self.art),
                 ServerMsg::Disconnect { reason } => {
                     self.disconnected = Some(reason);
                 }
@@ -627,8 +862,20 @@ impl Game {
     /// acknowledged input and replay everything sent since.
     fn reconcile(&mut self, ack: u32, server: PlayerState, teleport: bool) {
         if teleport {
-            if server.spectator != self.state.spectator && self.joined {
-                self.toast(if server.spectator { "Spectator mode" } else { "Creative mode" });
+            if server.mode != self.state.mode && self.joined {
+                let name = match server.mode {
+                    GameMode::Survival => "Survival mode",
+                    GameMode::Creative => "Creative mode",
+                    GameMode::Spectator => "Spectator mode",
+                };
+                self.toast(name);
+                // Re-predict the inventory under the new mode's rules.
+                self.state.mode = server.mode;
+                let inv = self.server_inv.clone();
+                self.receive_inventory(0, inv);
+                if server.mode == GameMode::Spectator || (server.mode == GameMode::Survival && matches!(self.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Creative))) {
+                    self.screen = None;
+                }
             }
             self.state = server;
             self.prev_state = server;
@@ -663,7 +910,7 @@ impl Game {
     // ------------------------------------------------------------------------
 
     fn update_target(&mut self) {
-        if !self.terrain_ready() || self.state.spectator {
+        if !self.terrain_ready() || self.state.is_spectator() {
             self.target = None;
             return;
         }
@@ -684,52 +931,117 @@ impl Game {
             KeyCode::Digit8,
             KeyCode::Digit9,
         ];
+        let mut selected = self.inv.selected as i32;
         for (i, k) in keys.iter().enumerate() {
             if input.pressed(*k) {
-                self.selected = i;
+                selected = i as i32;
             }
         }
         if input.scroll != 0.0 {
-            let n = self.hotbar.len() as i32;
+            let n = oc_core::inventory::HOTBAR as i32;
             let step = if input.scroll > 0.0 { -1 } else { 1 };
-            self.selected = (self.selected as i32 + step).rem_euclid(n) as usize;
+            selected = (selected + step).rem_euclid(n);
+        }
+        if selected != self.inv.selected as i32 {
+            self.stop_digging();
+            self.inv_do(InvAction::Select(selected as u8));
         }
     }
 
-    fn handle_edits(&mut self, input: &Input, changes: &mut LightChanges) {
+    fn stop_digging(&mut self) {
+        if self.dig.take().is_some() {
+            self.conn.send(ClientMsg::AbortDig);
+        }
+    }
+
+    /// Breaks a block: predicts it, tells the server, and shatters it.
+    fn break_block(&mut self, hit: RayHit, changes: &mut LightChanges) {
+        let seq = self.next_seq();
+        self.predict_edit(seq, hit.block, AIR, changes);
+        self.conn.send(ClientMsg::BreakBlock { seq, pos: hit.block });
+        if self.state.mode == GameMode::Survival && hit.id.def().hardness > 0.0 && self.inv.held_tool().is_some() {
+            self.predict_inv(seq, InvOp::Damage);
+        }
+        self.particles.burst(hit.block, hit.id, &self.art);
+    }
+
+    fn handle_edits(&mut self, dt: f32, input: &Input, changes: &mut LightChanges) {
         let now = Instant::now();
         let ready = |last: Option<Instant>, pressed: bool, held: bool| {
             pressed || (held && last.is_some_and(|t| now - t >= EDIT_REPEAT))
         };
-        let Some(hit) = self.target else { return };
-
         let st = &self.settings;
         let (attack, attack_held) = (input.action_pressed(st, Action::Attack), input.action_held(st, Action::Attack));
         let (use_, use_held) = (input.action_pressed(st, Action::Use), input.action_held(st, Action::Use));
         let pick = input.action_pressed(st, Action::PickBlock);
-        if ready(self.last_break, attack, attack_held) {
-            self.last_break = Some(now);
-            self.edit_seq += 1;
-            let seq = self.edit_seq;
-            self.predict_edit(seq, hit.block, AIR, changes);
-            self.conn.send(ClientMsg::BreakBlock { seq, pos: hit.block });
-        } else if ready(self.last_place, use_, use_held) {
+        let sneaking = input.action_held(st, Action::Sneak);
+        let Some(hit) = self.target else {
+            self.stop_digging();
+            return;
+        };
+
+        // Mining.
+        match self.state.mode {
+            GameMode::Survival => {
+                if !attack_held {
+                    self.stop_digging();
+                } else if self.break_cooldown <= 0.0 {
+                    if self.dig.is_none_or(|d| d.pos != hit.block) {
+                        self.stop_digging();
+                        self.dig = Some(Dig { pos: hit.block, progress: 0.0 });
+                        self.chip_timer = 0.0;
+                        self.conn.send(ClientMsg::StartDig { pos: hit.block });
+                    }
+                    let need = item::break_time(hit.id, self.inv.held_tool()).unwrap_or(f32::INFINITY);
+                    let dig = self.dig.as_mut().unwrap();
+                    dig.progress += dt / need.max(1e-3);
+                    self.chip_timer -= dt;
+                    if self.chip_timer <= 0.0 {
+                        self.chip_timer = 0.16;
+                        self.particles.chips(hit.block, hit.normal, hit.id, &self.art);
+                    }
+                    if self.dig.is_some_and(|d| d.progress >= 1.0) {
+                        self.dig = None;
+                        self.break_cooldown = BREAK_COOLDOWN;
+                        self.break_block(hit, changes);
+                        return;
+                    }
+                }
+            }
+            GameMode::Creative => {
+                if ready(self.last_break, attack, attack_held) {
+                    self.last_break = Some(now);
+                    self.break_block(hit, changes);
+                    return;
+                }
+            }
+            GameMode::Spectator => return,
+        }
+        if self.dig.is_some() {
+            return; // no placing mid-dig
+        }
+
+        if ready(self.last_place, use_, use_held) {
             self.last_place = Some(now);
+            // Using a crafting table beats placing against it.
+            if hit.id == CRAFTING_TABLE && !sneaking && use_ {
+                self.open_screen(ScreenKind::Table(hit.block));
+                return;
+            }
             let pos = hit.block + hit.normal;
-            let block = self.hotbar[self.selected];
+            let Some(block) = self.inv.held().and_then(|s| s.item.block()) else { return };
             let replaceable = self.world.block(pos).is_some_and(|b| b.def().replaceable);
             let blocked = block.def().solid && physics::block_intersects_player(&self.state, pos);
             if hit.normal != IVec3::ZERO && replaceable && !blocked {
-                self.edit_seq += 1;
-                let seq = self.edit_seq;
+                let seq = self.next_seq();
                 self.predict_edit(seq, pos, block, changes);
+                self.predict_inv(seq, InvOp::Consume);
                 self.conn.send(ClientMsg::PlaceBlock { seq, pos, block });
             }
-        } else if pick {
-            if let Some(i) = self.hotbar.iter().position(|&b| b == hit.id) {
-                self.selected = i;
-            } else {
-                self.hotbar[self.selected] = hit.id;
+        } else if pick && let Some(item) = ItemId::for_block(hit.id) {
+            match self.state.mode {
+                GameMode::Creative => self.inv_do(InvAction::CreativePick { item }),
+                _ => self.inv_do(InvAction::Pick { item }),
             }
         }
     }
@@ -867,41 +1179,61 @@ impl Game {
             return;
         }
 
-        if !self.state.spectator && !self.console.open {
-            // Crosshair.
-            let (cx, cy) = ((w / 2.0).round(), (h / 2.0).round());
-            let len = 5.0 * s;
-            let t = s.max(2.0);
-            ui.rect(cx - len - 1.0, cy - t / 2.0 - 1.0, 2.0 * len + 2.0, t + 2.0, [0, 0, 0, 90]);
-            ui.rect(cx - t / 2.0 - 1.0, cy - len - 1.0, t + 2.0, 2.0 * len + 2.0, [0, 0, 0, 90]);
-            ui.rect(cx - len, cy - t / 2.0, 2.0 * len, t, [240, 240, 240, 230]);
-            ui.rect(cx - t / 2.0, cy - len, t, 2.0 * len, [240, 240, 240, 230]);
+        let spectator = self.state.is_spectator();
+        if !spectator && !self.console.open {
+            if self.screen.is_none() {
+                // Crosshair.
+                let (cx, cy) = ((w / 2.0).round(), (h / 2.0).round());
+                let len = 5.0 * s;
+                let t = s.max(2.0);
+                ui.rect(cx - len - 1.0, cy - t / 2.0 - 1.0, 2.0 * len + 2.0, t + 2.0, [0, 0, 0, 90]);
+                ui.rect(cx - t / 2.0 - 1.0, cy - len - 1.0, t + 2.0, 2.0 * len + 2.0, [0, 0, 0, 90]);
+                ui.rect(cx - len, cy - t / 2.0, 2.0 * len, t, [240, 240, 240, 230]);
+                ui.rect(cx - t / 2.0, cy - len, t, 2.0 * len, [240, 240, 240, 230]);
+            }
 
             // Hotbar.
             let slot = 20.0 * s;
             let pad = 2.0 * s;
-            let total = slot * self.hotbar.len() as f32;
+            let n = oc_core::inventory::HOTBAR;
+            let total = slot * n as f32;
             let x0 = ((w - total) / 2.0).round();
             let y0 = h - slot - 4.0 * s;
             ui.rect(x0 - pad, y0 - pad, total + 2.0 * pad, slot + 2.0 * pad, [0, 0, 0, 130]);
-            for (i, b) in self.hotbar.iter().enumerate() {
+            let selected = self.inv.selected as usize;
+            for i in 0..n {
                 let x = x0 + i as f32 * slot;
                 ui.outline(x, y0, slot, slot, s.max(1.0), [255, 255, 255, 24]);
-                let layer = self.icons.get(b.0 as usize).copied().unwrap_or(0);
-                ui.icon(x + 3.0 * s, y0 + 3.0 * s, slot - 6.0 * s, layer, [255, 255, 255, 255]);
-                ui.label(x + 2.0 * s, y0 + s, s * 0.75, [255, 255, 255, 140], &(i + 1).to_string());
-                if i == self.selected {
+                if let Some(stack) = &self.inv.slots[i] {
+                    self.art.stack(ui, x + 2.0 * s, y0 + 2.0 * s, slot - 4.0 * s, s, stack);
+                }
+                if i == selected {
                     ui.outline(x - s, y0 - s, slot + 2.0 * s, slot + 2.0 * s, s.max(2.0), [255, 255, 255, 255]);
                 }
             }
-            let name = self.hotbar[self.selected].def().name;
-            let nw = UiBatch::text_width(name, s);
-            ui.label((w - nw) / 2.0, y0 - 12.0 * s, s, [255, 255, 255, 230], name);
-        } else if self.state.spectator && !self.console.open {
+            // The held item's name, briefly, after switching.
+            if self.screen.is_none()
+                && let (Some(at), Some(held)) = (self.held_changed, self.inv.held())
+            {
+                let age = at.elapsed();
+                if age < HELD_NAME_TIME {
+                    let fade = ((HELD_NAME_TIME - age).as_secs_f32() / 0.5).min(1.0);
+                    let name = held.item.def().display;
+                    let nw = UiBatch::text_width(name, s);
+                    ui.label((w - nw) / 2.0, y0 - 12.0 * s, s, [255, 255, 255, (fade * 230.0) as u8], name);
+                }
+            }
+            if self.state.mode == GameMode::Creative && self.screen.is_none() {
+                ui.label(x0, y0 - 11.0 * s, s * 0.75, [200, 220, 255, 150], "CREATIVE");
+            }
+        } else if spectator && !self.console.open {
             let mult = physics::SPECTATOR_SPEEDS[self.spectator_level as usize];
             let text = format!("SPECTATOR  -  speed {mult}x (scroll)");
             let tw = UiBatch::text_width(&text, s);
             ui.label((w - tw) / 2.0, h - 16.0 * s, s, [200, 220, 255, 220], &text);
+        }
+        if let Some(screen) = &self.screen {
+            screen.draw(ui, &self.inv, self.state.mode, &self.art, cursor, s, w, h);
         }
 
         if !self.terrain_ready() {
@@ -1035,15 +1367,18 @@ impl Game {
                 ss.players.load(Ordering::Relaxed)
             ),
             format!(
-                "Net: {} unacked inputs, {} corrections, {} pending edits",
+                "Net: {} unacked inputs, {} corrections, {} pending edits, {} pending inventory",
                 self.history.len(),
                 self.corrections,
-                self.pending_edits.len()
+                self.pending_edits.len(),
+                self.pending_inv.len()
             ),
             format!(
-                "Mode {}   spectator speed {}x",
-                if self.state.spectator { "spectator" } else { "creative" },
-                physics::SPECTATOR_SPEEDS[self.spectator_level as usize]
+                "Mode {}   spectator speed {}x   {} items  {} particles",
+                self.state.mode.name(),
+                physics::SPECTATOR_SPEEDS[self.spectator_level as usize],
+                self.items.len(),
+                self.particles.len()
             ),
             format!(
                 "View {}h x {}v chunks   day {:.2}",
@@ -1052,6 +1387,9 @@ impl Game {
                 self.time.day_fraction(self.time_at.elapsed().as_secs_f64())
             ),
         ];
+        if let Some(d) = self.dig {
+            lines.push(format!("Mining {:.0}%", d.progress * 100.0));
+        }
         if let Some(t) = self.target {
             lines.push(format!(
                 "Target {} {} {} ({}) face {:?}",
@@ -1103,6 +1441,7 @@ mod tests {
     //! Drives the real client logic against an in-process server, headless.
     use super::*;
     use crate::mesher::BlockTable;
+    use oc_core::{GameMode, InvAction, ItemId};
 
     struct NullSink;
     impl MeshSink for NullSink {
@@ -1120,12 +1459,17 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_mode(GameMode::Creative)
+        }
+
+        fn with_mode(mode: GameMode) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let server = oc_server::start(oc_server::ServerConfig {
                 world_dir: dir.path().join("world"),
                 seed: Some(1234),
                 worker_threads: 2,
                 autosave_interval: Duration::from_secs(600),
+                game_mode: mode,
             })
             .unwrap();
             let settings =
@@ -1135,7 +1479,7 @@ mod tests {
                 Arc::clone(&server.stats),
                 &settings,
                 Workers::new(2, BlockTable::new(|_| 0)),
-                Vec::new(),
+                Arc::new(ItemArt::default()),
             );
             Self { game, input: Input::default(), last: Instant::now(), _server: server, _dir: dir }
         }
@@ -1145,7 +1489,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(8));
             let dt = self.last.elapsed().as_secs_f32();
             self.last = Instant::now();
-            self.game.update(dt, &self.input, true, &mut Clipboard::default(), (2.0, 1600.0, 900.0), &mut NullSink);
+            self.game.update(dt, &self.input, true, true, &mut Clipboard::default(), (2.0, 1600.0, 900.0), &mut NullSink);
             self.input.end_frame();
             assert!(self.game.disconnected.is_none(), "{:?}", self.game.disconnected);
         }
@@ -1184,6 +1528,7 @@ mod tests {
         assert_eq!(h.game.corrections, 0, "client prediction diverged from server");
 
         // Look down ahead and place a block, then break it.
+        h.game.inv_do(InvAction::CreativePick { item: ItemId::for_block(STONE).unwrap() });
         h.game.pitch = (-50f32).to_radians();
         h.frame();
         let hit = h.game.target.expect("no block targeted");
@@ -1224,7 +1569,7 @@ mod tests {
 
         // The default spectator key goes through the server's command.
         tap(&mut h, KeyCode::KeyV, "v");
-        h.run_until("spectator", 5.0, |g| g.state.spectator);
+        h.run_until("spectator", 5.0, |g| g.state.is_spectator());
         assert!(h.game.target.is_none(), "spectators don't target blocks");
 
         // Type a relative teleport into the command bar.
@@ -1239,6 +1584,57 @@ mod tests {
 
         // And back to creative.
         tap(&mut h, KeyCode::KeyV, "v");
-        h.run_until("creative", 5.0, |g| !g.state.spectator);
+        h.run_until("creative", 5.0, |g| g.state.mode == GameMode::Creative);
+    }
+
+    #[test]
+    fn survival_mining_takes_time_drops_and_collects() {
+        let mut h = Harness::with_mode(GameMode::Survival);
+        h.run_until("terrain", 30.0, |g| g.is_idle());
+        h.run_until("landing", 10.0, |g| g.state.on_ground || g.state.in_water);
+        assert_eq!(h.game.state.mode, GameMode::Survival);
+
+        // Put a dirt block at head height in front and look at it.
+        let feet = h.game.state.pos.floor().as_ivec3();
+        let target = feet + IVec3::new(0, 1, -2);
+        h.game.run_command(&format!("setblock {} {} {} dirt", target.x, target.y, target.z));
+        h.game.yaw = 0.0;
+        h.game.pitch = -0.2;
+        h.run_until("dirt placed", 5.0, |g| g.world.block(target) == Some(DIRT));
+        h.frame();
+        assert_eq!(h.game.target.map(|t| t.block), Some(target), "should be looking at the dirt");
+
+        // Hold the attack button: it takes about the block's break time.
+        let need = item::break_time(DIRT, None).unwrap();
+        let start = Instant::now();
+        h.input.mouse(0, true);
+        h.run_until("mined", 5.0, |g| g.world.block(target) == Some(AIR));
+        let took = start.elapsed().as_secs_f32();
+        h.input.mouse(0, false);
+        assert!(took >= need * 0.9, "broke too fast: {took:.2}s < {need:.2}s");
+        assert!(h.game.particles.len() > 0, "breaking makes particles");
+
+        // The server agrees, drops the dirt, and it's collected when we walk over.
+        h.run_until("ack", 5.0, |g| g.pending_edits.is_empty());
+        h.run_for(0.2);
+        assert_eq!(h.game.world.block(target), Some(AIR), "server rejected the timed break");
+        let dirt = ItemId::by_name("dirt").unwrap();
+        h.input.key(KeyCode::KeyW, true, false);
+        h.run_until("pickup", 5.0, |g| g.inv.count(dirt) == 1);
+        h.input.key(KeyCode::KeyW, false, false);
+
+        // Place it back from the inventory: it's consumed.
+        h.game.inv_do(InvAction::Select(h.game.inv.slots.iter().position(|s| s.is_some()).unwrap() as u8));
+        // Far enough ahead that the new block won't overlap the player.
+        h.game.pitch = (-45f32).to_radians();
+        h.run_for(0.3);
+        h.frame();
+        assert!(h.game.target.is_some(), "should be looking at the ground");
+        h.input.mouse(1, true);
+        h.run_until("placed", 5.0, |g| g.inv.count(dirt) == 0);
+        h.input.mouse(1, false);
+        h.run_until("acked", 5.0, |g| g.pending_edits.is_empty() && g.pending_inv.is_empty());
+        assert_eq!(h.game.inv.count(dirt), 0, "placing consumes the block");
+        assert_eq!(h.game.corrections, 0);
     }
 }

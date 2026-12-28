@@ -1,0 +1,706 @@
+//! Player inventories and every operation on them.
+//!
+//! The server is authoritative, but clients apply the same [`InvAction`]s
+//! locally for instant feedback and reconcile against the server's
+//! snapshots, so this module must be deterministic.
+
+use glam::IVec3;
+use serde::{Deserialize, Serialize};
+
+use crate::item::{ItemId, ToolSpec};
+use crate::physics::GameMode;
+use crate::recipe;
+
+pub const HOTBAR: usize = 9;
+pub const MAIN: usize = 27;
+pub const SLOTS: usize = HOTBAR + MAIN;
+pub const GRID: usize = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemStack {
+    pub item: ItemId,
+    pub count: u8,
+    /// Wear on tools; 0 for everything else.
+    pub damage: u16,
+}
+
+impl ItemStack {
+    pub fn new(item: ItemId, count: u8) -> Self {
+        Self { item, count, damage: 0 }
+    }
+
+    pub fn max_stack(&self) -> u8 {
+        self.item.def().max_stack
+    }
+
+    /// Whether `other` could be merged into this stack (ignoring room).
+    pub fn stacks_with(&self, other: &ItemStack) -> bool {
+        self.item == other.item && self.damage == 0 && other.damage == 0 && self.max_stack() > 1
+    }
+
+    pub fn room(&self) -> u8 {
+        self.max_stack().saturating_sub(self.count)
+    }
+
+    fn with_count(self, count: u8) -> Self {
+        Self { count, ..self }
+    }
+}
+
+pub type Slot = Option<ItemStack>;
+
+/// Which screen is open; decides the crafting grid size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Window {
+    #[default]
+    None,
+    /// The player's own inventory with the 2×2 grid.
+    Inventory,
+    /// A crafting table at a position, with the 3×3 grid.
+    CraftingTable(IVec3),
+}
+
+impl Window {
+    pub fn grid_width(&self) -> usize {
+        match self {
+            Window::None => 0,
+            Window::Inventory => 2,
+            Window::CraftingTable(_) => 3,
+        }
+    }
+}
+
+/// A slot in the open window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SlotRef {
+    /// Inventory slot: 0..9 hotbar, 9..36 main.
+    Inv(u8),
+    /// Crafting grid cell, row-major in the grid's width.
+    Grid(u8),
+    /// Crafting output.
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Button {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum InvAction {
+    /// Selects a hotbar slot.
+    Select(u8),
+    Click { slot: SlotRef, button: Button, shift: bool },
+    /// Gathers matching items onto the cursor stack.
+    Collect { slot: SlotRef },
+    /// Swaps a slot with a hotbar slot (number keys over a slot).
+    Swap { slot: SlotRef, hotbar: u8 },
+    /// Throws one item (or the whole stack) from a slot.
+    DropSlot { slot: SlotRef, all: bool },
+    /// Throws the cursor stack (clicking outside the window).
+    DropCursor { all: bool },
+    /// Throws from the held hotbar slot (in the world).
+    DropHeld { all: bool },
+    /// Drag-distributes the cursor stack over slots: evenly, or one each.
+    Spread { slots: Vec<SlotRef>, one_each: bool },
+    /// Creative palette: take a stack of `item` onto an empty cursor, or
+    /// destroy the cursor stack.
+    CreativeTake { item: ItemId, full: bool },
+    /// Creative pick-block: put a stack into a hotbar slot and select it.
+    CreativePick { item: ItemId },
+    /// Survival pick-block: select or bring `item` into the hotbar.
+    Pick { item: ItemId },
+    Open(Window),
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Inventory {
+    /// 0..9 hotbar, 9..36 main.
+    pub slots: Vec<Slot>,
+    pub selected: u8,
+    pub cursor: Slot,
+    /// The open window's crafting grid (2×2 uses the first four cells).
+    pub grid: Vec<Slot>,
+    pub window: Window,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self { slots: vec![None; SLOTS], selected: 0, cursor: None, grid: vec![None; GRID], window: Window::None }
+    }
+}
+
+impl Inventory {
+    /// Repairs anything a save or a peer could have broken.
+    pub fn sanitize(&mut self) {
+        self.slots.resize(SLOTS, None);
+        self.grid.resize(GRID, None);
+        self.selected = self.selected.min(HOTBAR as u8 - 1);
+        let fix = |s: &mut Slot| {
+            if let Some(st) = s {
+                if !st.item.is_valid() || st.count == 0 {
+                    *s = None;
+                } else {
+                    st.count = st.count.min(st.max_stack());
+                }
+            }
+        };
+        self.slots.iter_mut().for_each(fix);
+        self.grid.iter_mut().for_each(fix);
+        fix(&mut self.cursor);
+    }
+
+    pub fn held(&self) -> Slot {
+        self.slots[self.selected as usize]
+    }
+
+    pub fn held_tool(&self) -> Option<ToolSpec> {
+        self.held().and_then(|s| s.item.tool())
+    }
+
+    pub fn count(&self, item: ItemId) -> u32 {
+        self.slots.iter().flatten().filter(|s| s.item == item).map(|s| s.count as u32).sum()
+    }
+
+    fn grid_len(&self) -> usize {
+        let w = self.window.grid_width();
+        w * w
+    }
+
+    /// Current crafting result.
+    pub fn output(&self) -> Slot {
+        let w = self.window.grid_width();
+        if w == 0 {
+            return None;
+        }
+        let cells: Vec<Slot> = self.grid[..w * w].to_vec();
+        recipe::craft(&cells, w)
+    }
+
+    fn slot(&self, r: SlotRef) -> Slot {
+        match r {
+            SlotRef::Inv(i) => self.slots.get(i as usize).copied().flatten(),
+            SlotRef::Grid(i) if (i as usize) < self.grid_len() => self.grid[i as usize],
+            SlotRef::Grid(_) => None,
+            SlotRef::Output => self.output(),
+        }
+    }
+
+    fn slot_mut(&mut self, r: SlotRef) -> Option<&mut Slot> {
+        match r {
+            SlotRef::Inv(i) => self.slots.get_mut(i as usize),
+            SlotRef::Grid(i) if (i as usize) < self.grid_len() => self.grid.get_mut(i as usize),
+            _ => None,
+        }
+    }
+
+    fn valid(&self, r: SlotRef) -> bool {
+        match r {
+            SlotRef::Inv(i) => (i as usize) < SLOTS,
+            SlotRef::Grid(i) => self.window != Window::None && (i as usize) < self.grid_len(),
+            SlotRef::Output => self.window.grid_width() > 0,
+        }
+    }
+
+    /// Adds as much of `stack` as fits into the given slots (merging first,
+    /// then empty slots). Returns what didn't fit.
+    fn insert_into(&mut self, mut stack: ItemStack, order: &[usize]) -> Slot {
+        for &i in order {
+            if let Some(s) = &mut self.slots[i]
+                && s.stacks_with(&stack)
+            {
+                let n = s.room().min(stack.count);
+                s.count += n;
+                stack.count -= n;
+                if stack.count == 0 {
+                    return None;
+                }
+            }
+        }
+        for &i in order {
+            if self.slots[i].is_none() {
+                let n = stack.count.min(stack.max_stack());
+                self.slots[i] = Some(stack.with_count(n));
+                stack.count -= n;
+                if stack.count == 0 {
+                    return None;
+                }
+            }
+        }
+        Some(stack)
+    }
+
+    /// Picks up `stack`, hotbar first. Returns the remainder.
+    pub fn insert(&mut self, stack: ItemStack) -> Slot {
+        let order: Vec<usize> = (0..SLOTS).collect();
+        self.insert_into(stack, &order)
+    }
+
+    /// How many of `stack` would fit.
+    pub fn room_for(&self, stack: &ItemStack) -> u32 {
+        self.slots
+            .iter()
+            .map(|s| match s {
+                None => stack.max_stack() as u32,
+                Some(s) if s.stacks_with(stack) => s.room() as u32,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Takes one crafted result out of the grid.
+    fn consume_grid(&mut self) {
+        let n = self.grid_len();
+        for cell in &mut self.grid[..n] {
+            if let Some(s) = cell {
+                s.count -= 1;
+                if s.count == 0 {
+                    *cell = None;
+                }
+            }
+        }
+    }
+
+    /// Places one block from the held slot (survival consumes it).
+    pub fn consume_held(&mut self, mode: GameMode) {
+        if mode != GameMode::Survival {
+            return;
+        }
+        let i = self.selected as usize;
+        if let Some(s) = &mut self.slots[i] {
+            s.count -= 1;
+            if s.count == 0 {
+                self.slots[i] = None;
+            }
+        }
+    }
+
+    /// Wears the held tool by one use; it breaks when worn out.
+    pub fn damage_held(&mut self, mode: GameMode) {
+        if mode != GameMode::Survival {
+            return;
+        }
+        let i = self.selected as usize;
+        if let Some(s) = &mut self.slots[i]
+            && let Some(t) = s.item.tool()
+        {
+            s.damage += 1;
+            if s.damage >= t.durability {
+                self.slots[i] = None;
+            }
+        }
+    }
+
+    /// Applies an action. Items that leave the inventory (thrown, or not
+    /// fitting back after closing a window) are returned for the caller to
+    /// spawn in the world.
+    pub fn apply(&mut self, action: &InvAction, mode: GameMode) -> Vec<ItemStack> {
+        let mut dropped = Vec::new();
+        match *action {
+            InvAction::Select(i) => self.selected = i.min(HOTBAR as u8 - 1),
+            InvAction::Click { slot, button, shift } => {
+                if self.valid(slot) {
+                    if shift {
+                        self.shift_click(slot);
+                    } else {
+                        self.click(slot, button);
+                    }
+                }
+            }
+            InvAction::Collect { slot } => {
+                if self.valid(slot) && slot != SlotRef::Output {
+                    self.collect();
+                }
+            }
+            InvAction::Swap { slot, hotbar } => {
+                let h = SlotRef::Inv(hotbar.min(HOTBAR as u8 - 1));
+                if self.valid(slot) && slot != h {
+                    if slot == SlotRef::Output {
+                        // Craft straight into the hotbar slot if it's empty.
+                        if let (Some(out), None) = (self.output(), self.slot(h)) {
+                            *self.slot_mut(h).unwrap() = Some(out);
+                            self.consume_grid();
+                        }
+                    } else {
+                        let a = self.slot(slot);
+                        let b = self.slot(h);
+                        *self.slot_mut(slot).unwrap() = b;
+                        *self.slot_mut(h).unwrap() = a;
+                    }
+                }
+            }
+            InvAction::DropSlot { slot, all } => {
+                if !self.valid(slot) {
+                    return dropped;
+                }
+                if slot == SlotRef::Output {
+                    if let Some(out) = self.output() {
+                        self.consume_grid();
+                        dropped.push(out);
+                    }
+                } else if let Some(cell) = self.slot_mut(slot)
+                    && let Some(s) = cell
+                {
+                    let n = if all { s.count } else { 1 };
+                    dropped.push(s.with_count(n));
+                    s.count -= n;
+                    if s.count == 0 {
+                        *cell = None;
+                    }
+                }
+            }
+            InvAction::DropCursor { all } => {
+                if let Some(s) = &mut self.cursor {
+                    let n = if all { s.count } else { 1 };
+                    dropped.push(s.with_count(n));
+                    s.count -= n;
+                    if s.count == 0 {
+                        self.cursor = None;
+                    }
+                }
+            }
+            InvAction::DropHeld { all } => {
+                let i = self.selected as usize;
+                if let Some(s) = &mut self.slots[i] {
+                    let n = if all { s.count } else { 1 };
+                    dropped.push(s.with_count(n));
+                    s.count -= n;
+                    if s.count == 0 {
+                        self.slots[i] = None;
+                    }
+                }
+            }
+            InvAction::Spread { ref slots, one_each } => self.spread(slots, one_each),
+            InvAction::CreativeTake { item, full } => {
+                if mode == GameMode::Creative && item.is_valid() {
+                    if self.cursor.is_some() {
+                        self.cursor = None;
+                    } else {
+                        let n = if full { item.def().max_stack } else { 1 };
+                        self.cursor = Some(ItemStack::new(item, n));
+                    }
+                }
+            }
+            InvAction::CreativePick { item } => {
+                if mode == GameMode::Creative && item.is_valid() {
+                    if let Some(i) = self.slots[..HOTBAR].iter().position(|s| s.is_some_and(|s| s.item == item)) {
+                        self.selected = i as u8;
+                    } else {
+                        let i = self.slots[..HOTBAR].iter().position(|s| s.is_none()).unwrap_or(self.selected as usize);
+                        self.slots[i] = Some(ItemStack::new(item, item.def().max_stack));
+                        self.selected = i as u8;
+                    }
+                }
+            }
+            InvAction::Pick { item } => {
+                if let Some(i) = self.slots[..HOTBAR].iter().position(|s| s.is_some_and(|s| s.item == item)) {
+                    self.selected = i as u8;
+                } else if let Some(j) = (HOTBAR..SLOTS).find(|&j| self.slots[j].is_some_and(|s| s.item == item)) {
+                    let target =
+                        self.slots[..HOTBAR].iter().position(|s| s.is_none()).unwrap_or(self.selected as usize);
+                    self.slots.swap(target, j);
+                    self.selected = target as u8;
+                }
+            }
+            InvAction::Open(w) => {
+                if self.window != w {
+                    dropped.extend(self.close());
+                    self.window = w;
+                }
+            }
+            InvAction::Close => dropped.extend(self.close()),
+        }
+        dropped
+    }
+
+    /// Closes the window, returning the grid and cursor to the inventory.
+    /// Whatever doesn't fit is returned to be dropped.
+    pub fn close(&mut self) -> Vec<ItemStack> {
+        let mut leftovers = Vec::new();
+        let items: Vec<ItemStack> = self.grid.iter_mut().filter_map(Option::take).chain(self.cursor.take()).collect();
+        for s in items {
+            if let Some(rest) = self.insert(s) {
+                leftovers.push(rest);
+            }
+        }
+        self.window = Window::None;
+        leftovers
+    }
+
+    fn click(&mut self, slot: SlotRef, button: Button) {
+        if slot == SlotRef::Output {
+            let Some(out) = self.output() else { return };
+            match &mut self.cursor {
+                None => self.cursor = Some(out),
+                Some(c) if c.stacks_with(&out) && c.room() >= out.count => c.count += out.count,
+                Some(_) => return,
+            }
+            self.consume_grid();
+            return;
+        }
+        let cursor = self.cursor;
+        let Some(current) = self.slot_mut(slot).map(|c| *c) else { return };
+        let (cell, cursor) = match (button, cursor, current) {
+            (_, None, None) => return,
+            // Pick up everything / half.
+            (Button::Left, None, Some(s)) => (None, Some(s)),
+            (Button::Right, None, Some(s)) => {
+                let take = s.count.div_ceil(2);
+                let rest = if s.count > take { Some(s.with_count(s.count - take)) } else { None };
+                (rest, Some(s.with_count(take)))
+            }
+            // Put down everything / one.
+            (Button::Left, Some(c), None) => (Some(c), None),
+            (Button::Right, Some(c), None) => {
+                (Some(c.with_count(1)), if c.count > 1 { Some(c.with_count(c.count - 1)) } else { None })
+            }
+            (button, Some(c), Some(s)) if s.stacks_with(&c) => {
+                let n = match button {
+                    Button::Left => s.room().min(c.count),
+                    Button::Right => s.room().min(1),
+                };
+                (Some(s.with_count(s.count + n)), if c.count > n { Some(c.with_count(c.count - n)) } else { None })
+            }
+            // Different items: swap.
+            (_, Some(c), Some(s)) => (Some(c), Some(s)),
+        };
+        *self.slot_mut(slot).unwrap() = cell;
+        self.cursor = cursor;
+    }
+
+    fn shift_click(&mut self, slot: SlotRef) {
+        match slot {
+            SlotRef::Output => {
+                // Craft as many as fit.
+                while let Some(out) = self.output() {
+                    if self.room_for(&out) < out.count as u32 {
+                        break;
+                    }
+                    self.consume_grid();
+                    let rest = self.insert(out);
+                    debug_assert!(rest.is_none());
+                }
+            }
+            SlotRef::Grid(i) => {
+                if let Some(s) = self.grid[i as usize].take() {
+                    self.grid[i as usize] = self.insert(s);
+                }
+            }
+            SlotRef::Inv(i) => {
+                let i = i as usize;
+                let Some(s) = self.slots[i].take() else { return };
+                // Hotbar <-> main.
+                let order: Vec<usize> = if i < HOTBAR { (HOTBAR..SLOTS).collect() } else { (0..HOTBAR).collect() };
+                self.slots[i] = self.insert_into(s, &order);
+            }
+        }
+    }
+
+    fn collect(&mut self) {
+        let Some(mut c) = self.cursor else { return };
+        let grid = self.grid_len();
+        // Partial stacks first, like taking change before notes.
+        for pass in 0..2 {
+            let refs: Vec<SlotRef> =
+                (0..grid as u8).map(SlotRef::Grid).chain((0..SLOTS as u8).map(SlotRef::Inv)).collect();
+            for r in refs {
+                if c.room() == 0 {
+                    break;
+                }
+                let cell = self.slot_mut(r).unwrap();
+                if let Some(s) = cell
+                    && c.stacks_with(s)
+                    && (pass == 1 || s.count < s.max_stack())
+                {
+                    let n = c.room().min(s.count);
+                    c.count += n;
+                    s.count -= n;
+                    if s.count == 0 {
+                        *cell = None;
+                    }
+                }
+            }
+        }
+        self.cursor = Some(c);
+    }
+
+    fn spread(&mut self, slots: &[SlotRef], one_each: bool) {
+        let Some(c) = self.cursor else { return };
+        let mut targets: Vec<SlotRef> = Vec::new();
+        for &r in slots {
+            if r == SlotRef::Output || !self.valid(r) || targets.contains(&r) {
+                continue;
+            }
+            match self.slot(r) {
+                None => targets.push(r),
+                Some(s) if s.stacks_with(&c) && s.room() > 0 => targets.push(r),
+                _ => {}
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let per = if one_each { 1 } else { (c.count as usize / targets.len()).max(1) as u8 };
+        let mut left = c.count;
+        for r in targets {
+            if left == 0 {
+                break;
+            }
+            let cell = self.slot_mut(r).unwrap();
+            let have = cell.map_or(0, |s| s.count);
+            let n = per.min(left).min(c.max_stack() - have);
+            *cell = Some(c.with_count(have + n));
+            left -= n;
+        }
+        self.cursor = if left > 0 { Some(c.with_count(left)) } else { None };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str) -> ItemId {
+        ItemId::by_name(name).unwrap()
+    }
+
+    fn stack(name: &str, n: u8) -> ItemStack {
+        ItemStack::new(item(name), n)
+    }
+
+    fn click(inv: &mut Inventory, slot: SlotRef, button: Button) {
+        inv.apply(&InvAction::Click { slot, button, shift: false }, GameMode::Survival);
+    }
+
+    #[test]
+    fn insert_merges_then_fills_hotbar_first() {
+        let mut inv = Inventory::default();
+        inv.slots[3] = Some(stack("dirt", 60));
+        assert_eq!(inv.insert(stack("dirt", 10)), None);
+        assert_eq!(inv.slots[3].unwrap().count, 64);
+        assert_eq!(inv.slots[0], Some(stack("dirt", 6)));
+        // Tools never stack.
+        inv.insert(stack("wooden_axe", 1));
+        inv.insert(stack("wooden_axe", 1));
+        assert_eq!(inv.count(item("wooden_axe")), 2);
+        // Full inventory returns the remainder.
+        let mut full = Inventory::default();
+        for s in &mut full.slots {
+            *s = Some(stack("stone", 64));
+        }
+        assert_eq!(full.insert(stack("dirt", 5)), Some(stack("dirt", 5)));
+        assert_eq!(full.room_for(&stack("stone", 1)), 0);
+    }
+
+    #[test]
+    fn clicks_pick_up_split_place_merge_and_swap() {
+        let mut inv = Inventory::default();
+        inv.slots[0] = Some(stack("dirt", 10));
+        inv.slots[1] = Some(stack("sand", 5));
+        click(&mut inv, SlotRef::Inv(0), Button::Right); // take half
+        assert_eq!((inv.cursor, inv.slots[0]), (Some(stack("dirt", 5)), Some(stack("dirt", 5))));
+        click(&mut inv, SlotRef::Inv(2), Button::Right); // place one
+        assert_eq!((inv.cursor.unwrap().count, inv.slots[2].unwrap().count), (4, 1));
+        click(&mut inv, SlotRef::Inv(0), Button::Left); // merge the rest
+        assert_eq!((inv.cursor, inv.slots[0].unwrap().count), (None, 9));
+        click(&mut inv, SlotRef::Inv(0), Button::Left); // pick up
+        click(&mut inv, SlotRef::Inv(1), Button::Left); // swap with sand
+        assert_eq!((inv.cursor, inv.slots[1]), (Some(stack("sand", 5)), Some(stack("dirt", 9))));
+        // Double-click gathers matching stacks onto the cursor.
+        inv.cursor = Some(stack("dirt", 1));
+        inv.apply(&InvAction::Collect { slot: SlotRef::Inv(4) }, GameMode::Survival);
+        assert_eq!(inv.cursor.unwrap().count, 11);
+        assert_eq!(inv.count(item("dirt")), 0);
+    }
+
+    #[test]
+    fn crafting_consumes_ingredients_and_shift_crafts_all() {
+        let mut inv = Inventory::default();
+        inv.apply(&InvAction::Open(Window::Inventory), GameMode::Survival);
+        inv.grid[0] = Some(stack("log", 3));
+        assert_eq!(inv.output(), Some(stack("planks", 4)));
+        click(&mut inv, SlotRef::Output, Button::Left);
+        assert_eq!((inv.cursor, inv.grid[0].unwrap().count), (Some(stack("planks", 4)), 2));
+        click(&mut inv, SlotRef::Output, Button::Left); // stacks onto the cursor
+        assert_eq!(inv.cursor.unwrap().count, 8);
+        inv.apply(&InvAction::Click { slot: SlotRef::Output, button: Button::Left, shift: true }, GameMode::Survival);
+        assert_eq!(inv.grid[0], None);
+        assert_eq!(inv.count(item("planks")), 4);
+        // Closing returns the cursor and grid to the inventory.
+        inv.grid[1] = Some(stack("stick", 2));
+        let dropped = inv.apply(&InvAction::Close, GameMode::Survival);
+        assert!(dropped.is_empty());
+        assert_eq!(inv.count(item("planks")), 12);
+        assert_eq!(inv.count(item("stick")), 2);
+        assert_eq!(inv.window, Window::None);
+    }
+
+    #[test]
+    fn spread_distributes_evenly_or_one_each() {
+        let mut inv = Inventory { cursor: Some(stack("cobblestone", 10)), ..Default::default() };
+        let slots = vec![SlotRef::Inv(0), SlotRef::Inv(1), SlotRef::Inv(2)];
+        inv.apply(&InvAction::Spread { slots: slots.clone(), one_each: false }, GameMode::Survival);
+        assert_eq!(inv.slots[..3].iter().map(|s| s.unwrap().count).collect::<Vec<_>>(), [3, 3, 3]);
+        assert_eq!(inv.cursor.unwrap().count, 1);
+        inv.cursor = Some(stack("cobblestone", 2));
+        inv.apply(&InvAction::Spread { slots, one_each: true }, GameMode::Survival);
+        assert_eq!(inv.slots[..3].iter().map(|s| s.unwrap().count).collect::<Vec<_>>(), [4, 4, 3]);
+        assert_eq!(inv.cursor, None);
+    }
+
+    #[test]
+    fn shift_moves_between_hotbar_and_main_and_drops_leave() {
+        let mut inv = Inventory::default();
+        inv.slots[0] = Some(stack("planks", 20));
+        inv.apply(&InvAction::Click { slot: SlotRef::Inv(0), button: Button::Left, shift: true }, GameMode::Survival);
+        assert_eq!((inv.slots[0], inv.slots[HOTBAR]), (None, Some(stack("planks", 20))));
+        inv.apply(&InvAction::Swap { slot: SlotRef::Inv(HOTBAR as u8), hotbar: 4 }, GameMode::Survival);
+        assert_eq!(inv.slots[4], Some(stack("planks", 20)));
+        inv.selected = 4;
+        let d = inv.apply(&InvAction::DropHeld { all: false }, GameMode::Survival);
+        assert_eq!((d, inv.held().unwrap().count), (vec![stack("planks", 1)], 19));
+        let d = inv.apply(&InvAction::DropHeld { all: true }, GameMode::Survival);
+        assert_eq!((d[0].count, inv.held()), (19, None));
+    }
+
+    #[test]
+    fn creative_actions_only_work_in_creative_and_tools_wear_out() {
+        let mut inv = Inventory::default();
+        let lamp = item("lamp");
+        inv.apply(&InvAction::CreativeTake { item: lamp, full: true }, GameMode::Survival);
+        assert_eq!(inv.cursor, None);
+        inv.apply(&InvAction::CreativeTake { item: lamp, full: true }, GameMode::Creative);
+        assert_eq!(inv.cursor, Some(stack("lamp", 64)));
+        inv.apply(&InvAction::CreativeTake { item: lamp, full: true }, GameMode::Creative);
+        assert_eq!(inv.cursor, None, "clicking the palette with a stack destroys it");
+        inv.apply(&InvAction::CreativePick { item: lamp }, GameMode::Creative);
+        assert_eq!(inv.held().unwrap().item, lamp);
+
+        let mut inv = Inventory::default();
+        inv.slots[0] = Some(stack("wooden_shovel", 1));
+        let durability = item("wooden_shovel").tool().unwrap().durability;
+        for _ in 0..durability - 1 {
+            inv.damage_held(GameMode::Survival);
+        }
+        assert!(inv.held().is_some());
+        inv.damage_held(GameMode::Creative);
+        assert!(inv.held().is_some(), "creative doesn't wear tools");
+        inv.damage_held(GameMode::Survival);
+        assert!(inv.held().is_none(), "worn-out tools break");
+    }
+
+    #[test]
+    fn invalid_refs_are_ignored() {
+        let mut inv = Inventory::default();
+        inv.slots[0] = Some(stack("dirt", 1));
+        // No window open: grid and output don't exist.
+        click(&mut inv, SlotRef::Grid(0), Button::Left);
+        click(&mut inv, SlotRef::Output, Button::Left);
+        click(&mut inv, SlotRef::Inv(200), Button::Left);
+        inv.apply(&InvAction::Swap { slot: SlotRef::Grid(8), hotbar: 0 }, GameMode::Survival);
+        assert_eq!(inv.slots[0], Some(stack("dirt", 1)));
+        assert_eq!(inv.cursor, None);
+    }
+}

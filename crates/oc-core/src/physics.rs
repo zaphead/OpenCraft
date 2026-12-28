@@ -64,6 +64,32 @@ impl InputCmd {
     }
 }
 
+/// How a player interacts with the world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GameMode {
+    /// Timed mining, drops, finite blocks, no flight.
+    #[default]
+    Survival,
+    /// Instant mining, unlimited blocks, flight.
+    Creative,
+    /// Free camera: flies through everything, can't touch anything.
+    Spectator,
+}
+
+impl GameMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            GameMode::Survival => "survival",
+            GameMode::Creative => "creative",
+            GameMode::Spectator => "spectator",
+        }
+    }
+
+    pub fn can_fly(self) -> bool {
+        self != GameMode::Survival
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerState {
     /// Feet position (bottom centre of the bounding box).
@@ -73,8 +99,7 @@ pub struct PlayerState {
     pub flying: bool,
     pub sneaking: bool,
     pub in_water: bool,
-    /// Free camera: flies through everything, never collides.
-    pub spectator: bool,
+    pub mode: GameMode,
 }
 
 impl PlayerState {
@@ -96,7 +121,11 @@ impl PlayerState {
             && self.vel.distance_squared(other.vel) < 1e-6
             && self.flying == other.flying
             && self.on_ground == other.on_ground
-            && self.spectator == other.spectator
+            && self.mode == other.mode
+    }
+
+    pub fn is_spectator(&self) -> bool {
+        self.mode == GameMode::Spectator
     }
 }
 
@@ -145,6 +174,11 @@ impl Aabb {
 #[inline]
 fn collides(world: &impl BlockAccess, p: IVec3) -> bool {
     world.block(p).is_none_or(|b| b.def().solid)
+}
+
+/// Whether the box overlaps any solid (or unloaded) block.
+pub fn any_solid(world: &impl BlockAccess, aabb: &Aabb) -> bool {
+    any_collision(world, aabb)
 }
 
 fn any_collision(world: &impl BlockAccess, aabb: &Aabb) -> bool {
@@ -269,11 +303,13 @@ fn smoothing(rate: f64) -> f64 {
 
 /// Advances the player by one fixed tick.
 pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
-    if s.spectator {
+    if s.mode == GameMode::Spectator {
         step_spectator(s, input, world);
         return;
     }
-    if input.has(buttons::TOGGLE_FLY) {
+    if !s.mode.can_fly() {
+        s.flying = false;
+    } else if input.has(buttons::TOGGLE_FLY) {
         s.flying = !s.flying;
         if s.flying {
             s.vel.y = 0.0;
@@ -405,7 +441,7 @@ mod tests {
     #[test]
     fn spectator_passes_through_terrain_and_hovers() {
         let w = world();
-        let mut s = PlayerState { pos: DVec3::new(0.5, 5.0, 0.5), spectator: true, ..Default::default() };
+        let mut s = PlayerState { pos: DVec3::new(0.5, 5.0, 0.5), mode: GameMode::Spectator, ..Default::default() };
         // No gravity: idle spectators stay put.
         run(&mut s, InputCmd::default(), &w, 120);
         assert!((s.pos.y - 5.0).abs() < 1e-9);
@@ -415,7 +451,7 @@ mod tests {
         assert!(s.pos.y < -10.0, "stopped at {}", s.pos.y);
         // Faster levels go further in the same time.
         let fwd = |level| {
-            let mut t = PlayerState { spectator: true, ..Default::default() };
+            let mut t = PlayerState { mode: GameMode::Spectator, ..Default::default() };
             run(&mut t, InputCmd { forward: 1, speed_level: level, ..Default::default() }, &w, 60);
             -t.pos.z
         };

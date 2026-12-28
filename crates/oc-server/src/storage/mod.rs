@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{IVec2, IVec3};
-use oc_core::{BlockId, BlockStorage, CHUNK_AREA, ChunkPos, ColumnPos, codec};
+use oc_core::{BlockId, BlockStorage, CHUNK_AREA, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
 use parking_lot::Mutex;
 use region::RegionFile;
 use rustc_hash::FxHashMap;
@@ -42,9 +42,86 @@ pub struct SavedPlayer {
     pub yaw: f32,
     pub pitch: f32,
     pub flying: bool,
-    #[serde(default)]
+    /// Written by older versions, before game modes.
+    #[serde(default, skip_serializing)]
     pub spectator: bool,
+    #[serde(default)]
+    pub mode: Option<GameMode>,
+    /// Inventory slots (hotbar first); `None` for empty slots.
+    #[serde(default)]
+    pub inventory: Vec<Option<SavedStack>>,
+    #[serde(default)]
+    pub selected: u8,
 }
+
+impl SavedPlayer {
+    pub fn game_mode(&self) -> GameMode {
+        match (self.mode, self.spectator) {
+            (Some(m), _) => m,
+            (None, true) => GameMode::Spectator,
+            // Saves from before survival existed: those players were
+            // building with unlimited blocks.
+            (None, false) => GameMode::Creative,
+        }
+    }
+
+    pub fn load_inventory(&self) -> Inventory {
+        let mut inv = Inventory::default();
+        for (slot, saved) in inv.slots.iter_mut().zip(&self.inventory) {
+            *slot = saved.as_ref().and_then(SavedStack::load);
+        }
+        inv.selected = self.selected;
+        inv.sanitize();
+        inv
+    }
+
+    pub fn store_inventory(&mut self, inv: &Inventory) {
+        self.inventory = inv.slots.iter().map(|s| s.map(SavedStack::from)).collect();
+        while self.inventory.last().is_some_and(Option::is_none) {
+            self.inventory.pop();
+        }
+        self.selected = inv.selected;
+    }
+}
+
+/// An item stack saved by item name, so item ids can change between versions.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedStack {
+    pub item: String,
+    pub count: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub damage: u16,
+}
+
+fn is_zero(v: &u16) -> bool {
+    *v == 0
+}
+
+impl SavedStack {
+    pub fn load(&self) -> Option<ItemStack> {
+        let item = ItemId::by_name(&self.item)?;
+        (self.count > 0).then_some(ItemStack { item, count: self.count.min(item.def().max_stack), damage: self.damage })
+    }
+}
+
+impl From<ItemStack> for SavedStack {
+    fn from(s: ItemStack) -> Self {
+        Self { item: s.item.def().name.to_string(), count: s.count, damage: s.damage }
+    }
+}
+
+/// A dropped item lying in the world.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedItem {
+    pub pos: [f64; 3],
+    pub stack: SavedStack,
+    /// Seconds it has existed (items despawn after a while).
+    pub age: f32,
+    /// Seconds before it can be picked up.
+    #[serde(default)]
+    pub pickup_delay: f32,
+}
+
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LevelMeta {
@@ -56,6 +133,11 @@ pub struct LevelMeta {
     pub block_names: Vec<String>,
     #[serde(default)]
     pub players: BTreeMap<String, SavedPlayer>,
+    /// Mode for players joining for the first time.
+    #[serde(default)]
+    pub default_mode: GameMode,
+    #[serde(default)]
+    pub items: Vec<SavedItem>,
 }
 
 /// Reads a world's `level.json` without opening (or locking) the world,
@@ -405,6 +487,8 @@ mod tests {
             spawn: [0.0; 3],
             block_names: oc_core::block::registry_names(),
             players: BTreeMap::new(),
+            default_mode: GameMode::Survival,
+            items: Vec::new(),
         }
     }
 

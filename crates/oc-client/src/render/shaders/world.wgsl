@@ -84,30 +84,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     return out;
 }
 
-fn light_curve(x: f32) -> f32 {
-    // Perceptual falloff: each level is noticeably dimmer than the last.
-    let moody = x / (4.0 - 3.0 * x);
-    // The brightness setting lifts the dark end towards a flatter curve.
-    let bright = 1.0 - pow(1.0 - x, 2.2);
-    return mix(moody, bright, g.params.x);
-}
-
 fn lit(albedo: vec3<f32>, in: VsOut) -> vec3<f32> {
-    let sky = light_curve(in.light.x) * g.sun.w;
-    let blk = light_curve(in.light.y);
-    let torch = vec3<f32>(1.0, 0.86, 0.66) * blk;
-    let skyc = vec3<f32>(sky) * mix(vec3<f32>(0.55, 0.62, 0.9), vec3<f32>(1.0), g.sun.w);
-    // Ambient floor: pitch black when moody, navigable caves when bright.
-    let ambient = mix(0.02, 0.10, g.params.x);
-    var light = max(max(skyc, torch), vec3<f32>(ambient));
-    // Brightness also lifts the combined level (a gamma-like curve that
-    // leaves full light alone), so night and caves become navigable.
-    light = 1.0 - pow(1.0 - min(light, vec3<f32>(1.0)), vec3<f32>(1.0 + 2.0 * g.params.x));
-    let ao = 0.5 + 0.5 * in.ao;
-    var c = albedo * light * in.shade * ao;
-    let dist = length(in.rel);
-    let f = smoothstep(g.fog.x, g.fog.y, dist);
-    return mix(c, fog_color(in.rel), f);
+    return shade_surface(albedo, in.light, in.shade, in.ao, in.rel);
 }
 
 @fragment

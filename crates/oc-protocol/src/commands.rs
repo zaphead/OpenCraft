@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 
 use glam::IVec3;
-use oc_core::BlockId;
+use oc_core::{BlockId, ItemId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ArgKind {
@@ -16,6 +16,7 @@ pub enum ArgKind {
     Coord,
     Int { min: i64, max: i64 },
     Block,
+    Item,
     Player,
     Word,
     /// The rest of the line, spaces included.
@@ -131,11 +132,20 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "gamemode",
             aliases: &["gm"],
-            help: "Switch between creative and spectator",
+            help: "Switch between survival, creative and spectator",
             root: Node::lit("gamemode")
+                .then(Node::lit("survival").exec())
                 .then(Node::lit("creative").exec())
                 .then(Node::lit("spectator").exec()),
         },
+        CommandDef {
+            name: "give",
+            aliases: &[],
+            help: "Give yourself items",
+            root: Node::lit("give")
+                .then(Node::arg("item", Item).exec().then(Node::arg("count", Int { min: 1, max: 64 * 36 }).exec())),
+        },
+        CommandDef { name: "clear", aliases: &[], help: "Empty your inventory", root: Node::lit("clear").exec() },
         CommandDef {
             name: "spectator",
             aliases: &[],
@@ -183,6 +193,7 @@ pub enum Value {
     Coord { relative: bool, value: f64 },
     Int(i64),
     Block(BlockId),
+    Item(ItemId),
     Text(String),
 }
 
@@ -211,6 +222,7 @@ fn parse_value(kind: ArgKind, token: &str) -> Result<Value, String> {
             .filter(|b| !b.is_air() || token == "air")
             .map(Value::Block)
             .ok_or_else(|| format!("unknown block '{token}'")),
+        ArgKind::Item => ItemId::by_name(token).map(Value::Item).ok_or_else(|| format!("unknown item '{token}'")),
         ArgKind::Player | ArgKind::Word | ArgKind::Greedy => {
             // Players and words are bare names; numbers and `~` are coordinates.
             if kind == ArgKind::Player && (token.starts_with('~') || token.parse::<f64>().is_ok()) {
@@ -253,6 +265,12 @@ impl Parsed {
     pub fn block(&self, name: &str) -> Option<BlockId> {
         match self.get(name) {
             Some(Value::Block(b)) => Some(*b),
+            _ => None,
+        }
+    }
+    pub fn item(&self, name: &str) -> Option<ItemId> {
+        match self.get(name) {
+            Some(Value::Item(i)) => Some(*i),
             _ => None,
         }
     }
@@ -478,6 +496,14 @@ pub fn suggest(line: &str, ctx: &SuggestContext) -> Suggestions {
             Some(ArgKind::Block) => {
                 for b in BlockId::all().filter(|b| !b.is_air()) {
                     let n = b.def().name;
+                    if n.starts_with(&lower) && n != lower {
+                        out.items.push(Suggestion { from: partial_from, text: n.to_string(), detail: None });
+                    }
+                }
+            }
+            Some(ArgKind::Item) => {
+                for i in ItemId::all() {
+                    let n = i.def().name;
                     if n.starts_with(&lower) && n != lower {
                         out.items.push(Suggestion { from: partial_from, text: n.to_string(), detail: None });
                     }

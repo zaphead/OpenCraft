@@ -2,6 +2,7 @@
 //! pause and messages. Screens form a stack; each frame the top one draws
 //! itself and returns what the app should do.
 
+use oc_core::GameMode;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -149,6 +150,7 @@ impl WorldsScreen {
 pub struct CreateWorldScreen {
     name: TextEdit,
     seed: TextEdit,
+    mode: GameMode,
     error: Option<String>,
     focused: bool,
 }
@@ -156,7 +158,13 @@ pub struct CreateWorldScreen {
 impl CreateWorldScreen {
     pub fn new(paths: &Paths) -> Self {
         let name = unique_world_name(&paths.worlds(), "New World");
-        Self { name: TextEdit::new(&name, 32), seed: TextEdit::new("", 32), error: None, focused: false }
+        Self {
+            name: TextEdit::new(&name, 32),
+            seed: TextEdit::new("", 32),
+            mode: GameMode::Survival,
+            error: None,
+            focused: false,
+        }
     }
 }
 
@@ -221,7 +229,9 @@ impl Screen {
 pub struct PlayRequest {
     pub name: String,
     pub dir: PathBuf,
+    /// Seed and mode apply only when the world is created.
     pub seed: Option<u64>,
+    pub mode: GameMode,
 }
 
 pub enum MenuAction {
@@ -284,7 +294,7 @@ fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAc
     if let Some(last) = last {
         let label = format!("Continue: {}", last.name);
         if g.button("continue", column(g, y, row), &label) {
-            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None });
+            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival });
         }
         row += 1;
     }
@@ -348,7 +358,7 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
                 w.selected = Some(i);
                 w.last_click = Some((i, Instant::now()));
                 if double {
-                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None });
+                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
                 }
             }
         }
@@ -360,7 +370,7 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
     let chosen = w.selected.and_then(|i| w.worlds.get(i)).cloned();
     if g.button_ex("play", l, "Play Selected World", chosen.is_some())
         && let Some(world) = &chosen {
-            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None });
+            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
         }
     if g.button("create", r, "Create New World") {
         action = MenuAction::Push(Screen::CreateWorld(CreateWorldScreen::new(ctx.paths)));
@@ -418,7 +428,21 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
     if let Some(seed) = parse_seed(&c.seed.text).filter(|_| c.seed.text.trim().parse::<i64>().is_err()) {
         g.label(x, y, &format!("Text seed = {seed}"), [110, 116, 128, 255], 1.0);
     }
-    y += 16.0 * s;
+    y += 12.0 * s;
+    let mode_label = match c.mode {
+        GameMode::Creative => "Game Mode: Creative",
+        _ => "Game Mode: Survival",
+    };
+    if g.button("world-mode", Rect::new(x, y, W * s, BUTTON_H * s), mode_label) {
+        c.mode = if c.mode == GameMode::Survival { GameMode::Creative } else { GameMode::Survival };
+    }
+    y += (BUTTON_H + 2.0) * s;
+    let blurb = match c.mode {
+        GameMode::Creative => "Unlimited blocks, instant breaking, flight",
+        _ => "Gather, craft and build; blocks take time to mine",
+    };
+    g.label(x, y, blurb, [110, 116, 128, 255], 1.0);
+    y += 14.0 * s;
     if let Some(e) = &c.error {
         g.label_centered(g.w / 2.0, y, e, gui::ERROR, 1.0);
     }
@@ -437,6 +461,7 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
                     dir: ctx.paths.worlds().join(&name),
                     name,
                     seed: parse_seed(&c.seed.text),
+                    mode: c.mode,
                 });
             }
             Err(e) => c.error = Some(e),

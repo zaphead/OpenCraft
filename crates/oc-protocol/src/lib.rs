@@ -10,24 +10,33 @@ pub mod commands;
 
 use std::sync::Arc;
 
-use glam::IVec3;
+use glam::{DVec3, IVec3};
 use oc_core::physics::{InputCmd, PlayerState};
-use oc_core::{BlockId, ChunkPos, ColumnPos, ViewDistance};
+use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub type PlayerId = u32;
+pub type EntityId = u64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello { protocol: u32, name: String, view: ViewDistance },
     /// One fixed physics tick of player intent.
     Input(InputCmd),
-    /// Block edits carry a sequence number the server acknowledges with
-    /// [`ServerMsg::EditAck`], so predicted edits can be reconciled.
+    /// Started mining a block (survival). The server times the dig from
+    /// here and shows the progress to other players.
+    StartDig { pos: IVec3 },
+    /// Stopped mining without breaking the block.
+    AbortDig,
+    /// Block edits and inventory actions share one sequence: edits are
+    /// acknowledged with [`ServerMsg::EditAck`] and inventory snapshots name
+    /// the last sequence they include, so predictions can be reconciled.
     BreakBlock { seq: u32, pos: IVec3 },
+    /// Places the held item's block.
     PlaceBlock { seq: u32, pos: IVec3, block: BlockId },
+    Inventory { seq: u32, action: InvAction },
     SetViewDistance(ViewDistance),
     /// A chat line, broadcast to everyone.
     Chat(String),
@@ -65,7 +74,26 @@ pub enum ServerMsg {
     Chat { kind: ChatKind, text: String },
     /// Names of everyone connected, for completion and the player list.
     PlayerList(Vec<String>),
+    /// The player's whole inventory after processing every action up to
+    /// sequence `ack`.
+    Inventory { ack: u32, inv: Box<Inventory> },
+    /// An entity came into view.
+    EntitySpawn { id: EntityId, kind: EntityKind, pos: DVec3, vel: DVec3 },
+    /// Positions of entities that moved this tick.
+    EntityMoves(Vec<(EntityId, DVec3)>),
+    /// An entity left view or was removed; `collector` picked it up.
+    EntityRemove { id: EntityId, collector: Option<PlayerId> },
+    /// Another player's mining progress on a block (0..=9), or `None` when
+    /// they stop.
+    DigProgress { player: PlayerId, pos: IVec3, stage: Option<u8> },
+    /// Another player broke a block here (for particles and sound).
+    BlockBroken { pos: IVec3, block: BlockId },
     Disconnect { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum EntityKind {
+    Item(ItemStack),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +227,6 @@ pub mod wire {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::DVec3;
 
     #[test]
     fn every_message_roundtrips_through_wire_codec() {
@@ -208,11 +235,21 @@ mod tests {
             ClientMsg::Input(InputCmd { seq: 9, yaw: 1.5, pitch: -0.2, forward: 1, strafe: -1, buttons: 5, speed_level: 4 }),
             ClientMsg::BreakBlock { seq: 1, pos: IVec3::new(-5, 70, 1_000_000) },
             ClientMsg::PlaceBlock { seq: 2, pos: IVec3::new(1, 2, 3), block: BlockId(4) },
+            ClientMsg::StartDig { pos: IVec3::new(4, 5, 6) },
+            ClientMsg::AbortDig,
+            ClientMsg::Inventory {
+                seq: 3,
+                action: InvAction::Spread { slots: vec![oc_core::SlotRef::Inv(3), oc_core::SlotRef::Grid(1)], one_each: true },
+            },
             ClientMsg::SetViewDistance(ViewDistance { horizontal: 20, vertical: 6 }),
             ClientMsg::Chat("hi".into()),
             ClientMsg::Command("tp ~ ~10 ~".into()),
             ClientMsg::Disconnect,
         ];
+        let stack = ItemStack::new(oc_core::ItemId::by_name("stone_axe").unwrap(), 1);
+        let mut inv = Inventory::default();
+        inv.slots[4] = Some(stack);
+        inv.cursor = Some(ItemStack { damage: 3, ..stack });
         let server = vec![
             ServerMsg::Welcome {
                 player: 1,
@@ -229,9 +266,15 @@ mod tests {
             ServerMsg::BlockUpdates(vec![(IVec3::new(1, 2, 3), BlockId(1))]),
             ServerMsg::HeightUpdates { pos: ColumnPos::new(3, 4), cells: vec![(5, -100)] },
             ServerMsg::EditAck { seq: 77 },
-            ServerMsg::PlayerState { ack: 3, state: PlayerState { spectator: true, ..Default::default() }, teleport: true },
+            ServerMsg::PlayerState { ack: 3, state: PlayerState { mode: oc_core::GameMode::Creative, ..Default::default() }, teleport: true },
             ServerMsg::Chat { kind: ChatKind::Error, text: "nope".into() },
             ServerMsg::PlayerList(vec!["a".into(), "b".into()]),
+            ServerMsg::Inventory { ack: 9, inv: Box::new(inv) },
+            ServerMsg::EntitySpawn { id: 7, kind: EntityKind::Item(stack), pos: DVec3::ONE, vel: DVec3::Y },
+            ServerMsg::EntityMoves(vec![(7, DVec3::new(1.0, 2.0, 3.0))]),
+            ServerMsg::EntityRemove { id: 7, collector: Some(1) },
+            ServerMsg::DigProgress { player: 2, pos: IVec3::ONE, stage: Some(4) },
+            ServerMsg::BlockBroken { pos: IVec3::ONE, block: BlockId(2) },
             ServerMsg::Time(WorldTime { ticks: 1, day_length: 2, tick_rate: 20 }),
             ServerMsg::Disconnect { reason: "bye".into() },
         ];

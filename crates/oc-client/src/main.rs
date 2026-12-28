@@ -4,9 +4,11 @@
 
 mod app;
 mod console;
+mod fx;
 mod game;
 mod gui;
 mod input;
+mod inv_screen;
 mod menu;
 mod mesher;
 mod render;
@@ -41,6 +43,9 @@ pub struct Args {
     /// Seed for a newly created world (number or text). Ignored for existing worlds.
     #[arg(long)]
     pub seed: Option<String>,
+    /// Game mode for a newly created world: survival or creative.
+    #[arg(long, value_parser = ["survival", "creative"])]
+    pub mode: Option<String>,
     /// Folder for settings, worlds and screenshots
     /// (default: ~/Library/Application Support/OpenCraft).
     #[arg(long)]
@@ -83,6 +88,12 @@ pub struct Args {
     /// Open the chat/command bar at startup with this text.
     #[arg(long, hide = true)]
     pub open_console: Option<String>,
+    /// Open an inventory screen once the world loads: inventory, creative.
+    #[arg(long, hide = true)]
+    pub open_screen: Option<String>,
+    /// Hold the attack button once the world loads (for captures).
+    #[arg(long, hide = true)]
+    pub hold_attack: bool,
     /// Run a command after joining, e.g. --exec "time set midnight" (repeatable).
     #[arg(long = "exec", value_name = "COMMAND")]
     pub exec: Vec<String>,
@@ -132,7 +143,11 @@ impl Args {
     fn launch(&self, paths: &Paths) -> Result<Launch> {
         let seed = self.seed.as_deref().and_then(menu::parse_seed);
         let worlds = paths.worlds();
-        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed });
+        let mode = match self.mode.as_deref() {
+            Some("creative") => oc_core::GameMode::Creative,
+            _ => oc_core::GameMode::Survival,
+        };
+        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed, mode });
         Ok(if let Some(dir) = &self.world_dir {
             let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
             req(name, dir.clone())
@@ -193,6 +208,8 @@ fn main() -> Result<()> {
         screenshot_delay: args.screenshot_delay,
         open_menu: args.open_menu.clone(),
         open_console: args.open_console.clone(),
+        open_screen: args.open_screen.clone(),
+        hold_attack: args.hold_attack,
         exec: args.exec.clone(),
     };
 

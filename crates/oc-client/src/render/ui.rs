@@ -68,6 +68,17 @@ impl UiBatch {
         self.rect(x + w - t, y + t, t, h - 2.0 * t, color);
     }
 
+    /// A texture-array layer mapped onto any four corners (clockwise from
+    /// the texture's top-left).
+    pub fn textured_quad(&mut self, pts: [[f32; 2]; 4], uvs: [[f32; 2]; 4], color: [u8; 4], layer: u16) {
+        let base = self.verts.len() as u32;
+        let mode = MODE_BLOCK + layer as u32;
+        for (pos, uv) in pts.into_iter().zip(uvs) {
+            self.verts.push(UiVertex { pos, uv, color, mode });
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
     pub fn icon(&mut self, x: f32, y: f32, size: f32, layer: u16, tint: [u8; 4]) {
         self.quad(x, y, size, size, [0.0, 0.0], [1.0, 1.0], tint, MODE_BLOCK + layer as u32);
     }

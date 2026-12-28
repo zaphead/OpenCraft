@@ -7,14 +7,21 @@
 pub mod block;
 pub mod codec;
 pub mod coords;
+pub mod entity;
+pub mod inventory;
+pub mod item;
 pub mod light;
 pub mod physics;
 pub mod raycast;
+pub mod recipe;
 pub mod storage;
 pub mod view;
 pub mod world;
 
-pub use block::{BlockId, RenderLayer, blocks};
+pub use block::{BlockId, RenderLayer, ToolKind, blocks};
+pub use inventory::{InvAction, Inventory, ItemStack, Slot, SlotRef, Window};
+pub use item::ItemId;
+pub use physics::GameMode;
 pub use coords::*;
 pub use storage::{BlockStorage, LightStorage};
 pub use view::ViewDistance;

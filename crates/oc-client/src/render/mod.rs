@@ -43,6 +43,62 @@ struct Globals {
     screen: [f32; 4],
     /// x: brightness 0..1
     params: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+}
+
+/// One instanced model: a small cube or a sprite (see `model.wgsl`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct ModelInstance {
+    /// Camera-relative centre.
+    pub center: [f32; 3],
+    /// Half extent.
+    pub size: f32,
+    /// Rotation about +Y (radians).
+    pub rot: f32,
+    pub kind: u32,
+    /// top | bottom << 10 | side << 20
+    pub layers: u32,
+    /// sky | block << 8
+    pub light: u32,
+    /// u0, v0 (top), u1, v1 (bottom).
+    pub uv_rect: [f32; 4],
+}
+
+pub const MODEL_CUBE: u32 = 0;
+pub const MODEL_BILLBOARD: u32 = 1;
+pub const MODEL_SPRITE: u32 = 2;
+
+impl ModelInstance {
+    pub fn pack_layers(top: u16, bottom: u16, side: u16) -> u32 {
+        (top as u32 & 1023) | (bottom as u32 & 1023) << 10 | (side as u32 & 1023) << 20
+    }
+
+    pub fn pack_light(sky: u8, block: u8) -> u32 {
+        sky as u32 | (block as u32) << 8
+    }
+}
+
+/// Models to draw this frame, in camera-relative space.
+#[derive(Default)]
+pub struct ModelBatch {
+    pub cubes: Vec<ModelInstance>,
+    pub sprites: Vec<ModelInstance>,
+    /// Crack overlays (cubes), multiplied over the scene.
+    pub cracks: Vec<ModelInstance>,
+}
+
+impl ModelBatch {
+    pub fn clear(&mut self) {
+        self.cubes.clear();
+        self.sprites.clear();
+        self.cracks.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.cubes.len() + self.sprites.len() + self.cracks.len()
+    }
 }
 
 #[repr(C)]
@@ -84,6 +140,7 @@ pub struct FrameInput<'a> {
     pub camera: Camera,
     pub sky: SkyParams,
     pub selection: Option<IVec3>,
+    pub models: &'a ModelBatch,
     pub ui: &'a UiBatch,
 }
 
@@ -116,6 +173,8 @@ struct Pipelines {
     sky: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     ui: wgpu::RenderPipeline,
+    model: wgpu::RenderPipeline,
+    crack: wgpu::RenderPipeline,
 }
 
 /// A dynamically sized GPU buffer that grows by doubling.
@@ -172,6 +231,7 @@ pub struct Renderer {
     indirect: GrowBuffer,
     ui_vertices: GrowBuffer,
     ui_indices: GrowBuffer,
+    model_instances: GrowBuffer,
     line_vertices: wgpu::Buffer,
     arena: QuadArena,
     meshes: FxHashMap<ChunkPos, ChunkMesh>,
@@ -447,6 +507,7 @@ impl Renderer {
         });
         let ui_vertices = GrowBuffer::new(&device, "ui vertices", wgpu::BufferUsages::VERTEX, 64 * 1024);
         let ui_indices = GrowBuffer::new(&device, "ui indices", wgpu::BufferUsages::INDEX, 32 * 1024);
+        let model_instances = GrowBuffer::new(&device, "model instances", wgpu::BufferUsages::VERTEX, 64 * 1024);
 
         Ok(Self {
             surface,
@@ -468,6 +529,7 @@ impl Renderer {
             indirect,
             ui_vertices,
             ui_indices,
+            model_instances,
             line_vertices,
             arena,
             meshes: FxHashMap::default(),
@@ -598,6 +660,8 @@ impl Renderer {
                 1.0 / self.config.height as f32,
             ],
             params: [sky.brightness.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+            cam_right: cam.forward().cross(Vec3::Y).normalize_or(Vec3::X).extend(0.0).to_array(),
+            cam_up: cam.forward().cross(Vec3::Y).normalize_or(Vec3::X).cross(cam.forward()).normalize_or(Vec3::Y).extend(0.0).to_array(),
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -670,6 +734,17 @@ impl Renderer {
             self.queue.write_buffer(&self.line_vertices, 0, bytemuck::cast_slice(v));
         }
 
+        // --- models --------------------------------------------------------------
+        let models = frame.models;
+        let (n_cubes, n_sprites, n_cracks) = (models.cubes.len() as u32, models.sprites.len() as u32, models.cracks.len() as u32);
+        if models.len() > 0 {
+            let mut all: Vec<ModelInstance> = Vec::with_capacity(models.len());
+            all.extend_from_slice(&models.cubes);
+            all.extend_from_slice(&models.sprites);
+            all.extend_from_slice(&models.cracks);
+            self.model_instances.write(&self.device, &self.queue, bytemuck::cast_slice(&all));
+        }
+
         // --- ui ------------------------------------------------------------------
         let ui_count = frame.ui.indices.len() as u32;
         if ui_count > 0 {
@@ -726,8 +801,28 @@ impl Renderer {
                 }
             }
 
+            if n_cubes + n_sprites > 0 {
+                pass.set_pipeline(&self.pipelines.model);
+                pass.set_vertex_buffer(0, self.model_instances.buffer.slice(..));
+                if n_cubes > 0 {
+                    pass.draw(0..36, 0..n_cubes);
+                }
+                if n_sprites > 0 {
+                    pass.draw(0..6, n_cubes..n_cubes + n_sprites);
+                }
+                stats.draws += 2;
+            }
+            if n_cracks > 0 {
+                pass.set_pipeline(&self.pipelines.crack);
+                pass.set_vertex_buffer(0, self.model_instances.buffer.slice(..));
+                let first = n_cubes + n_sprites;
+                pass.draw(0..36, first..first + n_cracks);
+                stats.draws += 1;
+            }
+
             if !translucent.is_empty() {
                 pass.set_pipeline(&self.pipelines.translucent);
+                pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
                 let mut bound = usize::MAX;
                 for (_, page, d) in &translucent {
                     if *page != bound {
@@ -889,6 +984,7 @@ fn create_pipelines(
     let sky_module = wgsl(device, "sky", include_str!("shaders/sky.wgsl"));
     let lines_module = wgsl(device, "lines", include_str!("shaders/lines.wgsl"));
     let ui_module = wgsl(device, "ui", include_str!("shaders/ui.wgsl"));
+    let model_module = wgsl(device, "model", include_str!("shaders/model.wgsl"));
 
     let world_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("world"),
@@ -1025,7 +1121,50 @@ fn create_pipelines(
         cache: None,
     });
 
-    Pipelines { opaque, cutout, translucent, sky, lines, ui }
+    let model_pipeline = |label: &str, fs: &str, write: bool, compare, blend: Option<wgpu::BlendState>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&globals_only),
+            vertex: wgpu::VertexState {
+                module: &model_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ModelInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3, 1 => Float32, 2 => Float32, 3 => Uint32,
+                        4 => Uint32, 5 => Uint32, 6 => Float32x4
+                    ],
+                })],
+            },
+            // Sprites are seen from both sides; cubes are closed, so
+            // culling them would only save a little fill.
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: depth(write, compare),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &model_module,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &target(blend),
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let model = model_pipeline("models", "fs_model", true, wgpu::CompareFunction::Greater, None);
+    let multiply = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Dst,
+            dst_factor: wgpu::BlendFactor::Zero,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent::OVER,
+    };
+    let crack = model_pipeline("cracks", "fs_crack", false, wgpu::CompareFunction::GreaterEqual, Some(multiply));
+
+    Pipelines { opaque, cutout, translucent, sky, lines, ui, model, crack }
 }
 
 /// Planes (normal.xyz, d) with inside where `dot(n, p) + d >= 0`. No far plane

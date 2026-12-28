@@ -3,6 +3,7 @@
 
 use glam::{DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
+use oc_core::GameMode;
 use oc_protocol::{ChatKind, ServerMsg};
 
 use crate::{DAY_LENGTH_TICKS, Server};
@@ -110,12 +111,34 @@ impl Server {
                 Ok(Some(msg))
             }
             "gamemode" => {
-                let spectator = p.is(&["spectator"]);
-                Ok(Some(self.set_spectator(ci, spectator)))
+                let mode = match p.literals.get(1).copied() {
+                    Some("survival") => GameMode::Survival,
+                    Some("creative") => GameMode::Creative,
+                    _ => GameMode::Spectator,
+                };
+                self.set_mode(ci, mode);
+                Ok(Some(format!("Game mode: {}", mode.name())))
             }
             "spectator" => {
-                let spectator = !self.clients[ci].state.spectator;
-                Ok(Some(self.set_spectator(ci, spectator)))
+                let c = &self.clients[ci];
+                let mode =
+                    if c.state.mode == GameMode::Spectator { c.mode_before_spectator } else { GameMode::Spectator };
+                self.set_mode(ci, mode);
+                Ok(Some(format!("Game mode: {}", mode.name())))
+            }
+            "give" => {
+                let item = p.item("item").ok_or("bad item")?;
+                let count = p.int("count").unwrap_or(1) as u32;
+                let n = self.give(ci, item, count);
+                Ok(Some(format!("Gave {n} {}", item.def().display)))
+            }
+            "clear" => {
+                let c = &mut self.clients[ci];
+                let n: u32 = c.inv.slots.iter().flatten().map(|s| s.count as u32).sum();
+                c.inv.slots.iter_mut().for_each(|s| *s = None);
+                c.inv.cursor = None;
+                c.inv_dirty = true;
+                Ok(Some(format!("Removed {n} items")))
             }
             "setblock" => {
                 let pos = p.block_pos(["x", "y", "z"], origin).ok_or("bad position")?;
@@ -167,18 +190,5 @@ impl Server {
             }
             other => Err(format!("'{other}' is not implemented")),
         }
-    }
-
-    fn set_spectator(&mut self, ci: usize, spectator: bool) -> String {
-        let c = &mut self.clients[ci];
-        if c.state.spectator != spectator {
-            c.state.spectator = spectator;
-            // Leaving spectator mid-air keeps flying rather than dropping.
-            c.state.flying = true;
-            c.state.vel = DVec3::ZERO;
-            c.teleport = true;
-            c.state_changed = true;
-        }
-        format!("Game mode: {}", if spectator { "spectator" } else { "creative" })
     }
 }
