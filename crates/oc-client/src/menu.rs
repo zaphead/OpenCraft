@@ -1,0 +1,787 @@
+//! Menu screens: title, world selection and creation, settings, controls,
+//! pause and messages. Screens form a stack; each frame the top one draws
+//! itself and returns what the app should do.
+
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+use winit::keyboard::KeyCode;
+
+use crate::gui::{self, Gui, Rect, TextEdit};
+use crate::settings::{
+    self, Action, Binding, FOV_RANGE, MAX_GUI_SCALE, Paths, SENSITIVITY_RANGE, Settings, VIEW_RANGE,
+    VIEW_VERTICAL_RANGE,
+};
+
+// ----------------------------------------------------------------------------
+// Worlds on disk
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct WorldInfo {
+    pub name: String,
+    pub dir: PathBuf,
+    pub seed: u64,
+    pub last_played: SystemTime,
+    pub size_bytes: u64,
+}
+
+/// Worlds in `dir`, most recently played first. Unreadable folders are skipped.
+pub fn list_worlds(dir: &Path) -> Vec<WorldInfo> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<WorldInfo> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let dir = e.path();
+            let name = dir.file_name()?.to_str()?.to_string();
+            if name.starts_with('.') {
+                return None;
+            }
+            let meta = oc_server::storage::read_level_meta(&dir).ok()?;
+            let last_played = std::fs::metadata(dir.join("level.json")).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            Some(WorldInfo { name, size_bytes: dir_size(&dir), dir, seed: meta.seed, last_played })
+        })
+        .collect();
+    out.sort_by(|a, b| b.last_played.cmp(&a.last_played).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Checks a world name typed by the player; returns it trimmed.
+pub fn validate_world_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the world a name".into());
+    }
+    if name.starts_with('.') {
+        return Err("Names can't start with a dot".into());
+    }
+    if let Some(c) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || " -_()'!".contains(*c))) {
+        return Err(format!("'{c}' isn't allowed in world names"));
+    }
+    Ok(name.to_string())
+}
+
+/// `base`, or `base 2`, `base 3`... whichever doesn't exist yet.
+pub fn unique_world_name(worlds: &Path, base: &str) -> String {
+    if !worlds.join(base).exists() {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base} {n}")).find(|n| !worlds.join(n).exists()).unwrap()
+}
+
+/// Blank → random; a number → itself; any other text → a stable hash of it.
+pub fn parse_seed(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<u64>() {
+        return Some(v);
+    }
+    if let Ok(v) = t.parse::<i64>() {
+        return Some(v as u64);
+    }
+    // FNV-1a: stable across versions and platforms.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in t.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    Some(h)
+}
+
+pub fn relative_time(t: SystemTime) -> String {
+    let Ok(age) = SystemTime::now().duration_since(t) else { return "just now".into() };
+    let s = age.as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => plural(s / 60, "minute"),
+        3600..=86_399 => plural(s / 3600, "hour"),
+        86_400..=2_591_999 => plural(s / 86_400, "day"),
+        _ => plural(s / 2_592_000, "month"),
+    }
+}
+
+fn plural(n: u64, unit: &str) -> String {
+    if n == 1 { format!("1 {unit} ago") } else { format!("{n} {unit}s ago") }
+}
+
+pub fn human_bytes(b: u64) -> String {
+    match b {
+        0..=1023 => format!("{b} B"),
+        1024..=1_048_575 => format!("{:.0} KB", b as f64 / 1024.0),
+        _ => format!("{:.1} MB", b as f64 / 1_048_576.0),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Screens
+// ----------------------------------------------------------------------------
+
+pub struct WorldsScreen {
+    worlds: Vec<WorldInfo>,
+    selected: Option<usize>,
+    scroll: f32,
+    last_click: Option<(usize, Instant)>,
+}
+
+impl WorldsScreen {
+    pub fn new(paths: &Paths) -> Self {
+        let worlds = list_worlds(&paths.worlds());
+        let selected = if worlds.is_empty() { None } else { Some(0) };
+        Self { worlds, selected, scroll: 0.0, last_click: None }
+    }
+}
+
+pub struct CreateWorldScreen {
+    name: TextEdit,
+    seed: TextEdit,
+    error: Option<String>,
+    focused: bool,
+}
+
+impl CreateWorldScreen {
+    pub fn new(paths: &Paths) -> Self {
+        let name = unique_world_name(&paths.worlds(), "New World");
+        Self { name: TextEdit::new(&name, 32), seed: TextEdit::new("", 32), error: None, focused: false }
+    }
+}
+
+pub struct SettingsScreen {
+    name: TextEdit,
+}
+
+pub struct ControlsScreen {
+    waiting: Option<Action>,
+    /// The click that started waiting must not become the binding.
+    armed: bool,
+    scroll: f32,
+    note: Option<String>,
+}
+
+pub enum Screen {
+    /// Holds the most recently played world for "Continue".
+    Title(Option<WorldInfo>),
+    Worlds(WorldsScreen),
+    CreateWorld(CreateWorldScreen),
+    ConfirmDelete(WorldInfo),
+    Settings(SettingsScreen),
+    Controls(ControlsScreen),
+    Pause,
+    Message { title: String, body: String },
+}
+
+impl Screen {
+    pub fn title(paths: &Paths) -> Self {
+        Screen::Title(list_worlds(&paths.worlds()).into_iter().next())
+    }
+    /// Re-reads anything on disk when the screen comes back to the top.
+    pub fn refresh(&mut self, paths: &Paths) {
+        match self {
+            Screen::Title(_) => *self = Screen::title(paths),
+            Screen::Worlds(w) => {
+                let selected = w.selected.and_then(|i| w.worlds.get(i)).map(|w| w.name.clone());
+                *w = WorldsScreen::new(paths);
+                if let Some(name) = selected {
+                    w.selected = w.worlds.iter().position(|x| x.name == name).or(w.selected);
+                }
+            }
+            _ => {}
+        }
+    }
+    pub fn settings(s: &Settings) -> Self {
+        Screen::Settings(SettingsScreen { name: TextEdit::new(&s.player_name, 16) })
+    }
+    pub fn controls() -> Self {
+        Screen::Controls(ControlsScreen { waiting: None, armed: false, scroll: 0.0, note: None })
+    }
+    /// Whether Escape should close this screen.
+    pub fn escapable(&self) -> bool {
+        !matches!(self, Screen::Title(_))
+    }
+    /// Controls waiting for a key swallow Escape themselves.
+    pub fn captures_escape(&self) -> bool {
+        matches!(self, Screen::Controls(c) if c.waiting.is_some())
+    }
+}
+
+pub struct PlayRequest {
+    pub name: String,
+    pub dir: PathBuf,
+    pub seed: Option<u64>,
+}
+
+pub enum MenuAction {
+    None,
+    Push(Screen),
+    Pop,
+    /// Replace the top screen.
+    Replace(Screen),
+    Play(PlayRequest),
+    Resume,
+    QuitToTitle,
+    QuitGame,
+}
+
+pub struct MenuContext<'a> {
+    pub settings: &'a mut Settings,
+    pub paths: &'a Paths,
+    pub settings_changed: bool,
+    pub in_game: bool,
+}
+
+const BUTTON_W: f32 = 200.0;
+const BUTTON_H: f32 = 20.0;
+const GAP: f32 = 4.0;
+
+pub fn draw(screen: &mut Screen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    match screen {
+        Screen::Title(last) => title(last.as_ref(), g, ctx),
+        Screen::Worlds(w) => worlds(w, g, ctx),
+        Screen::CreateWorld(c) => create_world(c, g, ctx),
+        Screen::ConfirmDelete(w) => confirm_delete(w, g, ctx),
+        Screen::Settings(s) => settings_screen(s, g, ctx),
+        Screen::Controls(c) => controls(c, g, ctx),
+        Screen::Pause => pause(g, ctx),
+        Screen::Message { title, body } => message(title, body, g, ctx),
+    }
+}
+
+/// A centred column of buttons starting at `y`.
+fn column(g: &Gui, y: f32, row: usize) -> Rect {
+    let s = g.s;
+    Rect::new(g.w / 2.0 - BUTTON_W * s / 2.0, y + row as f32 * (BUTTON_H + GAP) * s, BUTTON_W * s, BUTTON_H * s)
+}
+
+fn heading(g: &mut Gui, text: &str, y: f32) {
+    let cx = g.w / 2.0;
+    g.label_centered(cx, y, text, gui::WHITE, 2.0);
+}
+
+fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    let cx = g.w / 2.0;
+    let logo_y = (g.h * 0.2).max(16.0 * s);
+    g.logo(cx, logo_y, "OPENCRAFT", 6.0);
+    g.label_centered(cx, logo_y + 64.0 * s, "a voxel sandbox", gui::MUTED, 1.0);
+
+    let y = (logo_y + 96.0 * s).max(g.h * 0.45);
+    let mut row = 0;
+    let mut action = MenuAction::None;
+    if let Some(last) = last {
+        let label = format!("Continue: {}", last.name);
+        if g.button("continue", column(g, y, row), &label) {
+            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None });
+        }
+        row += 1;
+    }
+    if g.button("singleplayer", column(g, y, row), "Singleplayer") {
+        action = MenuAction::Push(Screen::Worlds(WorldsScreen::new(ctx.paths)));
+    }
+    row += 1;
+    let (l, r) = column(g, y, row).split_h(GAP * s);
+    if g.button("settings", l, "Settings") {
+        action = MenuAction::Push(Screen::settings(ctx.settings));
+    }
+    if g.button("quit", r, "Quit Game") {
+        action = MenuAction::QuitGame;
+    }
+    g.label(4.0 * s, g.h - 12.0 * s, &format!("OpenCraft {}", env!("CARGO_PKG_VERSION")), gui::MUTED, 1.0);
+    action
+}
+
+fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    heading(g, "Select World", 16.0 * s);
+    let list = Rect::new(g.w / 2.0 - 160.0 * s, 40.0 * s, 320.0 * s, g.h - 40.0 * s - 64.0 * s);
+    g.panel(list);
+    let row_h = 30.0 * s;
+    let mut action = MenuAction::None;
+
+    if w.worlds.is_empty() {
+        g.label_centered(g.w / 2.0, list.y + list.h / 2.0 - 4.0 * s, "No worlds yet. Create one to start.", gui::MUTED, 1.0);
+    } else {
+        let content = w.worlds.len() as f32 * row_h;
+        let max_scroll = (content - list.h + 4.0 * s).max(0.0);
+        if g.hovered(list) && g.input.scroll != 0.0 {
+            w.scroll = (w.scroll - g.input.scroll * row_h).clamp(0.0, max_scroll);
+        }
+        for (i, world) in w.worlds.iter().enumerate() {
+            let y = list.y + 2.0 * s + i as f32 * row_h - w.scroll;
+            if y < list.y || y + row_h > list.y + list.h {
+                continue;
+            }
+            let r = Rect::new(list.x + 2.0 * s, y, list.w - 4.0 * s, row_h - 2.0 * s);
+            let hover = g.hovered(r);
+            let selected = w.selected == Some(i);
+            if selected || hover {
+                g.batch.rect(r.x, r.y, r.w, r.h, if selected { [44, 62, 96, 230] } else { [255, 255, 255, 18] });
+            }
+            if selected {
+                g.batch.outline(r.x, r.y, r.w, r.h, s, [150, 190, 255, 255]);
+            }
+            let name = g.fit(&world.name, 1.0, r.w - 8.0 * s);
+            g.label(r.x + 4.0 * s, r.y + 5.0 * s, &name, gui::TEXT, 1.0);
+            let detail = format!(
+                "{}  -  {}  -  seed {}",
+                relative_time(world.last_played),
+                human_bytes(world.size_bytes),
+                world.seed
+            );
+            let detail = g.fit(&detail, 1.0, r.w - 8.0 * s);
+            g.label(r.x + 4.0 * s, r.y + 16.0 * s, &detail, gui::MUTED, 1.0);
+            if hover && g.input.mouse_pressed[0] {
+                let double = w.last_click.is_some_and(|(j, t)| j == i && t.elapsed().as_millis() < 400);
+                w.selected = Some(i);
+                w.last_click = Some((i, Instant::now()));
+                if double {
+                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None });
+                }
+            }
+        }
+    }
+
+    let y = g.h - 56.0 * s;
+    let wide = Rect::new(g.w / 2.0 - 160.0 * s, y, 320.0 * s, BUTTON_H * s);
+    let (l, r) = wide.split_h(GAP * s);
+    let chosen = w.selected.and_then(|i| w.worlds.get(i)).cloned();
+    if g.button_ex("play", l, "Play Selected World", chosen.is_some())
+        && let Some(world) = &chosen {
+            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None });
+        }
+    if g.button("create", r, "Create New World") {
+        action = MenuAction::Push(Screen::CreateWorld(CreateWorldScreen::new(ctx.paths)));
+    }
+    let row2 = Rect::new(wide.x, y + (BUTTON_H + GAP) * s, wide.w, BUTTON_H * s);
+    let (l, r) = row2.split_h(GAP * s);
+    if g.button_ex("delete", l, "Delete", chosen.is_some())
+        && let Some(world) = chosen {
+            action = MenuAction::Push(Screen::ConfirmDelete(world));
+        }
+    if g.button("back", r, "Back") {
+        action = MenuAction::Pop;
+    }
+    action
+}
+
+fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    if !c.focused {
+        g.state.focus("world-name");
+        c.focused = true;
+    }
+    heading(g, "Create New World", 16.0 * s);
+    const W: f32 = 240.0;
+    let x = g.w / 2.0 - W * s / 2.0;
+    let mut y = (g.h * 0.28).max(48.0 * s);
+    g.label(x, y, "World name", gui::MUTED, 1.0);
+    y += 11.0 * s;
+    let name_resp = g.text_field("world-name", Rect::new(x, y, W * s, BUTTON_H * s), &mut c.name, "New World");
+    y += (BUTTON_H + 4.0) * s;
+    let preview = match validate_world_name(&c.name.text) {
+        Ok(n) if ctx.paths.worlds().join(&n).exists() => {
+            c.error = Some("A world with that name already exists".into());
+            String::new()
+        }
+        Ok(n) => {
+            if name_resp.changed {
+                c.error = None;
+            }
+            format!("Saved in worlds/{n}")
+        }
+        Err(e) => {
+            if name_resp.changed {
+                c.error = Some(e);
+            }
+            String::new()
+        }
+    };
+    g.label(x, y, &preview, [110, 116, 128, 255], 1.0);
+    y += 20.0 * s;
+    g.label(x, y, "Seed (blank for random)", gui::MUTED, 1.0);
+    y += 11.0 * s;
+    let seed_resp = g.text_field("world-seed", Rect::new(x, y, W * s, BUTTON_H * s), &mut c.seed, "random");
+    y += (BUTTON_H + 4.0) * s;
+    if let Some(seed) = parse_seed(&c.seed.text).filter(|_| c.seed.text.trim().parse::<i64>().is_err()) {
+        g.label(x, y, &format!("Text seed = {seed}"), [110, 116, 128, 255], 1.0);
+    }
+    y += 16.0 * s;
+    if let Some(e) = &c.error {
+        g.label_centered(g.w / 2.0, y, e, gui::ERROR, 1.0);
+    }
+    y += 16.0 * s;
+    let (l, r) = Rect::new(x, y, W * s, BUTTON_H * s).split_h(GAP * s);
+    let create = g.button("create-world", l, "Create World") || name_resp.submitted || seed_resp.submitted;
+    if g.button("cancel", r, "Cancel") {
+        return MenuAction::Pop;
+    }
+    if create {
+        match validate_world_name(&c.name.text) {
+            Ok(name) if ctx.paths.worlds().join(&name).exists() => c.error = Some("A world with that name already exists".into()),
+            Ok(name) => {
+                g.state.clear_focus();
+                return MenuAction::Play(PlayRequest {
+                    dir: ctx.paths.worlds().join(&name),
+                    name,
+                    seed: parse_seed(&c.seed.text),
+                });
+            }
+            Err(e) => c.error = Some(e),
+        }
+    }
+    MenuAction::None
+}
+
+fn confirm_delete(w: &WorldInfo, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    let cy = g.h * 0.35;
+    heading(g, &format!("Delete \"{}\"?", w.name), cy);
+    g.label_centered(g.w / 2.0, cy + 26.0 * s, "This permanently deletes the world and everything built in it.", gui::TEXT, 1.0);
+    g.label_centered(g.w / 2.0, cy + 38.0 * s, "It can't be undone.", gui::WARN, 1.0);
+    let (l, r) = column(g, cy + 60.0 * s, 0).split_h(GAP * s);
+    if g.button("confirm-delete", l, "Delete") {
+        return match std::fs::remove_dir_all(&w.dir) {
+            Ok(()) => {
+                tracing::info!(world = %w.name, "world deleted");
+                MenuAction::Replace(Screen::Worlds(WorldsScreen::new(ctx.paths)))
+            }
+            Err(e) => MenuAction::Replace(Screen::Message {
+                title: "Couldn't delete world".into(),
+                body: format!("{}: {e}", w.dir.display()),
+            }),
+        };
+    }
+    if g.button("cancel-delete", r, "Cancel") {
+        return MenuAction::Pop;
+    }
+    MenuAction::None
+}
+
+fn lerp_range(t: f32, (a, b): (f32, f32)) -> f32 {
+    a + (b - a) * t
+}
+
+fn inv_range(v: f32, (a, b): (f32, f32)) -> f32 {
+    ((v - a) / (b - a)).clamp(0.0, 1.0)
+}
+
+fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    heading(g, "Settings", 16.0 * s);
+    let col_w = 180.0 * s;
+    let gap = 8.0 * s;
+    let x0 = g.w / 2.0 - col_w - gap / 2.0;
+    let x1 = g.w / 2.0 + gap / 2.0;
+    let mut y = (g.h * 0.18).max(40.0 * s);
+    let row_h = (BUTTON_H + GAP) * s;
+    let cell = |x: f32, y: f32| Rect::new(x, y, col_w, BUTTON_H * s);
+    let st = &mut *ctx.settings;
+    let mut changed = false;
+
+    // Field of view / brightness.
+    let mut t = inv_range(st.fov, FOV_RANGE);
+    if g.slider("fov", cell(x0, y), &format!("FOV: {:.0}", st.fov), &mut t) {
+        st.fov = lerp_range(t, FOV_RANGE).round();
+        changed = true;
+    }
+    let bright = match st.brightness {
+        b if b <= 0.005 => "Moody".to_string(),
+        b if b >= 0.995 => "Bright".to_string(),
+        b => format!("+{:.0}%", b * 100.0),
+    };
+    let mut t = st.brightness;
+    if g.slider("brightness", cell(x1, y), &format!("Brightness: {bright}"), &mut t) {
+        st.brightness = (t * 100.0).round() / 100.0;
+        changed = true;
+    }
+    y += row_h;
+
+    // View distances.
+    let r = (VIEW_RANGE.0 as f32, VIEW_RANGE.1 as f32);
+    let mut t = inv_range(st.view_distance as f32, r);
+    if g.slider("view", cell(x0, y), &format!("View Distance: {}", st.view_distance), &mut t) {
+        st.view_distance = lerp_range(t, r).round() as u8;
+        changed = true;
+    }
+    let r = (VIEW_VERTICAL_RANGE.0 as f32, VIEW_VERTICAL_RANGE.1 as f32);
+    let mut t = inv_range(st.view_vertical as f32, r);
+    if g.slider("view-v", cell(x1, y), &format!("Vertical View: {}", st.view_vertical), &mut t) {
+        st.view_vertical = lerp_range(t, r).round() as u8;
+        changed = true;
+    }
+    y += row_h;
+
+    // Mouse.
+    let mut t = inv_range(st.mouse_sensitivity, SENSITIVITY_RANGE);
+    if g.slider("sens", cell(x0, y), &format!("Sensitivity: {:.0}%", st.mouse_sensitivity * 100.0), &mut t) {
+        st.mouse_sensitivity = (lerp_range(t, SENSITIVITY_RANGE) * 20.0).round() / 20.0;
+        changed = true;
+    }
+    changed |= g.toggle("invert", cell(x1, y), "Invert Mouse", &mut st.invert_y);
+    y += row_h;
+
+    // Display.
+    changed |= g.toggle("vsync", cell(x0, y), "VSync", &mut st.vsync);
+    changed |= g.toggle("fullscreen", cell(x1, y), "Fullscreen", &mut st.fullscreen);
+    y += row_h;
+
+    let scale_label = if st.gui_scale == 0 {
+        format!("GUI Scale: Auto ({})", g.s as u32)
+    } else {
+        format!("GUI Scale: {}", st.gui_scale)
+    };
+    if g.button("gui-scale", cell(x0, y), &scale_label) {
+        st.gui_scale = (st.gui_scale + 1) % (MAX_GUI_SCALE + 1);
+        changed = true;
+    }
+    changed |= g.toggle("fps", cell(x1, y), "Show FPS", &mut st.show_fps);
+    y += row_h;
+
+    // Name and controls.
+    g.label(x0, y + 6.0 * s, "Name", gui::MUTED, 1.0);
+    let field = Rect::new(x0 + 40.0 * s, y, col_w - 40.0 * s, BUTTON_H * s);
+    let resp = g.text_field("player-name", field, &mut sc.name, "Player");
+    if resp.changed {
+        let clean = settings::sanitize_name(&sc.name.text);
+        if clean != sc.name.text {
+            sc.name.set(&clean);
+        }
+        if !clean.is_empty() && clean != st.player_name {
+            st.player_name = clean;
+            changed = true;
+        }
+    }
+    let mut action = MenuAction::None;
+    if g.button("controls", cell(x1, y), "Controls...") {
+        action = MenuAction::Push(Screen::controls());
+    }
+    y += row_h;
+    if ctx.in_game {
+        g.label_centered(g.w / 2.0, y + 2.0 * s, "Name changes apply when you next join a world.", [110, 116, 128, 255], 1.0);
+    }
+    y += 14.0 * s;
+    if g.button("done", column(g, y, 0), "Done") {
+        action = MenuAction::Pop;
+    }
+    ctx.settings_changed |= changed;
+    action
+}
+
+fn controls(c: &mut ControlsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    heading(g, "Controls", 12.0 * s);
+    let st = &mut *ctx.settings;
+
+    // Capture a new binding.
+    if let Some(action) = c.waiting {
+        if c.armed {
+            let key = g.input.pressed_keys().first().copied();
+            let mouse = (0..g.input.mouse_pressed.len()).find(|&b| g.input.mouse_pressed[b]);
+            let mut chosen = None;
+            if key == Some(KeyCode::Escape) {
+                c.waiting = None;
+            } else if let Some(k) = key {
+                if settings::is_reserved(k) {
+                    c.note = Some(format!("{} is reserved", settings::key_name(k)));
+                } else {
+                    chosen = Some(Binding::Key(k));
+                }
+            } else if let Some(b) = mouse {
+                chosen = Some(Binding::Mouse(b as u8));
+            }
+            if let Some(b) = chosen {
+                st.bindings.insert(action, b);
+                c.waiting = None;
+                c.note = None;
+                ctx.settings_changed = true;
+            }
+        } else {
+            c.armed = true;
+        }
+    }
+
+    let list = Rect::new(g.w / 2.0 - 170.0 * s, 32.0 * s, 340.0 * s, g.h - 32.0 * s - 46.0 * s);
+    g.panel(list);
+    let row_h = (BUTTON_H + 2.0) * s;
+    let content = Action::ALL.len() as f32 * row_h + 4.0 * s;
+    let max_scroll = (content - list.h).max(0.0);
+    if g.hovered(list) && g.input.scroll != 0.0 {
+        c.scroll = (c.scroll - g.input.scroll * row_h).clamp(0.0, max_scroll);
+    }
+    if max_scroll > 0.0 {
+        let track = Rect::new(list.x + list.w - 4.0 * s, list.y + 2.0 * s, 2.0 * s, list.h - 4.0 * s);
+        let thumb_h = (track.h * list.h / content).max(10.0 * s);
+        let thumb_y = track.y + (track.h - thumb_h) * (c.scroll / max_scroll);
+        g.batch.rect(track.x, track.y, track.w, track.h, [255, 255, 255, 20]);
+        g.batch.rect(track.x, thumb_y, track.w, thumb_h, [200, 210, 230, 160]);
+    }
+    let conflicts = st.conflicts();
+    for (i, action) in Action::ALL.iter().enumerate() {
+        let y = list.y + 2.0 * s + i as f32 * row_h - c.scroll;
+        if y < list.y || y + row_h > list.y + list.h + s {
+            continue;
+        }
+        g.label(list.x + 8.0 * s, y + 6.0 * s, action.label(), gui::TEXT, 1.0);
+        let r = Rect::new(list.x + list.w - 124.0 * s, y, 112.0 * s, BUTTON_H * s);
+        let label = if c.waiting == Some(*action) {
+            "> press a key <".to_string()
+        } else {
+            let mut l = st.binding(*action).label();
+            if conflicts.contains(action) {
+                l.push_str(" (!)");
+            }
+            l
+        };
+        if g.button(&format!("bind-{action:?}"), r, &label) && c.waiting.is_none() {
+            c.waiting = Some(*action);
+            c.armed = false;
+            c.note = None;
+        }
+    }
+
+    let y = g.h - 40.0 * s;
+    let note = match &c.note {
+        Some(n) => n.clone(),
+        None if !conflicts.is_empty() => "(!) bound to more than one action".into(),
+        None if c.waiting.is_some() => "Press a key or mouse button. Esc cancels.".into(),
+        None => String::new(),
+    };
+    g.label_centered(g.w / 2.0, y - 11.0 * s, &note, gui::WARN, 1.0);
+    let (l, r) = column(g, y, 0).split_h(GAP * s);
+    if g.button("reset-keys", l, "Reset Keys") {
+        for a in Action::ALL {
+            st.bindings.insert(a, a.default_binding());
+        }
+        c.waiting = None;
+        ctx.settings_changed = true;
+    }
+    if g.button("controls-done", r, "Done") && c.waiting.is_none() {
+        return MenuAction::Pop;
+    }
+    MenuAction::None
+}
+
+fn pause(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    let y = g.h * 0.3;
+    heading(g, "Game Menu", y - 28.0 * s);
+    let mut action = MenuAction::None;
+    if g.button("resume", column(g, y, 0), "Back to Game") {
+        action = MenuAction::Resume;
+    }
+    if g.button("pause-settings", column(g, y, 1), "Settings") {
+        action = MenuAction::Push(Screen::settings(ctx.settings));
+    }
+    if g.button("quit-title", column(g, y, 2), "Save and Quit to Title") {
+        action = MenuAction::QuitToTitle;
+    }
+    let st = &*ctx.settings;
+    let key = |a: Action| st.binding(a).label();
+    let tips = [
+        format!("{}: chat    {}: commands (Tab completes)", key(Action::Chat), key(Action::Command)),
+        format!(
+            "{}: spectator    {}: fly    {}: hide HUD    {}: debug",
+            key(Action::ToggleSpectator),
+            key(Action::ToggleFly),
+            key(Action::ToggleHud),
+            key(Action::ToggleDebug)
+        ),
+    ];
+    let tips_y = y + (3.0 * (BUTTON_H + GAP) + 8.0) * s;
+    let tips_w = tips.iter().map(|t| g.text_w(t, 1.0)).fold(0.0, f32::max) + 12.0 * s;
+    g.panel(Rect::new(g.w / 2.0 - tips_w / 2.0, tips_y - 4.0 * s, tips_w, 30.0 * s));
+    for (i, t) in tips.iter().enumerate() {
+        g.label_centered(g.w / 2.0, tips_y + i as f32 * 11.0 * s, t, gui::MUTED, 1.0);
+    }
+    action
+}
+
+fn message(title: &str, body: &str, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    let y = g.h * 0.32;
+    heading(g, title, y);
+    let cols = ((g.w * 0.8) / (8.0 * s)) as usize;
+    let mut line_y = y + 28.0 * s;
+    for line in wrap_text(body, cols.max(20)) {
+        g.label_centered(g.w / 2.0, line_y, &line, gui::TEXT, 1.0);
+        line_y += 11.0 * s;
+    }
+    let label = if ctx.in_game { "Back" } else { "Back to Title Screen" };
+    if g.button("message-ok", column(g, line_y + 12.0 * s, 0), label) {
+        return MenuAction::Pop;
+    }
+    MenuAction::None
+}
+
+fn wrap_text(text: &str, cols: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            if !line.is_empty() && line.len() + 1 + word.len() > cols {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&word[..word.len().min(cols)]);
+        }
+        out.push(line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_names_are_validated() {
+        assert_eq!(validate_world_name("  My World (2) ").unwrap(), "My World (2)");
+        assert!(validate_world_name("").is_err());
+        assert!(validate_world_name(".hidden").is_err());
+        assert!(validate_world_name("a/b").is_err());
+        assert!(validate_world_name("..").is_err());
+    }
+
+    #[test]
+    fn seeds_parse_numbers_and_hash_text() {
+        assert_eq!(parse_seed(""), None);
+        assert_eq!(parse_seed(" 42 "), Some(42));
+        assert_eq!(parse_seed("-1"), Some(u64::MAX));
+        assert_eq!(parse_seed("glacier"), parse_seed("glacier"));
+        assert_ne!(parse_seed("glacier"), parse_seed("Glacier"));
+    }
+
+    #[test]
+    fn unique_names_and_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(unique_world_name(dir.path(), "New World"), "New World");
+        std::fs::create_dir(dir.path().join("New World")).unwrap();
+        std::fs::create_dir(dir.path().join("New World 2")).unwrap();
+        assert_eq!(unique_world_name(dir.path(), "New World"), "New World 3");
+        // Folders without a level.json aren't worlds.
+        assert!(list_worlds(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn relative_times_read_naturally() {
+        let now = SystemTime::now();
+        assert_eq!(relative_time(now), "just now");
+        assert_eq!(relative_time(now - std::time::Duration::from_secs(90)), "1 minute ago");
+        assert_eq!(relative_time(now - std::time::Duration::from_secs(3 * 86_400)), "3 days ago");
+    }
+}

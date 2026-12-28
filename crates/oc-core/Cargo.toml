@@ -1,0 +1,15 @@
+[package]
+name = "oc-core"
+description = "Shared voxel primitives: coordinates, blocks, chunk storage, codecs, lighting, physics."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true
+lz4_flex.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "oc-server"
+description = "Authoritative game server: chunk streaming, simulation, persistence."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oc-core.workspace = true
+oc-worldgen.workspace = true
+oc-protocol.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustc-hash.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+crc32fast.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,521 @@
+//! Deterministic player movement shared by client prediction and the
+//! authoritative server. Positions are `f64` so precision holds millions of
+//! blocks from the origin.
+//!
+//! The simulation runs at a fixed [`TICK_HZ`]; one [`InputCmd`] advances one
+//! tick. Given identical world data, client and server produce bit-identical
+//! results, which is what makes prediction + reconciliation work.
+
+use glam::{DVec3, IVec3};
+use serde::{Deserialize, Serialize};
+
+use crate::BlockId;
+use crate::world::BlockAccess;
+
+pub const TICK_HZ: u32 = 60;
+pub const DT: f64 = 1.0 / TICK_HZ as f64;
+
+pub const PLAYER_HALF_WIDTH: f64 = 0.3;
+pub const PLAYER_HEIGHT: f64 = 1.8;
+pub const EYE_HEIGHT: f64 = 1.62;
+pub const SNEAK_EYE_HEIGHT: f64 = 1.32;
+
+const GRAVITY: f64 = 32.0;
+const TERMINAL_VELOCITY: f64 = 78.0;
+const JUMP_VELOCITY: f64 = 8.95; // ~1.25 block jump
+const WALK_SPEED: f64 = 4.317;
+const SPRINT_SPEED: f64 = 5.612;
+const SNEAK_SPEED: f64 = 1.31;
+const FLY_SPEED: f64 = 10.92;
+const FLY_SPRINT_SPEED: f64 = 21.6;
+const FLY_VERTICAL_SPEED: f64 = 7.5;
+const SWIM_SPEED: f64 = 2.2;
+/// Spectator speed multipliers selected by `InputCmd::speed_level`.
+pub const SPECTATOR_SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0];
+pub const SPECTATOR_DEFAULT_LEVEL: u8 = 3;
+const LEDGE_STEP: f64 = 0.6;
+const EPS: f64 = 1e-7;
+
+pub mod buttons {
+    pub const JUMP: u8 = 1;
+    pub const SNEAK: u8 = 2;
+    pub const SPRINT: u8 = 4;
+    pub const TOGGLE_FLY: u8 = 8;
+}
+
+/// One tick of player intent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputCmd {
+    pub seq: u32,
+    /// Radians; yaw 0 looks toward -Z, increasing turns left (counter-clockwise from above).
+    pub yaw: f32,
+    pub pitch: f32,
+    pub forward: i8,
+    pub strafe: i8,
+    pub buttons: u8,
+    /// Spectator speed level, 0..=SPECTATOR_SPEED_LEVELS-1 (scroll wheel).
+    pub speed_level: u8,
+}
+
+impl InputCmd {
+    #[inline]
+    pub fn has(&self, b: u8) -> bool {
+        self.buttons & b != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlayerState {
+    /// Feet position (bottom centre of the bounding box).
+    pub pos: DVec3,
+    pub vel: DVec3,
+    pub on_ground: bool,
+    pub flying: bool,
+    pub sneaking: bool,
+    pub in_water: bool,
+    /// Free camera: flies through everything, never collides.
+    pub spectator: bool,
+}
+
+impl PlayerState {
+    pub fn aabb(&self) -> Aabb {
+        Aabb::player(self.pos)
+    }
+
+    pub fn eye_height(&self) -> f64 {
+        if self.sneaking { SNEAK_EYE_HEIGHT } else { EYE_HEIGHT }
+    }
+
+    pub fn eye(&self) -> DVec3 {
+        self.pos + DVec3::Y * self.eye_height()
+    }
+
+    /// Positions match closely enough that no correction is needed.
+    pub fn approx_eq(&self, other: &PlayerState) -> bool {
+        self.pos.distance_squared(other.pos) < 1e-8
+            && self.vel.distance_squared(other.vel) < 1e-6
+            && self.flying == other.flying
+            && self.on_ground == other.on_ground
+            && self.spectator == other.spectator
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    pub min: DVec3,
+    pub max: DVec3,
+}
+
+impl Aabb {
+    pub fn player(feet: DVec3) -> Self {
+        Self {
+            min: DVec3::new(feet.x - PLAYER_HALF_WIDTH, feet.y, feet.z - PLAYER_HALF_WIDTH),
+            max: DVec3::new(feet.x + PLAYER_HALF_WIDTH, feet.y + PLAYER_HEIGHT, feet.z + PLAYER_HALF_WIDTH),
+        }
+    }
+
+    pub fn block(p: IVec3) -> Self {
+        let min = p.as_dvec3();
+        Self { min, max: min + DVec3::ONE }
+    }
+
+    pub fn offset(&self, d: DVec3) -> Self {
+        Self { min: self.min + d, max: self.max + d }
+    }
+
+    pub fn intersects(&self, o: &Aabb) -> bool {
+        self.min.x < o.max.x
+            && self.max.x > o.min.x
+            && self.min.y < o.max.y
+            && self.max.y > o.min.y
+            && self.min.z < o.max.z
+            && self.max.z > o.min.z
+    }
+
+    /// Integer block range overlapped by the open box (inclusive bounds).
+    fn block_range(&self) -> (IVec3, IVec3) {
+        let lo = (self.min + DVec3::splat(EPS)).floor().as_ivec3();
+        let hi = (self.max - DVec3::splat(EPS)).floor().as_ivec3();
+        (lo, hi)
+    }
+}
+
+/// Unloaded space is treated as solid so nothing falls out of the world while
+/// chunks stream in.
+#[inline]
+fn collides(world: &impl BlockAccess, p: IVec3) -> bool {
+    world.block(p).is_none_or(|b| b.def().solid)
+}
+
+fn any_collision(world: &impl BlockAccess, aabb: &Aabb) -> bool {
+    let (lo, hi) = aabb.block_range();
+    for y in lo.y..=hi.y {
+        for z in lo.z..=hi.z {
+            for x in lo.x..=hi.x {
+                if collides(world, IVec3::new(x, y, z)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn touches_block(world: &impl BlockAccess, aabb: &Aabb, id: BlockId) -> bool {
+    let (lo, hi) = aabb.block_range();
+    for y in lo.y..=hi.y {
+        for z in lo.z..=hi.z {
+            for x in lo.x..=hi.x {
+                if world.block(IVec3::new(x, y, z)) == Some(id) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Clips movement `d` along `axis` against solid voxels. Exact (swept), so no
+/// speed can tunnel through blocks.
+fn clip_axis(world: &impl BlockAccess, aabb: &Aabb, axis: usize, d: f64) -> f64 {
+    if d == 0.0 {
+        return 0.0;
+    }
+    let mut swept = *aabb;
+    if d > 0.0 {
+        swept.max[axis] += d;
+    } else {
+        swept.min[axis] += d;
+    }
+    let (lo, hi) = swept.block_range();
+    let mut d = d;
+    for y in lo.y..=hi.y {
+        for z in lo.z..=hi.z {
+            for x in lo.x..=hi.x {
+                let p = IVec3::new(x, y, z);
+                if !collides(world, p) {
+                    continue;
+                }
+                let bmin = p[axis] as f64;
+                let bmax = bmin + 1.0;
+                if d > 0.0 && aabb.max[axis] <= bmin + EPS {
+                    d = d.min(bmin - aabb.max[axis]);
+                } else if d < 0.0 && aabb.min[axis] >= bmax - EPS {
+                    d = d.max(bmax - aabb.min[axis]);
+                }
+            }
+        }
+    }
+    d
+}
+
+/// Spectator movement: creative-style flight with no collision at all.
+fn step_spectator(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
+    let level = (input.speed_level as usize).min(SPECTATOR_SPEEDS.len() - 1);
+    let sprint = input.has(buttons::SPRINT);
+    let mult = SPECTATOR_SPEEDS[level] * if sprint { 2.0 } else { 1.0 };
+    let (sy, cy) = (input.yaw as f64).sin_cos();
+    let forward = DVec3::new(-sy, 0.0, -cy);
+    let right = DVec3::new(cy, 0.0, -sy);
+    let mut wish = forward * input.forward.clamp(-1, 1) as f64 + right * input.strafe.clamp(-1, 1) as f64;
+    if wish.length_squared() > 1e-12 {
+        wish = wish.normalize();
+    }
+    let vertical = (input.has(buttons::JUMP) as i32 - input.has(buttons::SNEAK) as i32) as f64;
+    let target = DVec3::new(wish.x * FLY_SPEED, vertical * FLY_VERTICAL_SPEED * 1.5, wish.z * FLY_SPEED) * mult;
+    let k = smoothing(12.0);
+    s.vel = DVec3::new(approach(s.vel.x, target.x, k), approach(s.vel.y, target.y, k), approach(s.vel.z, target.z, k));
+    s.pos += s.vel * DT;
+    s.on_ground = false;
+    s.flying = true;
+    s.sneaking = false;
+    s.in_water = touches_block(world, &s.aabb(), crate::blocks::WATER);
+}
+
+/// Result of moving a box through the world.
+#[derive(Debug, Clone, Copy)]
+pub struct MoveResult {
+    pub delta: DVec3,
+    pub hit: [bool; 3],
+}
+
+/// Moves `aabb` by `d`, resolving Y first, then X, then Z.
+pub fn move_aabb(world: &impl BlockAccess, aabb: Aabb, d: DVec3) -> MoveResult {
+    let mut b = aabb;
+    let mut out = DVec3::ZERO;
+    let mut hit = [false; 3];
+    for axis in [1usize, 0, 2] {
+        let want = d[axis];
+        let got = clip_axis(world, &b, axis, want);
+        hit[axis] = (got - want).abs() > EPS;
+        let mut off = DVec3::ZERO;
+        off[axis] = got;
+        b = b.offset(off);
+        out[axis] = got;
+    }
+    MoveResult { delta: out, hit }
+}
+
+#[inline]
+fn approach(current: f64, target: f64, factor: f64) -> f64 {
+    current + (target - current) * factor
+}
+
+/// Exponential smoothing factor for a rate (1/s), frame-rate independent.
+#[inline]
+fn smoothing(rate: f64) -> f64 {
+    1.0 - (-rate * DT).exp()
+}
+
+/// Advances the player by one fixed tick.
+pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
+    if s.spectator {
+        step_spectator(s, input, world);
+        return;
+    }
+    if input.has(buttons::TOGGLE_FLY) {
+        s.flying = !s.flying;
+        if s.flying {
+            s.vel.y = 0.0;
+        }
+    }
+    let jump = input.has(buttons::JUMP);
+    let sneak = input.has(buttons::SNEAK);
+    let sprint = input.has(buttons::SPRINT) && input.forward > 0 && !sneak;
+    s.sneaking = sneak && !s.flying;
+    s.in_water = touches_block(world, &s.aabb(), crate::blocks::WATER);
+
+    let (sy, cy) = (input.yaw as f64).sin_cos();
+    let forward = DVec3::new(-sy, 0.0, -cy);
+    let right = DVec3::new(cy, 0.0, -sy);
+    let mut wish = forward * input.forward.clamp(-1, 1) as f64 + right * input.strafe.clamp(-1, 1) as f64;
+    if wish.length_squared() > 1e-12 {
+        wish = wish.normalize();
+    }
+
+    if s.flying {
+        let speed = if sprint { FLY_SPRINT_SPEED } else { FLY_SPEED };
+        let k = smoothing(10.0);
+        s.vel.x = approach(s.vel.x, wish.x * speed, k);
+        s.vel.z = approach(s.vel.z, wish.z * speed, k);
+        let vertical = (jump as i32 - sneak as i32) as f64 * FLY_VERTICAL_SPEED * if sprint { 2.0 } else { 1.0 };
+        s.vel.y = approach(s.vel.y, vertical, k);
+    } else if s.in_water {
+        let speed = if sprint { SWIM_SPEED * 1.4 } else { SWIM_SPEED };
+        let k = smoothing(6.0);
+        s.vel.x = approach(s.vel.x, wish.x * speed, k);
+        s.vel.z = approach(s.vel.z, wish.z * speed, k);
+        if jump {
+            s.vel.y = approach(s.vel.y, 3.2, smoothing(8.0));
+        } else {
+            s.vel.y = approach(s.vel.y - 9.0 * DT, -2.5, smoothing(3.0)).max(-4.0);
+        }
+    } else {
+        let speed = if s.sneaking {
+            SNEAK_SPEED
+        } else if sprint {
+            SPRINT_SPEED
+        } else {
+            WALK_SPEED
+        };
+        let k = if s.on_ground { smoothing(20.0) } else { smoothing(2.5) };
+        s.vel.x = approach(s.vel.x, wish.x * speed, k);
+        s.vel.z = approach(s.vel.z, wish.z * speed, k);
+        if s.on_ground && jump {
+            s.vel.y = JUMP_VELOCITY;
+            if sprint {
+                s.vel += forward * 1.2;
+            }
+        }
+        s.vel.y = (s.vel.y - GRAVITY * DT).max(-TERMINAL_VELOCITY);
+    }
+
+    let mut d = s.vel * DT;
+    let aabb = s.aabb();
+
+    // Sneaking on the ground never walks off a ledge higher than LEDGE_STEP.
+    if s.on_ground && s.sneaking && d.y <= 0.0 {
+        let probe = |dx: f64, dz: f64| any_collision(world, &aabb.offset(DVec3::new(dx, -LEDGE_STEP, dz)));
+        let shrink = |v: f64| {
+            if v.abs() < 0.05 { 0.0 } else { v - 0.05 * v.signum() }
+        };
+        while d.x != 0.0 && !probe(d.x, 0.0) {
+            d.x = shrink(d.x);
+        }
+        while d.z != 0.0 && !probe(0.0, d.z) {
+            d.z = shrink(d.z);
+        }
+        while d.x != 0.0 && d.z != 0.0 && !probe(d.x, d.z) {
+            d.x = shrink(d.x);
+            d.z = shrink(d.z);
+        }
+    }
+
+    let r = move_aabb(world, aabb, d);
+    s.pos += r.delta;
+    s.on_ground = r.hit[1] && d.y < 0.0;
+    if r.hit[0] {
+        s.vel.x = 0.0;
+    }
+    if r.hit[1] {
+        s.vel.y = 0.0;
+    }
+    if r.hit[2] {
+        s.vel.z = 0.0;
+    }
+    // Swimming into a wall with jump held hops out of the water.
+    if s.in_water && jump && (r.hit[0] || r.hit[2]) {
+        s.vel.y = 5.5;
+    }
+    if s.flying && s.on_ground {
+        s.flying = false;
+    }
+}
+
+/// True if a block at `p` would overlap the player.
+pub fn block_intersects_player(state: &PlayerState, p: IVec3) -> bool {
+    state.aabb().intersects(&Aabb::block(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::*;
+    use rustc_hash::FxHashMap;
+
+    /// Infinite test world: floor below y=0, plus explicit overrides.
+    struct TestWorld {
+        overrides: FxHashMap<IVec3, BlockId>,
+    }
+    impl BlockAccess for TestWorld {
+        fn block(&self, p: IVec3) -> Option<BlockId> {
+            Some(*self.overrides.get(&p).unwrap_or(if p.y < 0 { &STONE } else { &AIR }))
+        }
+    }
+    fn world() -> TestWorld {
+        TestWorld { overrides: FxHashMap::default() }
+    }
+
+    fn run(s: &mut PlayerState, input: InputCmd, w: &TestWorld, ticks: usize) {
+        for _ in 0..ticks {
+            step(s, &input, w);
+        }
+    }
+
+    #[test]
+    fn spectator_passes_through_terrain_and_hovers() {
+        let w = world();
+        let mut s = PlayerState { pos: DVec3::new(0.5, 5.0, 0.5), spectator: true, ..Default::default() };
+        // No gravity: idle spectators stay put.
+        run(&mut s, InputCmd::default(), &w, 120);
+        assert!((s.pos.y - 5.0).abs() < 1e-9);
+        // Descend straight through the solid floor.
+        let down = InputCmd { buttons: buttons::SNEAK, speed_level: SPECTATOR_DEFAULT_LEVEL, ..Default::default() };
+        run(&mut s, down, &w, 240);
+        assert!(s.pos.y < -10.0, "stopped at {}", s.pos.y);
+        // Faster levels go further in the same time.
+        let fwd = |level| {
+            let mut t = PlayerState { spectator: true, ..Default::default() };
+            run(&mut t, InputCmd { forward: 1, speed_level: level, ..Default::default() }, &w, 60);
+            -t.pos.z
+        };
+        assert!(fwd(8) > fwd(3) * 4.0 && fwd(3) > fwd(0) * 2.0);
+    }
+
+    #[test]
+    fn falls_and_lands_exactly_on_floor() {
+        let w = world();
+        let mut s = PlayerState { pos: DVec3::new(0.5, 20.0, 0.5), ..Default::default() };
+        run(&mut s, InputCmd::default(), &w, 240);
+        assert!(s.on_ground);
+        assert!((s.pos.y - 0.0).abs() < 1e-9, "y = {}", s.pos.y);
+        assert_eq!(s.vel.y, 0.0);
+    }
+
+    #[test]
+    fn no_tunneling_at_terminal_velocity() {
+        let mut w = world();
+        // A single-block-thick platform far above the floor.
+        for x in -2..=2 {
+            for z in -2..=2 {
+                w.overrides.insert(IVec3::new(x, 100, z), STONE);
+            }
+        }
+        let mut s = PlayerState { pos: DVec3::new(0.5, 3000.0, 0.5), ..Default::default() };
+        run(&mut s, InputCmd::default(), &w, 60 * 60);
+        assert!((s.pos.y - 101.0).abs() < 1e-9, "landed at {}", s.pos.y);
+    }
+
+    #[test]
+    fn walls_stop_horizontal_motion() {
+        let mut w = world();
+        for y in 0..3 {
+            for z in -5..5 {
+                w.overrides.insert(IVec3::new(3, y, z), STONE);
+            }
+        }
+        let mut s = PlayerState { pos: DVec3::new(0.5, 0.0, 0.5), on_ground: true, ..Default::default() };
+        // yaw = -90deg looks toward +X.
+        let input = InputCmd { yaw: -std::f32::consts::FRAC_PI_2, forward: 1, ..Default::default() };
+        run(&mut s, input, &w, 120);
+        assert!((s.pos.x - (3.0 - PLAYER_HALF_WIDTH)).abs() < 1e-9, "x = {}", s.pos.x);
+    }
+
+    #[test]
+    fn jump_clears_one_block() {
+        let mut w = world();
+        for z in -5..5 {
+            w.overrides.insert(IVec3::new(2, 0, z), STONE);
+        }
+        let mut s = PlayerState { pos: DVec3::new(0.5, 0.0, 0.5), on_ground: true, ..Default::default() };
+        let input = InputCmd {
+            yaw: -std::f32::consts::FRAC_PI_2,
+            forward: 1,
+            buttons: buttons::JUMP,
+            ..Default::default()
+        };
+        run(&mut s, input, &w, 90);
+        assert!(s.pos.x > 3.0, "x = {}", s.pos.x);
+    }
+
+    #[test]
+    fn sneaking_does_not_walk_off_ledges() {
+        let mut w = world();
+        // Raised platform x in [0, 4), y = 0 top surface at y = 1... edge at x = 4.
+        for x in 0..4 {
+            for z in -3..3 {
+                w.overrides.insert(IVec3::new(x, 0, z), STONE);
+            }
+        }
+        let mut s = PlayerState { pos: DVec3::new(2.5, 1.0, 0.5), on_ground: true, ..Default::default() };
+        let input = InputCmd {
+            yaw: -std::f32::consts::FRAC_PI_2,
+            forward: 1,
+            buttons: buttons::SNEAK,
+            ..Default::default()
+        };
+        run(&mut s, input, &w, 240);
+        assert!((s.pos.y - 1.0).abs() < 1e-9, "fell to {}", s.pos.y);
+        assert!(s.pos.x < 4.0 + PLAYER_HALF_WIDTH);
+    }
+
+    #[test]
+    fn deterministic() {
+        let w = world();
+        let mut a = PlayerState { pos: DVec3::new(0.5, 5.0, 0.5), ..Default::default() };
+        let mut b = a;
+        for i in 0..500u32 {
+            let input = InputCmd {
+                seq: i,
+                yaw: i as f32 * 0.01,
+                forward: (i % 3) as i8 - 1,
+                strafe: (i % 5 == 0) as i8,
+                buttons: if i % 40 == 0 { buttons::JUMP } else { 0 },
+                ..Default::default()
+            };
+            step(&mut a, &input, &w);
+            step(&mut b, &input, &w);
+        }
+        assert_eq!(a, b);
+    }
+}

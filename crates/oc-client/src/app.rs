@@ -1,0 +1,608 @@
+//! Window, event loop and the app's top-level state: menus, the running
+//! session (an integrated server plus the client), and settings.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oc_core::ViewDistance;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+
+use crate::game::{self, Game, GpuInfo};
+use crate::gui::{Gui, GuiState};
+use crate::input::Input;
+use crate::menu::{self, MenuAction, MenuContext, PlayRequest, Screen};
+use crate::mesher::BlockTable;
+use crate::render::ui::UiBatch;
+use crate::render::{Camera, FrameInput, Renderer, textures};
+use crate::settings::{Action, Paths, Settings};
+use crate::workers::Workers;
+
+/// What to do once the window is up.
+pub enum Launch {
+    Title,
+    Play(PlayRequest),
+}
+
+pub struct AppOptions {
+    pub paths: Paths,
+    pub settings: Settings,
+    pub launch: Launch,
+    pub width: u32,
+    pub height: u32,
+    pub gen_threads: usize,
+    pub client_threads: usize,
+    /// Automated capture: write this file, then exit.
+    pub screenshot: Option<PathBuf>,
+    pub screenshot_delay: f32,
+    /// Screens to open on top at startup (for captures and quick access).
+    pub open_menu: Option<String>,
+    pub open_console: Option<String>,
+    /// Commands to run once in the first world opened.
+    pub exec: Vec<String>,
+}
+
+struct Gfx {
+    window: Arc<Window>,
+    renderer: Renderer,
+    gpu: GpuInfo,
+    table: BlockTable,
+    icons: Vec<u16>,
+}
+
+struct Session {
+    server: Option<oc_server::ServerHandle>,
+    game: Game,
+    name: String,
+    started: Instant,
+    reported_loaded: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.game.disconnect();
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+    }
+}
+
+pub struct App {
+    opts: AppOptions,
+    settings: Settings,
+    gfx: Option<Gfx>,
+    input: Input,
+    gui: GuiState,
+    ui: UiBatch,
+    menus: Vec<Screen>,
+    session: Option<Session>,
+    launch: Option<Launch>,
+    grabbed: bool,
+    focused: bool,
+    last_frame: Instant,
+    started: Instant,
+    /// Settings changed since the last save.
+    settings_dirty: bool,
+    capture: Option<Capture>,
+    exit_requested: bool,
+    pub error: Option<anyhow::Error>,
+}
+
+struct Capture {
+    path: PathBuf,
+    ready_since: Option<Instant>,
+    requested: bool,
+}
+
+impl App {
+    pub fn new(mut opts: AppOptions) -> Self {
+        let launch = std::mem::replace(&mut opts.launch, Launch::Title);
+        let settings = opts.settings.clone();
+        let capture = opts.screenshot.clone().map(|path| Capture { path, ready_since: None, requested: false });
+        Self {
+            launch: Some(launch),
+            settings,
+            gfx: None,
+            input: Input::default(),
+            gui: GuiState::default(),
+            ui: UiBatch::default(),
+            menus: Vec::new(),
+            session: None,
+            grabbed: false,
+            focused: true,
+            last_frame: Instant::now(),
+            started: Instant::now(),
+            settings_dirty: false,
+            capture,
+            exit_requested: false,
+            error: None,
+            opts,
+        }
+    }
+
+    fn init(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+        let mut attrs = Window::default_attributes()
+            .with_title("OpenCraft")
+            .with_inner_size(LogicalSize::new(self.opts.width, self.opts.height));
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            // The click that focuses the window must not press a button.
+            attrs = attrs.with_accepts_first_mouse(false);
+        }
+        if self.settings.fullscreen && self.capture.is_none() {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let window = Arc::new(event_loop.create_window(attrs)?);
+        let texture_set = textures::generate();
+        let renderer = pollster::block_on(Renderer::new(Arc::clone(&window), self.settings.vsync, &texture_set))?;
+        let table = BlockTable::new(|name| texture_set.layer(name));
+        let icons = oc_core::BlockId::all().map(|b| texture_set.layer(b.def().textures.side)).collect();
+        let gpu = GpuInfo { present_mode: format!("{:?}", renderer.present_mode()), adapter: renderer.adapter_summary() };
+        self.gfx = Some(Gfx { window, renderer, gpu, table, icons });
+
+        match self.launch.take().unwrap_or(Launch::Title) {
+            Launch::Title => self.menus.push(Screen::title(&self.opts.paths)),
+            Launch::Play(req) => {
+                if let Err(e) = self.start_session(req) {
+                    self.menus.push(Screen::title(&self.opts.paths));
+                    self.menus.push(Screen::Message { title: "Couldn't open world".into(), body: format!("{e:#}") });
+                }
+            }
+        }
+        if let Some(name) = self.opts.open_menu.clone() {
+            self.open_named_menu(&name);
+        }
+        if let (Some(text), Some(s)) = (self.opts.open_console.clone(), &mut self.session) {
+            s.game.console.open(&text, &Default::default());
+        }
+        Ok(())
+    }
+
+    fn open_named_menu(&mut self, name: &str) {
+        let screen = match name {
+            "title" => Screen::title(&self.opts.paths),
+            "worlds" => Screen::Worlds(menu::WorldsScreen::new(&self.opts.paths)),
+            "create" => Screen::CreateWorld(menu::CreateWorldScreen::new(&self.opts.paths)),
+            "settings" => Screen::settings(&self.settings),
+            "controls" => Screen::controls(),
+            "pause" if self.session.is_some() => Screen::Pause,
+            other => {
+                tracing::warn!("unknown menu '{other}' (title, worlds, create, settings, controls, pause)");
+                return;
+            }
+        };
+        if self.session.is_none() && self.menus.is_empty() {
+            self.menus.push(Screen::title(&self.opts.paths));
+        }
+        self.menus.push(screen);
+    }
+
+    fn start_session(&mut self, req: PlayRequest) -> anyhow::Result<()> {
+        self.end_session();
+        let gfx = self.gfx.as_mut().expect("graphics initialised");
+        let server = oc_server::start(oc_server::ServerConfig {
+            world_dir: req.dir.clone(),
+            seed: req.seed,
+            worker_threads: self.opts.gen_threads,
+            autosave_interval: Duration::from_secs(30),
+        })?;
+        let workers = Workers::new(self.opts.client_threads, gfx.table.clone());
+        let mut game = Game::new(server.connect(), Arc::clone(&server.stats), &self.settings, workers, gfx.icons.clone());
+        for cmd in self.opts.exec.drain(..) {
+            game.run_command(cmd.trim_start_matches('/'));
+        }
+        gfx.renderer.clear_meshes();
+        gfx.window.set_title(&format!("OpenCraft - {}", req.name));
+        tracing::info!(world = %req.name, dir = %req.dir.display(), "opening world");
+        self.session = Some(Session { server: Some(server), game, name: req.name, started: Instant::now(), reported_loaded: false });
+        self.menus.clear();
+        Ok(())
+    }
+
+    fn end_session(&mut self) {
+        if let Some(s) = self.session.take() {
+            tracing::info!(world = %s.name, "closing world");
+            drop(s); // disconnects and saves
+        }
+        if let Some(gfx) = &mut self.gfx {
+            gfx.renderer.clear_meshes();
+            gfx.window.set_title("OpenCraft");
+        }
+    }
+
+    fn save_settings(&mut self) {
+        if !self.settings_dirty {
+            return;
+        }
+        self.settings_dirty = false;
+        if let Err(e) = self.settings.save(&self.opts.paths.settings()) {
+            tracing::error!("saving settings: {e:#}");
+        }
+    }
+
+    /// Pushes settings to the renderer, window and game.
+    fn apply_settings(&mut self) {
+        self.settings.sanitize();
+        if let Some(gfx) = &mut self.gfx {
+            gfx.renderer.set_vsync(self.settings.vsync);
+            gfx.gpu.present_mode = format!("{:?}", gfx.renderer.present_mode());
+            let is_fs = gfx.window.fullscreen().is_some();
+            if is_fs != self.settings.fullscreen && self.capture.is_none() {
+                gfx.window.set_fullscreen(self.settings.fullscreen.then_some(Fullscreen::Borderless(None)));
+            }
+        }
+        if let Some(s) = &mut self.session {
+            s.game.apply_settings(&self.settings);
+        }
+    }
+
+    fn set_grab(&mut self, grab: bool) {
+        let Some(gfx) = &self.gfx else { return };
+        let w = &gfx.window;
+        if grab {
+            let ok = w
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            w.set_cursor_visible(!ok);
+            self.grabbed = ok;
+        } else {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+            w.set_cursor_visible(true);
+            self.grabbed = false;
+        }
+        self.input.release_all();
+    }
+
+    fn wants_grab(&self) -> bool {
+        self.focused
+            && self.capture.is_none()
+            && self.menus.is_empty()
+            && self.session.as_ref().is_some_and(|s| !s.game.wants_cursor())
+    }
+
+    /// Escape closes the innermost thing: console, then menu, else pauses.
+    fn handle_escape(&mut self) {
+        if !self.input.pressed(KeyCode::Escape) {
+            return;
+        }
+        if let Some(s) = &mut self.session
+            && s.game.console.open
+        {
+            s.game.console.close();
+            return;
+        }
+        match self.menus.last() {
+            Some(top) if top.captures_escape() => {}
+            Some(Screen::Pause) => self.menus.clear(),
+            Some(top) if top.escapable() => self.pop_menu(),
+            Some(_) => {}
+            None if self.session.is_some() => self.menus.push(Screen::Pause),
+            None => {}
+        }
+    }
+
+    fn pop_menu(&mut self) {
+        if let Some(Screen::Settings(_) | Screen::Controls(_)) = self.menus.pop() {
+            self.save_settings();
+        }
+        self.gui.clear_focus();
+        if let Some(top) = self.menus.last_mut() {
+            top.refresh(&self.opts.paths);
+        } else if self.session.is_none() {
+            self.menus.push(Screen::title(&self.opts.paths));
+        }
+    }
+
+    fn handle_menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::None => {}
+            MenuAction::Push(s) => {
+                self.gui.clear_focus();
+                self.menus.push(s);
+            }
+            MenuAction::Pop => self.pop_menu(),
+            MenuAction::Replace(s) => {
+                self.menus.pop();
+                self.gui.clear_focus();
+                self.menus.push(s);
+            }
+            MenuAction::Play(req) => {
+                let name = req.name.clone();
+                if let Err(e) = self.start_session(req) {
+                    tracing::error!("opening {name}: {e:#}");
+                    self.menus = vec![
+                        Screen::title(&self.opts.paths),
+                        Screen::Message { title: "Couldn't open world".into(), body: format!("{e:#}") },
+                    ];
+                }
+            }
+            MenuAction::Resume => self.menus.clear(),
+            MenuAction::QuitToTitle => {
+                self.end_session();
+                self.menus = vec![Screen::title(&self.opts.paths)];
+            }
+            MenuAction::QuitGame => self.exit_requested = true,
+        }
+    }
+
+    fn frame(&mut self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(0.25);
+        self.last_frame = now;
+        let (w, h) = self.gfx.as_ref().map(|g| g.renderer.size()).unwrap_or((1, 1));
+        let s = self.settings.resolved_gui_scale(h);
+        let (wf, hf) = (w as f32, h as f32);
+
+        self.handle_escape();
+        let rebinding = self.menus.last().is_some_and(|m| m.captures_escape());
+        if !rebinding && self.input.action_pressed(&self.settings, Action::Fullscreen) {
+            self.settings.fullscreen = !self.settings.fullscreen;
+            self.settings_dirty = true;
+            self.apply_settings();
+            self.save_settings();
+        }
+
+        // Game first, with controls only when nothing is in front of it.
+        let controls = self.menus.is_empty() && self.grabbed;
+        self.ui.clear();
+        if let Some(sess) = &mut self.session {
+            let gfx = self.gfx.as_mut().expect("graphics initialised");
+            if self.grabbed && self.input.mouse_delta != (0.0, 0.0) {
+                sess.game.look(self.input.mouse_delta.0, self.input.mouse_delta.1);
+            }
+            sess.game.update(dt, &self.input, controls, &mut self.gui.clipboard, (s, wf, hf), &mut gfx.renderer);
+            if !sess.reported_loaded && sess.game.is_idle() {
+                sess.reported_loaded = true;
+                tracing::info!(secs = format!("{:.2}", sess.started.elapsed().as_secs_f32()), "view fully loaded and meshed");
+            }
+            if sess.game.take_screenshot_request() {
+                let stamp = chrono_stamp();
+                let path = self.opts.paths.screenshots().join(format!("opencraft-{stamp}.png"));
+                gfx.renderer.request_screenshot(path.clone());
+                sess.game.toast(format!("Saved screenshot {}", path.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            sess.game.build_hud(&mut self.ui, s, wf, hf, &gfx.gpu, self.input.cursor);
+        }
+
+        // Menus on top.
+        if let Some(top) = self.menus.last_mut() {
+            if self.session.is_some() {
+                self.ui.rect(0.0, 0.0, wf, hf, [4, 6, 10, 150]);
+            } else {
+                title_backdrop(&mut self.ui, wf, hf);
+            }
+            let mut ctx = MenuContext {
+                settings: &mut self.settings,
+                paths: &self.opts.paths,
+                settings_changed: false,
+                in_game: self.session.is_some(),
+            };
+            let mut g = Gui::new(&mut self.ui, &self.input, &mut self.gui, s, wf, hf);
+            let action = menu::draw(top, &mut g, &mut ctx);
+            if ctx.settings_changed {
+                self.settings_dirty = true;
+                self.apply_settings();
+            }
+            self.handle_menu_action(action);
+        }
+
+        if let Some(reason) = self.session.as_ref().and_then(|s| s.game.disconnected.clone()) {
+            tracing::warn!("disconnected: {reason}");
+            self.end_session();
+            self.menus = vec![Screen::title(&self.opts.paths), Screen::Message { title: "Disconnected".into(), body: reason }];
+        }
+        self.update_capture(now);
+        self.input.end_frame();
+
+        let want = self.wants_grab();
+        if want != self.grabbed {
+            self.set_grab(want);
+        }
+
+        let gfx = self.gfx.as_mut().expect("graphics initialised");
+        match &mut self.session {
+            Some(sess) => {
+                let stats = gfx.renderer.render(&sess.game.frame(&self.ui))?;
+                sess.game.set_render_stats(stats);
+            }
+            None => {
+                let t = self.started.elapsed().as_secs_f32();
+                let frame = FrameInput {
+                    camera: Camera {
+                        pos: glam::DVec3::new(0.0, 80.0, 0.0),
+                        yaw: t * 0.02,
+                        pitch: 0.28,
+                        fov_y: 70f32.to_radians(),
+                    },
+                    sky: game::sky_params(0.06, ViewDistance { horizontal: 12, vertical: 4 }, false, t, 0.0),
+                    selection: None,
+                    ui: &self.ui,
+                };
+                gfx.renderer.render(&frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update_capture(&mut self, now: Instant) {
+        let Some(c) = &mut self.capture else { return };
+        if c.requested {
+            let pending = self.gfx.as_ref().is_some_and(|g| g.renderer.screenshot_pending());
+            if !pending {
+                self.exit_requested = true;
+            }
+            return;
+        }
+        let ready = match &self.session {
+            Some(s) => s.game.is_idle(),
+            None => true,
+        };
+        if !ready {
+            c.ready_since = None;
+            return;
+        }
+        let since = *c.ready_since.get_or_insert(now);
+        if (now - since).as_secs_f32() >= self.opts.screenshot_delay
+            && let Some(gfx) = &mut self.gfx
+        {
+            gfx.renderer.request_screenshot(c.path.clone());
+            c.requested = true;
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.end_session();
+        self.save_settings();
+    }
+}
+
+/// Darkens the sky behind title menus, heavier towards the bottom.
+fn title_backdrop(ui: &mut UiBatch, w: f32, h: f32) {
+    ui.gradient(0.0, 0.0, w, h * 0.5, [0, 0, 0, 30], [0, 0, 0, 90]);
+    ui.gradient(0.0, h * 0.5, w, h * 0.5, [0, 0, 0, 90], [0, 0, 0, 200]);
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC, for file names.
+fn chrono_stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_none()
+            && let Err(e) = self.init(event_loop)
+        {
+            self.error = Some(e);
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.gfx.is_none() {
+            return;
+        }
+        // Automated captures ignore whatever the real mouse is doing.
+        let pointer = matches!(
+            event,
+            WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+        );
+        if pointer && self.capture.is_some() {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(g) = &mut self.gfx {
+                    g.renderer.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    if self.grabbed {
+                        self.set_grab(false);
+                    }
+                    self.input.release_all();
+                    let console = self.session.as_ref().is_some_and(|s| s.game.console.open);
+                    if self.session.is_some() && self.menus.is_empty() && !console && self.capture.is_none() {
+                        self.menus.push(Screen::Pause);
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let st = m.state();
+                self.input.modifiers =
+                    crate::input::Modifiers { shift: st.shift_key(), ctrl: st.control_key(), alt: st.alt_key(), logo: st.super_key() };
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                let down = event.state == ElementState::Pressed;
+                self.input.key(code, down, event.repeat);
+                if down
+                    && let Some(text) = &event.text
+                {
+                    self.input.typed(text);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input.cursor = (position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let idx = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Right => 1,
+                    MouseButton::Middle => 2,
+                    MouseButton::Back => 3,
+                    MouseButton::Forward => 4,
+                    MouseButton::Other(_) => return,
+                };
+                self.input.mouse(idx, state == ElementState::Pressed);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.input.scroll += match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                };
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.frame() {
+                    self.error = Some(e);
+                    event_loop.exit();
+                    return;
+                }
+                if self.exit_requested {
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.grabbed
+        {
+            self.input.mouse_delta.0 += delta.0;
+            self.input.mouse_delta.1 += delta.1;
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stamps_are_civil_dates() {
+        let s = super::chrono_stamp();
+        assert_eq!(s.len(), 15);
+        assert!(s.starts_with("20"));
+    }
+}

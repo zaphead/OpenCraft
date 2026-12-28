@@ -1,0 +1,207 @@
+//! OpenCraft client entry point. Opens the title screen, or with `--new`,
+//! `--continue` or `--world` goes straight into a world run by an integrated
+//! authoritative server connected in-process.
+
+mod app;
+mod console;
+mod game;
+mod gui;
+mod input;
+mod menu;
+mod mesher;
+mod render;
+mod settings;
+mod workers;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use winit::event_loop::{ControlFlow, EventLoop};
+
+use crate::app::{AppOptions, Launch};
+use crate::menu::PlayRequest;
+use crate::settings::{Paths, Settings};
+
+#[derive(Parser, Debug, Clone)]
+#[command(name = "opencraft", version, about = "OpenCraft voxel sandbox")]
+pub struct Args {
+    /// Skip the title screen: create a fresh world and jump in.
+    #[arg(long, conflicts_with_all = ["world", "world_dir", "continue_"])]
+    pub new: bool,
+    /// Skip the title screen: open the most recently played world (or create one).
+    #[arg(long = "continue", conflicts_with_all = ["world", "world_dir"])]
+    pub continue_: bool,
+    /// Open (or create) the world with this name.
+    #[arg(long)]
+    pub world: Option<String>,
+    /// Open (or create) a world at an explicit folder.
+    #[arg(long)]
+    pub world_dir: Option<PathBuf>,
+    /// Seed for a newly created world (number or text). Ignored for existing worlds.
+    #[arg(long)]
+    pub seed: Option<String>,
+    /// Folder for settings, worlds and screenshots
+    /// (default: ~/Library/Application Support/OpenCraft).
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+
+    // Overrides for this run; settings changed in-game are still saved.
+    /// Horizontal view distance in chunks (32 blocks each).
+    #[arg(long)]
+    pub view: Option<u8>,
+    /// Vertical view distance in chunks.
+    #[arg(long)]
+    pub view_vertical: Option<u8>,
+    #[arg(long)]
+    pub fov: Option<f32>,
+    /// Mouse sensitivity multiplier (1.0 = default).
+    #[arg(long)]
+    pub sensitivity: Option<f32>,
+    /// Brightness, 0 (moody) to 1 (bright).
+    #[arg(long)]
+    pub brightness: Option<f32>,
+    /// Uncapped frame rate.
+    #[arg(long)]
+    pub no_vsync: bool,
+    #[arg(long)]
+    pub name: Option<String>,
+
+    #[arg(long, default_value_t = 1600)]
+    pub width: u32,
+    #[arg(long, default_value_t = 900)]
+    pub height: u32,
+    /// Capture a screenshot once ready (world loaded, or menus drawn), then exit.
+    #[arg(long)]
+    pub screenshot: Option<PathBuf>,
+    /// Seconds to wait once ready before the automatic screenshot.
+    #[arg(long, default_value_t = 0.5)]
+    pub screenshot_delay: f32,
+    /// Open a menu at startup: title, worlds, create, settings, controls, pause.
+    #[arg(long, hide = true)]
+    pub open_menu: Option<String>,
+    /// Open the chat/command bar at startup with this text.
+    #[arg(long, hide = true)]
+    pub open_console: Option<String>,
+    /// Run a command after joining, e.g. --exec "time set midnight" (repeatable).
+    #[arg(long = "exec", value_name = "COMMAND")]
+    pub exec: Vec<String>,
+    /// Worker threads for terrain generation (default: half the cores).
+    #[arg(long)]
+    pub gen_threads: Option<usize>,
+}
+
+impl Args {
+    fn cores() -> usize {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
+
+    fn gen_threads(&self) -> usize {
+        self.gen_threads.unwrap_or((Self::cores() / 2).max(2))
+    }
+
+    fn client_threads(&self) -> usize {
+        (Self::cores().saturating_sub(self.gen_threads()).saturating_sub(1)).max(2)
+    }
+
+    fn apply_overrides(&self, s: &mut Settings) {
+        if let Some(v) = self.view {
+            s.view_distance = v;
+        }
+        if let Some(v) = self.view_vertical {
+            s.view_vertical = v;
+        }
+        if let Some(v) = self.fov {
+            s.fov = v;
+        }
+        if let Some(v) = self.sensitivity {
+            s.mouse_sensitivity = v;
+        }
+        if let Some(v) = self.brightness {
+            s.brightness = v;
+        }
+        if self.no_vsync {
+            s.vsync = false;
+        }
+        if let Some(n) = &self.name {
+            s.player_name = n.clone();
+        }
+        s.sanitize();
+    }
+
+    fn launch(&self, paths: &Paths) -> Result<Launch> {
+        let seed = self.seed.as_deref().and_then(menu::parse_seed);
+        let worlds = paths.worlds();
+        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed });
+        Ok(if let Some(dir) = &self.world_dir {
+            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
+            req(name, dir.clone())
+        } else if let Some(name) = &self.world {
+            let name = menu::validate_world_name(name).map_err(anyhow::Error::msg).context("--world")?;
+            req(name.clone(), worlds.join(name))
+        } else if self.continue_ {
+            match menu::list_worlds(&worlds).into_iter().next() {
+                Some(w) => req(w.name, w.dir),
+                None => {
+                    let name = menu::unique_world_name(&worlds, "New World");
+                    req(name.clone(), worlds.join(name))
+                }
+            }
+        } else if self.new {
+            let name = menu::unique_world_name(&worlds, "New World");
+            req(name.clone(), worlds.join(name))
+        } else {
+            Launch::Title
+        })
+    }
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    let root = match &args.data_dir {
+        Some(d) => d.clone(),
+        None => Paths::default_root().context("no application data directory")?,
+    };
+    let paths = Paths::new(root);
+    std::fs::create_dir_all(paths.worlds()).with_context(|| format!("creating {}", paths.worlds().display()))?;
+    let mut settings = Settings::load(&paths.settings());
+    if !paths.settings().exists() {
+        // Write defaults so the file is there to inspect or edit.
+        if let Err(e) = settings.save(&paths.settings()) {
+            tracing::warn!("writing default settings: {e:#}");
+        }
+    }
+    args.apply_overrides(&mut settings);
+    tracing::info!(data = %paths.root.display(), "OpenCraft {}", env!("CARGO_PKG_VERSION"));
+
+    let opts = AppOptions {
+        launch: args.launch(&paths)?,
+        paths,
+        settings,
+        width: args.width,
+        height: args.height,
+        gen_threads: args.gen_threads(),
+        client_threads: args.client_threads(),
+        screenshot: args.screenshot.clone(),
+        screenshot_delay: args.screenshot_delay,
+        open_menu: args.open_menu.clone(),
+        open_console: args.open_console.clone(),
+        exec: args.exec.clone(),
+    };
+
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = app::App::new(opts);
+    event_loop.run_app(&mut app)?;
+    if let Some(e) = app.error.take() {
+        return Err(e);
+    }
+    Ok(())
+}

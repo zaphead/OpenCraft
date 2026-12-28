@@ -1,0 +1,39 @@
+[package]
+name = "oc-client"
+description = "OpenCraft game client: rendering, input, meshing, prediction."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "opencraft"
+path = "src/main.rs"
+
+[dependencies]
+oc-core.workspace = true
+oc-protocol.workspace = true
+oc-server.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+rustc-hash.workspace = true
+crossbeam-channel.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+png.workspace = true
+font8x8.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+arboard = { version = "3", default-features = false }
+
+[dev-dependencies]
+oc-worldgen.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

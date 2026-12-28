@@ -1,0 +1,20 @@
+//! Core voxel primitives shared by the client and the server.
+//!
+//! Everything in this crate is deterministic and free of rendering or I/O
+//! concerns so that client prediction and the authoritative server run the
+//! exact same code.
+
+pub mod block;
+pub mod codec;
+pub mod coords;
+pub mod light;
+pub mod physics;
+pub mod raycast;
+pub mod storage;
+pub mod view;
+pub mod world;
+
+pub use block::{BlockId, RenderLayer, blocks};
+pub use coords::*;
+pub use storage::{BlockStorage, LightStorage};
+pub use view::ViewDistance;

@@ -1,0 +1,14 @@
+[package]
+name = "oc-worldgen"
+description = "Deterministic, chunk-local procedural terrain generation."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oc-core.workspace = true
+glam.workspace = true
+rustc-hash.workspace = true
+parking_lot.workspace = true
+
+[lints]
+workspace = true

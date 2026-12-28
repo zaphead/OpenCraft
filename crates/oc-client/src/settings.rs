@@ -1,0 +1,397 @@
+//! Player settings and key bindings, persisted as JSON in the data folder.
+//!
+//! Every field has a default and unknown or missing fields are tolerated, so
+//! settings files survive upgrades in both directions.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use winit::keyboard::KeyCode;
+
+/// Where OpenCraft keeps settings, worlds and screenshots.
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub root: PathBuf,
+}
+
+impl Paths {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+    pub fn default_root() -> Option<PathBuf> {
+        dirs::data_dir().map(|d| d.join("OpenCraft"))
+    }
+    pub fn settings(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+    pub fn worlds(&self) -> PathBuf {
+        self.root.join("worlds")
+    }
+    pub fn screenshots(&self) -> PathBuf {
+        self.root.join("screenshots")
+    }
+}
+
+/// Something the player can bind to a key or mouse button.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Action {
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    Sprint,
+    Sneak,
+    ToggleFly,
+    Attack,
+    Use,
+    PickBlock,
+    Chat,
+    Command,
+    PlayerList,
+    ToggleSpectator,
+    ToggleHud,
+    Screenshot,
+    ToggleDebug,
+    Fullscreen,
+}
+
+impl Action {
+    pub const ALL: [Action; 19] = [
+        Action::Forward,
+        Action::Back,
+        Action::Left,
+        Action::Right,
+        Action::Jump,
+        Action::Sprint,
+        Action::Sneak,
+        Action::ToggleFly,
+        Action::Attack,
+        Action::Use,
+        Action::PickBlock,
+        Action::Chat,
+        Action::Command,
+        Action::PlayerList,
+        Action::ToggleSpectator,
+        Action::ToggleHud,
+        Action::Screenshot,
+        Action::ToggleDebug,
+        Action::Fullscreen,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Forward => "Walk forward",
+            Action::Back => "Walk backward",
+            Action::Left => "Strafe left",
+            Action::Right => "Strafe right",
+            Action::Jump => "Jump / fly up",
+            Action::Sprint => "Sprint",
+            Action::Sneak => "Sneak / fly down",
+            Action::ToggleFly => "Toggle flying",
+            Action::Attack => "Break block",
+            Action::Use => "Place block",
+            Action::PickBlock => "Pick block",
+            Action::Chat => "Open chat",
+            Action::Command => "Open command",
+            Action::PlayerList => "Player list",
+            Action::ToggleSpectator => "Toggle spectator",
+            Action::ToggleHud => "Hide HUD",
+            Action::Screenshot => "Screenshot",
+            Action::ToggleDebug => "Debug overlay",
+            Action::Fullscreen => "Fullscreen",
+        }
+    }
+
+    pub fn default_binding(self) -> Binding {
+        use KeyCode::*;
+        Binding::Key(match self {
+            Action::Forward => KeyW,
+            Action::Back => KeyS,
+            Action::Left => KeyA,
+            Action::Right => KeyD,
+            Action::Jump => Space,
+            Action::Sprint => ShiftLeft,
+            Action::Sneak => ControlLeft,
+            Action::ToggleFly => KeyF,
+            Action::Attack => return Binding::Mouse(0),
+            Action::Use => return Binding::Mouse(1),
+            Action::PickBlock => return Binding::Mouse(2),
+            Action::Chat => KeyT,
+            Action::Command => Slash,
+            Action::PlayerList => Tab,
+            Action::ToggleSpectator => KeyV,
+            Action::ToggleHud => F1,
+            Action::Screenshot => F2,
+            Action::ToggleDebug => F3,
+            Action::Fullscreen => F11,
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Binding {
+    Key(KeyCode),
+    /// 0 left, 1 right, 2 middle, 3 back, 4 forward.
+    Mouse(u8),
+    Unbound,
+}
+
+impl Binding {
+    pub fn label(self) -> String {
+        match self {
+            Binding::Key(k) => key_name(k),
+            Binding::Mouse(0) => "Left Click".into(),
+            Binding::Mouse(1) => "Right Click".into(),
+            Binding::Mouse(2) => "Middle Click".into(),
+            Binding::Mouse(n) => format!("Mouse {}", n + 1),
+            Binding::Unbound => "(none)".into(),
+        }
+    }
+}
+
+/// Keys that can't be rebound because menus rely on them.
+pub fn is_reserved(k: KeyCode) -> bool {
+    matches!(
+        k,
+        KeyCode::Escape
+            | KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::Digit4
+            | KeyCode::Digit5
+            | KeyCode::Digit6
+            | KeyCode::Digit7
+            | KeyCode::Digit8
+            | KeyCode::Digit9
+    )
+}
+
+pub fn key_name(k: KeyCode) -> String {
+    use KeyCode::*;
+    let s = match k {
+        ShiftLeft => "Left Shift",
+        ShiftRight => "Right Shift",
+        ControlLeft => "Left Ctrl",
+        ControlRight => "Right Ctrl",
+        AltLeft => "Left Option",
+        AltRight => "Right Option",
+        SuperLeft => "Left Cmd",
+        SuperRight => "Right Cmd",
+        Space => "Space",
+        Tab => "Tab",
+        Enter => "Return",
+        Backspace => "Delete",
+        CapsLock => "Caps Lock",
+        Slash => "/",
+        Backslash => "\\",
+        Period => ".",
+        Comma => ",",
+        Semicolon => ";",
+        Quote => "'",
+        BracketLeft => "[",
+        BracketRight => "]",
+        Minus => "-",
+        Equal => "=",
+        Backquote => "`",
+        ArrowUp => "Up",
+        ArrowDown => "Down",
+        ArrowLeft => "Left",
+        ArrowRight => "Right",
+        _ => {
+            let d = format!("{k:?}");
+            if let Some(rest) = d.strip_prefix("Key") {
+                return rest.to_string();
+            }
+            if let Some(rest) = d.strip_prefix("Digit") {
+                return rest.to_string();
+            }
+            if let Some(rest) = d.strip_prefix("Numpad") {
+                return format!("Num {rest}");
+            }
+            return d;
+        }
+    };
+    s.to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub player_name: String,
+    /// Vertical field of view in degrees.
+    pub fov: f32,
+    pub view_distance: u8,
+    pub view_vertical: u8,
+    /// 0 = moody (physically dark), 1 = bright (see in the dark).
+    pub brightness: f32,
+    pub vsync: bool,
+    pub fullscreen: bool,
+    /// 0 = automatic, else pixels per GUI unit.
+    pub gui_scale: u8,
+    pub show_fps: bool,
+    /// Multiplier on the base mouse sensitivity.
+    pub mouse_sensitivity: f32,
+    pub invert_y: bool,
+    pub bindings: BTreeMap<Action, Binding>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            player_name: "Player".into(),
+            fov: 75.0,
+            view_distance: 12,
+            view_vertical: 4,
+            brightness: 0.35,
+            vsync: true,
+            fullscreen: false,
+            gui_scale: 0,
+            show_fps: false,
+            mouse_sensitivity: 1.0,
+            invert_y: false,
+            bindings: Action::ALL.iter().map(|a| (*a, a.default_binding())).collect(),
+        }
+    }
+}
+
+pub const FOV_RANGE: (f32, f32) = (30.0, 110.0);
+pub const VIEW_RANGE: (u8, u8) = (2, 32);
+pub const VIEW_VERTICAL_RANGE: (u8, u8) = (1, 8);
+pub const SENSITIVITY_RANGE: (f32, f32) = (0.1, 3.0);
+pub const MAX_GUI_SCALE: u8 = 6;
+
+impl Settings {
+    pub fn binding(&self, a: Action) -> Binding {
+        self.bindings.get(&a).copied().unwrap_or_else(|| a.default_binding())
+    }
+
+    /// Clamps everything into range and fills in missing bindings.
+    pub fn sanitize(&mut self) {
+        let d = Settings::default();
+        let fin = |v: f32, def: f32| if v.is_finite() { v } else { def };
+        self.fov = fin(self.fov, d.fov).clamp(FOV_RANGE.0, FOV_RANGE.1);
+        self.view_distance = self.view_distance.clamp(VIEW_RANGE.0, VIEW_RANGE.1);
+        self.view_vertical = self.view_vertical.clamp(VIEW_VERTICAL_RANGE.0, VIEW_VERTICAL_RANGE.1);
+        self.brightness = fin(self.brightness, d.brightness).clamp(0.0, 1.0);
+        self.gui_scale = self.gui_scale.min(MAX_GUI_SCALE);
+        self.mouse_sensitivity =
+            fin(self.mouse_sensitivity, d.mouse_sensitivity).clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1);
+        self.player_name = sanitize_name(&self.player_name);
+        if self.player_name.is_empty() {
+            self.player_name = d.player_name;
+        }
+        for a in Action::ALL {
+            self.bindings.entry(a).or_insert_with(|| a.default_binding());
+        }
+    }
+
+    /// Actions sharing a binding with another action.
+    pub fn conflicts(&self) -> Vec<Action> {
+        let mut out = Vec::new();
+        for a in Action::ALL {
+            let b = self.binding(a);
+            if b != Binding::Unbound && Action::ALL.iter().any(|o| *o != a && self.binding(*o) == b) {
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let mut s = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    let backup = path.with_extension("json.bad");
+                    tracing::warn!("settings file is invalid ({e}); keeping a copy at {} and using defaults", backup.display());
+                    let _ = std::fs::copy(path, &backup);
+                    Settings::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => {
+                tracing::warn!("couldn't read settings ({e}); using defaults");
+                Settings::default()
+            }
+        };
+        s.sanitize();
+        s
+    }
+
+    /// Writes atomically (temp file + rename) so a crash never leaves a
+    /// half-written settings file.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Pixels per GUI unit for a framebuffer of `height` pixels.
+    pub fn resolved_gui_scale(&self, height: u32) -> f32 {
+        let auto = (height / 450).clamp(1, MAX_GUI_SCALE as u32);
+        if self.gui_scale == 0 { auto as f32 } else { self.gui_scale as f32 }
+    }
+}
+
+/// Printable ASCII, at most 16 characters, no surrounding spaces.
+pub fn sanitize_name(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(16).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_swap_sprint_and_sneak() {
+        let s = Settings::default();
+        assert_eq!(s.binding(Action::Sprint), Binding::Key(KeyCode::ShiftLeft));
+        assert_eq!(s.binding(Action::Sneak), Binding::Key(KeyCode::ControlLeft));
+        assert!(s.conflicts().is_empty(), "{:?}", s.conflicts());
+    }
+
+    #[test]
+    fn roundtrips_and_tolerates_partial_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut s = Settings { fov: 90.0, ..Default::default() };
+        s.bindings.insert(Action::Jump, Binding::Mouse(4));
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+
+        // Old/partial file: missing fields and bindings fall back to defaults.
+        std::fs::write(&path, r#"{"fov": 500, "bindings": {"Forward": {"Key": "ArrowUp"}}}"#).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.fov, FOV_RANGE.1);
+        assert_eq!(s.binding(Action::Forward), Binding::Key(KeyCode::ArrowUp));
+        assert_eq!(s.binding(Action::Back), Binding::Key(KeyCode::KeyS));
+        assert_eq!(s.player_name, "Player");
+
+        // Garbage: defaults, and the bad file is kept.
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        assert!(path.with_extension("json.bad").exists());
+    }
+
+    #[test]
+    fn detects_conflicts() {
+        let mut s = Settings::default();
+        s.bindings.insert(Action::Jump, Binding::Key(KeyCode::KeyW));
+        let c = s.conflicts();
+        assert!(c.contains(&Action::Jump) && c.contains(&Action::Forward));
+    }
+
+    #[test]
+    fn key_names_are_readable() {
+        assert_eq!(key_name(KeyCode::KeyQ), "Q");
+        assert_eq!(key_name(KeyCode::Digit7), "7");
+        assert_eq!(key_name(KeyCode::ShiftLeft), "Left Shift");
+        assert_eq!(key_name(KeyCode::F5), "F5");
+    }
+}

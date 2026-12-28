@@ -1,0 +1,16 @@
+[package]
+name = "oc-protocol"
+description = "Client/server message protocol and transports."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oc-core.workspace = true
+glam.workspace = true
+serde = { workspace = true, features = ["rc"] }
+postcard.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
