@@ -163,16 +163,16 @@ What is in the game today:
 - **Beyond**: islands without end, from a few blocks across to bigger than
   home. Iron gets richer further out. Rope bridges reach the near ones, and a
   glider the rest. Land out to 1,500 blocks is drawn as a simple far mesh.
-- **Below**: a rugged, dry, stony world. You can see it, but falling there
-  kills you, and everything you carried is lost. There is nothing to do down
-  there yet.
+- **Below**: a rugged, dry, stony world. Falling there kills you, and
+  everything you carried is lost, but a glider lands you safely. There is
+  nothing to do down there yet, and no way back up but `spawn` or dying.
 - **Four ages**: wood, stone, iron and steel, each with a pickaxe, axe, shovel
   and hoe. A furnace smelts iron. Steel is iron and coal in a coal fire kept
   hot by pumping a bellows beside the furnace.
 - **Getting about**: rope bridges lay themselves on from the end of the last
   piece, ladders and ropes climb, and an open glider carries you about seven
-  blocks forward for each one down, unsteadily in a storm. Too low, the air is
-  too thin to hold it up.
+  blocks forward for each one down, unsteadily in a storm. It works all the
+  way down to the stony world.
 - **Farming**: till dirt with a hoe near water, and grow wheat, carrots or
   potatoes. Damp soil grows them two and a half times as fast. Saplings grow
   into trees.

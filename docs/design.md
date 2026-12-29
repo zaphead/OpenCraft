@@ -24,8 +24,8 @@ before any other world grows. Numbers are starting points to playtest.
 
 ## The stony world
 
-About 1,000 blocks below: rugged, dry rock. It can be seen but not survived.
-It is a place to fill in later.
+About 1,000 blocks below: rugged, dry rock. A fall there kills, but a glider
+can land. It is a place to fill in later, and a way back up is still to come.
 
 ## Decisions
 
@@ -36,7 +36,7 @@ It is a place to fill in later.
 | Copper and electricity | Later. No lodestone. |
 | Enemies | None. |
 | Getting about | Rope bridges and a glider. |
-| Falling to the stony world | Kills, and leaves no bag. Dying on an island leaves one. |
+| Falling to the stony world | Kills, and leaves no bag. A glider lands you alive. Dying any other way leaves a bag. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
 | Iron | A little at home, more further out, so there is a reason to travel. |
 | Loose ground | Dry dirt holds a face 3 high, sand and gravel slide, stone stands. |

@@ -44,8 +44,6 @@ const CLIMB_SPEED: f64 = 3.0;
 /// Gliding level: speed forward, and down.
 const GLIDE_SPEED: f64 = 10.0;
 const GLIDE_SINK: f64 = 1.5;
-/// Below this the air is too thin to carry a glider, and it only falls.
-pub const GLIDE_FLOOR: f64 = 620.0;
 const EPS: f64 = 1e-7;
 
 pub mod buttons {
@@ -405,7 +403,7 @@ fn glide(s: &mut PlayerState, input: &InputCmd, forward: DVec3) {
     let look = (input.pitch as f64).sin();
     let dive = (-look).clamp(0.0, 1.0);
     let flare = look.clamp(0.0, 0.6);
-    let mut speed = GLIDE_SPEED + 14.0 * dive - 6.0 * flare;
+    let speed = GLIDE_SPEED + 14.0 * dive - 6.0 * flare;
     let mut sink = GLIDE_SINK + 16.0 * dive * dive + 1.2 * flare;
     let wind = s.wind as f64 / 255.0;
     let mut push = DVec3::ZERO;
@@ -415,9 +413,6 @@ fn glide(s: &mut PlayerState, input: &InputCmd, forward: DVec3) {
         push = DVec3::new((p.x + p.y).sin(), 0.0, (p.z - p.y).cos()) * 5.0 * wind;
         sink += (1.5 + 3.0 * (p.x * 1.7 + p.z * 1.3).sin()) * wind;
     }
-    let thin = ((GLIDE_FLOOR - s.pos.y) / 40.0).clamp(0.0, 1.0);
-    sink += (TERMINAL_VELOCITY - sink) * thin;
-    speed *= 1.0 - 0.8 * thin;
     let k = smoothing(1.8);
     s.vel.x = approach(s.vel.x, forward.x * speed + push.x, k);
     s.vel.z = approach(s.vel.z, forward.z * speed + push.z, k);
@@ -798,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn gliders_carry_far_and_give_out_in_thin_air() {
+    fn gliders_carry_far_at_any_height() {
         let w = world();
         let mut s = PlayerState { pos: DVec3::new(0.5, 1000.0, 0.5), can_glide: true, ..Default::default() };
         run(&mut s, InputCmd::default(), &w, 30);
@@ -817,6 +812,6 @@ mod tests {
         assert!(!none.gliding);
         let mut low = PlayerState { pos: DVec3::new(0.5, 500.0, 0.5), can_glide: true, gliding: true, ..Default::default() };
         run(&mut low, InputCmd::default(), &w, 180);
-        assert!(low.vel.y < -60.0, "still flying at {}", low.vel.y);
+        assert!(low.gliding && low.vel.y > -3.0, "sinking at {}", low.vel.y);
     }
 }

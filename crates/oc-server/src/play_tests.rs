@@ -315,6 +315,38 @@ fn falling_to_the_stony_world_loses_everything_and_a_glider_saves_you() {
     assert!((me_at(&g).y - g.s.clients[0].fall_from).abs() < 0.5, "the fall is over");
 }
 
+#[test]
+fn a_glider_lands_you_alive_in_the_stony_world() {
+    let mut g = Game::new();
+    let p = me_at(&g);
+    let ground = g.s.world.generator().islands().stony_height(p.x as i32, p.z as i32) as f64;
+    g.hold("glider", 1);
+    g.go(DVec3::new(p.x, ground + 120.0, p.z));
+    g.tick(2);
+    // Falling from the islands, and only opening it near the ground.
+    g.s.clients[0].fall_from = 980.0;
+    g.press(20, 0, 0.0, 0);
+    g.press(2, 0, 0.0, buttons::JUMP);
+    for _ in 0..2000 {
+        g.press(1, 0, 0.0, 0);
+        if g.s.clients[0].state.on_ground {
+            break;
+        }
+    }
+    g.press(40, 0, 0.0, 0);
+    let me = &g.s.clients[0];
+    assert!(me.state.on_ground && me.state.pos.y < 400.0, "at {}", me.state.pos);
+    assert!(me.vitals.health > 19.0, "landed with {}", me.vitals.health);
+    assert_eq!(g.count("glider"), 1);
+
+    // Folding it away too high up is still the end of you.
+    g.go(DVec3::new(p.x, ground + 12.0, p.z));
+    g.s.clients[0].fall_from = 980.0;
+    g.press(60, 0, 0.0, 0);
+    assert!(me_at(&g).y > 900.0, "still down at {}", me_at(&g));
+    assert_eq!(g.count("glider"), 0);
+}
+
 fn me_at(g: &Game) -> DVec3 {
     g.s.clients[0].state.pos
 }
