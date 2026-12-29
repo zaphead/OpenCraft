@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use glam::{DVec3, IVec3, Vec3};
+use glam::{DVec3, IVec2, IVec3, Vec3};
 use oc_core::block::side_from_yaw;
 use oc_core::blocks::*;
 use oc_core::entity::Animal;
@@ -41,6 +41,7 @@ use crate::far::FarWatch;
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
 use crate::creatures::Creatures;
+use crate::waters::Waters;
 use crate::vitals_hud::Condition;
 
 /// Where finished chunk meshes go (the GPU renderer, or nothing in tests).
@@ -215,6 +216,7 @@ pub struct Game {
     particles: Particles,
     flames: Flames,
     models: ModelBatch,
+    waters: Waters,
     art: Arc<ItemArt>,
     screen: Option<InvScreen>,
     held_changed: Option<Instant>,
@@ -239,6 +241,12 @@ pub struct Game {
     last_frame: Instant,
     /// Last frame's camera position and direction, for aiming over the shoulder.
     view_cam: Option<(DVec3, DVec3)>,
+}
+
+/// Water, standing or falling, or the air that takes its place: the chunk's
+/// mesh has none of it.
+fn loose_water(b: BlockId) -> bool {
+    b.is_air() || b.is_water() || b == oc_core::blocks::WATERFALL
 }
 
 impl Game {
@@ -302,6 +310,7 @@ impl Game {
             particles: Particles::default(),
             flames: Flames::default(),
             models: ModelBatch::default(),
+            waters: Waters::default(),
             art,
             screen: None,
             held_changed: None,
@@ -603,7 +612,17 @@ impl Game {
         let ease = 1.0 - (-dt * 0.5).exp();
         self.weather.rain += (self.weather_told.rain - self.weather.rain) * ease;
         self.weather.wind += (self.weather_told.wind - self.weather.wind) * ease;
-        self.moving.update(dt, &self.world);
+        for c in &changes.chunks {
+            self.waters.relight(IVec2::new(c.0.x, c.0.z));
+        }
+        self.waters.update(dt, &self.world);
+        self.moving.update(dt, &self.world, self.state.pos, &mut self.particles, &self.art);
+        let splashes = self.waters.splashes(self.state.pos, 40.0);
+        // Wide falls share out what a narrow one makes.
+        let share = (60.0 / splashes.len().max(1) as f32).min(1.0);
+        for s in splashes {
+            self.particles.splash(s.at, s.drop, dt, share, &self.art);
+        }
         self.step_lag *= (-dt as f64 * 13.0).exp();
         if let Some(far) = &mut self.far {
             far.update(self.state.pos);
@@ -778,6 +797,7 @@ impl Game {
                 })
             },
             world: Some(&self.world),
+            water: Some(&self.waters),
             held_light,
             models: &self.models,
             ui,
@@ -833,6 +853,12 @@ impl Game {
                         self.server_block(p, b, changes);
                     }
                 }
+                ServerMsg::Water(surfaces) => {
+                    for s in surfaces {
+                        self.waters.touch(IVec3::new(s.x, s.bed, s.z));
+                        self.world.water.set(s);
+                    }
+                }
                 ServerMsg::HeightUpdates { pos, cells } => {
                     for (cell, top, bottom) in cells {
                         let (x, z) = ((cell as i32) & 31, (cell as i32) >> 5);
@@ -884,6 +910,7 @@ impl Game {
                     self.you.died = Some((Instant::now(), reason));
                 }
                 ServerMsg::Falling(falls) => self.moving.fall(falls),
+                ServerMsg::Rubble(pieces) => self.moving.tumble(pieces),
                 ServerMsg::Goal(g) => self.guide.set_goal(g),
                 ServerMsg::Creak(cells) => {
                     for p in cells.into_iter().take(12) {
@@ -928,6 +955,7 @@ impl Game {
             return;
         }
         renderer.remove_mesh(pos);
+        self.waters.look(IVec2::new(pos.0.x, pos.0.z));
         self.moving.forget(pos);
         self.flames.forget(pos);
         self.dirty.remove(&pos);
@@ -938,6 +966,10 @@ impl Game {
             if *n == 0 {
                 self.column_refs.remove(&col);
                 self.world.remove_column(col);
+                let over = col.0;
+                if (0..2).all(|layer| !self.world.columns.contains_key(&ColumnPos(over, layer))) {
+                    self.world.water.forget(over);
+                }
             }
         }
         // Neighbours lose a face neighbour; their border faces must be rebuilt.
@@ -998,6 +1030,7 @@ impl Game {
                 p.light
             };
             self.world.insert_chunk(p.pos, p.blocks, light, changes);
+            self.waters.look(IVec2::new(p.pos.0.x, p.pos.0.z));
             for (b, id) in pending.queued {
                 self.world.set_block(b, id, changes);
             }
@@ -1371,6 +1404,7 @@ impl Game {
     fn predict_edit(&mut self, seq: u32, pos: IVec3, block: BlockId, changes: &mut LightChanges) {
         let old = self.world.block(pos).unwrap_or(AIR);
         self.world.set_block(pos, block, changes);
+        self.waters.touch(pos);
         self.pending_edits.push_back(PendingEdit { seq, pos, old });
         self.mark_urgent(pos);
     }
@@ -1396,8 +1430,13 @@ impl Game {
         }
         if self.pending_edits.iter().any(|e| e.pos == pos) {
             self.server_blocks.insert(pos, block);
+        } else if loose_water(block) && self.world.block(pos).is_some_and(|b| b != block && loose_water(b)) {
+            // Nothing in the chunk's mesh looks any different.
+            self.world.set_block(pos, block, &mut LightChanges::default());
+            self.waters.touch(pos);
         } else if self.world.set_block(pos, block, changes).is_some() {
             self.mark_urgent(pos);
+            self.waters.touch(pos);
         }
     }
 
@@ -1412,6 +1451,7 @@ impl Game {
                 && self.world.block(e.pos) != Some(b)
             {
                 self.world.set_block(e.pos, b, changes);
+                self.waters.touch(e.pos);
                 self.mark_urgent(e.pos);
             }
         }

@@ -162,6 +162,10 @@ fn smoke(x: u32, y: u32) -> Rgba {
     shade([0.34, 0.32, 0.31], 0.75 + rnd(x, y, 144) * 0.5)
 }
 
+fn spray(x: u32, y: u32) -> Rgba {
+    shade([0.72, 0.85, 0.91], 0.9 + rnd(x, y, 146) * 0.2)
+}
+
 fn spark(x: u32, y: u32) -> Rgba {
     if rnd(x / 4, y / 4, 145) > 0.5 { [1.0, 0.78, 0.30, 1.0] } else { [1.0, 0.52, 0.14, 1.0] }
 }
@@ -346,6 +350,7 @@ pub fn generate() -> TextureSet {
         ("wall_torch_side", wall_torch_side),
         ("torch_top", torch_top),
         ("smoke", smoke),
+        ("spray", spray),
         ("spark", spark),
         ("coal_ore", coal_ore),
         ("azure_crystal", azure_crystal),

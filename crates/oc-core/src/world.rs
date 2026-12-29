@@ -9,6 +9,7 @@ use glam::{DVec3, IVec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::light::{self, LightChanges};
+use crate::water::Surfaces;
 use crate::{
     BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, LightStorage, blocks,
     column_index, split_block,
@@ -19,36 +20,41 @@ use crate::{
 pub trait BlockAccess {
     fn block(&self, p: IVec3) -> Option<BlockId>;
 
+    /// Water surfaces known better than blocks tell.
+    fn surfaces(&self) -> Option<&Surfaces> {
+        None
+    }
+
     /// Height of the water in a cell, or negative infinity if it's dry.
     fn water_top(&self, p: IVec3) -> f64 {
-        match self.block(p) {
-            Some(b) if b.is_water() => p.y as f64 + b.water_depth(),
-            _ => f64::NEG_INFINITY,
+        let Some(b) = self.block(p) else { return f64::NEG_INFINITY };
+        if b == blocks::WATERFALL {
+            return p.y as f64 + 1.0;
+        }
+        if b.holds_water() {
+            return f64::NEG_INFINITY;
+        }
+        match self.surfaces().and_then(|s| s.over(p)) {
+            Some(s) => (s.top as f64).min(p.y as f64 + 1.0),
+            None if b.is_water() => p.y as f64 + b.water_depth(),
+            None => f64::NEG_INFINITY,
         }
     }
 }
 
-/// Velocity of moving water at a point: rivers keep their course, falls go
-/// straight down, and spilled water runs towards wherever it's shallower.
+/// How fast falling water carries you down.
+pub const FALL_SPEED: f64 = 9.0;
+
+/// Velocity of moving water at a point.
 pub fn current(world: &(impl BlockAccess + ?Sized), p: DVec3) -> DVec3 {
     let c = p.floor().as_ivec3();
-    match world.block(c) {
-        Some(b) if b.flow_depth().is_some() => {
-            let here = b.water_depth();
-            let mut run = DVec3::ZERO;
-            for d in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
-                if let Some(n) = world.block(c + d)
-                    && !n.def().solid
-                {
-                    run += d.as_dvec3() * (here - n.water_depth());
-                }
-            }
-            run.normalize_or_zero() * 1.6
-        }
-        Some(blocks::WATERFALL) => DVec3::NEG_Y * 14.0,
-        Some(b) => b.river_course().map_or(DVec3::ZERO, |(x, z)| DVec3::new(x, 0.0, z) * 1.4),
-        None => DVec3::ZERO,
+    if world.block(c) == Some(blocks::WATERFALL) {
+        return DVec3::NEG_Y * FALL_SPEED;
     }
+    world.surfaces().and_then(|s| s.over(c)).map_or(DVec3::ZERO, |s| {
+        let [x, z] = s.speed();
+        DVec3::new(x as f64, 0.0, z as f64)
+    })
 }
 
 pub struct ChunkData {
@@ -99,6 +105,7 @@ pub struct ColumnData {
 pub struct VoxelWorld {
     pub chunks: FxHashMap<ChunkPos, ChunkData>,
     pub columns: FxHashMap<ColumnPos, ColumnData>,
+    pub water: Surfaces,
 }
 
 impl BlockAccess for VoxelWorld {
@@ -106,6 +113,10 @@ impl BlockAccess for VoxelWorld {
     fn block(&self, p: IVec3) -> Option<BlockId> {
         let (c, i) = split_block(p);
         self.chunks.get(&c).map(|ch| ch.blocks.get(i))
+    }
+
+    fn surfaces(&self) -> Option<&Surfaces> {
+        Some(&self.water)
     }
 }
 

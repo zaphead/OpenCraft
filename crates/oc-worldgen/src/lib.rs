@@ -18,7 +18,7 @@ use oc_core::blocks::*;
 use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, ChunkPos, ColumnPos, UPPER_LAYER_Y, local_index};
 
 /// Bump when generation output changes, so saves know chunks are not reproducible.
-pub const GENERATOR_VERSION: u32 = 4;
+pub const GENERATOR_VERSION: u32 = 5;
 
 const CAVE_STEP: i32 = 4;
 const LATTICE: usize = (CHUNK_SIZE / CAVE_STEP + 1) as usize;

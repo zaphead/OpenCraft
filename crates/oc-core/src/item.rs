@@ -381,8 +381,10 @@ mod tests {
             }
         }
         assert!(ItemId::for_block(AIR).is_none() && ItemId::for_block(WATER).is_none());
-        // Every selectable block has an item (so pick-block and drops work).
-        for b in BlockId::all().filter(|b| b.def().selectable) {
+        // Every selectable block has an item (so pick-block and drops work),
+        // but nobody carries off a spring.
+        assert!(ItemId::for_block(SPRING).is_none());
+        for b in BlockId::all().filter(|b| b.def().selectable && *b != SPRING) {
             assert!(ItemId::for_block(b).is_some(), "{} has no item", b.def().name);
         }
         // Named drops exist.

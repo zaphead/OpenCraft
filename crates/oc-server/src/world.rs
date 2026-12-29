@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use glam::IVec3;
 use oc_core::world::BlockAccess;
+use oc_core::water::Surfaces;
 use oc_core::world::Heights;
 use oc_core::{
     BlockId, BlockStorage, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, codec, column_index, local_index,
@@ -92,6 +93,9 @@ pub struct ServerWorld {
     generator: Arc<Generator>,
     storage: Arc<WorldStorage>,
     max_in_flight: usize,
+    pub water: Surfaces,
+    /// Chunks loaded lately, and whether they were saved ones.
+    pub arrived: Vec<(ChunkPos, bool)>,
 }
 
 impl BlockAccess for ServerWorld {
@@ -99,6 +103,10 @@ impl BlockAccess for ServerWorld {
     fn block(&self, p: IVec3) -> Option<BlockId> {
         let (c, i) = split_block(p);
         self.chunks.get(&c).and_then(|s| s.ready()).map(|ch| ch.blocks.get(i))
+    }
+
+    fn surfaces(&self) -> Option<&Surfaces> {
+        Some(&self.water)
     }
 }
 
@@ -114,6 +122,8 @@ impl ServerWorld {
             generator,
             storage,
             max_in_flight,
+            water: Surfaces::default(),
+            arrived: Vec::new(),
         }
     }
 
@@ -207,6 +217,7 @@ impl ServerWorld {
             // Already installed (e.g. by a column scan or a synchronous load).
             Some(Slot::Ready(_)) => {}
             _ => {
+                self.arrived.push((c.pos, c.from_disk));
                 self.chunks.insert(c.pos, Slot::Ready(ServerChunk::from_loaded(c)));
             }
         }
@@ -216,6 +227,7 @@ impl ServerWorld {
     fn ensure_chunk_sync(&mut self, pos: ChunkPos) -> &mut ServerChunk {
         if !matches!(self.chunks.get(&pos), Some(Slot::Ready(_))) {
             let c = load_or_generate(&self.generator, &self.storage, pos);
+            self.arrived.push((pos, c.from_disk));
             self.chunks.insert(pos, Slot::Ready(ServerChunk::from_loaded(c)));
         }
         self.chunks.get_mut(&pos).and_then(|s| s.ready_mut()).unwrap()

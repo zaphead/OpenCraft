@@ -1,17 +1,18 @@
 //! Blocks that move: those falling from one place to another, and the old
 //! mill's wheel.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
 
-use glam::{DVec3, IVec3, Vec3};
+use glam::{DVec3, IVec3, Quat, Vec3};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::block::RenderLayer;
 use oc_core::{BlockId, ChunkPos, blocks};
-use oc_protocol::Fall;
+use oc_core::rubble::{self, crumbled};
+use oc_protocol::{Fall, Piece};
 use rustc_hash::FxHashMap;
 
-use crate::fx::{ItemArt, light_at, part_tex};
+use crate::fx::{ItemArt, Particles, light_at, part_tex};
 use crate::render::{BOX_BLOCK, BOX_PART, BoxInstance, ModelBatch, ModelInstance};
 
 /// Wheels further off than this aren't drawn.
@@ -24,11 +25,30 @@ const LINGER: f32 = 0.3;
 #[derive(Default)]
 pub struct Moving {
     falls: Vec<(Fall, Instant)>,
+    rubble: Vec<Tumbling>,
     /// The wheels of each loaded chunk, found while meshing.
     wheels: FxHashMap<ChunkPos, Vec<IVec3>>,
     /// How far round they are, in turns.
     phase: f32,
 }
+
+/// A piece of loose ground on its way down.
+struct Tumbling {
+    piece: Piece,
+    /// Seconds since it was told of, before it goes, and to the end.
+    age: f64,
+    delay: f64,
+    secs: f64,
+    /// When the world caught up with it being there.
+    settled: Option<f64>,
+    landed: bool,
+}
+
+/// How long a piece is still drawn over the ground it has become, while the
+/// chunk's mesh is made again.
+const OVERLAP: f64 = 0.15;
+/// Further off than this, ground slides without crumbs and dust.
+const DUST_RANGE: f64 = 48.0;
 
 /// Parts drawn here instead of in the chunk's mesh.
 pub fn turns_visibly(b: BlockId) -> bool {
@@ -46,6 +66,13 @@ impl Moving {
         self.falls.extend(falls.into_iter().map(|f| (f, now)));
     }
 
+    pub fn tumble(&mut self, pieces: Vec<Piece>) {
+        self.rubble.extend(pieces.into_iter().map(|piece| {
+            let (delay, secs) = (piece.delay as f64 / 20.0, rubble::path_secs(&piece.path));
+            Tumbling { piece, age: 0.0, delay, secs, settled: None, landed: false }
+        }));
+    }
+
     pub fn set_wheels(&mut self, pos: ChunkPos, list: Vec<IVec3>) {
         if list.is_empty() {
             self.wheels.remove(&pos);
@@ -58,7 +85,8 @@ impl Moving {
         self.wheels.remove(&pos);
     }
 
-    pub fn update(&mut self, dt: f32, world: &VoxelWorld) {
+    pub fn update(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, particles: &mut Particles, art: &ItemArt) {
+        self.update_rubble(dt, world, eye, particles, art);
         self.falls.retain(|(f, at)| {
             let over = at.elapsed().as_secs_f32() - secs(f);
             over < 0.0 || over < LINGER && world.block(f.to).is_some_and(|b| !b.def().solid)
@@ -66,15 +94,68 @@ impl Moving {
         self.phase = (self.phase + SPEED * dt).fract();
     }
 
+    fn update_rubble(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, particles: &mut Particles, art: &ItemArt) {
+        self.rubble.retain_mut(|r| {
+            let before = r.age - r.delay;
+            r.age += dt as f64;
+            let t = r.age - r.delay;
+            let at = rubble::along(&r.piece.path, t.max(0.0)).0 + 0.25;
+            let base = crumbled(r.piece.block);
+            if at.distance_squared(eye) < DUST_RANGE * DUST_RANGE {
+                let on_its_way = t > 0.0 && t < r.secs;
+                if before <= 0.0 && t > 0.0 {
+                    particles.crumble(at, 2, 1, base, art);
+                } else if on_its_way && (t * 14.0).floor() != (before * 14.0).floor() {
+                    particles.crumble(at, 1, 0, base, art);
+                } else if t >= r.secs && !r.landed {
+                    r.landed = true;
+                    particles.crumble(at - DVec3::Y * 0.15, 3, 2, base, art);
+                }
+            }
+            if t < r.secs {
+                return true;
+            }
+            let rest = *r.piece.path.last().unwrap();
+            let (c, q) = rubble::cell(rest);
+            let there = world.block(c).is_some_and(|b| b.heap_heights().map_or(b.def().solid, |n| n[q] as i32 > rest.y & 1));
+            if there {
+                return r.age - *r.settled.get_or_insert(r.age) < OVERLAP;
+            }
+            t - r.secs < LINGER as f64 && world.block(c).is_some()
+        });
+    }
+
+    fn draw_rubble(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3) {
+        for r in &self.rubble {
+            let t = (r.age - r.delay).max(0.0);
+            let (at, roll, side) = rubble::along(&r.piece.path, t);
+            let mid = at + 0.25;
+            if mid.distance_squared(eye) > RANGE * RANGE {
+                continue;
+            }
+            // Grass is lost on the way.
+            let block = if t < r.secs * 0.5 { r.piece.block } else { crumbled(r.piece.block) };
+            let light = light_at(world, mid).max(light_at(world, mid + DVec3::Y * 0.6));
+            let axis = Vec3::new(side.z as f32, 0.0, -side.x as f32);
+            let turn = Quat::from_scaled_axis(axis * roll as f32 * FRAC_PI_2);
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| turn * a * 0.25);
+            // Textured by where in the block it was, so that it breaks off
+            // without a change.
+            let from = r.piece.path[0] & 1;
+            let lo = (from * 8).to_array().map(|v| v as u8);
+            let [size, low] = part_tex((lo, lo.map(|v| v + 8)));
+            out.boxes.push(BoxInstance::new((mid - eye).as_vec3(), axes, light, [BOX_PART, texture(art, block), size, low]));
+        }
+    }
+
     pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3) {
+        self.draw_rubble(out, art, world, eye);
         for (f, at) in &self.falls {
             let t = (at.elapsed().as_secs_f32() / secs(f)).min(1.0) as f64;
             let (from, to) = (f.from.as_dvec3(), f.to.as_dvec3());
-            // Over the edge first, then down.
-            let aside = (t * 4.0).min(1.0);
             let sinking = world.block(f.from).is_some_and(|b| b.is_water());
             let y = from.y + (to.y - from.y) * drop_curve(t, sinking);
-            let p = DVec3::new(from.x + (to.x - from.x) * aside, y, from.z + (to.z - from.z) * aside);
+            let p = from.with_y(y);
             let light = light_at(world, p + DVec3::new(0.5, 1.1, 0.5)).max(light_at(world, p + DVec3::splat(0.5)));
             push_block(out, art, f.block, (p - eye).as_vec3(), light);
         }
@@ -188,11 +269,29 @@ mod tests {
         let mut m = Moving::default();
         let world = VoxelWorld::new();
         m.fall(vec![Fall { from: IVec3::Y * 9, to: IVec3::ZERO, block: blocks::SAND, ticks: 2 }]);
-        m.update(0.01, &world);
+        let (mut dust, art) = (Particles::default(), ItemArt::default());
+        m.update(0.01, &world, DVec3::ZERO, &mut dust, &art);
         assert_eq!(m.falls.len(), 1);
         std::thread::sleep(std::time::Duration::from_millis(150));
-        m.update(0.01, &world);
+        m.update(0.01, &world, DVec3::ZERO, &mut dust, &art);
         assert!(m.falls.is_empty(), "nothing lingers where the world isn't loaded");
+    }
+
+    #[test]
+    fn pieces_shed_dust_only_while_they_move() {
+        let mut m = Moving::default();
+        let (world, art) = (VoxelWorld::new(), ItemArt::default());
+        let mut dust = Particles::default();
+        m.tumble(vec![Piece { block: blocks::GRASS, delay: 4, path: vec![IVec3::new(0, 9, 0), IVec3::new(1, 1, 0)] }]);
+        m.update(0.1, &world, DVec3::ZERO, &mut dust, &art);
+        assert_eq!((dust.len(), m.rubble.len()), (0, 1), "it hasn't let go yet");
+        for _ in 0..12 {
+            m.update(0.1, &world, DVec3::ZERO, &mut dust, &art);
+        }
+        assert!(dust.len() > 6 && m.rubble.is_empty());
+        let shed = dust.len();
+        m.update(0.1, &world, DVec3::ZERO, &mut dust, &art);
+        assert_eq!(dust.len(), shed);
     }
 
     #[test]

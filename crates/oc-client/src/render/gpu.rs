@@ -21,7 +21,8 @@ pub const BLOOM_LEVELS: usize = 5;
 
 /// Every shader, each compiled after common.wgsl.
 const SHADERS: &[(&str, &str)] = &[
-    ("world", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/world.wgsl"))),
+    ("world", include_str!("shaders/world.wgsl")),
+    ("sheets", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/sheets.wgsl"))),
     ("lines", include_str!("shaders/lines.wgsl")),
     ("ui", include_str!("shaders/ui.wgsl")),
     ("model", include_str!("shaders/model.wgsl")),
@@ -166,7 +167,8 @@ impl Layouts {
 // --- pipelines -----------------------------------------------------------------
 
 pub struct Pipelines {
-    pub translucent: wgpu::RenderPipeline,
+    pub sheets: wgpu::RenderPipeline,
+    pub curtains: wgpu::RenderPipeline,
     pub model: wgpu::RenderPipeline,
     pub boxes: wgpu::RenderPipeline,
     pub crack: wgpu::RenderPipeline,
@@ -283,18 +285,6 @@ impl Pipelines {
         let greater = wgpu::CompareFunction::Greater;
         let back = Some(wgpu::Face::Back);
 
-        let translucent = b.render(
-            "translucent",
-            &b.layout("world water", &[&layouts.globals, &layouts.page, &layouts.scene_depth]),
-            &world_module,
-            "vs_main",
-            "fs_translucent",
-            &[],
-            tri(None),
-            depth_state(false, greater),
-            &targets(HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING)),
-        );
-
         let lines = b.render(
             "lines",
             &globals_only,
@@ -383,12 +373,15 @@ impl Pipelines {
 
         let distance_module = wgsl(device, "distance");
         let water_layout = b.layout("water", &[&layouts.globals, &layouts.scene_depth]);
-        let water = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
+        let water = |label: &str, module: &wgpu::ShaderModule, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
             let blend = targets(HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING));
-            b.render(label, &water_layout, &distance_module, vs, fs, buffers, tri(None), depth_state(false, greater), &blend)
+            b.render(label, &water_layout, module, vs, fs, buffers, tri(None), depth_state(false, greater), &blend)
         };
-        let falls = water("falls", "vs_fall", "fs_fall", &[Some(super::distance::FALL_LAYOUT)]);
-        let rain = water("rain", "vs_rain", "fs_rain", &[]);
+        let falls = water("falls", &distance_module, "vs_fall", "fs_fall", &[Some(super::distance::FALL_LAYOUT)]);
+        let rain = water("rain", &distance_module, "vs_rain", "fs_rain", &[]);
+        let sheets_module = wgsl(device, "sheets");
+        let sheets = water("water sheets", &sheets_module, "vs_sheet", "fs_sheet", &[Some(super::water::SHEET_LAYOUT)]);
+        let curtains = water("water curtains", &sheets_module, "vs_curtain", "fs_curtain", &[Some(super::water::CURTAIN_LAYOUT)]);
         let far = b.render(
             "far land",
             &globals_only,
@@ -461,7 +454,7 @@ impl Pipelines {
             )
         });
 
-        Self { translucent, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
+        Self { sheets, curtains, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
     }
 }
 

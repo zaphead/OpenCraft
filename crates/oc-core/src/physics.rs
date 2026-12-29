@@ -31,6 +31,8 @@ const FLY_SPEED: f64 = 10.92;
 const FLY_SPRINT_SPEED: f64 = 21.6;
 const FLY_VERTICAL_SPEED: f64 = 7.5;
 const SWIM_SPEED: f64 = 2.9;
+/// Water no deeper than this is walked through.
+const WADE: f64 = 0.6;
 /// Swimming flat out.
 const SWIM_SPRINT: f64 = 4.6;
 /// Highest ledge walked up without jumping: always, and with [`buttons::STEP`].
@@ -438,7 +440,12 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
     let sneak = input.has(buttons::SNEAK);
     let sprint = input.has(buttons::SPRINT) && input.forward > 0 && !sneak;
     s.sneaking = sneak && !s.flying;
-    s.in_water = submerged(world, &s.aabb()) > 0.0;
+    // Shallow water is waded through, until you're off your feet in it.
+    let deep = submerged(world, &s.aabb());
+    s.in_water = deep > if s.in_water && !s.on_ground { 0.0 } else { WADE };
+    // Nobody gets up a waterfall: it takes you down whatever you do.
+    let middle = s.pos + DVec3::Y * 0.4;
+    let falls = [middle, middle + DVec3::Y].iter().any(|p| world.block(p.floor().as_ivec3()) == Some(crate::blocks::WATERFALL));
 
     let (sy, cy) = (input.yaw as f64).sin_cos();
     let forward = DVec3::new(-sy, 0.0, -cy);
@@ -493,9 +500,10 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
             s.vel.y = approach(s.vel.y - 9.0 * DT, -2.5, smoothing(3.0)).max(-4.0);
         }
         // Moving water carries you along.
-        let drift = current(world, s.pos + DVec3::Y * 0.4);
-        if drift != DVec3::ZERO {
-            s.vel += drift * smoothing(6.0);
+        let drift = current(world, middle);
+        s.vel += DVec3::new(drift.x, 0.0, drift.z) * smoothing(6.0);
+        if falls {
+            s.vel.y = approach(s.vel.y, -crate::world::FALL_SPEED, smoothing(6.0));
         }
     } else if rope.is_some() && !s.on_ground {
         let k = smoothing(12.0);
@@ -514,6 +522,10 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         let k = if s.on_ground { smoothing(20.0) } else { smoothing(2.5) };
         s.vel.x = approach(s.vel.x, wish.x * speed, k);
         s.vel.z = approach(s.vel.z, wish.z * speed, k);
+        if deep > 0.0 && s.on_ground {
+            // A stream tugs at your legs.
+            s.vel += current(world, s.pos + DVec3::Y * 0.05) * DVec3::new(1.0, 0.0, 1.0) * (deep / WADE) * k * 0.6;
+        }
         if s.on_ground && jump {
             s.vel.y = JUMP_VELOCITY;
             if sprint {
@@ -563,7 +575,7 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         s.vel.z = 0.0;
     }
     // Swimming into a wall with jump held hops out of the water.
-    if s.in_water && jump && (r.hit[0] || r.hit[2]) {
+    if s.in_water && !falls && jump && (r.hit[0] || r.hit[2]) {
         s.vel.y = 5.5;
     }
     if s.flying && s.on_ground {
@@ -599,6 +611,29 @@ mod tests {
         for _ in 0..ticks {
             step(s, &input, w);
         }
+    }
+
+    #[test]
+    fn nobody_climbs_a_waterfall_but_shallows_are_waded() {
+        let mut w = world();
+        for y in 0..12 {
+            w.overrides.insert(IVec3::new(0, y, 0), WATERFALL);
+            w.overrides.insert(IVec3::new(0, y, -1), STONE);
+        }
+        let up = InputCmd { forward: 1, buttons: buttons::JUMP | buttons::SPRINT, ..Default::default() };
+        let mut s = PlayerState { pos: DVec3::new(0.5, 6.0, 0.5), ..Default::default() };
+        let mut best = s.pos.y;
+        for _ in 0..600 {
+            step(&mut s, &up, &w);
+            best = best.max(s.pos.y);
+        }
+        assert!(best < 6.1 && s.pos.y < 1.5, "got up to {best}, and ended at {}", s.pos.y);
+        // Half a block of water neither floats you nor stops you jumping.
+        let mut w = world();
+        w.overrides.extend((-3..=3).flat_map(|x| (-30..=3).map(move |z| (IVec3::new(x, 0, z), FLOW_4))));
+        let mut s = PlayerState { pos: DVec3::new(0.5, 0.0, 0.5), on_ground: true, ..Default::default() };
+        run(&mut s, InputCmd { forward: 1, ..Default::default() }, &w, 60);
+        assert!(!s.in_water && s.on_ground && s.pos.z < -2.5, "{s:?}");
     }
 
     #[test]

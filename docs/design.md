@@ -39,12 +39,12 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Falling to the stony world | Kills, and leaves no bag. A glider lands you alive. Dying any other way leaves a bag. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
 | Iron | A little at home, more further out, so there is a reason to travel. |
-| Loose ground | Dry dirt holds a face 3 high, sand and gravel slide, stone stands. |
+| Loose ground | Dirt holds a face 3 high, sand and gravel 1, stone stands. What gives way breaks into half-size pieces that spill and pile up. |
 | What gets checked for support? | Only blocks players placed or disturbed. Natural ground is stable. |
 | One world or two? | One continuous world. The islands sit around y 1000, the stone near y 0. |
 | The clock | One clock for both. Mood comes from light and weather. |
-| What does running water do? | Up to 7 blocks out from a source, thinner as it goes; it dries up when cut off. Rivers settle back where they were. |
-| How do things fall? | Visibly, taking real time, and they land as blocks. Only collapsing buildings break into items. |
+| What does running water do? | It has a real amount: lakes drain, dammed rivers back up, thin puddles soak away. Springs feed it; they can be destroyed, not taken. One surface, no steps or flicker. Nobody climbs a waterfall. Waves come later. |
+| How do things fall? | Visibly, taking real time. Loose ground lands in pieces, collapsing buildings break into items. |
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
 | How do you know what to do? | One goal line at a time, from what you have made so far. No quest log. |
 | Texture style | Plain 16-pixel art, a few flat tones each, painted in code. Nothing copied from another game. |

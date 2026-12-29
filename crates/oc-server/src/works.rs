@@ -210,7 +210,7 @@ impl Server {
             } else {
                 self.spill_furnace(p);
                 let to = self.landing(p).unwrap_or(p);
-                falls.push(self.let_fall(p, to, b, true));
+                falls.push(self.let_fall(p, to, b));
             }
             self.pop_unsupported(p, true);
         }
@@ -218,9 +218,9 @@ impl Server {
     }
 
     /// Whether something can fall through a cell; `None` past what's loaded.
-    fn clear(&self, q: IVec3) -> Option<bool> {
+    pub(crate) fn clear(&self, q: IVec3) -> Option<bool> {
         let free = !self.world.block(q)?.def().solid;
-        Some(free && !self.sim.airborne.contains_key(&q))
+        Some(free && !self.sim.airborne.contains_key(&q) && !self.sim.pieces.contains_key(&q))
     }
 
     /// Where a block let go at `q` comes to rest.
@@ -234,20 +234,19 @@ impl Server {
         None
     }
 
-    fn let_fall(&mut self, from: IVec3, to: IVec3, block: BlockId, shatters: bool) -> Fall {
+    fn let_fall(&mut self, from: IVec3, to: IVec3, block: BlockId) -> Fall {
         let h = (from.y - to.y).max(0) as f64;
-        let aside = if (from.x, from.z) == (to.x, to.z) { 0.0 } else { 0.15 };
         // Water slows it down to a steady sinking.
         let deep = (0..from.y - to.y).take_while(|y| self.world.block(to + IVec3::Y * *y).is_some_and(|b| b.is_water())).count() as f64;
-        let secs = aside + (2.0 * (h - deep) / 22.0).sqrt() + deep / 7.0;
+        let secs = (2.0 * (h - deep) / 22.0).sqrt() + deep / 7.0;
         let ticks = ((secs * TICK_RATE as f64).round() as u16).max(2);
         let lands = self.tick + ticks as u64;
-        self.sim.airborne.insert(to, Airborne { block, lands, shatters });
+        self.sim.airborne.insert(to, Airborne { block, lands });
         Fall { from, to, block, ticks }
     }
 
-    /// Blocks reach the ground.
-    fn tick_airborne(&mut self) {
+    /// Blocks reach the ground and break into their items.
+    pub(crate) fn tick_airborne(&mut self) {
         let tick = self.tick;
         let sim = &mut self.sim;
         let mut due: Vec<(IVec3, Airborne)> = sim.airborne.iter().filter(|(_, a)| a.lands <= tick).map(|(p, a)| (*p, *a)).collect();
@@ -260,6 +259,7 @@ impl Server {
         let mut all: Vec<(IVec3, Airborne)> = self.sim.airborne.iter().map(|(p, a)| (*p, *a)).collect();
         all.sort_unstable_by_key(|(p, _)| (p.y, p.x, p.z));
         self.land(all);
+        self.land_pieces(true);
     }
 
     fn land(&mut self, list: Vec<(IVec3, Airborne)>) {
@@ -277,19 +277,12 @@ impl Server {
             let struck = (0..self.clients.len())
                 .find(|&ci| !self.clients[ci].state.is_spectator() && physics::block_intersects_player(&self.clients[ci].state, at));
             if let Some(ci) = struck {
-                self.hurt(ci, if a.shatters { 4.0 } else { 2.0 }, if a.shatters { "was crushed" } else { "was buried by a slide" });
+                self.hurt(ci, 4.0, "was crushed");
             }
             self.break_effect(at, a.block);
-            if a.shatters || struck.is_some() {
-                if let Some(i) = item {
-                    self.drop_block_item(at, ItemStack::new(i, 1));
-                }
-                continue;
+            if let Some(i) = item {
+                self.drop_block_item(at, ItemStack::new(i, 1));
             }
-            if let Some(old) = self.world.block(at) {
-                self.drop_from(at, old, None);
-            }
-            self.set_blocks(&[(at, a.block)]);
         }
     }
 
@@ -300,61 +293,6 @@ impl Server {
         }
     }
 
-    /// Where loose ground at `p` would go, if it can't stay.
-    fn slides_to(&self, p: IVec3) -> Option<IVec3> {
-        let b = self.world.block(p)?;
-        let face = b.material().loose? as i32;
-        let clear = |q: IVec3| self.clear(q);
-        let land = |q: IVec3| self.landing(q);
-        if clear(p - IVec3::Y)? {
-            return land(p);
-        }
-        if !clear(p + IVec3::Y)? {
-            return None; // Held down by what's on it.
-        }
-        let wet = SIDES.iter().any(|d| {
-            let q = p + *d;
-            self.world.water_top(q) > q.y as f64
-        });
-        let face = if wet { (face - 1).max(1) } else { face };
-        for d in SIDES {
-            let q = p + d;
-            let mut h = 0;
-            while h <= face && clear(q - IVec3::Y * h)? {
-                h += 1;
-            }
-            if h > face {
-                return land(q);
-            }
-        }
-        None
-    }
-
-    /// Lets undermined and overly steep ground slide.
-    pub(crate) fn tick_ground(&mut self) {
-        self.tick_airborne();
-        let mut seen: FxHashSet<IVec3> = FxHashSet::default();
-        let mut falls = Vec::new();
-        // Looking is cheap; it's the falling that has to be spread out.
-        for _ in 0..20_000 {
-            if falls.len() >= 400 {
-                break;
-            }
-            let Some(p) = self.sim.loose.pop_front() else { break };
-            if !seen.insert(p) {
-                continue;
-            }
-            let Some(to) = self.slides_to(p) else { continue };
-            let b = self.world.block(p).unwrap();
-            let b = if b == blocks::GRASS || b.is_tilled() { blocks::DIRT } else { b };
-            self.set_blocks(&[(p, blocks::AIR)]);
-            falls.push(self.let_fall(p, to, b, false));
-            self.pop_unsupported(p, true);
-        }
-        if !falls.is_empty() {
-            self.broadcast(ServerMsg::Falling(falls));
-        }
-    }
 }
 
 #[cfg(test)]

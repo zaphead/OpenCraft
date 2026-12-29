@@ -676,3 +676,20 @@ fn view_dir(px: vec2<f32>) -> vec3<f32> {
     let w = g.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
     return normalize(w.xyz / w.w);
 }
+
+// Blocks in the plane, wrapped where the noise and the waves repeat.
+fn plane_pos(rel: vec3<f32>) -> vec2<f32> {
+    return rel.xz + g.cam_frac.xz + vec2<f32>(g.cam_floor.xz & vec2<i32>(1023));
+}
+
+fn cell_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let h = vec3<f32>(0.0, 1.0, 7.0);
+    let a = hash3(vec3<f32>(i, 7.0));
+    let b = hash3(vec3<f32>(i + h.yx, 7.0));
+    let c = hash3(vec3<f32>(i + h.xy, 7.0));
+    let d = hash3(vec3<f32>(i + h.yy, 7.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}

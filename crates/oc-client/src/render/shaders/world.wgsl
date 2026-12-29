@@ -6,8 +6,6 @@
 @group(0) @binding(2) var block_sampler: sampler;
 @group(0) @binding(3) var<storage, read> draw_offsets: array<vec4<f32>>;
 @group(1) @binding(0) var<storage, read> quads: array<u32>;
-// Only for water, drawn once everything solid is in.
-@group(2) @binding(0) var scene_depth: texture_depth_2d;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -19,7 +17,7 @@ struct VsOut {
     @location(4) @interpolate(flat) face: u32,
     @location(5) rel: vec3<f32>,
     @location(6) @interpolate(flat) emissive: u32,
-    // TINT | SHUFFLE | RIVER | its course << 3 | SPILL
+    // TINT | SHUFFLE
     @location(7) @interpolate(flat) flags: u32,
 };
 
@@ -27,10 +25,6 @@ struct VsOut {
 const TINT: u32 = 1u;
 // Loose ground: each block shows its texture another way round.
 const SHUFFLE: u32 = 2u;
-// Water running from the island's middle to its edge.
-const RIVER: u32 = 4u;
-// Water on its way downhill, with a sloping surface.
-const SPILL: u32 = 64u;
 
 // Faces 6 and 7 are the crossed sheets of plants.
 const FACE_U = array<vec3<f32>, 8>(
@@ -107,20 +101,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     var local: vec3<f32>;
     var face: u32;
     var flame = 0u;
-    if ((w1 >> 30u) & 1u) == 1u {
-        // Running water: a cell whose corners each have their own height.
-        face = (w1 >> 22u) & 7u;
-        let duv = corner_duv(face, k, false);
-        let level = (w0 >> (15u + k * 4u)) & 15u;
-        local = vec3<f32>(f32(w0 & 31u), f32((w0 >> 5u) & 31u), f32((w0 >> 10u) & 31u));
-        local += FACE_U[face] * duv.x + vec3<f32>(FACE_V[face].x, 0.0, FACE_V[face].z) * duv.y;
-        local += max(vec3<f32>(FACE_NORMAL[face].x, 0.0, FACE_NORMAL[face].z), vec3<f32>(0.0));
-        local.y += select(f32(level) / 16.0, 1.0, level == 15u);
-        out.uv = face_uv(face, local);
-        out.ao = 1.0;
-        out.emissive = 0u;
-        out.flags = SPILL;
-    } else if fine {
+    if fine {
         // Small shapes, in sixteenths. Faces map onto the stick region of
         // their texture (columns 7.., rows ..16; caps at the top).
         face = (w1 >> 22u) & 7u;
@@ -173,13 +154,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         let size = vec2<f32>(f32(((w0 >> 21u) & 31u) + 1u), f32(((w0 >> 26u) & 31u) + 1u));
         let duv = corner_duv(face, k, false);
         local = origin + FACE_U[face] * duv.x * size.x + FACE_V[face] * duv.y * size.y;
-        if (w0 >> 31u) == 1u && (face == 2u || (face != 3u && duv.y > 0.5)) {
-            local.y -= 0.125;
-        }
         out.uv = face_uv(face, local);
         out.ao = f32((w1 >> (k * 2u)) & 3u) / 3.0;
         out.emissive = (w1 >> 22u) & 1u;
-        out.flags = (w1 >> 23u) & 63u;
+        out.flags = (w1 >> 23u) & 3u;
     }
 
     var l: u32;
@@ -229,57 +207,6 @@ fn tinted(c: vec3<f32>, in: VsOut) -> vec3<f32> {
     let k = broad * 0.7 + fine * 0.3;
     let t = mix(vec3<f32>(0.90, 0.97, 0.98), vec3<f32>(1.16, 1.06, 0.92), smoothstep(0.25, 0.75, k));
     return c * mix(vec3<f32>(1.0), t, green);
-}
-
-// Falling water: streaks racing down, whiter towards the edges of the light.
-fn falling_water(in: VsOut, l: vec3<f32>) -> vec4<f32> {
-    let p = plane_pos(in.rel);
-    let y = in.rel.y + g.cam_frac.y + f32(g.cam_floor.y & 1023);
-    let across = select(select(p.x, p.y, in.face < 2u), p.x + p.y, in.face == 2u || in.face == 3u);
-    let q = floor(vec2<f32>(across, y) * 16.0) / 16.0;
-    let t = g.fog.z;
-    let a = cell_noise(vec2<f32>(q.x * 2.5, q.y * 0.22 + t * 2.2));
-    let b = cell_noise(vec2<f32>(q.x * 6.0 + 31.0, q.y * 0.5 + t * 3.4));
-    let streak = a * 0.6 + b * 0.4;
-    // Streaks blur into white with distance, as the far part of a fall is drawn.
-    let far = smoothstep(20.0, 90.0, length(in.rel));
-    let c = mix(mix(vec3<f32>(0.16, 0.36, 0.52), vec3<f32>(0.30, 0.47, 0.62), far), vec3<f32>(0.62, 0.74, 0.82), smoothstep(0.34, 0.74, streak)) * l;
-    let f = smoothstep(g.fog.x, g.fog.y, length(in.rel));
-    return vec4<f32>(apply_fog(c, in.rel), mix(0.66 + streak * 0.34, 1.0, max(f, far * 0.7)));
-}
-
-@fragment
-fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
-    let sky = light_curve(in.light.x);
-    let dist = length(in.rel);
-    let glow = block_light(in.light.yzw) * g.ambient.w * flood_share(dist)
-        + direct_light(in.rel, in.rel + g.cam_frac.xyz + vec3<f32>(0.0, 0.02, 0.0), vec3<f32>(0.0, 1.0, 0.0), true);
-    var l = Lit(open_light() * sky + glow, sky);
-    if in.layer == u32(g.weather.w) {
-        return falling_water(in, l.body);
-    }
-    if dist < 80.0 && sky > 0.0 {
-        // The shade of banks and trees lies on the water too.
-        let open = trace_sun(in.rel + g.cam_frac.xyz, vec3<f32>(0.0, 1.0, 0.0)) * sky_gate(in.light.x);
-        l.body -= g.light_color.rgb * max(g.light_dir.y, 0.0) * 0.9 * sky * (1.0 - open);
-    }
-    var flow = vec2<f32>(0.0);
-    var churn = 0.0;
-    var up = vec3<f32>(0.0, 1.0, 0.0);
-    if (in.flags & RIVER) != 0u {
-        let course = f32((in.flags >> 3u) & 7u) * 0.7853982;
-        flow = vec2<f32>(cos(course), sin(course)) * 0.9;
-        churn = 0.12;
-    }
-    if (in.flags & SPILL) != 0u {
-        up = normalize(cross(dpdy(in.rel), dpdx(in.rel)));
-        up *= sign(up.y + 1e-5);
-        flow = up.xz * 3.5;
-        churn = clamp(0.2 + length(up.xz) * 0.9, 0.0, 0.9);
-    }
-    let upright = in.face != 2u && in.face != 3u;
-    let n = normalize(flowing_ripple(floor(plane_pos(in.rel) * 16.0) / 16.0, dist, flow) + vec3<f32>(up.x, 0.0, up.z));
-    return shade_water(in.clip.xy, in.rel, n, l, g.fog.xy, upright, flow, churn);
 }
 
 // G-buffer output: lighting happens later, once per pixel.

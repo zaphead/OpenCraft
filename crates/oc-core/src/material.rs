@@ -49,7 +49,7 @@ impl BlockId {
             GLASS | LAMP => m(2.4, 2, 2, 4.0),
             // Stone: poor flat, good as an arch, strong upright.
             STONE | COBBLESTONE | MOSSY_STONE | STONE_BRICKS | BRICKS | OLD_BRICK | COBBLESTONE_SLAB | STONE_BRICK_SLAB | BRICK_SLAB
-            | OLD_BRICK_SLAB | COBBLESTONE_STAIRS | STONE_BRICK_STAIRS | BRICK_STAIRS | OLD_BRICK_STAIRS | COAL_ORE | IRON_ORE | FURNACE => {
+            | OLD_BRICK_SLAB | COBBLESTONE_STAIRS | STONE_BRICK_STAIRS | BRICK_STAIRS | OLD_BRICK_STAIRS | COAL_ORE | IRON_ORE | FURNACE | SPRING => {
                 m(2.5, 2, 10, 150.0)
             }
             DEEPSTONE | DRY_ROCK => m(3.0, 2, 10, 220.0),

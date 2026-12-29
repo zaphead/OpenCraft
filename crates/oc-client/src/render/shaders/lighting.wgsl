@@ -55,6 +55,7 @@ var<workgroup> tile_count: atomic<u32>;
 var<workgroup> tile_lights: array<u32, MAX_TILE_LIGHTS>;
 var<workgroup> tile_hist: array<atomic<u32>, LEVELS>;
 var<workgroup> tile_cut: u32;
+const FEW_LIGHTS: u32 = 8u;
 // Next free slot per importance bucket: the list comes out brightest first.
 var<workgroup> tile_off: array<atomic<u32>, LEVELS>;
 
@@ -95,9 +96,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
         id = surface_id(p, face);
     }
     let wants_points = depth > 0.0 && cam_dist < g.params.y;
-    // With no lights about there's nothing to pick from.
+    // Picking takes longer than looking at a handful of them.
     let count = u32(g.grid_min.w);
-    if count > 0u {
+    let few = count <= FEW_LIGHTS;
+    if !few {
         if li == 0u {
             for (var k = 0; k < 3; k++) {
                 atomicStore(&tile_min[k], BIG);
@@ -199,12 +201,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
     if wants_points && count > 0u {
         let traced_share = 1.0 - flood_share(cam_dist);
         let o = p + n * 0.02;
-        let kept = min(atomicLoad(&tile_count), MAX_TILE_LIGHTS);
+        var kept = count;
+        if !few {
+            kept = min(atomicLoad(&tile_count), MAX_TILE_LIGHTS);
+        }
         var sum = vec3<f32>(0.0);
         for (var i = 0u; i < kept; i++) {
             // The list runs roughly brightest first, so most later lights
             // are too dim to need their rays.
-            let l = point_lights[tile_lights[i]];
+            var at = i;
+            if !few {
+                at = tile_lights[i];
+            }
+            let l = point_lights[at];
             let a = aim_at(l, o, n, spot, traced_share);
             let m = matters(a.light, sum);
             if m > 0.0 && !blocked(l, a, o, true) {

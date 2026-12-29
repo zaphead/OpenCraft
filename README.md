@@ -29,6 +29,7 @@ Useful flags (`--help` for all):
 | `--lighting <fast\|fancy>` | lighting preset for this run |
 | `--camera <first\|shoulder\|front>` | camera to start in |
 | `--screenshot <png>` | capture once ready (world meshed, or menu drawn), then exit; logs frame-time percentiles and GPU pass times |
+| `--offscreen <width>x<height>` | (testing) draw a capture at this size without showing a window |
 | `--look <yaw,pitch>`, `--hold-forward`, `--exec-late "<seconds>:<command>"` | (testing) start facing a direction in degrees; keep walking forward; run a command that long before the screenshot |
 
 ### Controls (defaults, rebindable in Settings → Controls)
@@ -209,12 +210,19 @@ What is in the game today:
   the cloth for a glider.
 - **Building**: stairs and slabs in eight materials, doors, gates, fences,
   windows, lamps. What you place or disturb needs support, and each material
-  reaches only so far before it falls. Dry dirt stands 3 high, sand and gravel
-  slide, stone stays. Natural ground is stable.
+  reaches only so far before it falls. Natural ground is stable until it's
+  disturbed.
+- **Loose ground**: dirt stands 3 high, sand and gravel only 1, stone stays.
+  What can't stand breaks into eight half-size pieces that tumble down, shed
+  dust and pile up in a slope you can walk on, dig and build over. Half a
+  block's worth or more can be picked up again.
 - **Weather**: fair spells, rain and storms. Wind pushes a glider about.
-- **Running water**: a source fills the cells beside it, thinner for up to
-  seven blocks, falls over edges and dries up when cut off. Two sources side
-  by side over still water or solid ground make another.
+- **Water** is an amount that goes where it can: breach a lake and it drains,
+  dam a river and it backs up until it finds a way round, drop sand into a
+  full tank and it runs over. Rivers and some lakes are fed by spring blocks,
+  which can be destroyed but not taken. Thin puddles soak away. It's drawn as
+  one surface that glides from level to level and bends over edges, white only
+  where it breaks. You can't swim up a waterfall.
 - **The guide**: a compass with the landmarks and islands near you, and one
   line on what to do next. Settings → Show Guide turns it off.
 - **Living**: health, food and air, and no enemies. If you die on an island
@@ -289,7 +297,7 @@ crates/
   oc-protocol  client/server messages, in-process transport, wire encoding
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
-               furnaces, running water
+               furnaces, water (water.rs), loose ground (rubble.rs)
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,
                menus (menu.rs on the gui.rs widgets), console, settings,
                player body and animation (body/), cameras (camera.rs)
@@ -344,6 +352,7 @@ is a new `Connection` impl, not a redesign.
 | | |
 |---|---|
 | Chunk lighting | ~0.03 ms / chunk |
+| Moving water | ~0.4 ms / frame for 2,000 cells at once; still water costs nothing |
 | Meshing | ~0.4 ms / non-empty chunk / thread, ~2k quads |
 | Full 12×4 view (3,969 chunks) from a fresh world | ~3 s |
 | Main thread per frame while streaming | ≤1.5 ms for incoming chunks, ≤1.5 ms for messages (more while loading) |

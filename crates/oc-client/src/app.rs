@@ -530,6 +530,7 @@ impl App {
                     models: &ModelBatch::default(),
                     ui: &self.ui,
                     world: None,
+                    water: None,
                     held_light: None,
                     far: None,
                     loaded: glam::Vec3::ZERO,

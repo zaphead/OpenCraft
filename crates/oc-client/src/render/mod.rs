@@ -25,6 +25,7 @@ pub mod tool_art;
 mod timer;
 pub mod ui;
 pub mod voxels;
+mod water;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,12 +41,14 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::far::FarLand;
-use crate::mesher::{GROUP_COUNT, GROUP_CUTOUT, GROUP_PLANTS, GROUP_TRANSLUCENT, MeshData};
+use crate::waters::Waters;
+use crate::mesher::{GROUP_COUNT, GROUP_CUTOUT, GROUP_PLANTS, MeshData};
 use arena::{Alloc, QUAD_BYTES, QuadArena};
 pub use config::{LightingConfig, Shafts};
 use gpu::{Layouts, Pipelines, Targets};
 use lights::{Emitters, PointLight};
 use distance::DistanceRenderer;
+use water::WaterRenderer;
 use timer::GpuTimer;
 pub use timer::MAX_PASSES;
 use ui::{UiBatch, UiVertex};
@@ -292,6 +295,7 @@ pub struct FrameInput<'a> {
     pub ui: &'a UiBatch,
     /// The world, for the voxel copy used by ray-traced lighting.
     pub world: Option<&'a VoxelWorld>,
+    pub water: Option<&'a Waters>,
     /// A light-emitting block held in the hand.
     pub held_light: Option<HeldLight>,
     /// The land beyond the loaded chunks.
@@ -385,8 +389,6 @@ struct TerrainDraws {
     ranges: Vec<(usize, u64, u32)>,
     opaque: Vec<Vec<wgpu::util::DrawIndexedIndirectArgs>>,
     cutout: Vec<Vec<wgpu::util::DrawIndexedIndirectArgs>>,
-    /// Back to front.
-    translucent: Vec<(f32, usize, wgpu::util::DrawIndexedIndirectArgs)>,
 }
 
 /// Everything a pass needs to draw terrain.
@@ -422,23 +424,6 @@ impl TerrainCtx<'_> {
         }
     }
 
-    fn draw_translucent(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline, depth: &wgpu::BindGroup, stats: &mut RenderStats) {
-        if self.draws.translucent.is_empty() {
-            return;
-        }
-        pass.set_pipeline(pipeline);
-        pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.set_bind_group(2, depth, &[]);
-        let mut bound = usize::MAX;
-        for (_, page, d) in &self.draws.translucent {
-            if *page != bound {
-                pass.set_bind_group(1, &self.arena.pages[*page].bind_group, &[]);
-                bound = *page;
-            }
-            pass.draw_indexed(0..d.index_count, d.base_vertex, d.first_instance..d.first_instance + 1);
-            stats.draws += 1;
-        }
-    }
 }
 
 /// Models, cracks and the selection outline: drawn over the lit scene.
@@ -520,6 +505,7 @@ pub struct Renderer {
     voxels: VoxelGrid,
     emitters: Emitters,
     distance: DistanceRenderer,
+    water: WaterRenderer,
     /// Texture layers of falling and still water.
     water_layers: [u16; 2],
     timer: Option<GpuTimer>,
@@ -757,6 +743,7 @@ impl Renderer {
             voxels,
             emitters: Emitters::default(),
             distance: DistanceRenderer::default(),
+            water: WaterRenderer::default(),
             water_layers: [textures.layer("waterfall"), textures.layer("water")],
             timer,
             arena,
@@ -855,6 +842,7 @@ impl Renderer {
             self.arena.free(m.alloc);
         }
         self.emitters.clear();
+        self.water.clear();
         self.voxels = VoxelGrid::new(&self.device);
         self.rebuild_globals_bg();
     }
@@ -973,6 +961,12 @@ impl Renderer {
         }
         let secs = frame.sky.time;
         let sure = self.emitters.gather(cam.pos, cam_floor, POINT_LIGHT_RADIUS + lights::MAX_REACH, MAX_POINT_LIGHTS, secs, &mut self.point_lights);
+        // Those that light nothing in view needn't be looked at.
+        self.point_lights.retain(|l| {
+            let at = Vec3::from_slice(&l.pos) - cam_frac;
+            let reach = l.color[3] + l.pos[3].abs();
+            planes.iter().all(|p| p.truncate().dot(at) + p.w >= -reach)
+        });
         // Among too many lights to trace, flood light takes over sooner.
         let point_reach = sure.clamp(8.0, POINT_LIGHT_RADIUS);
         if let Some(h) = &frame.held_light {
@@ -1082,18 +1076,9 @@ impl Renderer {
             if rel.max(-max).max(Vec3::ZERO).length() < plants {
                 push_draws(&mut draws.cutout[page], mesh.group(GROUP_PLANTS), slot, &mut stats);
             }
-            let (start, count) = mesh.group(GROUP_TRANSLUCENT);
-            if count > 0 {
-                let mut v = Vec::new();
-                push_draws(&mut v, (start, count), slot, &mut stats);
-                let center = rel + Vec3::splat(size / 2.0);
-                for d in v {
-                    draws.translucent.push((center.length_squared(), page, d));
-                }
-            }
         }
         self.visible_scratch = visible;
-        draws.translucent.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.water.update(&self.device, &self.queue, frame.water, cam.pos, &planes);
         rebind |= self.offsets.write(&self.device, &self.queue, bytemuck::cast_slice(&offsets));
         if rebind {
             self.rebuild_globals_bg();
@@ -1166,7 +1151,7 @@ impl Renderer {
         let q_soften = reserve("soften");
         let q_composite = reserve("composite");
         let q_over = reserve("models");
-        let wet = self.distance.misty() || !terrain.draws.translucent.is_empty();
+        let wet = self.distance.misty() || self.water.any();
         let q_water = wet.then(|| reserve("water")).flatten();
         let q_shafts = p.shafts.is_some().then(|| reserve("light shafts")).flatten();
         let q_bloom = (cfg.bloom || cfg.auto_exposure).then(|| reserve("bloom+exposure")).flatten();
@@ -1264,7 +1249,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bg, &[]);
             // Nothing here writes depth, so the furthest goes first.
             self.distance.draw_falls(&mut pass, p, &t.depth_bg);
-            terrain.draw_translucent(&mut pass, &p.translucent, &t.depth_bg, &mut stats);
+            self.water.draw(&mut pass, p, &t.depth_bg, &mut stats);
             self.distance.draw_rain(&mut pass, p, &t.depth_bg);
             overlays.draw_lines(&mut pass, p);
         }

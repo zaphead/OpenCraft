@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use glam::{DVec3, IVec3};
 use oc_core::entity::Animal;
+use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -73,6 +74,8 @@ pub enum ServerMsg {
     /// unloaded the client drops the column too.
     UnloadChunk { pos: ChunkPos },
     BlockUpdates(Vec<(IVec3, BlockId)>),
+    /// Where water now stands and how it runs; dry when its top is its bed.
+    Water(Vec<Surface>),
     /// Heightmap cells that changed: index, new top, new bottom.
     HeightUpdates { pos: ColumnPos, cells: Vec<(u16, i32, i32)> },
     /// An edit was carried out, or refused: then whatever was predicted for it
@@ -112,6 +115,8 @@ pub enum ServerMsg {
     Creak(Vec<IVec3>),
     /// Blocks on their way down. They are gone from `from` already.
     Falling(Vec<Fall>),
+    /// Loose ground breaks up and tumbles.
+    Rubble(Vec<Piece>),
     /// What there is to do next.
     Goal(Goal),
     Disconnect { reason: String },
@@ -158,6 +163,17 @@ pub struct Fall {
     pub block: BlockId,
     /// How long it takes, in ticks.
     pub ticks: u16,
+}
+
+/// Half-size piece of loose ground on its way to rest (see
+/// [`oc_core::rubble`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    pub block: BlockId,
+    /// Ticks before it lets go.
+    pub delay: u16,
+    /// Every place it touches, in half blocks, from where it was.
+    pub path: Vec<IVec3>,
 }
 
 /// How a player is doing. Each runs from 0 to 20.

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::animals::Beast;
 use crate::furnace::Furnace;
+use crate::water::{Shores, Waters};
 use crate::weather::Sky;
 use crate::{SIDES, Server};
 
@@ -34,8 +35,6 @@ pub(crate) struct Edit {
 pub(crate) struct Airborne {
     pub block: BlockId,
     pub lands: u64,
-    /// It breaks into its item instead of coming to rest.
-    pub shatters: bool,
 }
 
 #[derive(Default)]
@@ -46,11 +45,14 @@ pub(crate) struct Sim {
     /// Built blocks that can't hold, and when they'll go.
     pub failing: FxHashMap<IVec3, u64>,
     pub support: FxHashSet<IVec3>,
-    pub loose: VecDeque<IVec3>,
-    /// Cells whose running water has to be looked at again.
-    pub flow: FxHashSet<IVec3>,
+    /// Ground that may give way, and to which side if only one has changed.
+    pub loose: VecDeque<(IVec3, Option<IVec3>)>,
+    pub water: Waters,
+    pub shores: Shores,
     /// Blocks in the air, by where they'll land.
     pub airborne: FxHashMap<IVec3, Airborne>,
+    /// Pieces of loose ground on their way, by the cell they'll rest in.
+    pub pieces: FxHashMap<IVec3, crate::rubble::Coming>,
     /// Living blocks, and the world time they next change at.
     pub growing: FxHashMap<IVec3, u64>,
     pub furnaces: FxHashMap<IVec3, Furnace>,
@@ -159,10 +161,11 @@ impl Server {
             if edits.is_empty() {
                 break;
             }
+            self.disturb_water(&edits);
             self.note_edits(&edits);
         }
         self.tick_weather();
-        self.tick_flow();
+        self.tick_water();
         self.tick_ground();
         self.tick_support();
         self.tick_growth();
@@ -190,17 +193,21 @@ impl Server {
             for d in FACE_DIRS {
                 sim.support.insert(e.pos + d);
             }
-            // Ground that may now slide: beside the change, and up the face.
-            for dy in 0..=5 {
-                sim.loose.push_back(e.pos + IVec3::Y * dy);
-                for d in SIDES {
-                    sim.loose.push_back(e.pos + d + IVec3::Y * dy);
+            // Ground that may now slide: what it held up or down, and what
+            // stood against it. Faces turned another way stay as they were,
+            // or one slip would run along a whole shore.
+            if e.old.def().solid || e.new.def().solid {
+                for dy in -1..=1 {
+                    sim.loose.push_back((e.pos + IVec3::Y * dy, None));
+                }
+                if !e.new.is_full() {
+                    for d in SIDES {
+                        for dy in 0..=5 {
+                            sim.loose.push_back((e.pos + d + IVec3::Y * dy, Some(-d)));
+                        }
+                    }
                 }
             }
-            sim.flow.insert(e.pos);
-            sim.flow.extend(FACE_DIRS.iter().map(|d| e.pos + *d));
-            // What stands beside the cell above may now spill or not.
-            sim.flow.extend(SIDES.iter().map(|d| e.pos + *d + IVec3::Y));
         }
         if !halves.is_empty() {
             self.set_blocks(&halves);

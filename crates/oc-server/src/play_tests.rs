@@ -175,7 +175,7 @@ fn buildings_fall_when_their_support_goes_and_dirt_slides() {
     assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Creak(_))));
     assert!(arm.iter().all(|(p, _)| g.block(*p) == AIR), "nothing holds the arm up");
 
-    // Dirt stands three high; the fourth slides. Sand won't stand two.
+    // Dirt stands three high; the fourth breaks up. Sand won't stand two.
     let side = base + IVec3::new(-7, 0, -5);
     g.s.set_blocks(&(1..=4).map(|y| (side + IVec3::Y * y, DIRT)).collect::<Vec<_>>());
     g.tick(5);
@@ -186,38 +186,116 @@ fn buildings_fall_when_their_support_goes_and_dirt_slides() {
     assert_eq!((g.block(side + IVec3::Y), g.block(side + IVec3::Y * 2)), (SAND, AIR));
 }
 
-#[test]
-fn a_falling_block_is_never_lost() {
-    let mut g = Game::new();
-    g.mode(GameMode::Creative);
-    let base = g.floor() + IVec3::new(5, -1, 0);
-    let clear: Vec<_> = (-2..=2).flat_map(|z| (-2..=2).flat_map(move |x| (0..12).map(move |y| (base + IVec3::new(x, y, z), if y == 0 { STONE } else { AIR })))).collect();
-    let sand = |g: &Game| clear.iter().filter(|(p, _)| g.block(*p) == SAND).count();
-    g.s.set_blocks(&[(base + IVec3::Y * 9, SAND)]);
-    let msgs = g.tick(3);
-    let fall = msgs.iter().find_map(|m| if let ServerMsg::Falling(f) = m { f.first().copied() } else { None }).expect("it falls");
-    assert_eq!((fall.from, fall.to, fall.block), (base + IVec3::Y * 9, base + IVec3::Y, SAND));
-    assert_eq!(sand(&g), 0, "in the air");
-    // Something was built in its way meanwhile: it comes to rest on top, or
-    // slides off.
-    g.s.set_blocks(&[(fall.to, STONE)]);
-    g.tick(fall.ticks as usize + 30);
-    assert_eq!((g.block(fall.to), sand(&g)), (STONE, 1));
-    // Saved in mid-air, it's on the ground in the save.
-    g.s.set_blocks(&clear);
-    g.s.set_blocks(&[(base + IVec3::Y * 9, SAND)]);
-    g.tick(2);
-    assert_eq!(sand(&g), 0);
-    g.s.save(true);
-    assert_eq!(sand(&g), 1);
-    assert!(g.s.sim.airborne.is_empty());
+/// A stone floor with nothing over it, and how many pieces of sand are there.
+fn yard(g: &mut Game, r: i32, high: i32) -> (IVec3, Vec<IVec3>) {
+    let base = g.floor() + IVec3::new(r + 3, -1, 0);
+    let cells: Vec<IVec3> = (-r..=r).flat_map(|z| (-r..=r).flat_map(move |x| (0..=high).map(move |y| base + IVec3::new(x, y, z)))).collect();
+    g.s.set_blocks(&cells.iter().map(|p| (*p, if p.y == base.y { STONE } else { AIR })).collect::<Vec<_>>());
+    g.tick(5);
+    (base, cells)
+}
+
+fn pieces(g: &Game, cells: &[IVec3], base: BlockId) -> u32 {
+    cells.iter().map(|p| crate::rubble::pieces_in(g.block(*p), base)).sum()
 }
 
 #[test]
-fn water_runs_thinner_as_it_goes_falls_over_edges_and_dries_up() {
+fn loose_ground_breaks_into_pieces_and_none_are_lost() {
     let mut g = Game::new();
     g.mode(GameMode::Creative);
-    // A stone trough with a source of water at one end.
+    let (base, cells) = yard(&mut g, 5, 12);
+    g.s.set_blocks(&[(base + IVec3::Y * 9, SAND)]);
+    let msgs = g.tick(3);
+    let list = msgs.iter().find_map(|m| if let ServerMsg::Rubble(p) = m { Some(p.clone()) } else { None }).expect("it breaks up");
+    assert_eq!((list.len(), pieces(&g, &cells, SAND)), (8, 0), "all of it is in the air");
+    // They start as the block they were, and each lands in its own place.
+    let mut from: Vec<_> = list.iter().map(|p| p.path[0].to_array()).collect();
+    let mut to: Vec<_> = list.iter().map(|p| p.path.last().unwrap().to_array()).collect();
+    for l in [&mut from, &mut to] {
+        l.sort_unstable();
+        l.dedup();
+        assert_eq!(l.len(), 8);
+    }
+    assert!(from.iter().all(|h| IVec3::from_array(*h).div_euclid(IVec3::splat(2)) == base + IVec3::Y * 9));
+    // Something was built in the way meanwhile: they end up on or beside it.
+    g.s.set_blocks(&[(base + IVec3::Y, STONE)]);
+    g.tick(60);
+    assert_eq!((g.block(base + IVec3::Y), pieces(&g, &cells, SAND)), (STONE, 8));
+    // Saved in mid-air, they're on the ground in the save.
+    g.s.set_blocks(&cells.iter().skip_while(|p| p.y == base.y).filter(|p| p.y > base.y).map(|p| (*p, AIR)).collect::<Vec<_>>());
+    g.tick(5);
+    g.s.set_blocks(&[(base + IVec3::Y * 9, SAND)]);
+    g.tick(3);
+    assert_eq!(pieces(&g, &cells, SAND), 0);
+    g.s.save(true);
+    assert_eq!(pieces(&g, &cells, SAND), 8);
+    assert!(g.s.sim.pieces.is_empty());
+}
+
+#[test]
+fn a_bank_slumps_when_its_wall_goes() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let (base, cells) = yard(&mut g, 9, 8);
+    let bank = |x0: i32, x1: i32, b: BlockId| -> Vec<_> { cells.iter().filter(|p| (x0..=x1).contains(&(p.x - base.x)) && (1..=6).contains(&(p.y - base.y)) && (p.z - base.z).abs() <= 5).map(|p| (*p, b)).collect() };
+    g.s.set_blocks(&bank(-3, 0, STONE));
+    g.s.set_blocks(&bank(1, 7, DIRT));
+    g.s.set_blocks(&bank(8, 9, STONE));
+    g.tick(150); // Its open ends slump by themselves.
+    let before = pieces(&g, &cells, DIRT);
+    assert_eq!(before, 7 * 6 * 11 * 8);
+    g.s.set_blocks(&bank(-3, 0, AIR));
+    g.tick(200);
+    assert_eq!(pieces(&g, &cells, DIRT), before, "nothing is lost");
+    assert!(g.s.sim.pieces.is_empty() && g.s.sim.loose.is_empty(), "it comes to rest");
+    // It's no longer a sheer face anywhere along it.
+    let top = |x: i32, z: i32| (1..=6).rev().find(|y| g.block(base + IVec3::new(x, *y, z)) != AIR).unwrap_or(0);
+    for z in -4..=4 {
+        for x in -8..7 {
+            assert!(top(x + 1, z) - top(x, z) <= 3, "sheer at {x}, {z}");
+        }
+        assert!(top(0, z) > 0, "it spills out");
+    }
+}
+
+#[test]
+fn a_pile_rests_at_a_slope_and_stays_there() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let (base, cells) = yard(&mut g, 7, 14);
+    let column: Vec<_> = (1..=12).map(|y| (base + IVec3::Y * y, SAND)).collect();
+    g.s.set_blocks(&column);
+    g.tick(120);
+    assert_eq!(pieces(&g, &cells, SAND), 96, "nothing is lost");
+    assert!(g.s.sim.pieces.is_empty() && g.s.sim.loose.is_empty());
+    // Whole blocks hold a step as high as themselves, pieces only half that.
+    let height = |x: i32, z: i32| {
+        let top = (1..=14).rev().find(|y| g.block(base + IVec3::new(x, *y, z)) != AIR);
+        top.map_or(0, |y| 2 * y - 2 + g.block(base + IVec3::new(x, y, z)).heap_heights().map_or(2, |h| *h.iter().max().unwrap() as i32))
+    };
+    assert!((3..=8).contains(&height(0, 0)), "{} high", height(0, 0));
+    for x in -6..6 {
+        for z in -6..=6 {
+            assert!((height(x, z) - height(x + 1, z)).abs() <= 4, "too steep at {x}, {z}");
+        }
+    }
+    let before: Vec<BlockId> = cells.iter().map(|p| g.block(*p)).collect();
+    let msgs = g.tick(100);
+    assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::Rubble(_))), "and then it's still");
+    assert!(cells.iter().zip(before).all(|(p, b)| g.block(*p) == b));
+    // Fresh sand set on a half-filled cell pours down into it.
+    let heap = *cells.iter().find(|p| g.block(**p).heap_heights().is_some_and(|h| h.iter().filter(|n| **n < 2).count() >= 2)).unwrap();
+    g.s.set_blocks(&[(heap + IVec3::Y, SAND)]);
+    g.tick(60);
+    assert_ne!(g.block(heap + IVec3::Y), SAND);
+    assert_eq!(pieces(&g, &cells, SAND), 104);
+}
+
+#[test]
+fn a_spring_fills_a_trough_and_the_stream_dies_with_it() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    // A stone trough with a spring at one end, open at the other.
     let base = g.floor() + IVec3::new(-6, 3, 0);
     let mut cells = Vec::new();
     for z in -1..=1 {
@@ -227,24 +305,26 @@ fn water_runs_thinner_as_it_goes_falls_over_edges_and_dries_up() {
         }
     }
     g.s.set_blocks(&cells);
-    let src = base + IVec3::Y;
-    g.s.set_blocks(&[(src, WATER)]);
-    g.tick(60);
-    for x in 1..=7 {
-        assert_eq!(g.block(src + IVec3::X * x).flow_depth(), Some(8 - x as u8), "{x} from the source");
-    }
-    assert_eq!(g.block(src + IVec3::X * 8), AIR);
-    // A gap in the floor lets it through, and starves what's past it.
-    g.s.set_blocks(&[(src + IVec3::new(3, -1, 0), AIR)]);
-    g.tick(80);
-    assert_eq!(g.block(src + IVec3::new(3, -1, 0)), WATERFALL);
-    assert_eq!(g.block(src + IVec3::new(3, -3, 0)), WATERFALL);
-    assert_eq!(g.block(src + IVec3::X * 4), AIR);
-    // With the source gone it all dries up.
-    g.s.set_blocks(&[(src, STONE)]);
-    g.tick(300);
-    assert!((1..=7).all(|x| !g.block(src + IVec3::X * x).is_water()));
-    assert_eq!(g.block(src + IVec3::new(3, -1, 0)), AIR);
+    let bed = base + IVec3::Y;
+    g.s.set_blocks(&[(base, SPRING)]);
+    let msgs = g.tick(20 * 20);
+    let wet = |g: &Game| (0..=12).filter(|x| g.block(bed + IVec3::X * *x).is_water()).count();
+    assert_eq!(wet(&g), 13);
+    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Water(_))), "players hear where the surface is");
+    assert_eq!(g.block(bed + IVec3::new(13, -2, 0)), WATERFALL);
+    // Covered it stops, and uncovered it comes back.
+    g.s.set_blocks(&[(bed, STONE)]);
+    g.tick(20 * 90);
+    assert_eq!((wet(&g), g.block(bed + IVec3::new(13, -2, 0))), (0, AIR));
+    g.s.set_blocks(&[(bed, AIR)]);
+    g.tick(20 * 20);
+    assert_eq!(wet(&g), 13);
+    // Broken, it's gone for good and leaves nothing behind.
+    g.s.handle_break(0, 77, base);
+    g.s.set_blocks(&[(base, STONE)]);
+    g.tick(20 * 90);
+    assert_eq!(wet(&g), 0);
+    assert!(g.s.sim.water.springs.keys().all(|p| *p != base));
 }
 
 #[test]
@@ -254,7 +334,7 @@ fn disturbed_rivers_settle_where_they_were() {
     let me = g.s.clients[0].state.pos.floor().as_ivec3();
     g.go(me.as_dvec3() + DVec3::new(0.5, 0.0, 0.5));
     let around = |r: i32, h: i32| (-r..=r).flat_map(move |z| (-h..=h).flat_map(move |y| (-r..=r).map(move |x| me + IVec3::new(x, y, z))));
-    let river: Vec<IVec3> = around(20, 5).filter(|p| g.s.world.block(*p).is_some_and(|b| b.is_river())).collect();
+    let river: Vec<IVec3> = around(20, 5).filter(|p| g.s.world.block(*p).is_some_and(|b| b.is_water())).collect();
     assert!(river.len() > 50);
     let count = |g: &Game| around(24, 5).filter(|p| g.s.world.block(*p).is_some_and(|b| b.is_water())).count() as i32;
     let before = count(&g);
@@ -577,4 +657,20 @@ fn weather_comes_and_goes_and_the_miller_left_a_chest() {
     assert!(g.block(chest).is_chest());
     g.act(InvAction::Open(Window::Chest(chest)));
     assert!(g.s.clients[0].inv.chest.iter().flatten().any(|s| s.item == item("iron")));
+}
+
+#[test]
+fn a_tank_filled_at_once_holds_just_what_was_put_in() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let (base, _) = yard(&mut g, 6, 9);
+    let fill = |r: i32, low: i32, b: BlockId| -> Vec<_> { (-r..=r).flat_map(|x| (-r..=r).flat_map(move |z| (low..=4).map(move |y| (base + IVec3::new(x, y, z), b)))).collect() };
+    g.s.set_blocks(&fill(5, 1, STONE));
+    let water = fill(4, 2, WATER);
+    g.s.set_blocks(&water);
+    // Nothing spills, sloshes or is even told of.
+    let msgs = g.tick(60);
+    assert!(water.iter().all(|(p, _)| g.block(*p) == WATER && g.block(*p + IVec3::Y * 3) != WATER));
+    let moved: usize = msgs.iter().map(|m| if let ServerMsg::BlockUpdates(l) = m { l.iter().filter(|(p, b)| b.water_depth() > 0.0 && p.y > base.y + 4).count() } else { 0 }).sum();
+    assert_eq!(moved, 0);
 }

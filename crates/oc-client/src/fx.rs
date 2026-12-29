@@ -200,8 +200,8 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
 }
 
 /// Hides and cloth, for animals and the glider; and what torches give off.
-const EXTRA_NAMES: [&str; 13] =
-    ["smoke", "spark", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool"];
+const EXTRA_NAMES: [&str; 14] =
+    ["smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool"];
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.
 #[derive(Clone, Default)]
@@ -538,6 +538,12 @@ enum Kind {
     Spark,
     /// Rises and spreads.
     Smoke,
+    /// What tumbling earth leaves hanging in the air.
+    Dust,
+    /// Thrown up where water lands.
+    Drop,
+    /// Drifts off from there.
+    Mist,
 }
 
 const MAX_PARTICLES: usize = 4096;
@@ -637,13 +643,20 @@ impl Particles {
     }
 
     pub fn update(&mut self, dt: f32, world: &impl BlockAccess) {
-        let solid = |p: DVec3| world.block(p.floor().as_ivec3()).is_some_and(|b| b.def().solid);
+        let solid = |p: DVec3| {
+            let (c, q) = oc_core::rubble::cell((p * 2.0).floor().as_ivec3());
+            let up = (p.y * 2.0).floor() as i32 & 1;
+            world.block(c).is_some_and(|b| b.heap_heights().map_or(b.def().solid, |n| n[q] as i32 > up))
+        };
         for p in &mut self.list {
             p.age += dt;
             let (fall, drag) = match p.kind {
                 Kind::Chip => (GRAVITY, 0.98f32),
                 Kind::Spark => (1.6, 0.97),
                 Kind::Smoke => (-0.25, 0.975),
+                Kind::Dust => (0.12, 0.93),
+                Kind::Drop => (11.0, 0.99),
+                Kind::Mist => (-0.05, 0.96),
             };
             p.vel.y -= fall * dt;
             p.vel *= drag.powf(dt * 60.0);
@@ -670,10 +683,10 @@ impl Particles {
         for p in &self.list {
             // Shrink away at the end of life rather than pop.
             let fade = match p.kind {
-                Kind::Chip => ((p.life - p.age) / 0.2).clamp(0.0, 1.0),
+                Kind::Chip | Kind::Drop => ((p.life - p.age) / 0.2).clamp(0.0, 1.0),
                 Kind::Spark => (1.0 - p.age / p.life).sqrt(),
                 // Swells as it thins out.
-                Kind::Smoke => (p.age * 6.0).min(1.0) * (0.6 + p.age / p.life) * ((p.life - p.age) / 0.5).clamp(0.0, 1.0),
+                Kind::Smoke | Kind::Dust | Kind::Mist => (p.age * 6.0).min(1.0) * (0.6 + p.age / p.life) * ((p.life - p.age) / 0.5).clamp(0.0, 1.0),
             };
             let light = if p.kind == Kind::Spark { oc_core::pack_light(15, [15; 3]) as u32 } else { light_at(world, p.pos) };
             out.sprites.push(ModelInstance {
@@ -685,6 +698,54 @@ impl Particles {
                 light,
                 uv_rect: p.uv,
             });
+        }
+    }
+
+    fn scatter(&mut self) -> Vec3 {
+        Vec3::new(self.rand(), self.rand(), self.rand()) - 0.5
+    }
+
+    /// Crumbs and dust off a piece of ground whose middle is at `pos`.
+    pub fn crumble(&mut self, pos: DVec3, crumbs: u32, dust: u32, block: BlockId, art: &ItemArt) {
+        let layer = art.faces(block)[1];
+        for i in 0..crumbs + dust {
+            let off = self.scatter();
+            let falls = i < crumbs;
+            let p = Particle {
+                pos: pos + (off * 0.5).as_dvec3(),
+                vel: if falls { off * 2.2 + Vec3::Y * 0.8 } else { off * Vec3::new(1.6, 0.5, 1.6) + Vec3::Y * 0.25 },
+                age: 0.0,
+                life: if falls { 0.35 + self.rand() * 0.4 } else { 0.6 + self.rand() * 0.6 },
+                size: if falls { 0.022 + self.rand() * 0.03 } else { 0.05 + self.rand() * 0.05 },
+                layer,
+                uv: self.patch(),
+                kind: if falls { Kind::Chip } else { Kind::Dust },
+            };
+            self.push(p);
+        }
+    }
+
+    /// Spray and mist for `dt` seconds of water coming down at `pos`, having
+    /// fallen `drop` blocks; `share` of the usual.
+    pub fn splash(&mut self, pos: DVec3, drop: f32, dt: f32, share: f32, art: &ItemArt) {
+        let force = (drop / 6.0).clamp(0.25, 1.0).sqrt();
+        for (rate, kind) in [(if drop < 1.0 { 2.5 } else { 22.0 }, Kind::Drop), (12.0 * force, Kind::Mist)] {
+            if self.rand() >= rate * dt * share || kind == Kind::Mist && drop < 1.0 {
+                continue;
+            }
+            let off = self.scatter();
+            let falls = kind == Kind::Drop;
+            let p = Particle {
+                pos: pos + DVec3::new(off.x as f64 * 0.9, 0.06, off.z as f64 * 0.9),
+                vel: if falls { Vec3::new(off.x * 2.4, 1.0 + self.rand() * 2.6, off.z * 2.4) * force } else { Vec3::new(off.x * 1.3, 0.3 + self.rand() * 0.5, off.z * 1.3) },
+                age: 0.0,
+                life: if falls { 0.35 + self.rand() * 0.35 } else { 1.0 + self.rand() * 1.0 },
+                size: if falls { 0.022 + self.rand() * 0.026 } else { 0.022 + self.rand() * 0.022 },
+                layer: art.extra("spray"),
+                uv: self.patch(),
+                kind,
+            };
+            self.push(p);
         }
     }
 
@@ -829,6 +890,25 @@ mod tests {
             ps.update(1.0 / 60.0, &Floor);
         }
         assert_eq!(ps.len(), 0, "particles expire");
+    }
+
+    #[test]
+    fn water_throws_up_spray_and_long_falls_mist() {
+        let mut ps = Particles::default();
+        let count = |ps: &Particles, k| ps.list.iter().filter(|p| p.kind == k).count();
+        for _ in 0..240 {
+            ps.splash(DVec3::new(0.5, 2.0, 0.5), 0.3, 1.0 / 60.0, 1.0, &ItemArt::default());
+        }
+        let small = count(&ps, Kind::Drop);
+        assert!(small > 2 && count(&ps, Kind::Mist) == 0);
+        for _ in 0..240 {
+            ps.splash(DVec3::new(0.5, 2.0, 0.5), 20.0, 1.0 / 60.0, 1.0, &ItemArt::default());
+        }
+        assert!(count(&ps, Kind::Drop) > small * 3 && count(&ps, Kind::Mist) > 20);
+        for _ in 0..180 {
+            ps.update(1.0 / 60.0, &Floor);
+        }
+        assert_eq!(ps.len(), 0, "and it's gone once the water rests");
     }
 
     #[test]

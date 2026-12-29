@@ -600,7 +600,7 @@ mod tests {
             }
         }
         // Blocks of the same shape share a number; there's plenty of room.
-        assert!(shapes.ids.len() < 60, "{}", shapes.ids.len());
+        assert!(shapes.ids.len() < 140, "{}", shapes.ids.len());
         assert_eq!((Cast::of(TORCH), Cast::of(TALL_GRASS)), (Cast::Nothing, Cast::Nothing));
         assert_eq!(Cast::of(COBBLESTONE_STAIRS), Cast::Boxes);
     }

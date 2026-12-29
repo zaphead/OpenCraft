@@ -15,9 +15,11 @@ pub mod material;
 pub mod physics;
 pub mod place;
 pub mod raycast;
+pub mod rubble;
 pub mod recipe;
 pub mod storage;
 pub mod view;
+pub mod water;
 pub mod world;
 
 pub use block::{BlockId, RenderLayer, ToolKind, blocks};

@@ -7,7 +7,6 @@
 mod animals;
 mod commands;
 mod entities;
-mod flow;
 mod furnace;
 mod growth;
 mod interact;
@@ -15,9 +14,11 @@ mod jobs;
 #[cfg(test)]
 mod play_tests;
 mod progress;
+mod rubble;
 mod sim;
 pub mod storage;
 mod vitals;
+mod water;
 mod weather;
 mod works;
 mod world;
@@ -668,6 +669,10 @@ impl Server {
                     let heights = self.world.column_mut(col).unwrap().encoded();
                     c.send(ServerMsg::Column { pos: col, heights });
                     c.sent_columns.insert(col, 0);
+                    let water: Vec<_> = self.world.water.in_chunk(glam::IVec2::new(p.0.x, p.0.z)).filter(|s| water::water_column(s) == col).copied().collect();
+                    if !water.is_empty() {
+                        c.send(ServerMsg::Water(water));
+                    }
                 }
                 let data = self.world.chunk_mut(p).unwrap().encoded();
                 c.send(ServerMsg::Chunk { pos: p, data });
@@ -689,6 +694,7 @@ impl Server {
         let pinned: FxHashSet<ColumnPos> =
             self.clients.iter().flat_map(|c| c.sent_columns.keys().copied()).collect();
         self.world.sweep(|p| views.iter().any(|(ctr, v)| v.contains(*ctr, p)), |c| pinned.contains(&c));
+        self.sweep_water();
     }
 
     fn drop_disconnected(&mut self) {
@@ -924,8 +930,8 @@ mod tests {
         let before = c.updates.len();
         let (kind, text) = run(&mut c, "fill ~2 ~ ~2 ~4 ~2 ~4 glass");
         assert_eq!(kind, ChatKind::Info, "{text}");
-        c.pump_until(Duration::from_secs(5), |c| c.updates.len() >= before + 27);
-        assert!(c.updates[before..].iter().all(|(_, b)| *b == GLASS));
+        // The river nearby sends changes of its own.
+        c.pump_until(Duration::from_secs(5), |c| c.updates[before..].iter().filter(|(_, b)| *b == GLASS).count() == 27);
         let (kind, _) = run(&mut c, "fill 0 0 0 100 100 100 stone");
         assert_eq!(kind, ChatKind::Error);
 
@@ -934,11 +940,10 @@ mod tests {
         run(&mut c, "setblock ~6 ~6 ~6 torch");
         let before = c.updates.len();
         run(&mut c, "setblock ~6 ~5 ~6 air");
-        c.pump_until(Duration::from_secs(5), |c| c.updates[before..].iter().filter(|(_, b)| *b == AIR).count() >= 2);
-        // The cleared block, then the torch that stood on it.
-        let cleared = c.updates[before].0;
-        let torch_pos = cleared + IVec3::Y;
-        assert!(c.updates[before..].contains(&(torch_pos, AIR)), "torch should fall: {:?}", &c.updates[before..]);
+        // The cleared block, and the torch that stood on it.
+        let stone = c.updates[..before].iter().rev().find(|(_, b)| *b == TORCH).expect("a torch went up").0 - IVec3::Y;
+        let torch_pos = stone + IVec3::Y;
+        c.pump_until(Duration::from_secs(5), |c| [stone, torch_pos].iter().all(|p| c.updates[before..].contains(&(*p, AIR))));
         run(&mut c, "fill ~6 ~5 ~6 ~6 ~5 ~6 stone");
         run(&mut c, "setblock ~6 ~6 ~6 torch");
         let before = c.updates.len();

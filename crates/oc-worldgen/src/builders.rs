@@ -26,12 +26,13 @@ fn axle(q: IVec3, (dir, len): (IVec3, i32), from: i32) -> Option<BlockId> {
 }
 
 /// The stream a wheel stands in, dug clear of its banks.
-fn wheel_pit(u: i32, v: i32, y: i32, len: i32) -> Option<BlockId> {
+fn wheel_pit(u: i32, v: i32, y: i32, len: i32, race: BlockId) -> Option<BlockId> {
     if (u - len).abs() > 1 || v.abs() > 3 {
         return None;
     }
     match y {
-        -2..=0 => Some(RIVER),
+        -2..=-1 => Some(WATER),
+        0 => Some(race),
         1..=3 => Some(AIR),
         _ => None,
     }
@@ -39,7 +40,7 @@ fn wheel_pit(u: i32, v: i32, y: i32, len: i32) -> Option<BlockId> {
 
 /// The old mill: a stone room under a timber loft, its wheel still in
 /// the river, turning nothing.
-pub fn mill(seed: u64, q: IVec3, to_wheel: (IVec3, i32)) -> Option<BlockId> {
+pub fn mill(seed: u64, q: IVec3, to_wheel: (IVec3, i32), race: BlockId) -> Option<BlockId> {
     if q.abs().max_element() > 20 {
         return None;
     }
@@ -73,7 +74,7 @@ pub fn mill(seed: u64, q: IVec3, to_wheel: (IVec3, i32)) -> Option<BlockId> {
     }
     let ring = u_abs.max(v_abs);
     if ring > 4 || !(-8..=5).contains(&q.y) {
-        return wheel_pit(u, v, q.y, to_wheel.1);
+        return wheel_pit(u, v, q.y, to_wheel.1, race);
     }
     let corner = u_abs == 4 && v_abs == 4;
     let stone = if k.is_multiple_of(5) { MOSSY_STONE } else { OLD_BRICK };

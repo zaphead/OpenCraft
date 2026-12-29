@@ -82,11 +82,8 @@ fn fs_fall(in: FallOut) -> @location(0) vec4<f32> {
     if is_loaded(in.rel) || g.fog.w > 0.5 {
         discard;
     }
-    let p = vec2<f32>(in.st.x * 1.4, in.st.y * 0.05 - g.fog.z * 0.9);
-    let streak = cell_noise(p) * 0.6 + cell_noise(p * vec2<f32>(3.0, 2.3)) * 0.4;
-    let c = mix(vec3<f32>(0.26, 0.42, 0.57), vec3<f32>(0.62, 0.74, 0.82), streak) * open_light();
-    let f = smoothstep(g.fog.x, g.fog.y, length(in.rel));
-    return vec4<f32>(mix(c, fog_color(in.rel), f), (0.45 + streak * 0.4) * (1.0 - smoothstep(0.3, 1.0, in.st.y / FALL_LENGTH)));
+    let c = shade_fall(in.clip.xy, in.rel, vec3<f32>(-normalize(in.rel).x, 0.05, -normalize(in.rel).z), Lit(open_light(), 1.0), in.st, 99.0, false);
+    return vec4<f32>(c.rgb, c.a * (1.0 - smoothstep(0.35, 1.0, in.st.y / FALL_LENGTH)));
 }
 
 // --- rain ------------------------------------------------------------------------

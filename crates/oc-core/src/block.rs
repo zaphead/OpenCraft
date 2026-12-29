@@ -257,7 +257,7 @@ impl Shape {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct BlockDef {
     pub name: &'static str,
     pub layer: RenderLayer,
@@ -330,6 +330,11 @@ const fn intangible(layer: RenderLayer, opacity: u8, textures: FaceTextures) -> 
         drops: Drops::Nothing,
         ..cube(textures)
     }
+}
+
+/// Water never stops light, so none has to be worked out again as it moves.
+const fn water() -> BlockDef {
+    intangible(RenderLayer::Translucent, 0, all("water"))
 }
 
 /// A small light-emitting stick: no collision, breaks instantly.
@@ -422,7 +427,7 @@ macro_rules! registry {
             $($(#[$doc])* pub const $id: BlockId = BlockId(Index::$id as u16);)*
         }
 
-        static BLOCKS: [BlockDef; [$($name),*].len()] = [$(BlockDef { name: $name, ..$def }),*];
+        const LISTED: [BlockDef; [$($name),*].len()] = [$(BlockDef { name: $name, ..$def }),*];
     };
 }
 
@@ -597,26 +602,107 @@ registry! {
     BELLOWS_DOWN_S = "bellows_down_s", bellows_of("bellows_down", &BELLOWS_BOXES[6]).mined(1.5, AXE, false).variant(6);
     BELLOWS_DOWN_N = "bellows_down_n", bellows_of("bellows_down", &BELLOWS_BOXES[7]).mined(1.5, AXE, false).variant(7);
     WATER_WHEEL = "water_wheel", shaped("water_wheel", &WHEEL_BOXES).no_body().mined(1.0, AXE, false);
-    /// Water. Rivers run eight ways, from +x round towards +z.
-    WATER = "water", intangible(RenderLayer::Translucent, 1, all("water"));
-    WATERFALL = "waterfall", intangible(RenderLayer::Translucent, 0, all("waterfall"));
-    RIVER = "river", intangible(RenderLayer::Translucent, 1, all("water"));
-    RIVER_1 = "river_1", intangible(RenderLayer::Translucent, 1, all("water")).variant(1);
-    RIVER_2 = "river_2", intangible(RenderLayer::Translucent, 1, all("water")).variant(2);
-    RIVER_3 = "river_3", intangible(RenderLayer::Translucent, 1, all("water")).variant(3);
-    RIVER_4 = "river_4", intangible(RenderLayer::Translucent, 1, all("water")).variant(4);
-    RIVER_5 = "river_5", intangible(RenderLayer::Translucent, 1, all("water")).variant(5);
-    RIVER_6 = "river_6", intangible(RenderLayer::Translucent, 1, all("water")).variant(6);
-    RIVER_7 = "river_7", intangible(RenderLayer::Translucent, 1, all("water")).variant(7);
-    /// Flowing water, one to seven eighths deep.
-    FLOW_1 = "flow_1", intangible(RenderLayer::Translucent, 0, all("water"));
-    FLOW_2 = "flow_2", intangible(RenderLayer::Translucent, 0, all("water"));
-    FLOW_3 = "flow_3", intangible(RenderLayer::Translucent, 0, all("water"));
-    FLOW_4 = "flow_4", intangible(RenderLayer::Translucent, 0, all("water"));
-    FLOW_5 = "flow_5", intangible(RenderLayer::Translucent, 0, all("water"));
-    FLOW_6 = "flow_6", intangible(RenderLayer::Translucent, 0, all("water"));
-    FLOW_7 = "flow_7", intangible(RenderLayer::Translucent, 0, all("water"));
+    /// Wet, cracked rock that water wells up from. Broken, it's gone for good.
+    SPRING = "spring", cube(all("spring")).mined(3.0, PICK, false).drops(Drops::Nothing);
+    /// Water: a full block, falling, and one to seven eighths deep.
+    WATER = "water", water();
+    WATERFALL = "waterfall", water();
+    FLOW_1 = "flow_1", water();
+    FLOW_2 = "flow_2", water();
+    FLOW_3 = "flow_3", water();
+    FLOW_4 = "flow_4", water();
+    FLOW_5 = "flow_5", water();
+    FLOW_6 = "flow_6", water();
+    FLOW_7 = "flow_7", water();
 }
+
+/// Loose ground that heaps up in pieces (see [`crate::rubble`]). Every way
+/// of filling part of a cell with it is a block of its own, numbered after
+/// those listed above.
+pub(crate) const HEAP_BASES: [BlockId; 6] = [blocks::DIRT, blocks::SAND, blocks::GRAVEL, blocks::CLAY, blocks::SNOW, blocks::CRACKED_EARTH];
+/// Zero to two pieces in each quarter, but not none and not all.
+pub(crate) const HEAP_KINDS: usize = 79;
+const HEAPS: usize = HEAP_BASES.len() * HEAP_KINDS;
+
+/// "heap_0_01": which base, and which of its kinds.
+static HEAP_NAMES: [[u8; 9]; HEAPS] = {
+    let mut out = [*b"heap_0_00"; HEAPS];
+    let mut i = 0;
+    while i < HEAPS {
+        let (base, code) = (i / HEAP_KINDS, i % HEAP_KINDS + 1);
+        out[i][5] += base as u8;
+        out[i][7] += (code / 10) as u8;
+        out[i][8] += (code % 10) as u8;
+        i += 1;
+    }
+    out
+};
+
+/// The boxes of every kind, and how many: a layer at a time, neighbouring
+/// pieces joined.
+static HEAP_BOXES: [([SubBox; 4], usize); HEAP_KINDS] = {
+    let mut out = [([FULL; 4], 0); HEAP_KINDS];
+    let mut i = 0;
+    while i < HEAP_KINDS {
+        let code = i + 1;
+        let h = [code % 3, code / 3 % 3, code / 9 % 3, code / 27];
+        let mut up = 0;
+        while up < 2 {
+            let y = up as u8 * 8;
+            // How far each row reaches along x, then one box for both if
+            // they're alike.
+            let mut z = 0;
+            while z < 2 {
+                let (a, b) = (h[z * 2] > up, h[z * 2 + 1] > up);
+                let alike = z == 0 && a == (h[2] > up) && b == (h[3] > up);
+                if a || b {
+                    let (x0, x1) = (if a { 0 } else { 8 }, if b { 16 } else { 8 });
+                    let z1 = if alike { 16 } else { z as u8 * 8 + 8 };
+                    let n = out[i].1;
+                    out[i].0[n] = ([x0, y, z as u8 * 8], [x1, y + 8, z1]);
+                    out[i].1 = n + 1;
+                }
+                z += if alike { 2 } else { 1 };
+            }
+            up += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+const fn heap_def(i: usize) -> BlockDef {
+    let base = LISTED[HEAP_BASES[i / HEAP_KINDS].0 as usize];
+    let code = i % HEAP_KINDS + 1;
+    let pieces = code % 3 + code / 3 % 3 + code / 9 % 3 + code / 27;
+    let (boxes, n) = &HEAP_BOXES[i % HEAP_KINDS];
+    BlockDef {
+        name: match std::str::from_utf8(&HEAP_NAMES[i]) {
+            Ok(name) => name,
+            Err(_) => unreachable!(),
+        },
+        layer: RenderLayer::Cutout,
+        opacity: 0,
+        shape: Shape::Model(boxes.split_at(*n).0),
+        whole: true,
+        // Sides show the ground itself, not what grows or lies on it.
+        textures: all(base.textures.top),
+        hardness: base.hardness * pieces as f32 / 8.0,
+        // Too little isn't worth picking up.
+        drops: if pieces >= 4 { Drops::Item(base.name) } else { Drops::Nothing },
+        ..base
+    }
+}
+
+static BLOCKS: [BlockDef; LISTED.len() + HEAPS] = {
+    let mut out = [LISTED[0]; LISTED.len() + HEAPS];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = if i < LISTED.len() { LISTED[i] } else { heap_def(i - LISTED.len()) };
+        i += 1;
+    }
+    out
+};
 
 // Shapes of small blocks, in sixteenths. Those with a side are drawn facing
 // +X and turned to the others.
@@ -754,6 +840,9 @@ impl BlockId {
     /// The block whose item places this one (wall torches come from torches).
     #[inline(always)]
     pub fn family(self) -> BlockId {
+        if self.0 as usize >= LISTED.len() && self.is_valid() {
+            return HEAP_BASES[(self.0 as usize - LISTED.len()) / HEAP_KINDS];
+        }
         BlockId(self.0 - self.def().variant as u16)
     }
 
@@ -936,7 +1025,7 @@ impl BlockId {
         let Some(d) = self.support() else { return true };
         let b = at(d);
         match self {
-            blocks::LILY_PAD => b == blocks::WATER || b.is_river(),
+            blocks::LILY_PAD => b != blocks::WATERFALL && b.water_depth() > 0.4,
             blocks::REEDS => b == self || b.is_soil() || b == blocks::SAND,
             _ if self.crop_stage().is_some() => b.is_tilled(),
             _ if self.def().shape == Shape::Cross => b.is_soil(),
@@ -946,40 +1035,26 @@ impl BlockId {
 
     // --- water ---------------------------------------------------------------
 
-    /// Still or moving water stored as a block (rivers, lakes, falls).
+    /// Any water: standing, running or falling.
     #[inline(always)]
     pub fn is_water(self) -> bool {
         (blocks::WATER.0..=blocks::FLOW_7.0).contains(&self.0)
     }
 
-    #[inline(always)]
-    pub fn is_river(self) -> bool {
-        (blocks::RIVER.0..=blocks::RIVER_7.0).contains(&self.0)
-    }
-
-    /// River water running closest to the way of (x, z).
-    pub fn river_towards(x: f64, z: f64) -> BlockId {
-        let eighth = (z.atan2(x) / std::f64::consts::FRAC_PI_4).round() as i32;
-        BlockId(blocks::RIVER.0 + eighth.rem_euclid(8) as u16)
-    }
-
-    /// The way a river's water runs: (x, z), of length one.
-    pub fn river_course(self) -> Option<(f64, f64)> {
-        self.is_river().then(|| {
-            let (s, c) = ((self.0 - blocks::RIVER.0) as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
-            (c, s)
-        })
-    }
-
-    /// Depth of flowing water in eighths of a block, 1..=7.
+    /// Eighths of a block of water, where it isn't a whole one.
     #[inline(always)]
     pub fn flow_depth(self) -> Option<u8> {
         (blocks::FLOW_1.0..=blocks::FLOW_7.0).contains(&self.0).then(|| (self.0 - blocks::FLOW_1.0) as u8 + 1)
     }
 
-    /// Flowing water `depth` eighths deep (1..=7).
-    pub fn flowing(depth: u8) -> BlockId {
-        BlockId(blocks::FLOW_1.0 + depth.clamp(1, 7) as u16 - 1)
+    /// Standing or running water so many eighths of a block deep; none at
+    /// all, or a whole block, at either end.
+    pub fn water(eighths: i32) -> BlockId {
+        match eighths {
+            ..=0 => blocks::AIR,
+            1..=7 => BlockId(blocks::FLOW_1.0 + eighths as u16 - 1),
+            _ => blocks::WATER,
+        }
     }
 
     /// How deep water stands in this block, in blocks.
@@ -995,7 +1070,7 @@ impl BlockId {
     /// Keeps water out. Leaves and thatch let it straight through.
     #[inline(always)]
     pub fn holds_water(self) -> bool {
-        self.is_full() && !self.is_leaves() && self != blocks::THATCH
+        self.is_full() && !self.is_leaves() && self != blocks::THATCH || self.0 as usize >= LISTED.len()
     }
 
     // --- the table -------------------------------------------------------------
@@ -1070,7 +1145,9 @@ mod tests {
             assert_eq!(BlockId::by_name(id.def().name), Some(id));
             let f = id.family();
             assert_eq!(f.def().variant, 0, "{}", id.def().name);
-            assert_eq!(f.def().hardness, id.def().hardness, "{}", id.def().name);
+            if id.heap_heights().is_none() {
+                assert_eq!(f.def().hardness, id.def().hardness, "{}", id.def().name);
+            }
         }
         assert_eq!(WALL_TORCH_NZ.family(), TORCH);
         assert_eq!((DOOR.def().variant, DOOR_UPPER_OPEN_N.def().variant), (0, 15));
@@ -1144,11 +1221,10 @@ mod tests {
     }
 
     #[test]
-    fn rivers_remember_which_way_they_run() {
-        for (x, z) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.7, -0.7)] {
-            let (a, b) = BlockId::river_towards(x, z).river_course().unwrap();
-            assert!(a * x + b * z > 0.95, "{x} {z}: {a} {b}");
-        }
+    fn water_comes_in_eighths() {
+        assert_eq!((BlockId::water(0), BlockId::water(8), BlockId::water(3)), (AIR, WATER, FLOW_3));
+        assert!((1..=8).all(|n| BlockId::water(n).water_depth() == n as f64 / 8.0));
+        assert!(BlockId::all().filter(|b| b.is_water()).count() == 9 && !SPRING.is_water());
     }
 
     #[test]

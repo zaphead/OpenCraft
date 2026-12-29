@@ -20,6 +20,7 @@ mod moving;
 mod render;
 mod settings;
 mod vitals_hud;
+mod waters;
 mod workers;
 
 use std::path::PathBuf;

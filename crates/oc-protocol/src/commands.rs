@@ -526,7 +526,7 @@ pub fn suggest(line: &str, ctx: &SuggestContext) -> Suggestions {
                 }
             }
             Some(ArgKind::Block) => {
-                for b in BlockId::all().filter(|b| !b.is_air()) {
+                for b in BlockId::all().filter(|b| !b.is_air() && b.heap_heights().is_none()) {
                     let n = b.def().name;
                     if n.starts_with(&lower) && n != lower {
                         out.items.push(Suggestion { from: partial_from, text: n.to_string(), detail: None });

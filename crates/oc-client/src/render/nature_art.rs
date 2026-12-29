@@ -161,6 +161,18 @@ fn mossy_stone(x: u32, y: u32) -> Rgba {
     if y < edge { moss(x, y) } else { stone(x, y) }
 }
 
+/// Dark wet rock, mossy round the edges, with water welling from its cracks.
+fn spring(x: u32, y: u32) -> Rgba {
+    let (id, mid, lit) = cells(x, y, 3, 411);
+    if mid < 0.14 {
+        return hex(if rnd(x, y, 412) > 0.72 { 0xB4DCE0 } else { 0x4F96A6 });
+    }
+    if patches(x, y, 413) > 0.62 {
+        return moss(x, y);
+    }
+    pal(&[0x4A5459, 0x545F64, 0x5F6B70, 0x6B787D], rnd(id, 0, 414) * 0.3 + lit * 0.45 + patches(x, y, 415) * 0.25)
+}
+
 fn floatstone(x: u32, y: u32) -> Rgba {
     // Pale rock with a faint blue light in its pores.
     if rnd(x / 2, y / 2, 303) > 0.9 {
@@ -589,6 +601,7 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("leaves", leaves),
     ("moss", moss),
     ("mossy_stone", mossy_stone),
+    ("spring", spring),
     ("floatstone", floatstone),
     ("clay", clay),
     ("hardwood_side", hardwood_side),
