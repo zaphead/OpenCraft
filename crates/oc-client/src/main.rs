@@ -2,6 +2,7 @@
 //! `--continue` or `--world` goes straight into a world run by an integrated
 //! authoritative server connected in-process.
 
+mod ambience;
 mod app;
 mod body;
 mod camera;

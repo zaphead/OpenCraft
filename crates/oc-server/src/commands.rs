@@ -6,6 +6,7 @@ use oc_protocol::commands::{self, Parsed};
 use oc_core::GameMode;
 use oc_core::entity::Animal;
 use oc_protocol::{ChatKind, ServerMsg, Weather};
+use oc_worldgen::biome::Kind;
 
 use crate::{DAY_LENGTH_TICKS, Server};
 
@@ -40,6 +41,12 @@ impl Server {
             "island" => {
                 let others = near.iter().filter(|i| i.great && i.center.distance(here) > i.radius * 1.2);
                 let i = others.min_by(|a, b| a.center.distance(here).total_cmp(&b.center.distance(here)))?;
+                (0..40).find_map(|n| top(i, i.center.x + n as f64 * 3.0, i.center.y))
+            }
+            // The nearest great island of one kind.
+            kind if Kind::ALL.iter().any(|k| k.word() == kind) => {
+                let near = islands.isles_in(here - 2600.0, here + 2600.0);
+                let i = near.iter().filter(|i| i.great && !i.home && i.kind.word() == kind).min_by(|a, b| a.center.distance(here).total_cmp(&b.center.distance(here)))?;
                 (0..40).find_map(|n| top(i, i.center.x + n as f64 * 3.0, i.center.y))
             }
             "stony" => Some(DVec3::new(me.x, islands.stony_height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),

@@ -51,10 +51,15 @@ rm -r "$ICONS"
 notarize() {
   local log="$OUT/notary.json"
   xcrun notarytool submit "$1" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" \
-    --wait --timeout 30m --output-format json >"$log" || true
-  if [ "$(plutil -extract status raw "$log" 2>/dev/null)" != Accepted ]; then
+    --wait --timeout 75m --output-format json >"$log" || true
+  local status id
+  status="$(plutil -extract status raw "$log" 2>/dev/null)" || status=""
+  if [ "$status" != Accepted ]; then
     cat "$log" >&2
-    local id
+    if [ "$status" != Invalid ] && [ "$status" != Rejected ]; then
+      echo "no answer from Apple about $1 yet; run this again later" >&2
+      exit 1
+    fi
     id="$(plutil -extract id raw "$log" 2>/dev/null)" &&
       xcrun notarytool log "$id" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" >&2
     echo "Apple didn't accept $1" >&2

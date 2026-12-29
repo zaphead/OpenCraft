@@ -16,6 +16,25 @@ before any other world grows. Numbers are starting points to playtest.
 
 - Home is big but not the biggest. The rest go on without end, a mix of small
   and large, and every one has a neighbour that a bridge can reach.
+- Islands float anywhere from 230 blocks below home to 340 above it. Height
+  goes with kind: toadstools in the depths, forest low, meadow, autumn wood,
+  mesa and crystal in the middle, snow and cloud on top.
+- Eight kinds: meadow, four other natural ones (Wildwood, Amberwood, Red Mesa,
+  Frostpeaks) and three whimsical ones (Toadstool Isle, Crystal Spires, Cloud
+  Isle). Few but good. Every kind lies next to home in every world.
+- It should look like a game, not like a landscape: sheer, odd and a bit too
+  big, next to ground flat enough to build on. Smooth noise only makes the
+  gentle ground. Anything dramatic is a figure of its own (a table, a pillar, a
+  horn, a mushroom hill, a chasm), so that it looks meant.
+- No island is all one thing. Country spills over from each neighbour, and the
+  islets between two are a mixture of both.
+- Caves are as different from each other as the islands are, and lead somewhere:
+  thin tunnels join things up, and the ways in go down to a great hall.
+- The rock, ores and floatstone inside are shared. What a kind adds is mostly
+  to build and decorate with, so that materials stay few and later worlds have
+  room for their own.
+- Rising air lifts a glider beside every big step up, and islets climb there
+  too, so no island is out of reach.
 - Nothing hunts you. What can go wrong is natural: falls, collapses, the dark,
   hunger and weather.
 - Falling off is the end of everything you carry. Three things soften that:
@@ -35,7 +54,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Machines | On hold until there is a clear idea of what they should be. |
 | Copper and electricity | Later. No lodestone. |
 | Enemies | None. |
-| Getting about | Rope bridges and a glider. |
+| Getting about | Rope bridges, a glider, and rising air to go up. |
 | Falling to the stony world | Kills, and leaves no bag. A glider lands you alive. Dying any other way leaves a bag. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
 | Iron | A little at home, more further out, so there is a reason to travel. |
@@ -46,7 +65,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | What does running water do? | It has a real amount: lakes drain, dammed rivers back up, thin puddles soak away. Springs feed it; they can be destroyed, not taken, and only creative places them. A bucket carries one block of it. One surface, no steps or flicker. Nobody climbs a waterfall. Waves come later. |
 | How do things fall? | Visibly, taking real time. Loose ground lands in pieces, collapsing buildings break into items. |
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
-| How do you know what to do? | One goal line at a time, from what you have made so far. No quest log. |
+| How do you know what to do? | You explore. No goals or achievements for now. |
 | Texture style | Plain 16-pixel art, a few flat tones each, painted in code. Nothing copied from another game. |
 | Old worlds | No backwards compatibility while the game is taking shape. |
 

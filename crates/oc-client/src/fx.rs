@@ -175,7 +175,7 @@ fn part_model(b: BlockId, [top, bottom, side]: [u16; 3]) -> ItemModel {
         ItemVoxel { center: (l + h) * 0.5 - 0.5, half: (h - l) * 0.5, tex: part_tex((lo, hi)) }
     });
     let faces = Some(ModelInstance::pack_layers(top, bottom, side));
-    let emissive = b.def().emits();
+    let emissive = b.def().emits() || b.def().shines;
     ItemModel { layer: side, faces, voxels: voxels.collect(), emissive, hold: Hold::Block, grip: Vec3::ZERO, tip: Vec3::ZERO, flame: None }
 }
 
@@ -200,8 +200,10 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
 }
 
 /// Hides and cloth, for animals and the glider; and what torches give off.
-const EXTRA_NAMES: [&str; 14] =
-    ["smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool"];
+const EXTRA_NAMES: [&str; 22] = [
+    "smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool", "fox_hide",
+    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold",
+];
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.
 #[derive(Clone, Default)]
@@ -544,6 +546,26 @@ enum Kind {
     Drop,
     /// Drifts off from there.
     Mist,
+    /// Hangs in the air around you.
+    Drift(Drift),
+}
+
+/// What drifts about on some islands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drift {
+    Leaf,
+    Flake,
+    Spore,
+    Glint,
+    Sand,
+    Wisp,
+    Firefly,
+}
+
+impl Drift {
+    fn glows(self) -> bool {
+        matches!(self, Drift::Spore | Drift::Glint | Drift::Firefly)
+    }
 }
 
 const MAX_PARTICLES: usize = 4096;
@@ -657,7 +679,22 @@ impl Particles {
                 Kind::Dust => (0.12, 0.93),
                 Kind::Drop => (11.0, 0.99),
                 Kind::Mist => (-0.05, 0.96),
+                Kind::Drift(_) => (0.0, 1.0),
             };
+            if let Kind::Drift(d) = p.kind {
+                // Each sways in its own time.
+                let t = p.age * 1.7 + p.life * 40.0;
+                let sway = Vec3::new(t.sin(), 0.0, (t * 0.83 + 1.0).cos());
+                p.vel = match d {
+                    Drift::Leaf => sway * 0.55 + Vec3::new(0.25, -0.75 - (t * 2.0).sin() * 0.25, 0.1),
+                    Drift::Flake => sway * 0.4 + Vec3::new(1.5, -1.5, 0.5),
+                    Drift::Spore => sway * 0.2 + Vec3::Y * 0.22,
+                    Drift::Glint => sway * 0.1 + Vec3::Y * 0.1,
+                    Drift::Sand => sway * 0.2 + Vec3::new(2.6, 0.05, 0.9),
+                    Drift::Wisp => sway * 0.1 + Vec3::new(0.7, 0.05, 0.25),
+                    Drift::Firefly => sway * 0.5 + Vec3::Y * (t * 0.6).sin() * 0.3,
+                };
+            }
             p.vel.y -= fall * dt;
             p.vel *= drag.powf(dt * 60.0);
             // Axis-separated collision against solid blocks.
@@ -684,11 +721,19 @@ impl Particles {
             // Shrink away at the end of life rather than pop.
             let fade = match p.kind {
                 Kind::Chip | Kind::Drop => ((p.life - p.age) / 0.2).clamp(0.0, 1.0),
+                Kind::Drift(d) => {
+                    let ends = (p.age * 2.0).min(1.0) * ((p.life - p.age) / 0.6).clamp(0.0, 1.0);
+                    // Fireflies and crystal dust come and go.
+                    let blink = if matches!(d, Drift::Firefly | Drift::Glint) { ((p.age * 2.2 + p.life * 9.0).sin() * 1.6 + 0.7).clamp(0.0, 1.0) } else { 1.0 };
+                    // Nothing right in your face.
+                    let off = ((p.pos.distance(eye) as f32 - 1.0) / 3.5).clamp(0.0, 1.0);
+                    ends * blink * off
+                }
                 Kind::Spark => (1.0 - p.age / p.life).sqrt(),
                 // Swells as it thins out.
                 Kind::Smoke | Kind::Dust | Kind::Mist => (p.age * 6.0).min(1.0) * (0.6 + p.age / p.life) * ((p.life - p.age) / 0.5).clamp(0.0, 1.0),
             };
-            let light = if p.kind == Kind::Spark { oc_core::pack_light(15, [15; 3]) as u32 } else { light_at(world, p.pos) };
+            let light = if p.kind == Kind::Spark || matches!(p.kind, Kind::Drift(d) if d.glows()) { oc_core::pack_light(15, [15; 3]) as u32 } else { light_at(world, p.pos) };
             out.sprites.push(ModelInstance {
                 center: (p.pos - eye).as_vec3().to_array(),
                 size: p.size * fade,
@@ -699,6 +744,43 @@ impl Particles {
                 uv_rect: p.uv,
             });
         }
+    }
+
+    /// 0 to 1.
+    pub fn unit(&mut self) -> f32 {
+        self.rand()
+    }
+
+    pub fn chance(&mut self, p: f32) -> bool {
+        self.rand() < p
+    }
+
+    /// Somewhere within `reach` of a point.
+    pub fn near(&mut self, p: DVec3, reach: DVec3) -> DVec3 {
+        p + self.scatter().as_dvec3() * 2.0 * reach
+    }
+
+    pub fn drift(&mut self, pos: DVec3, what: Drift, layer: u16) {
+        let (size, life) = match what {
+            Drift::Leaf => (0.05, 7.0),
+            Drift::Flake => (0.022, 5.0),
+            Drift::Spore => (0.02, 7.0),
+            Drift::Glint => (0.018, 4.0),
+            Drift::Sand => (0.02, 3.5),
+            Drift::Wisp => (0.035, 5.0),
+            Drift::Firefly => (0.034, 8.0),
+        };
+        let p = Particle {
+            pos,
+            vel: Vec3::ZERO,
+            age: 0.0,
+            life: life * (0.7 + self.rand() * 0.6),
+            size: size * (0.7 + self.rand() * 0.6),
+            layer,
+            uv: self.patch(),
+            kind: Kind::Drift(what),
+        };
+        self.push(p);
     }
 
     fn scatter(&mut self) -> Vec3 {

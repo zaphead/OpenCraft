@@ -50,6 +50,9 @@ To try it without GitHub, build two versions with
 at `/latest/download/latest.json` and `/download/v<version>/<zip>`, and start
 the older one with `--update-now`.
 
+Apple usually checks a build within minutes, but can take much longer. If the
+Package step says there's no answer yet, re-run the failed job.
+
 ## Signing
 
 Until this is done, releases are test builds. macOS refuses to open them the

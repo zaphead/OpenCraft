@@ -17,7 +17,7 @@ use oc_core::physics::{InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -118,23 +118,7 @@ pub enum ServerMsg {
     Falling(Vec<Fall>),
     /// Loose ground breaks up and tumbles.
     Rubble(Vec<Piece>),
-    /// What there is to do next.
-    Goal(Goal),
     Disconnect { reason: String },
-}
-
-/// The next step up the ages. Each is done once and for all.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Goal {
-    #[default]
-    Wood,
-    Tools,
-    Stone,
-    Furnace,
-    Iron,
-    Glider,
-    Steel,
-    Free,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -439,7 +423,6 @@ mod tests {
             ServerMsg::EntityHurt { id: 9, died: true },
             ServerMsg::Weather(Weather { rain: 0.5, wind: 0.25 }),
             ServerMsg::Furnace(FurnaceState { fire: 0.5, done: 0.1, hot: true, wants_heat: false }),
-            ServerMsg::Goal(Goal::Iron),
             ServerMsg::EntitySpawn { id: 9, kind: EntityKind::Animal { kind: Animal::Cow, young: true, shorn: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::Vitals(Vitals { health: 12.5, ..Vitals::FULL }),
             ServerMsg::Died { reason: "fell".into() },

@@ -40,7 +40,7 @@ pub fn plan(world: &impl BlockAccess, held: BlockId, hit: IVec3, normal: IVec3, 
     }
     // Ropes and ladders carry on from the one you point at.
     if held.climbable() && there.family() == held {
-        for way in if held == blocks::ROPE { &[IVec3::NEG_Y][..] } else { &[IVec3::Y, IVec3::NEG_Y] } {
+        for way in if held.hangs() { &[IVec3::NEG_Y][..] } else { &[IVec3::Y, IVec3::NEG_Y] } {
             let end = (1..=EXTEND).map(|i| hit + *way * i).find(|p| world.block(*p) != Some(there));
             if let Some(p) = end.filter(|p| free(*p) && supported(world, *p, there)) {
                 return Some(vec![(p, there)]);
@@ -84,7 +84,7 @@ pub fn overlaps(state: &PlayerState, p: IVec3, b: BlockId) -> bool {
 
 /// What a hoe makes of the ground at `p`.
 pub fn tilled(world: &impl BlockAccess, p: IVec3) -> Option<BlockId> {
-    let ground = matches!(world.block(p)?, blocks::GRASS | blocks::DIRT);
+    let ground = world.block(p).is_some_and(|b| b.is_turf() || b == blocks::DIRT);
     (ground && !world.block(p + IVec3::Y)?.is_opaque()).then_some(blocks::TILLED_SOIL)
 }
 

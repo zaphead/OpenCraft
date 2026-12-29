@@ -35,8 +35,8 @@ impl BlockId {
     pub fn material(self) -> Material {
         match self.family() {
             // Loose ground. Dirt stands a little; sand and gravel slide.
-            DIRT | GRASS | TILLED_SOIL | SNOW => loose(1.5, 3),
-            SAND | GRAVEL => loose(1.6, 1),
+            DIRT | GRASS | LEAF_LITTER | SPORE_TURF | TILLED_SOIL | SNOW => loose(1.5, 3),
+            SAND | RED_SAND | GRAVEL => loose(1.6, 1),
             CLAY | CRACKED_EARTH => loose(1.7, 4),
             // Wood reaches furthest.
             LOG | PALE_LOG | PLANKS | PALE_PLANKS | PLANK_SLAB | PALE_SLAB | PLANK_STAIRS | PALE_STAIRS | CRAFTING_TABLE => m(0.6, 4, 4, 40.0),
@@ -45,10 +45,15 @@ impl BlockId {
             // Hung from its two ends.
             ROPE_BRIDGE => m(0.1, 48, 48, 12.0),
             // No strength at all.
-            THATCH | THATCH_SLAB | THATCH_STAIRS | WOOL | LEAVES | HARDWOOD_LEAVES | FRUIT_LEAVES | BLOSSOM_LEAVES => m(0.2, 3, 3, 1.0),
-            GLASS | LAMP => m(2.4, 2, 2, 4.0),
+            THATCH | THATCH_SLAB | THATCH_STAIRS | WOOL | LEAVES | HARDWOOD_LEAVES | FRUIT_LEAVES | BLOSSOM_LEAVES | AMBER_LEAVES | SCARLET_LEAVES
+            | GOLDEN_LEAVES | NEEDLES | SNOWY_NEEDLES => m(0.2, 3, 3, 1.0),
+            // Clouds float, and hold up whatever stands on them.
+            CLOUD | ROSE_CLOUD | DUSK_CLOUD => m(0.1, 255, 255, 1e9),
+            MUSHROOM_STEM | RED_CAP | VIOLET_CAP | GLOWCAP => m(0.4, 6, 6, 40.0),
+            GLASS | LAMP | ICE | SKY_QUARTZ | DAWN_QUARTZ => m(2.4, 2, 2, 4.0),
             // Stone: poor flat, good as an arch, strong upright.
-            STONE | COBBLESTONE | MOSSY_STONE | STONE_BRICKS | BRICKS | OLD_BRICK | COBBLESTONE_SLAB | STONE_BRICK_SLAB | BRICK_SLAB
+            RED_ROCK | OCHRE_ROCK | MARBLE | RED_BRICKS | MARBLE_BRICKS | RED_BRICK_SLAB | MARBLE_BRICK_SLAB | RED_BRICK_STAIRS
+            | MARBLE_BRICK_STAIRS | STONE | COBBLESTONE | MOSSY_STONE | STONE_BRICKS | BRICKS | OLD_BRICK | COBBLESTONE_SLAB | STONE_BRICK_SLAB | BRICK_SLAB
             | OLD_BRICK_SLAB | COBBLESTONE_STAIRS | STONE_BRICK_STAIRS | BRICK_STAIRS | OLD_BRICK_STAIRS | COAL_ORE | IRON_ORE | FURNACE | SPRING => {
                 m(2.5, 2, 10, 150.0)
             }

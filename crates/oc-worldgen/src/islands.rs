@@ -15,9 +15,19 @@ use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnP
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+pub use crate::biome::Kind;
+use crate::biome::{cloud_colour, strata};
+use crate::giants::{GIANT_CELL, GIANT_MAX, GIANT_REACH, Giant, GiantKind};
 use crate::noise::{Simplex, hash2, lerp, smoothstep, splitmix64, unit};
 use crate::trees::{TREE_MAX_EXTRA, TREE_REACH, Tree, TreeKind, grow};
-use crate::{Caves, builders, hash3};
+use crate::caves::Caves;
+use crate::{builders, hash3};
+
+mod deep;
+mod shape;
+
+use deep::Hall;
+use shape::{Form, Gaps, NO_GAPS, Side, Zone};
 
 /// About how high the islands float.
 pub const ISLAND_Y: i32 = 1000;
@@ -47,26 +57,17 @@ const LAKE_SPRING: f64 = 2.5;
 /// Where the old path crosses the river.
 const BRIDGE_AT: f64 = 94.0;
 const ORCHARD_RADIUS: f64 = 19.0;
+/// Radius of a column of rising air.
+pub const DRAFT_RADIUS: f64 = 7.0;
+/// Islands with less than this between them need none.
+const DRAFT_FROM: i32 = 30;
+/// Side of the plates crystal islands are broken into.
+const PLATE: f64 = 21.0;
 /// Ground is worked out this far around a chunk, to know its slopes.
 const PAD: i32 = 1;
 const PADDED: i32 = CHUNK_SIZE + 2 * PAD;
 const COLUMN_CACHE: usize = 4096;
 const GROUP_CACHE: usize = 256;
-
-/// What an island is like.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// Rolling grass and scattered woods.
-    Meadow,
-    /// Trees nearly everywhere.
-    Woods,
-    /// Pale trunks and blossom.
-    Grove,
-    /// Bare rock ridges, and more iron.
-    Crags,
-    /// Snow on high ground.
-    Frost,
-}
 
 #[derive(Clone, Debug)]
 struct River {
@@ -120,6 +121,17 @@ pub struct Isle {
     pub home: bool,
     /// The one its cell is named for, not an islet.
     pub great: bool,
+    form: Form,
+    /// Which way it faces, and which of its kind's landscapes it has.
+    turn: f64,
+    variant: u32,
+    /// How bluntly its underside comes to a point.
+    taper: f64,
+    /// Where other kinds of country spill over from its neighbours.
+    sides: Vec<Side>,
+    hall: Option<Hall>,
+    /// How far vines hang down its sides, if any do.
+    hang: i32,
     /// How often its rock holds iron.
     iron: f64,
     rivers: Vec<River>,
@@ -131,6 +143,18 @@ pub struct Isle {
 /// The islands belonging to one cell.
 struct Group {
     isles: Vec<Arc<Isle>>,
+    drafts: Vec<Updraft>,
+}
+
+/// A column of rising air beside a low island, that carries a glider up to
+/// where it can reach a higher one.
+#[derive(Clone, Copy, Debug)]
+pub struct Updraft {
+    pub center: DVec2,
+    /// Middle of the island it's a way up to.
+    pub to: DVec2,
+    pub low: i32,
+    pub high: i32,
 }
 
 /// What the builders left on the home island.
@@ -148,6 +172,8 @@ pub struct Layout {
     path: FxHashSet<(i32, i32)>,
     /// Lamp posts beside it.
     lamps: Vec<(i32, i32)>,
+    /// Places the land is kept gentle around, and how widely.
+    quiet: Vec<(DVec2, f64)>,
 }
 
 /// One column of an island.
@@ -158,9 +184,28 @@ struct Ground {
     water: Option<Water>,
     /// Right beside water.
     bank: bool,
+    /// A lake, frozen through.
+    ice: bool,
     isle: u16,
     /// Distance in from the edge.
     edge: f64,
+    /// Air under whatever hangs over.
+    gaps: Gaps,
+    /// The kind of country, and how far it's come into its own.
+    kind: Kind,
+    own: f64,
+}
+
+impl Ground {
+    /// Whether there's a gap in the rock at a height.
+    fn gap(&self, y: i32) -> bool {
+        self.gaps.iter().any(|g| (g.0..=g.1).contains(&y))
+    }
+
+    /// The top of the piece of rock at a height.
+    fn surface(&self, y: i32) -> i32 {
+        self.gaps.iter().filter(|g| g.0 <= g.1 && g.0 > y).map(|g| g.0 - 1).min().unwrap_or(self.top)
+    }
 }
 
 /// The surface at a point of an island, before its underside.
@@ -169,10 +214,15 @@ struct Land {
     height: f64,
     water: Option<Water>,
     bank: bool,
+    ice: bool,
+    zone: Zone,
+    /// How freely figures may rise here, 0 to 1.
+    wild: f64,
 }
 
 struct Column {
     isles: Vec<Arc<Isle>>,
+    drafts: Vec<Updraft>,
     ground: Vec<Option<Ground>>,
     low: i32,
     high: i32,
@@ -183,14 +233,20 @@ impl Column {
         self.ground[((lz + PAD) * PADDED + lx + PAD) as usize]
     }
 
+    fn steps(&self, lx: i32, lz: i32, top: i32) -> impl Iterator<Item = i32> {
+        [(1, 0), (0, 1), (-1, 0), (0, -1)].into_iter().filter_map(move |(dx, dz)| self.at(lx + dx, lz + dz)).map(move |g| g.top - top)
+    }
+
     /// Steepest step to a neighbour.
+    fn cliff(&self, lx: i32, lz: i32, top: i32) -> i32 {
+        self.steps(lx, lz, top).map(i32::abs).max().unwrap_or(0)
+    }
+
+    /// How steeply the ground runs through a column, both up and down: turf
+    /// reaches right to the lip of a cliff, and to its foot.
     fn slope(&self, lx: i32, lz: i32, top: i32) -> i32 {
-        [(1, 0), (0, 1), (-1, 0), (0, -1)]
-            .iter()
-            .filter_map(|(dx, dz)| self.at(lx + dx, lz + dz))
-            .map(|g| (g.top - top).abs())
-            .max()
-            .unwrap_or(0)
+        let up = self.steps(lx, lz, top).max().unwrap_or(0);
+        up.min(-self.steps(lx, lz, top).min().unwrap_or(0)).max(0)
     }
 }
 
@@ -307,7 +363,7 @@ impl Isle {
 
     /// How far down its rock goes at the middle.
     fn depth(&self) -> f64 {
-        self.radius * lerp(1.0, 0.52, smoothstep(10.0, 160.0, self.radius)) + 3.0
+        self.radius * lerp(1.0, 0.52, smoothstep(10.0, 160.0, self.radius)) * self.kind.hang().0 + 3.0
     }
 }
 
@@ -332,33 +388,23 @@ impl Islands {
                 orchard: IVec3::ZERO,
                 path: Default::default(),
                 lamps: Vec::new(),
+                quiet: Vec::new(),
             },
             groups: Default::default(),
             columns: Default::default(),
         };
-        w.layout = w.lay_out(&w.great(0, 0));
+        w.lay_out();
         w
     }
 
     // -- where the islands are ---------------------------------------------------
 
-    /// How far out an island reaches in a direction.
-    fn rim(&self, isle: &Isle, angle: f64) -> f64 {
-        let (s, c) = angle.sin_cos();
-        let o = (isle.id % 1009) as f64 * 1.7;
-        let broad = self.shape.noise2(c * 0.9 + o, s * 0.9 - o);
-        let fine = self.shape.noise2(c * 2.6 - o, s * 2.6 + o);
-        // Home is rounder: there has to be room for everything on it.
-        let k = if isle.home { 0.45 } else { 1.0 };
-        isle.radius * (1.0 + (broad * 0.24 + fine * 0.1) * k)
-    }
-
     fn cell_hash(&self, cx: i32, cz: i32) -> u64 {
         hash2(self.seed ^ 0x15_1A, cx, cz)
     }
 
-    /// The great island of a cell, without its caves' mouths.
-    fn great(&self, cx: i32, cz: i32) -> Isle {
+    /// The middle of a cell's great island, and its radius.
+    fn place(&self, cx: i32, cz: i32) -> (DVec2, f64) {
         let h = self.cell_hash(cx, cz);
         let home = (cx, cz) == (0, 0);
         let u = |k: u64| unit(splitmix64(h ^ splitmix64(k)));
@@ -368,40 +414,59 @@ impl Islands {
         let radius = match u(1) {
             _ if home => HOME_RADIUS,
             _ if (cx, cz) == beside_home => 285.0,
+            // Room for the first of each kind you find to show what it is.
+            _ if cx.abs().max(cz.abs()) == 1 => 135.0 + 85.0 * u(2),
             r if r < 0.35 => 55.0 + 50.0 * u(2),
             r if r < 0.75 => 110.0 + 80.0 * u(2),
             _ => 210.0 + 80.0 * u(2),
         };
         let room = (CELL as f64 / 2.0 - radius * 1.2 - 12.0).clamp(0.0, 150.0);
         let center = DVec2::new(cx as f64, cz as f64) * CELL as f64;
-        let center = if home { center } else { center + DVec2::new(u(3) * 2.0 - 1.0, u(4) * 2.0 - 1.0) * room };
-        let kind = match u(5) {
-            _ if home => Kind::Meadow,
-            r if r < 0.24 => Kind::Meadow,
-            r if r < 0.46 => Kind::Woods,
-            r if r < 0.64 => Kind::Grove,
-            r if r < 0.84 => Kind::Crags,
-            _ => Kind::Frost,
-        };
+        (if home { center } else { center + DVec2::new(u(3) * 2.0 - 1.0, u(4) * 2.0 - 1.0) * room }, radius)
+    }
+
+    /// The great island of a cell, without its caves.
+    fn great(&self, cx: i32, cz: i32) -> Isle {
+        let h = self.cell_hash(cx, cz);
+        let home = (cx, cz) == (0, 0);
+        let u = |k: u64| unit(splitmix64(h ^ splitmix64(k)));
+        let (center, radius) = self.place(cx, cz);
+        let kind = Kind::of_cell(self.seed, cx, cz, h);
+        let (low, high) = kind.heights();
         // Richer the farther from home.
         let far = (center.length() / CELL as f64).min(4.0);
-        let iron = 0.022 + 0.022 * far + if kind == Kind::Crags { 0.04 } else { 0.0 };
+        let iron = 0.022 + 0.022 * far + if kind.is_rich() { 0.04 } else { 0.0 };
+        // The strings of islets leave along the axes, so whatever's big about
+        // an island faces between them.
+        let first = FRAC_PI_4 + (u(7) * 4.0).floor() * FRAC_PI_2;
+        let form = if home { Form::Whole } else { Form::pick(kind, radius, u(12)) };
+        let next = [((cx + 1, cz), self.joined(cx, cz, true)), ((cx - 1, cz), self.joined(cx - 1, cz, true)), ((cx, cz + 1), self.joined(cx, cz, false)), ((cx, cz - 1), self.joined(cx, cz - 1, false))];
+        let sides = next.into_iter().enumerate().filter(|(_, (_, joined))| *joined).map(|(i, ((x, z), _))| Side {
+            dir: (self.place(x, z).0 - center).normalize(),
+            kind: Kind::of_cell(self.seed, x, z, self.cell_hash(x, z)),
+            from: if home { 0.8 } else { 0.6 + 0.22 * u(13 + i as u64) + (100.0 - radius).max(0.0) * 0.004 },
+        });
         let mut isle = Isle {
             id: h,
+            form,
+            turn: if form == Form::Bay { first + FRAC_PI_2 } else { first },
+            variant: (u(18) * 3.0) as u32,
+            taper: lerp(0.38, 1.5, u(19).powi(2)),
+            sides: sides.collect(),
+            hall: None,
             center,
             radius,
-            base: ISLAND_Y + if home { 0 } else { (u(6) * 48.0) as i32 - 24 },
+            base: ISLAND_Y + if home { 0 } else { lerp(low, high, u(6)) as i32 },
             kind,
             home,
             great: true,
+            hang: if matches!(kind, Kind::Wildwood | Kind::Toadstool) { 16 } else { 0 },
             iron,
             rivers: Vec::new(),
             lakes: Vec::new(),
             mouths: Vec::new(),
         };
-        // Rivers run between the strings of islets, which leave along the axes.
-        let first = FRAC_PI_4 + (u(7) * 4.0).floor() * FRAC_PI_2;
-        let rivers = if home { 2 } else if radius > 160.0 { (u(8) * 3.0) as usize } else { 0 };
+        let rivers = if home { 2 } else if matches!(form, Form::Ring | Form::Split) { 0 } else if radius > 140.0 && kind.has_rivers() { (u(8) * 3.0) as usize } else { 0 };
         for i in 0..rivers {
             let wobble = (u(10 + i as u64) - 0.5) * 0.5;
             isle.rivers.push(River {
@@ -416,15 +481,21 @@ impl Islands {
             isle.rivers[i].lip = lip;
             isle.rivers[i].mouth = (isle.pool() - drop - LIP_DEPTH).round() + LIP_DEPTH;
         }
-        let lakes = if home { 3 } else { (u(9) * radius / 65.0) as usize };
+        let lakes = match kind {
+            _ if home => 3,
+            // One oasis.
+            Kind::Mesa => (u(9) < 0.7) as usize,
+            _ => (u(9) * radius / 65.0) as usize,
+        };
         for i in 0..lakes as u64 {
             // Between the rivers, clear of the way to the lighthouse.
             let a = first + if home { [1.2, 1.95, -1.6][i as usize] } else { 0.9 + 1.4 * i as f64 + u(30 + i) * 0.5 };
             let r = (9.0 + u(40 + i) * 8.0).min(radius * 0.13);
             let c = center + polar(a, radius * (0.42 + 0.18 * u(50 + i)));
-            let dry = isle.nearest_river(c - center).is_none_or(|(_, d)| d > r + 26.0);
+            let whole = self.ground_of(&isle, 0, c).is_some_and(|g| g.edge > r + 14.0);
+            let dry = whole && isle.nearest_river(c - center).is_none_or(|(_, d)| d > r + 26.0);
             if dry && isle.lakes.iter().all(|l| (l.center - c).length() > r + l.radius + 20.0) {
-                let level = (self.raw_land(&isle, c).floor() as i32 - 2).max(isle.base - 1);
+                let level = (self.raw_land(&isle, c).0.floor() as i32 - 2).max(isle.base - 1);
                 let spring = if home { i != 1 } else { u(60 + i) < 0.5 };
                 isle.lakes.push(Lake { center: c, radius: r, level, spring });
             }
@@ -449,7 +520,26 @@ impl Islands {
     }
 
     fn islet(&self, id: u64, center: DVec2, radius: f64, base: f64, like: &Isle) -> Isle {
-        Isle { id, center, radius, base: base.round() as i32, kind: like.kind, home: false, great: false, iron: like.iron, rivers: Vec::new(), lakes: Vec::new(), mouths: Vec::new() }
+        Isle {
+            id,
+            center,
+            radius,
+            base: base.round() as i32,
+            kind: like.kind,
+            home: false,
+            great: false,
+            form: Form::Whole,
+            turn: unit(splitmix64(id ^ 0x7)) * TAU,
+            variant: (id >> 21) as u32 % 3,
+            taper: lerp(0.35, 1.6, unit(splitmix64(id ^ 0x8))),
+            sides: Vec::new(),
+            hall: None,
+            hang: 0,
+            iron: like.iron,
+            rivers: Vec::new(),
+            lakes: Vec::new(),
+            mouths: Vec::new(),
+        }
     }
 
     /// The islets strung between two great islands.
@@ -489,14 +579,50 @@ impl Islands {
                 (7.0 + 11.0 * unit(splitmix64(h)), r)
             };
             let done = 1.0 - left / total;
-            let base = lerp(a.base as f64, b.base as f64, done.clamp(0.0, 1.0)) + (unit(splitmix64(h ^ 4)) - 0.5) * 5.0;
-            let mut isle = self.islet(h, p, r, base, if done < 0.5 { a } else { b });
+            // Level with each end as it comes in to land.
+            let climb = ((done - 0.05) / 0.8).clamp(0.0, 1.0);
+            let base = lerp(a.base as f64, b.base as f64, climb) + (unit(splitmix64(h ^ 4)) - 0.5) * 5.0;
+            let (like, other) = if done < 0.5 { (a, b) } else { (b, a) };
+            let mut isle = self.islet(h, p, r, base, like);
+            // Halfway over, as much of one kind of country as the other.
+            let from = lerp(1.15, 0.1, 1.0 - (done - 0.5).abs() * 2.0);
+            isle.sides = vec![Side { dir: if done < 0.5 { dir } else { -dir }, kind: other.kind, from }];
             let heading = dir.y.atan2(dir.x);
             isle.center = p + dir * (gap + self.rim(&isle, heading + TAU / 2.0));
             p = isle.center + dir * self.rim(&isle, heading);
             out.push(isle);
         }
+        // Vines hang from each down to the level of the lower one beside it.
+        for i in 0..out.len() {
+            let beside = [if i == 0 { a.base } else { out[i - 1].base }, out.get(i + 1).map_or(b.base, |n| n.base)];
+            let drop = out[i].base - beside[0].min(beside[1]);
+            out[i].hang = if drop > 3 { drop + 3 } else { 0 };
+        }
         out
+    }
+
+    /// The rising air along a string, if one end is well above the other.
+    fn draft_from(&self, cx: i32, cz: i32, along_x: bool) -> Option<Updraft> {
+        let (a, b) = (self.great(cx, cz), if along_x { self.great(cx + 1, cz) } else { self.great(cx, cz + 1) });
+        if !self.joined(cx, cz, along_x) || (a.base - b.base).abs() < DRAFT_FROM {
+            return None;
+        }
+        let string = self.string_from(cx, cz, along_x);
+        let (low, high) = if a.base < b.base { (a, b) } else { (b, a) };
+        let to = high.center - low.center;
+        let ahead = to.y.atan2(to.x);
+        let clear = |c: DVec2| string.iter().all(|i| c.distance(i.center) > i.radius * 1.36 + DRAFT_RADIUS + 3.0);
+        // Beside the string, not in its way.
+        (0..24).find_map(|i| {
+            let angle = ahead + (0.14 + 0.05 * (i / 2) as f64) * if i % 2 == 0 { 1.0 } else { -1.0 };
+            let wet = low.rivers.iter().any(|v| DVec2::from_angle(v.heading).dot(DVec2::from_angle(angle)) > 0.96);
+            let center = low.center + polar(angle, self.rim(&low, angle) + DRAFT_RADIUS + 6.0);
+            (!wet && clear(center)).then(|| {
+                let back = center - high.center;
+                let away = (back.length() - self.rim(&high, back.y.atan2(back.x))).max(0.0);
+                Updraft { center, to: high.center, low: low.base - 50, high: high.base + 24 + (away * 0.17) as i32 }
+            })
+        })
     }
 
     fn string_from(&self, cx: i32, cz: i32, along_x: bool) -> Vec<Isle> {
@@ -519,6 +645,9 @@ impl Islands {
         let arriving = self.string_from(cx - 1, cz, true).into_iter().chain(self.string_from(cx, cz - 1, false));
         let taken: Vec<Isle> = strings.iter().cloned().chain(arriving).collect();
         let mut around: Vec<Isle> = Vec::new();
+        let drafts: Vec<Updraft> = [true, false].into_iter().filter_map(|x| self.draft_from(cx, cz, x)).collect();
+        let arriving = [self.draft_from(cx - 1, cz, true), self.draft_from(cx, cz - 1, false)];
+        let winds: Vec<Updraft> = drafts.iter().copied().chain(arriving.into_iter().flatten()).collect();
         let cell_mid = DVec2::new(cx as f64, cz as f64) * CELL as f64;
         for i in 0..4 + (great.radius / 30.0) as u64 {
             let h = splitmix64(great.id ^ splitmix64(0xA0 + i));
@@ -529,12 +658,20 @@ impl Islands {
                 let k = splitmix64(h ^ splitmix64(step + 7));
                 let size = unit(splitmix64(k));
                 let r = 7.0 + size * size * (16.0 + great.radius * 0.2);
-                let mut isle = self.islet(k, from.center, r, from.base as f64 + (unit(splitmix64(k ^ 1)) - 0.45) * 8.0, &great);
+                let mut isle = self.islet(k, from.center, r, from.base as f64 + (unit(splitmix64(k ^ 1)) - 0.45) * if great.home { 8.0 } else { 22.0 }, &great);
+                isle.hang = (isle.base - from.base + 3).max(0);
+                // Of the same country as the shore it lies off.
+                if step == 0 {
+                    isle.kind = self.zone(&great, great.center + polar(angle, self.rim(&great, angle) * 0.95)).kind;
+                } else {
+                    isle.kind = from.kind;
+                }
                 let gap = 7.0 + 11.0 * unit(splitmix64(k ^ 2));
                 isle.center = from.center + polar(angle, self.rim(&from, angle) + gap + self.rim(&isle, angle + TAU / 2.0));
                 let far = |o: &Isle| (o.center - isle.center).length() > (o.radius + isle.radius) * 1.35 + 6.0;
                 let inside = (isle.center - cell_mid).abs().max_element() + isle.radius * 1.35 < CELL as f64 / 2.0 - 6.0;
-                let clear = taken.iter().chain(&around).filter(|o| o.id != from.id).all(far)
+                let calm = winds.iter().all(|w| w.center.distance(isle.center) > isle.radius * 1.36 + DRAFT_RADIUS + 3.0);
+                let clear = calm && taken.iter().chain(&around).filter(|o| o.id != from.id).all(far)
                     && (step == 0 || (great.center - isle.center).length() > great.radius * 1.35 + isle.radius * 1.35)
                     && !great.rivers.iter().any(|v| step == 0 && (DVec2::from_angle(v.heading).dot(DVec2::from_angle(angle))) > 0.97);
                 if !inside || !clear {
@@ -548,9 +685,10 @@ impl Islands {
                 }
             }
         }
+        great.hall = self.find_hall(&great);
         great.mouths = self.mouths(&great);
         let isles = std::iter::once(great).chain(strings).chain(around).map(Arc::new).collect();
-        let g = Arc::new(Group { isles });
+        let g = Arc::new(Group { isles, drafts });
         let mut cache = self.groups.lock();
         make_room(&mut cache, GROUP_CACHE);
         cache.insert((cx, cz), Arc::clone(&g));
@@ -575,46 +713,41 @@ impl Islands {
         out
     }
 
-    // -- the ground ----------------------------------------------------------------
-
-    /// The hills before water is cut into them.
-    fn raw_land(&self, isle: &Isle, p: DVec2) -> f64 {
-        let q = p - isle.center;
-        let r = q.length();
-        let edge = self.rim(isle, q.y.atan2(q.x)) - r;
-        let fine = self.detail.fbm2(p.x / 42.0, p.y / 42.0, 2) * 0.8;
-        if isle.radius < 50.0 {
-            // A low dome.
-            return isle.base as f64 + 1.0 + (edge / isle.radius).clamp(0.0, 1.0).sqrt() * isle.radius * 0.1 + fine;
-        }
-        let (rolling, crags) = match isle.kind {
-            Kind::Meadow => (10.0, 0.35),
-            Kind::Woods => (14.0, 0.3),
-            Kind::Grove => (11.0, 0.15),
-            Kind::Crags => (10.0, 1.0),
-            Kind::Frost => (18.0, 0.75),
-        };
-        // Long, walkable slopes nearly everywhere; crags gather in places.
-        let roll = (self.hills.fbm2(p.x / 210.0, p.y / 210.0, 2) * rolling + rolling * 0.5).max(0.0);
-        let where_ = smoothstep(0.4 - crags * 0.6, 0.85 - crags * 0.6, self.hills.noise2(p.x / 210.0 + 40.0, p.y / 210.0 - 40.0));
-        let ridge = ((self.ridge.ridged2(p.x / 190.0, p.y / 190.0, 4) - 0.42).max(0.0) / 0.58).powf(1.3) * 46.0 * where_;
-        let ridge = ridge * if isle.home { smoothstep(95.0, 150.0, r) } else { 1.0 };
-        // Low at the shore, and gentle where you wake.
-        let shore = smoothstep(0.0, (isle.radius * 0.4).min(70.0), edge);
-        let start = if isle.home { 0.18 + 0.82 * smoothstep(18.0, 80.0, r) } else { 1.0 };
-        let size = (isle.radius / 150.0).min(1.0);
-        isle.base as f64 + 2.0 + (roll + ridge) * shore * start * size + fine
+    /// The kind of the island at a point, if there is one.
+    pub fn kind_at(&self, x: i32, z: i32) -> Option<Kind> {
+        let p = middle(x, z);
+        let isles = self.isles_in(p, p);
+        self.ground(&isles, x, z).map(|g| g.kind)
     }
+
+    /// The columns of rising air that may reach into a square.
+    pub fn drafts_in(&self, lo: DVec2, hi: DVec2) -> Vec<Updraft> {
+        let half = CELL as f64 / 2.0;
+        let cell = |v: f64| ((v + half) / CELL as f64).floor() as i32;
+        let mut out = Vec::new();
+        for cz in cell(lo.y) - 1..=cell(hi.y) + 1 {
+            for cx in cell(lo.x) - 1..=cell(hi.x) + 1 {
+                let group = self.group(cx, cz);
+                out.extend(group.drafts.iter().filter(|d| d.center.distance(d.center.clamp(lo, hi)) < DRAFT_RADIUS + 1.0));
+            }
+        }
+        out
+    }
+
+    // -- the ground ----------------------------------------------------------------
 
     /// The surface of an island, with rivers and lakes cut in.
     fn land(&self, isle: &Isle, p: DVec2) -> Land {
-        let mut h = self.raw_land(isle, p);
-        let (mut water, mut bank) = (None, None);
+        let (mut h, zone, free) = self.raw_land(isle, p);
+        let (mut water, mut bank, mut ice) = (None, None, false);
         for &Lake { center: c, radius, level, .. } in &isle.lakes {
             let d = (p - c).length() + self.detail.noise2(p.x / 9.0, p.y / 9.0) * 1.8;
             if d < radius + 16.0 {
                 h = lerp(level as f64 + 1.0, h, smoothstep(radius, radius + 16.0, d));
-                if d < radius {
+                if d < radius && isle.kind == Kind::Frostpeaks {
+                    h = level as f64 + 0.5;
+                    ice = true;
+                } else if d < radius {
                     h = level as f64 - 1.0 - (1.0 - (d / radius).powi(2)) * 7.0;
                     water = Some(Water { top: level as f64 + FILL, river: false });
                 } else if d < radius + 3.0 {
@@ -644,36 +777,9 @@ impl Islands {
             }
         }
         let bank = water.is_none() && bank.is_some_and(|top| h.floor() < top + 1.2);
-        Land { height: h, water, bank }
-    }
-
-    /// An island's column at a point, or nothing where there is only sky.
-    fn ground_of(&self, isle: &Isle, index: u16, p: DVec2) -> Option<Ground> {
-        let q = p - isle.center;
-        let r = q.length();
-        if r > isle.radius * 1.36 + 6.0 {
-            return None;
-        }
-        let rim = self.rim(isle, q.y.atan2(q.x)) + self.detail.noise2(p.x / 10.0, p.y / 10.0 + 60.0) * (isle.radius * 0.08).min(3.0);
-        let edge = rim - r;
-        if edge <= 0.0 {
-            return None;
-        }
-        let river = isle.nearest_river(q).filter(|(i, d)| *d < isle.half_width(*i, r) + 3.5);
-        if river.is_some_and(|(i, _)| r > isle.rivers[i].lip) {
-            return None;
-        }
-        let land = self.land(isle, p);
-        let top = land.height.floor() as i32;
-        let bowl = (1.0 - (r / rim).powi(2)).max(0.0).sqrt();
-        let size = (isle.radius / 60.0).min(1.0);
-        let rough = (self.under.fbm2(p.x / 38.0, p.y / 38.0, 3) * 18.0 + self.under.noise2(p.x / 9.0, p.y / 9.0) * 5.0) * size
-            + self.under.noise2(p.x / 6.0, p.y / 6.0) * 1.5;
-        // Hanging points: rock gathers under some places more than others.
-        let points = self.under.noise2(p.x / 26.0 + 90.0, p.y / 26.0).max(0.0).powi(2) * 34.0 * size * bowl;
-        let thick = (4.0 + isle.depth() * bowl + rough * bowl + points).min(3.0 + edge * 2.2);
-        let thick = if river.is_some() { thick.max(9.0) } else { thick.max(3.0) };
-        Some(Ground { top, bottom: top.min(isle.base + 2) - thick as i32, water: land.water, bank: land.bank, isle: index, edge })
+        let wild = zone.own * free;
+        let wild = if wild > 0.0 { wild * self.dry(isle, p, 3.0) } else { 0.0 };
+        Land { height: h, water, bank: bank && isle.kind != Kind::Frostpeaks, ice, zone, wild }
     }
 
     /// The island ground at a column. Where two meet, the nearer middle wins.
@@ -698,6 +804,7 @@ impl Islands {
         let o = at * CHUNK_SIZE;
         let (lo, hi) = (o.as_dvec2() - 8.0, o.as_dvec2() + CHUNK_SIZE as f64 + 8.0);
         let isles = self.isles_in(lo, hi);
+        let drafts = self.drafts_in(o.as_dvec2(), o.as_dvec2() + CHUNK_SIZE as f64);
         let mut ground = Vec::new();
         let (mut low, mut high) = (i32::MAX, i32::MIN);
         if !isles.is_empty() {
@@ -712,7 +819,7 @@ impl Islands {
                 }
             }
         }
-        let c = Arc::new(Column { isles, ground, low, high });
+        let c = Arc::new(Column { isles, drafts, ground, low, high });
         let mut cache = self.columns.lock();
         make_room(&mut cache, COLUMN_CACHE);
         cache.insert(at, Arc::clone(&c));
@@ -721,7 +828,17 @@ impl Islands {
 
     // -- home ------------------------------------------------------------------------
 
-    fn lay_out(&self, home: &Isle) -> Layout {
+    fn lay_out(&mut self) {
+        let home = self.great(0, 0);
+        let l = home.center + polar(home.rivers[0].heading - 0.62, home.radius * 0.78);
+        let (path, lamps) = self.lay_path(&home, DVec2::new(l.x.floor() + 0.5, l.y.floor() + 7.0));
+        let along = path.iter().filter(|(x, z)| (x + z * 3).rem_euclid(17) == 0).map(|(x, z)| (middle(*x, *z), 12.0));
+        self.layout.quiet = along.chain([(l, 24.0)]).collect();
+        // The ground is settled now, so heights can be read off it.
+        self.layout = Layout { path, lamps, ..self.build_on(&home, l) };
+    }
+
+    fn build_on(&self, home: &Isle, l: DVec2) -> Layout {
         let beside = |r: f64, off: f64| {
             let side = home.river_point(0, r) + home.river_course(0, r).perp() * off;
             whole(side, home.river_top(0, r) as i32)
@@ -741,21 +858,18 @@ impl Islands {
         let race = water(mill + wheel.0 * wheel.1);
         mill.y = race.map_or(mill.y, |w| w.cell());
         let race = race.map_or(WATER, |w| w.block(mill.y));
-        let l = home.center + polar(home.rivers[0].heading - 0.62, home.radius * 0.78);
         let lighthouse = whole(l, self.land(home, l).height.floor() as i32);
-        let (path, lamps) = self.lay_path(home, lighthouse);
-        Layout { mill, lighthouse, wheel, race, orchard: beside(52.0, -30.0), path, lamps }
+        Layout { mill, lighthouse, wheel, race, orchard: beside(52.0, -30.0), path: Default::default(), lamps: Vec::new(), quiet: self.layout.quiet.clone() }
     }
 
     /// Columns of the old path, three wide with ragged edges.
-    fn lay_path(&self, home: &Isle, to: IVec3) -> (FxHashSet<(i32, i32)>, Vec<(i32, i32)>) {
+    fn lay_path(&self, home: &Isle, to: DVec2) -> (FxHashSet<(i32, i32)>, Vec<(i32, i32)>) {
         let bank = |r: f64, off: f64| home.river_point(0, r) + home.river_course(0, r).perp() * off;
         let mut line: Vec<DVec2> = (0..7).map(|i| bank(34.0 + i as f64 * 5.0, 12.0)).collect();
         // Past the mill's landward side, then straight over the river.
         line.extend([bank(74.0, 17.0), bank(84.0, 14.0), bank(BRIDGE_AT, 9.0), bank(BRIDGE_AT, -9.0)]);
         let from = *line.last().unwrap();
         // Up to the lighthouse door, on its +Z side.
-        let to = DVec2::new(to.x as f64 + 0.5, to.z as f64 + 7.0);
         let side = (to - from).perp().normalize();
         line.extend((1..=24).map(|i| {
             let k = i as f64 / 24.0;
@@ -802,49 +916,6 @@ impl Islands {
         self.layout.path.contains(&(x, z))
     }
 
-    /// Slopes leading down from the surface into the rock.
-    fn mouths(&self, isle: &Isle) -> Vec<Vec<(DVec3, f64)>> {
-        if isle.radius < 60.0 {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for i in 0..24u64 {
-            if out.len() > (isle.radius / 80.0) as usize {
-                break;
-            }
-            let h = splitmix64(isle.id ^ splitmix64(0xCAFE + i));
-            let start = isle.center + polar(unit(h) * TAU, isle.radius * (0.25 + 0.4 * unit(splitmix64(h))));
-            let mut heading = unit(splitmix64(h ^ 1)) * TAU;
-            let mut p = DVec3::new(start.x, self.land(isle, start).height + 1.6, start.y);
-            let bottom = p.y - isle.depth() * 0.6;
-            let mut path = Vec::new();
-            let steps = 34 + (h >> 9) as usize % 24;
-            for k in 0..steps {
-                path.push((p, 2.1 + 0.8 * unit(splitmix64(h ^ (k as u64 / 4 + 9)))));
-                heading += self.detail.noise2(k as f64 / 9.0, (h % 997) as f64) * 0.3;
-                p += DVec3::new(heading.cos() * 1.5, -0.8, heading.sin() * 1.5);
-                if p.y < bottom {
-                    break;
-                }
-            }
-            // Not through a lake, off the edge, or into anyone's cellar.
-            let fine = path.iter().step_by(4).all(|(p, _)| {
-                [(0.0, 0.0), (7.0, 0.0), (-7.0, 0.0), (0.0, 7.0), (0.0, -7.0)].iter().all(|(dx, dz)| {
-                    let at = DVec2::new(p.x + dx, p.z + dz);
-                    let q = at - isle.center;
-                    let c = whole(at, 0);
-                    self.rim(isle, q.y.atan2(q.x)) - q.length() > 22.0
-                        && self.land(isle, at).water.is_none()
-                        && !(isle.home && (self.near_ruin(c.x, c.z) || self.on_path(c.x, c.z)))
-                })
-            });
-            if fine {
-                out.push(path);
-            }
-        }
-        out
-    }
-
     // -- chunks ------------------------------------------------------------------------
 
     pub fn column_max_y(&self, col: ColumnPos) -> i32 {
@@ -855,11 +926,12 @@ impl Islands {
         let c = self.column(col.0);
         if c.high == i32::MIN {
             // A crown can still lean out from next door.
-            return if c.isles.is_empty() { i32::MIN } else { c.isles.iter().map(|i| i.base).max().unwrap() + 70 };
+            return if c.isles.is_empty() { i32::MIN } else { c.isles.iter().map(|i| i.base).max().unwrap() + 70 + GIANT_MAX };
         }
         let o = col.0 * CHUNK_SIZE + CHUNK_SIZE / 2;
         let tall = [self.layout.mill, self.layout.lighthouse].iter().any(|r| (o.x - r.x).abs() < 40 && (o.y - r.z).abs() < 40);
-        c.high + 8 + TREE_MAX_EXTRA + if tall { 20 } else { 0 }
+        let giants = if c.isles.iter().all(|i| i.kind == Kind::Meadow && i.sides.iter().all(|s| s.kind == Kind::Meadow)) { 0 } else { GIANT_MAX - TREE_MAX_EXTRA };
+        c.high + 8 + TREE_MAX_EXTRA + giants + if tall { 20 } else { 0 }
     }
 
     /// The underside of each cell of a column: see `Heights::bottom`.
@@ -887,13 +959,29 @@ impl Islands {
         let max = self.column_max_y(pos.column());
         // Falls reach down beside their island.
         let falls = !col.ground.is_empty() && col.isles.iter().any(|i| !i.rivers.is_empty() && o.y <= i.base && o.y + CHUNK_SIZE > i.base - FALL_LENGTH - 60);
-        if col.isles.is_empty() || o.y > max || o.y + CHUNK_SIZE <= col.low.min(ISLAND_Y - 40) && !falls {
+        let lifted = col.drafts.iter().any(|d| d.low < o.y + CHUNK_SIZE && d.high >= o.y);
+        let foot = col.isles.iter().map(|i| i.base - 40 - i.hang).min().unwrap_or(i32::MAX);
+        let empty = col.isles.is_empty() || o.y > max || o.y + CHUNK_SIZE <= col.low.min(foot) && !falls;
+        if empty && !lifted {
             return BlockStorage::Uniform(AIR);
         }
         let mut blocks = vec![AIR; CHUNK_VOLUME];
+        for d in &col.drafts {
+            for lz in 0..CHUNK_SIZE {
+                for lx in 0..CHUNK_SIZE {
+                    if middle(o.x + lx, o.z + lz).distance(d.center) < DRAFT_RADIUS {
+                        for ly in (d.low - o.y).max(0)..(d.high - o.y + 1).min(CHUNK_SIZE) {
+                            blocks[local_index(lx, ly, lz)] = UPDRAFT;
+                        }
+                    }
+                }
+            }
+        }
+        if empty {
+            return BlockStorage::from_dense(&blocks);
+        }
         let has_ground = !col.ground.is_empty() && col.low < o.y + CHUNK_SIZE && col.high >= o.y;
         let deep = has_ground && col.isles.iter().any(|i| i.radius > 45.0);
-        let lattice = deep.then(|| caves.lattice(o));
         for lz in 0..CHUNK_SIZE {
             for lx in 0..CHUNK_SIZE {
                 let (x, z) = (o.x + lx, o.z + lz);
@@ -904,9 +992,17 @@ impl Islands {
                     }
                     continue;
                 }
-                let Some(g) = has_ground.then(|| col.at(lx, lz)).flatten() else { continue };
+                let Some(g) = has_ground.then(|| col.at(lx, lz)).flatten() else {
+                    if col.at(lx, lz).is_none()
+                        && let Some((top, long)) = self.vine(&col, x, z, lx, lz)
+                    {
+                        for ly in (top - long - o.y).max(0)..(top - o.y + 1).min(CHUNK_SIZE) {
+                            blocks[local_index(lx, ly, lz)] = VINE;
+                        }
+                    }
+                    continue;
+                };
                 let isle = &col.isles[g.isle as usize];
-                let wet = g.water.is_some();
                 let sandy = g.bank && self.sandbank(x, z);
                 // The drop into a river is no cliff.
                 let slope = if g.bank { 0 } else { col.slope(lx, lz, g.top) };
@@ -925,32 +1021,22 @@ impl Islands {
                         }
                         continue;
                     }
-                    let depth = g.top - y;
-                    // Caves open in hillsides, not underfoot in the grass.
-                    let guard = if wet || g.bank { 10 } else if slope < 3 { 6 } else { 0 };
-                    if let Some(l) = &lattice
-                        && depth >= guard
-                        && y > g.bottom + 6
-                        && Caves::open(l.sample(lx, ly, lz), depth)
-                    {
-                        continue;
+                    if !g.gap(y) {
+                        let top = g.surface(y);
+                        blocks[i] = self.earth(isle, x, y, z, g, top, sandy, if top == g.top { slope } else { 0 });
                     }
-                    blocks[i] = self.earth(isle, x, y, z, g, depth, sandy, slope);
                 }
             }
         }
-        for isle in &col.isles {
-            for ball in isle.mouths.iter().flatten() {
-                self.dig(&mut blocks, o, &col, *ball);
-            }
-        }
         if deep {
+            self.hollow_out(&mut blocks, o, &col, caves);
             let iron = |p: IVec3| {
                 let g = col.at(p.x - o.x, p.z - o.z);
                 g.filter(|g| g.top - p.y > 7).map_or(0.0, |g| col.isles[g.isle as usize].iron * if g.top - p.y > 40 { 1.5 } else { 1.0 })
             };
             caves.place_ores(&mut blocks, o, iron);
-            caves.place_crystals(&mut blocks, o, ISLAND_Y - 26);
+            caves.place_crystals(&mut blocks, o, col.isles.iter().map(|i| i.base).max().unwrap_or(ISLAND_Y) - 26);
+            self.dress(&mut blocks, o, &col, caves);
         }
         let mut put = |p: IVec3, b: BlockId, wood: bool| {
             let l = p - o;
@@ -961,6 +1047,10 @@ impl Islands {
                 }
             }
         };
+        for g in self.giants(&col, o) {
+            let lo = o - g.root;
+            g.raise(lo, lo + CHUNK_SIZE - 1, |d, b, wood| put(g.root + d, b, wood));
+        }
         for t in self.trees(&col, o) {
             grow(&t, |d, b, wood| put(t.root + d, b, wood));
         }
@@ -981,22 +1071,16 @@ impl Islands {
         BlockStorage::from_dense(&blocks)
     }
 
-    /// Carves a ball of air out of the ground.
-    fn dig(&self, blocks: &mut [BlockId], o: IVec3, col: &Column, (c, r): (DVec3, f64)) {
-        let lo = (c - r).floor().as_ivec3().max(o);
-        let hi = (c + r).floor().as_ivec3().min(o + CHUNK_SIZE - 1);
-        for z in lo.z..=hi.z {
-            for x in lo.x..=hi.x {
-                if col.at(x - o.x, z - o.z).is_none_or(|g| g.water.is_some() || g.bank) {
-                    continue;
-                }
-                for y in lo.y..=hi.y {
-                    if (IVec3::new(x, y, z).as_dvec3() + 0.5 - c).length_squared() < r * r {
-                        blocks[local_index(x - o.x, y - o.y, z - o.z)] = AIR;
-                    }
-                }
-            }
+    /// A vine hanging down the side of an island next to a column of sky: its
+    /// top, and how far it reaches below that.
+    fn vine(&self, col: &Column, x: i32, z: i32, lx: i32, lz: i32) -> Option<(i32, i32)> {
+        if col.ground.is_empty() || col.isles.iter().all(|i| i.hang == 0) || self.detail.noise2(x as f64 / 5.0, z as f64 / 5.0 + 40.0) < 0.6 {
+            return None;
         }
+        let sides = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let g = sides.iter().filter_map(|(dx, dz)| col.at(lx + dx, lz + dz)).filter(|g| g.water.is_none()).max_by_key(|g| g.top)?;
+        let hang = col.isles[g.isle as usize].hang;
+        (hang > 0).then(|| (g.top, hang * 3 / 4 + (hash2(self.seed ^ 0x71E5, x, z) >> 9) as i32 % (hang / 2 + 1)))
     }
 
     /// Whether a bank here is sand, or grass right down to the water.
@@ -1004,19 +1088,33 @@ impl Islands {
         self.detail.noise2(x as f64 / 21.0 + 70.0, z as f64 / 21.0) > 0.34
     }
 
-    /// What the ground is made of at a depth below its surface.
-    fn earth(&self, isle: &Isle, x: i32, y: i32, z: i32, g: Ground, depth: i32, sandy: bool, slope: i32) -> BlockId {
-        let h = hash3(self.seed ^ 0x11, x, y, z);
-        // Veins of floating rock hold the island up, thickest below.
-        if depth > 12.min(isle.radius as i32 / 4) {
-            let v = self.veins.noise3(x as f64 / 34.0, y as f64 / 26.0, z as f64 / 34.0).abs();
-            let deep = (y - g.bottom) as f64 / (g.top - g.bottom).max(1) as f64;
-            if v < 0.045 + 0.05 * (1.0 - deep) {
-                return FLOATSTONE;
-            }
+    /// What lies on top of an island where nothing is steep, wet or built.
+    fn cover(&self, isle: &Isle, kind: Kind, x: i32, z: i32, top: i32) -> BlockId {
+        let patch = |scale: f64, off: f64| self.detail.noise2(x as f64 / scale + off, z as f64 / scale - off);
+        match kind {
+            Kind::Meadow | Kind::Wildwood => GRASS,
+            Kind::Amberwood if self.wooded(kind, x, z) + patch(7.0, 15.0) * 0.35 > 0.42 => LEAF_LITTER,
+            Kind::Amberwood => GRASS,
+            // Bare rock where the wind sweeps the tables.
+            Kind::Mesa if top > isle.base + 14 && patch(15.0, 25.0) > 0.1 => strata(top),
+            Kind::Mesa => RED_SAND,
+            Kind::Frostpeaks => SNOW,
+            Kind::Toadstool => SPORE_TURF,
+            Kind::Crystal if self.hills.noise2(x as f64 / 38.0 - 60.0, z as f64 / 38.0) + patch(6.0, 35.0) * 0.25 > -0.02 => GRASS,
+            Kind::Crystal => MARBLE,
+            Kind::Cloud => self.cloud(x, top, z),
         }
-        let snowy = isle.kind == Kind::Frost && g.top > isle.base + 6 + (h % 3) as i32;
-        let steep = if isle.kind == Kind::Crags { 3 } else { 4 };
+    }
+
+    fn cloud(&self, x: i32, y: i32, z: i32) -> BlockId {
+        cloud_colour(self.veins.noise3(x as f64 / 70.0, y as f64 / 26.0, z as f64 / 70.0))
+    }
+
+    /// What the ground is made of at a depth below its surface.
+    #[allow(clippy::too_many_arguments)]
+    fn earth(&self, isle: &Isle, x: i32, y: i32, z: i32, g: Ground, top: i32, sandy: bool, slope: i32) -> BlockId {
+        let h = hash3(self.seed ^ 0x11, x, y, z);
+        let depth = top - y;
         if depth == 0 && g.water.is_some() {
             // Springs well up out of a patch of mossy rock.
             if isle.spring_at(x, z).is_some() {
@@ -1025,6 +1123,53 @@ impl Islands {
             if [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)].iter().any(|(dx, dz)| isle.spring_at(x + dx, z + dz).is_some()) {
                 return MOSSY_STONE;
             }
+        }
+        if g.kind == Kind::Cloud {
+            return self.cloud(x, y, z);
+        }
+        // Veins of floating rock hold the island up, thickest below.
+        if depth > 12.min(isle.radius as i32 / 4) {
+            let v = self.veins.noise3(x as f64 / 34.0, y as f64 / 26.0, z as f64 / 34.0).abs();
+            let deep = (y - g.bottom) as f64 / (g.top - g.bottom).max(1) as f64;
+            if v < 0.045 + 0.05 * (1.0 - deep) {
+                return FLOATSTONE;
+            }
+        }
+        if g.ice && depth < 4 {
+            return ICE;
+        }
+        // Each kind of island has a skin of its own over the same rock.
+        match g.kind {
+            Kind::Mesa if g.water.is_none() => {
+                let sand = self.cover(isle, g.kind, x, z, top) == RED_SAND && slope < 3;
+                return match depth {
+                    0..=1 if sandy => SAND,
+                    0..=2 if sand => RED_SAND,
+                    _ if y > isle.base - 32 => strata(y),
+                    _ if y > isle.base - 35 - (h % 3) as i32 => RED_ROCK,
+                    _ => STONE,
+                };
+            }
+            Kind::Frostpeaks => {
+                // Snow lies on all but the sheerest faces.
+                let hold = 4.5 + self.detail.noise2(x as f64 / 13.0, z as f64 / 13.0 + 90.0) * 1.6;
+                return if depth < 3 && (slope as f64) < hold { SNOW } else { STONE };
+            }
+            Kind::Crystal if g.water.is_none() => {
+                let grass = slope < 3 && self.cover(isle, g.kind, x, z, top) == GRASS;
+                let tip = y - g.bottom < 7 && g.top - g.bottom > 14 && self.plates(middle(x, z), PLATE, 0x91A7E).0.is_multiple_of(6);
+                return match depth {
+                    0 if grass => GRASS,
+                    1..=2 if grass => DIRT,
+                    0..=9 => MARBLE,
+                    // Pillars are marble all the way to the ground.
+                    _ if y > isle.base => MARBLE,
+                    // The points it hangs in end in crystal.
+                    _ if tip => if (isle.id >> 11).is_multiple_of(2) { SKY_QUARTZ } else { DAWN_QUARTZ },
+                    _ => STONE,
+                };
+            }
+            _ => {}
         }
         match depth {
             _ if y == g.bottom && h.is_multiple_of(3) => GRAVEL,
@@ -1035,11 +1180,11 @@ impl Islands {
             },
             0 if isle.home && self.on_path(x, z) => if h.is_multiple_of(7) { COBBLESTONE } else { GRAVEL },
             0 | 1 if sandy => SAND,
-            0 if slope >= steep => STONE,
+            0 if slope >= 4 => STONE,
             0 if slope == 3 && h.is_multiple_of(3) => MOSSY_STONE,
-            0 if snowy => SNOW,
-            0 => GRASS,
-            1..=3 if slope >= steep => STONE,
+            0 if g.kind == Kind::Wildwood && self.detail.noise2(x as f64 / 11.0 - 30.0, z as f64 / 11.0) > 0.62 => MOSSY_STONE,
+            0 => self.cover(isle, g.kind, x, z, top),
+            1..=3 if slope >= 4 => STONE,
             1..=3 if g.water.is_some() => CLAY,
             1..=3 => DIRT,
             _ => STONE,
@@ -1056,7 +1201,8 @@ impl Islands {
                 if !k.is_multiple_of(5) || self.near_ruin(x, z) || self.on_path(x, z) {
                     continue;
                 }
-                let Some(g) = self.ground(&col.isles, x, z).filter(|g| g.water.is_none() && g.edge > 5.0) else { continue };
+                let Some(g) = self.ground(&col.isles, x, z).filter(|g| g.water.is_none() && !g.ice && g.edge > 5.0) else { continue };
+                let Some((rock, grown)) = g.kind.boulder() else { continue };
                 let size = 1.3 + unit(splitmix64(k)) * 1.5;
                 let c = DVec3::new(x as f64 + 0.5, g.top as f64 + size * 0.35, z as f64 + 0.5);
                 for dy in -3..=4 {
@@ -1071,7 +1217,7 @@ impl Islands {
                             let bump = unit(hash3(self.seed ^ 0xB0, p.x, p.y, p.z)) * 0.5;
                             if v.length() + bump < size + 0.2 {
                                 let bare = hash3(self.seed ^ 0xB2, p.x, p.y, p.z).is_multiple_of(3);
-                                blocks[local_index(l.x, l.y, l.z)] = if bare { STONE } else { MOSSY_STONE };
+                                blocks[local_index(l.x, l.y, l.z)] = if bare { rock } else { grown };
                             }
                         }
                     }
@@ -1084,113 +1230,248 @@ impl Islands {
     fn plants(&self, blocks: &mut [BlockId], o: IVec3, col: &Column) {
         for lz in 0..CHUNK_SIZE {
             for lx in 0..CHUNK_SIZE {
-                let (x, z) = (o.x + lx, o.z + lz);
                 let Some(g) = (!col.ground.is_empty()).then(|| col.at(lx, lz)).flatten() else { continue };
-                let y = g.water.map_or(g.top, |w| w.cell()) + 1 - o.y;
-                // At the very foot of a chunk there's no telling what's below.
-                if !(1..CHUNK_SIZE).contains(&y) {
-                    continue;
-                }
-                let i = local_index(lx, y, lz);
-                let below = blocks[local_index(lx, y - 1, lz)];
-                if blocks[i] != AIR {
-                    continue;
-                }
-                let k = hash2(self.seed ^ 0xF10E, x, z);
-                let roll = unit(splitmix64(k));
-                let at = |scale: f64, off: f64| self.forest.noise2(x as f64 / scale + off, z as f64 / scale - off);
-                if below.is_water() {
-                    if g.water.is_some_and(|w| !w.river) && at(11.0, 300.0) > 0.25 && roll < 0.3 && g.top >= o.y + y - 6 {
-                        blocks[i] = LILY_PAD;
-                    }
-                    continue;
-                }
-                if g.bank && matches!(below, GRASS | SAND) && at(13.0, 200.0) > 0.1 && roll < 0.4 {
-                    for up in 0..1 + (k >> 9 & 0xFFFF) as i32 % 3 {
-                        if y + up < CHUNK_SIZE && blocks[local_index(lx, y + up, lz)] == AIR {
-                            blocks[local_index(lx, y + up, lz)] = REEDS;
-                        }
-                    }
-                    continue;
-                }
-                if below != GRASS {
-                    continue;
-                }
-                // Drifts of one flower, each fading into the next.
-                let drift = at(26.0, 100.0);
-                let kinds = [BUTTERCUP, POPPY, DAISY, CORNFLOWER];
-                let kind = kinds[((at(58.0, 150.0) * 2.2 + 2.0).clamp(0.0, 3.99)) as usize];
-                let shade = self.wooded(&col.isles[g.isle as usize], x, z);
-                let flowers = 0.03 + 0.34 * smoothstep(0.18, 0.62, drift) * (1.0 - shade);
-                let grass = 0.16 + 0.34 * smoothstep(-0.3, 0.5, at(34.0, 0.0));
-                if roll < flowers {
-                    blocks[i] = if (k >> 24).is_multiple_of(7) { kinds[(k >> 28) as usize % 4] } else { kind };
-                } else if roll < flowers + grass {
-                    blocks[i] = if (k >> 33) % 100 < (shade * 55.0) as u64 { FERN } else { TALL_GRASS };
+                self.plant(blocks, o, col, lx, lz, g, g.water.map_or(g.top, |w| w.cell()) + 1);
+                // And under whatever hangs over.
+                for (foot, _) in g.gaps.iter().filter(|g| g.0 <= g.1) {
+                    self.plant(blocks, o, col, lx, lz, g, *foot);
                 }
             }
+        }
+    }
+
+    /// What grows at one spot, whose first cell of air is at `y`.
+    #[allow(clippy::too_many_arguments)]
+    fn plant(&self, blocks: &mut [BlockId], o: IVec3, col: &Column, lx: i32, lz: i32, g: Ground, y: i32) {
+        let (x, z, y) = (o.x + lx, o.z + lz, y - o.y);
+        // At the very foot of a chunk there's no telling what's below.
+        if !(1..CHUNK_SIZE).contains(&y) {
+            return;
+        }
+        let i = local_index(lx, y, lz);
+        let below = blocks[local_index(lx, y - 1, lz)];
+        if blocks[i] != AIR {
+            return;
+        }
+        let k = hash2(self.seed ^ 0xF10E, x, z);
+        let roll = unit(splitmix64(k));
+        let at = |scale: f64, off: f64| self.forest.noise2(x as f64 / scale + off, z as f64 / scale - off);
+        if below.is_water() {
+            if g.water.is_some_and(|w| !w.river) && at(11.0, 300.0) > 0.25 && roll < 0.3 && g.top >= o.y + y - 6 {
+                blocks[i] = LILY_PAD;
+            }
+            return;
+        }
+        if g.bank && matches!(below, GRASS | SAND) && at(13.0, 200.0) > 0.1 && roll < 0.4 {
+            for up in 0..1 + (k >> 9 & 0xFFFF) as i32 % 3 {
+                if y + up < CHUNK_SIZE && blocks[local_index(lx, y + up, lz)] == AIR {
+                    blocks[local_index(lx, y + up, lz)] = REEDS;
+                }
+            }
+            return;
+        }
+        let isle = &col.isles[g.isle as usize];
+        let mut stack = |b: BlockId, tall: i32| {
+            for up in 0..tall.min(CHUNK_SIZE - y) {
+                let i = local_index(lx, y + up, lz);
+                if blocks[i] != AIR {
+                    break;
+                }
+                blocks[i] = b;
+            }
+        };
+        match below {
+            GRASS => {}
+            LEAF_LITTER => {
+                // A patch of pumpkins here and there.
+                match roll {
+                    r if r < 0.10 && at(17.0, 700.0) > 0.66 => stack(PUMPKIN, 1),
+                    r if r < 0.012 => stack(TOADSTOOL, 1),
+                    r if r < 0.10 => stack(FERN, 1),
+                    r if r < 0.15 => stack(TALL_GRASS, 1),
+                    _ => {}
+                }
+                return;
+            }
+            RED_SAND => {
+                // Never two cactuses side by side.
+                if roll < 0.02 && (x + z).rem_euclid(3) == 0 && at(60.0, 800.0) > -0.3 {
+                    stack(CACTUS, 1 + (k >> 9) as i32 % 4);
+                } else if roll > 0.985 - 0.03 * smoothstep(0.0, 0.6, at(30.0, 820.0)) {
+                    stack(DRY_SHRUB, 1);
+                }
+                return;
+            }
+            SNOW => {
+                if roll < 0.004 + 0.12 * smoothstep(0.35, 0.7, at(22.0, 840.0)) && g.top < isle.base + 40 {
+                    stack(FROSTBELL, 1);
+                }
+                return;
+            }
+            SPORE_TURF => {
+                let drift = smoothstep(0.1, 0.6, at(19.0, 860.0));
+                match roll {
+                    r if r < 0.006 + 0.03 * drift => stack(GLOWSHROOM, 1),
+                    r if r < 0.03 + 0.09 * drift => stack(TOADSTOOL, 1),
+                    r if r < 0.07 + 0.09 * drift => stack(FERN, 1),
+                    _ => {}
+                }
+                return;
+            }
+            MARBLE if g.kind == Kind::Crystal => {
+                if roll < 0.004 + 0.05 * smoothstep(0.35, 0.7, at(15.0, 880.0)) {
+                    stack(PRISM_SHARD, 1);
+                }
+                return;
+            }
+            CLOUD | ROSE_CLOUD | DUSK_CLOUD => {
+                if roll < 0.3 * smoothstep(0.25, 0.65, at(21.0, 900.0)) {
+                    stack(STARFLOWER, 1);
+                }
+                return;
+            }
+            _ => return,
+        }
+        // Drifts of one flower, each fading into the next.
+        let drift = at(26.0, 100.0);
+        let kinds = [BUTTERCUP, POPPY, DAISY, CORNFLOWER];
+        let kind = kinds[((at(58.0, 150.0) * 2.2 + 2.0).clamp(0.0, 3.99)) as usize];
+        let shade = self.wooded(g.kind, x, z);
+        let bright = if g.kind == Kind::Meadow { 1.0 } else { 0.35 };
+        let flowers = (0.03 + 0.34 * smoothstep(0.18, 0.62, drift) * (1.0 - shade)) * bright;
+        let grass = 0.16 + 0.34 * smoothstep(-0.3, 0.5, at(34.0, 0.0));
+        if g.kind == Kind::Wildwood && roll > 0.988 {
+            blocks[i] = TOADSTOOL;
+        } else if roll < flowers {
+            blocks[i] = if (k >> 24).is_multiple_of(7) { kinds[(k >> 28) as usize % 4] } else { kind };
+        } else if roll < flowers + grass {
+            blocks[i] = if (k >> 33) % 100 < (shade * 55.0) as u64 { FERN } else { TALL_GRASS };
         }
     }
 
     /// How wooded a place is, 0 to 1.
-    fn wooded(&self, isle: &Isle, x: i32, z: i32) -> f64 {
-        let bias = match isle.kind {
-            Kind::Woods => 0.45,
-            Kind::Grove => 0.22,
-            Kind::Crags | Kind::Frost => -0.08,
-            Kind::Meadow => 0.0,
-        };
+    fn wooded(&self, kind: Kind, x: i32, z: i32) -> f64 {
+        let bias = kind.woods();
         smoothstep(0.08, 0.5, self.forest.fbm2(x as f64 / 120.0, z as f64 / 120.0, 3) + bias)
     }
 
     fn trees(&self, col: &Column, o: IVec3) -> Vec<Tree> {
-        let mut out = Vec::new();
         let cell = |v: i32| v.div_euclid(TREE_CELL);
+        let mut out = Vec::new();
         for cz in cell(o.z - TREE_REACH)..=cell(o.z + CHUNK_SIZE - 1 + TREE_REACH) {
             for cx in cell(o.x - TREE_REACH)..=cell(o.x + CHUNK_SIZE - 1 + TREE_REACH) {
-                let k = hash2(self.seed ^ 0x7E11, cx, cz);
-                let x = cx * TREE_CELL + 1 + (k % 5) as i32;
-                let z = cz * TREE_CELL + 1 + ((k >> 8) % 5) as i32;
-                let c = self.layout.orchard;
-                let orchard = ((x - c.x) as f64).hypot((z - c.z) as f64) < ORCHARD_RADIUS;
-                // Planted in rows, with a few gone.
-                let (x, z) = if orchard { (cx * TREE_CELL + 3, cz * TREE_CELL + 3) } else { (x, z) };
-                let Some(g) = self.ground(&col.isles, x, z) else { continue };
-                let isle = &col.isles[g.isle as usize];
-                let wood = self.wooded(isle, x, z);
-                let density = if orchard { 0.85 } else { 0.03 + 0.62 * wood };
-                let crowded = (-1..=1).any(|d| self.on_path(x + d, z) || self.on_path(x, z + d)) || self.near_ruin(x, z);
-                if unit(splitmix64(k)) >= density || crowded || g.water.is_some() || g.bank || g.edge < 2.5 {
-                    continue;
-                }
-                let root = IVec3::new(x, g.top, z);
-                let steep = self.ground(&col.isles, x + 1, z).is_none_or(|n| (n.top - g.top).abs() >= 3);
-                let hole = isle.mouths.iter().flatten().any(|(p, r)| (root.as_dvec3() + 0.5 - *p).length() < r + 1.5);
-                if steep || hole {
-                    continue;
-                }
-                // Each wood has a character of its own.
-                let grove = self.forest.noise2(x as f64 / 150.0 + 500.0, z as f64 / 150.0);
-                let pick = (k >> 20) % 10;
-                let kind = match isle.kind {
-                    _ if orchard => TreeKind::Fruit,
-                    Kind::Grove => if grove > 0.0 { TreeKind::Blossom } else { TreeKind::Pale },
-                    Kind::Frost => if pick < 7 { TreeKind::Pale } else { TreeKind::Hardwood },
-                    _ if isle.radius < 20.0 => if pick < 7 { TreeKind::Oak } else { TreeKind::Blossom },
-                    _ if wood < 0.12 => [TreeKind::GreatOak, TreeKind::GreatOak, TreeKind::Blossom, TreeKind::Oak][pick as usize % 4],
-                    _ if grove > 0.35 => if pick < 8 { TreeKind::Pale } else { TreeKind::Oak },
-                    _ if grove < -0.4 => if pick < 8 { TreeKind::Blossom } else { TreeKind::Pale },
-                    _ => match pick {
-                        0 => TreeKind::GreatOak,
-                        1 => TreeKind::Fruit,
-                        2..=4 => TreeKind::Hardwood,
-                        _ => TreeKind::Oak,
-                    },
-                };
-                out.push(Tree::new(root, kind, splitmix64(k ^ 0xF00D)));
+                out.extend(self.tree_at(&col.isles, cx, cz));
             }
         }
         out
+    }
+
+    /// The tree in one cell of the scatter, if any.
+    fn tree_at(&self, isles: &[Arc<Isle>], cx: i32, cz: i32) -> Option<Tree> {
+        let k = hash2(self.seed ^ 0x7E11, cx, cz);
+        let x = cx * TREE_CELL + 1 + (k % 5) as i32;
+        let z = cz * TREE_CELL + 1 + ((k >> 8) % 5) as i32;
+        let c = self.layout.orchard;
+        let orchard = ((x - c.x) as f64).hypot((z - c.z) as f64) < ORCHARD_RADIUS;
+        // Planted in rows, with a few gone.
+        let (x, z) = if orchard { (cx * TREE_CELL + 3, cz * TREE_CELL + 3) } else { (x, z) };
+        let g = self.ground(isles, x, z)?;
+        let isle = &isles[g.isle as usize];
+        let wood = self.wooded(g.kind, x, z);
+        let density = match g.kind {
+            _ if orchard => 0.85,
+            Kind::Mesa | Kind::Toadstool => return None,
+            Kind::Crystal => 0.02 + 0.3 * wood,
+            Kind::Cloud => 0.015 + 0.3 * wood,
+            // None above the tree line.
+            Kind::Frostpeaks if g.top > isle.base + 48 => return None,
+            Kind::Amberwood => 0.05 + 0.5 * wood,
+            _ => 0.03 + 0.62 * wood,
+        };
+        let crowded = (-1..=1).any(|d| self.on_path(x + d, z) || self.on_path(x, z + d)) || self.near_ruin(x, z);
+        if unit(splitmix64(k)) >= density || crowded || g.water.is_some() || g.ice || g.bank || g.edge < 2.5 {
+            return None;
+        }
+        let root = IVec3::new(x, g.top, z);
+        let steep = self.ground(isles, x + 1, z).is_none_or(|n| (n.top - g.top).abs() >= 3);
+        let hole = isle.mouths.iter().flatten().any(|(p, r)| (root.as_dvec3() + 0.5 - *p).length() < r + 1.5);
+        if steep || hole || g.kind == Kind::Crystal && self.cover(isle, g.kind, x, z, g.top) != GRASS {
+            return None;
+        }
+        // Each wood has a character of its own.
+        let grove = self.forest.noise2(x as f64 / 150.0 + 500.0, z as f64 / 150.0);
+        let pick = (k >> 20) % 10;
+        // One meadow in three is all pale trunks and blossom.
+        let pink = !isle.home && g.kind == Kind::Meadow && isle.id.is_multiple_of(3);
+        let kind = match g.kind {
+            _ if orchard => TreeKind::Fruit,
+            Kind::Amberwood => if pick == 0 { TreeKind::Pale } else { TreeKind::Amber },
+            Kind::Frostpeaks => TreeKind::SnowFir,
+            Kind::Cloud => TreeKind::Blossom,
+            Kind::Crystal => if pick < 6 { TreeKind::Pale } else { TreeKind::Blossom },
+            Kind::Wildwood => match pick {
+                0..=1 => TreeKind::Oak,
+                2..=6 => TreeKind::Hardwood,
+                _ if grove > 0.0 => TreeKind::Fir,
+                7 => TreeKind::GreatOak,
+                _ => TreeKind::Hardwood,
+            },
+            _ if pink => if grove > -0.1 { TreeKind::Blossom } else { TreeKind::Pale },
+            _ if isle.radius < 20.0 => if pick < 7 { TreeKind::Oak } else { TreeKind::Blossom },
+            _ if wood < 0.12 => [TreeKind::GreatOak, TreeKind::GreatOak, TreeKind::Blossom, TreeKind::Oak][pick as usize % 4],
+            _ if grove > 0.35 => if pick < 8 { TreeKind::Pale } else { TreeKind::Oak },
+            _ if grove < -0.4 => if pick < 8 { TreeKind::Blossom } else { TreeKind::Pale },
+            _ => match pick {
+                0 => TreeKind::GreatOak,
+                1 => TreeKind::Fruit,
+                2..=4 => TreeKind::Hardwood,
+                _ => TreeKind::Oak,
+            },
+        };
+        Some(Tree::new(root, kind, splitmix64(k ^ 0xF00D)))
+    }
+
+    fn giants(&self, col: &Column, o: IVec3) -> Vec<Giant> {
+        let cell = |v: i32| v.div_euclid(GIANT_CELL);
+        let mut out = Vec::new();
+        for cz in cell(o.z - GIANT_REACH)..=cell(o.z + CHUNK_SIZE - 1 + GIANT_REACH) {
+            for cx in cell(o.x - GIANT_REACH)..=cell(o.x + CHUNK_SIZE - 1 + GIANT_REACH) {
+                let near = |g: &Giant| g.root.y - 6 < o.y + CHUNK_SIZE && g.root.y + GIANT_MAX >= o.y;
+                out.extend(self.giant_at(&col.isles, cx, cz).filter(near));
+            }
+        }
+        out
+    }
+
+    /// The giant in one cell of their scatter, if any.
+    fn giant_at(&self, isles: &[Arc<Isle>], cx: i32, cz: i32) -> Option<Giant> {
+        let k = hash2(self.seed ^ 0x61A47, cx, cz);
+        let x = cx * GIANT_CELL + 3 + (k % 16) as i32;
+        let z = cz * GIANT_CELL + 3 + ((k >> 8) % 16) as i32;
+        let g = self.ground(isles, x, z)?;
+        let isle = &isles[g.isle as usize];
+        let pick = (k >> 24) % 8;
+        let (kind, chance) = match g.kind {
+            Kind::Meadow | Kind::Frostpeaks => return None,
+            Kind::Wildwood => (GiantKind::Elder, 0.55 * self.wooded(g.kind, x, z)),
+            Kind::Amberwood => (GiantKind::Maple, 0.3),
+            Kind::Mesa => if pick == 0 { (GiantKind::Arch, 0.6) } else { (GiantKind::Hoodoo, 0.3) },
+            Kind::Toadstool => (GiantKind::Toadstool, 0.8),
+            Kind::Crystal => (GiantKind::Spire, 0.7),
+            Kind::Cloud => (GiantKind::Puff, 0.3),
+        };
+        if unit(splitmix64(k)) >= chance || g.water.is_some() || g.ice || g.bank || isle.radius < 12.0 {
+            return None;
+        }
+        let giant = Giant { root: IVec3::new(x, g.top, z), kind, shape: splitmix64(k ^ 0x61A) };
+        let foot = giant.foot();
+        // Level enough to stand on, and nothing hollow under it.
+        let level = (0..4).all(|i| {
+            let p = polar(i as f64 * FRAC_PI_2, foot);
+            self.ground(isles, x + p.x as i32, z + p.y as i32).is_some_and(|n| (n.top - g.top).abs() <= 3 && n.water.is_none() && !n.ice)
+        });
+        let hole = isle.mouths.iter().flatten().any(|(p, r)| (giant.root.as_dvec3() + 0.5 - *p).length() < r + foot);
+        (g.edge > foot + 1.0 && level && !hole).then_some(giant)
     }
 
     fn stamp(&self, blocks: &mut [BlockId], o: IVec3) {
@@ -1244,9 +1525,40 @@ impl Islands {
     // -- from far away -------------------------------------------------------------------
 
     /// Top and bottom of an island at a point, for drawing it from far off,
-    /// and whether there's water on it.
-    pub fn outline(&self, isle: &Isle, x: f64, z: f64) -> Option<(i32, i32, bool)> {
-        self.ground_of(isle, 0, DVec2::new(x, z)).map(|g| (g.water.map_or(g.top, |w| w.cell()), g.bottom, g.water.is_some()))
+    /// what's on top (water, or some kind of ground), and the country there.
+    pub fn outline(&self, isle: &Isle, x: f64, z: f64) -> Option<(i32, i32, BlockId, Kind)> {
+        self.ground_of(isle, 0, DVec2::new(x, z)).map(|g| {
+            let (x, z) = (x.floor() as i32, z.floor() as i32);
+            let cover = if g.water.is_some() { WATER } else if g.ice { ICE } else { self.cover(isle, g.kind, x, z, g.top) };
+            (g.water.map_or(g.top, |w| w.cell()), g.bottom, cover, g.kind)
+        })
+    }
+
+    /// What stands on an island, as boxes to be seen from far off: the middle
+    /// of each, half its size, and what it's made of.
+    pub fn skyline(&self, isle: &Arc<Isle>) -> Vec<(DVec3, DVec3, BlockId)> {
+        let isles = std::slice::from_ref(isle);
+        let cells = |size: i32| {
+            let reach = isle.radius * 1.36;
+            let of = |v: f64| (v / size as f64).floor() as i32;
+            let (x, z) = (of(isle.center.x - reach)..=of(isle.center.x + reach), of(isle.center.y - reach)..=of(isle.center.y + reach));
+            z.flat_map(move |cz| x.clone().map(move |cx| (cx, cz)))
+        };
+        let mut out: Vec<_> = cells(GIANT_CELL).filter_map(|(cx, cz)| self.giant_at(isles, cx, cz)).flat_map(|g| g.sketch()).collect();
+        out.extend(cells(TREE_CELL).filter_map(|(cx, cz)| self.tree_at(isles, cx, cz)).map(|t| {
+            let (r, half, leaf) = match t.kind {
+                TreeKind::GreatOak => (4.2, 2.8, LEAVES),
+                TreeKind::Blossom => (3.2, 1.6, BLOSSOM_LEAVES),
+                TreeKind::Hardwood => (2.8, 3.2, HARDWOOD_LEAVES),
+                TreeKind::Fir => (1.9, 4.5, NEEDLES),
+                TreeKind::SnowFir => (1.9, 4.5, SNOWY_NEEDLES),
+                TreeKind::Amber => (2.6, 2.6, t.autumn()),
+                TreeKind::Oak | TreeKind::Pale | TreeKind::Fruit => (2.4, 2.2, LEAVES),
+            };
+            let up = if matches!(t.kind, TreeKind::Fir | TreeKind::SnowFir) { t.height as f64 * 0.75 } else { t.height as f64 };
+            (t.root.as_dvec3() + DVec3::new(0.5, 1.0 + up, 0.5), DVec3::new(r, half, r), leaf)
+        }));
+        out
     }
 
     /// An island's falls: the middle of each, its half width, and the height
@@ -1309,7 +1621,7 @@ impl Islands {
 
     /// How wooded an island looks from far away, 0 to 1.
     pub fn greenery(&self, isle: &Isle, x: f64, z: f64) -> f64 {
-        self.wooded(isle, x as i32, z as i32)
+        self.wooded(self.zone(isle, DVec2::new(x, z)).kind, x as i32, z as i32)
     }
 
     // -- the stony world -------------------------------------------------------------------
@@ -1567,6 +1879,193 @@ mod tests {
                 }
             }
             println!("{name}: {:.3} ms per chunk", t.elapsed().as_secs_f64() * 10.0);
+        }
+    }
+
+    /// Every updraft beside an island is clear of all of them.
+    #[test]
+    fn rising_air_is_found_and_nothing_stands_in_it() {
+        for seed in 0..6 {
+            let w = Islands::new(seed);
+            let reach = DVec2::splat(CELL as f64 * 1.6);
+            let (isles, drafts) = (w.isles_in(-reach, reach), w.drafts_in(-reach, reach));
+            assert!(drafts.len() >= 4, "seed {seed} has only {}", drafts.len());
+            for d in &drafts {
+                assert!(d.high < 1500 && d.low > 520, "{d:?}");
+                let clear = isles.iter().all(|i| {
+                    let to = d.center - i.center;
+                    to.length() > w.rim(i, to.y.atan2(to.x)) + DRAFT_RADIUS
+                });
+                assert!(clear, "seed {seed}: {d:?} rises through an island");
+            }
+        }
+    }
+
+    #[test]
+    fn every_kind_of_island_is_found_beside_home() {
+        for seed in 0..20 {
+            let w = Islands::new(seed);
+            let kinds: std::collections::HashSet<Kind> = (-1..=1).flat_map(|z| (-1..=1).map(move |x| (x, z))).map(|(x, z)| w.great(x, z).kind).collect();
+            assert_eq!(kinds.len(), Kind::ALL.len(), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn vines_hang_from_something() {
+        let (w, caves) = (Islands::new(7), Caves::new(7));
+        let reach = DVec2::splat(500.0);
+        let isles = w.isles_in(-reach, reach);
+        let mut hung = 0;
+        for isle in isles.iter().filter(|i| i.hang > 0 && i.radius < 40.0).take(6) {
+            let c = isle.center.floor().as_ivec2().div_euclid(IVec2::splat(CHUNK_SIZE));
+            let mut blocks = std::collections::HashMap::new();
+            for (cx, cz) in (-2..=2).flat_map(|z| (-2..=2).map(move |x| (c.x + x, c.y + z))) {
+                for cy in (isle.base - 130).div_euclid(CHUNK_SIZE)..=(isle.base + 40).div_euclid(CHUNK_SIZE) {
+                    let pos = ChunkPos::new(cx, cy, cz);
+                    let chunk = w.generate(pos, &caves);
+                    let o = pos.origin();
+                    for i in 0..CHUNK_VOLUME as i32 {
+                        let l = IVec3::new(i % CHUNK_SIZE, i / (CHUNK_SIZE * CHUNK_SIZE), i / CHUNK_SIZE % CHUNK_SIZE);
+                        let b = chunk.get(local_index(l.x, l.y, l.z));
+                        if b != AIR {
+                            blocks.insert(o + l, b);
+                        }
+                    }
+                }
+            }
+            let at = |p: IVec3| blocks.get(&p).copied().unwrap_or(AIR);
+            let near = |p: IVec3| ((p.x as f64 - isle.center.x).hypot(p.z as f64 - isle.center.y)) < isle.radius * 1.36 + 2.0;
+            for p in blocks.iter().filter(|(p, b)| **b == VINE && near(**p)).map(|(p, _)| *p) {
+                hung += 1;
+                assert!(VINE.is_supported(|d| at(p + d)), "a vine at {p} hangs from nothing, by the islet at {} {}", isle.center, isle.base);
+            }
+        }
+        assert!(hung > 100, "only {hung} lengths of vine");
+    }
+
+    /// Great islands of a few worlds, with a look at each world.
+    fn each_great(seeds: &[u64], mut f: impl FnMut(&Islands, &Look, &Isle)) {
+        for &seed in seeds {
+            let g = Generator::new(seed);
+            let w = look(&g);
+            for (cx, cz) in (-1..=1).flat_map(|z| (-1..=1).map(move |x| (x, z))) {
+                let isle = g.islands().group(cx, cz).isles[0].clone();
+                f(g.islands(), &w, &isle);
+            }
+        }
+    }
+
+    #[test]
+    fn ways_down_lead_all_the_way_to_the_great_hall() {
+        let (mut halls, mut ways) = (0, 0);
+        each_great(&[7, 42, 99], |_, w, isle| {
+            let Some(hall) = isle.hall else { return };
+            halls += 1;
+            ways += isle.mouths.len();
+            for path in &isle.mouths {
+                for (p, _) in path {
+                    // Room to get by, whatever hangs from the roof.
+                    let p = p.floor().as_ivec3();
+                    let free = |p: IVec3| !w.at(p).def().solid && !w.at(p - IVec3::Y).def().solid;
+                    let by = [IVec3::ZERO, IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z].into_iter().any(|d| free(p + d));
+                    assert!(by, "{:?}: no way past {p}", isle.kind);
+                }
+                let last = path.last().unwrap().0;
+                assert!(last.distance(hall.center) < hall.wide + 4.0, "{:?}: stops at {last}, short of {}", isle.kind, hall.center);
+            }
+        });
+        assert!(halls >= 18 && ways >= halls, "{halls} halls with {ways} ways down");
+    }
+
+    #[test]
+    fn pools_underground_are_watertight() {
+        let mut wet = 0;
+        each_great(&[7, 42, 99], |_, w, isle| {
+            let Some(hall) = isle.hall.filter(|h| h.pool && h.kind != Kind::Frostpeaks) else { return };
+            let (c, r) = (hall.center.floor().as_ivec3(), hall.wide as i32);
+            for y in -6..0 {
+                for z in -r..=r {
+                    for x in -r..=r {
+                        let p = c + IVec3::new(x, y, z);
+                        if w.at(p).is_water() {
+                            wet += 1;
+                            for d in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::NEG_Y] {
+                                let b = w.at(p + d);
+                                assert!(b.is_water() || b.is_opaque(), "{:?}: {} beside water at {p}", isle.kind, b.def().name);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(wet > 2000, "only {wet} blocks of water");
+    }
+
+    #[test]
+    fn every_kind_is_hollow_but_not_too_hollow() {
+        let mut share: FxHashMap<Kind, (u32, u32)> = Default::default();
+        each_great(&[42], |islands, w, isle| {
+            let r = (isle.radius * 0.8) as i32;
+            for (x, z) in (-r..r).step_by(13).flat_map(|z| (-r..r).step_by(13).map(move |x| (x, z))) {
+                let c = whole(isle.center, 0);
+                let Some(g) = islands.ground(std::slice::from_ref(&Arc::new(isle.clone())), c.x + x, c.z + z) else { continue };
+                for y in (g.bottom + 7..g.top - 12).step_by(3) {
+                    let n = share.entry(g.kind).or_default();
+                    n.0 += (w.at(IVec3::new(c.x + x, y, c.z + z)) == AIR) as u32;
+                    n.1 += 1;
+                }
+            }
+        });
+        for (kind, (open, all)) in &share {
+            let part = *open as f64 / *all as f64;
+            println!("{kind:?}: {:.0}% open", part * 100.0);
+            assert!(*kind == Kind::Cloud || (0.05..0.35).contains(&part), "{kind:?}: {part:.2} open");
+        }
+        assert_eq!(share.len(), Kind::ALL.len());
+    }
+
+    /// Flies every updraft near home the way a player would: in off the low
+    /// island, round and round to the top, then across to the higher one.
+    #[test]
+    fn a_glider_gets_up_every_updraft_and_lands_on_the_island_above() {
+        use oc_core::physics::{InputCmd, DT, PlayerState, step};
+        struct Air<'a>(Look<'a>);
+        impl oc_core::world::BlockAccess for Air<'_> {
+            fn block(&self, p: IVec3) -> Option<BlockId> {
+                Some(self.0.at(p))
+            }
+        }
+        let g = Generator::new(7);
+        let reach = DVec2::splat(CELL as f64);
+        let drafts = g.islands().drafts_in(-reach, reach);
+        assert!(drafts.len() >= 4, "only {}", drafts.len());
+        for d in drafts {
+            let air = Air(look(&g));
+            let mut s = PlayerState { pos: DVec3::new(d.center.x + 3.0, d.low as f64 + 45.0, d.center.y), can_glide: true, gliding: true, ..Default::default() };
+            let toward = |s: &PlayerState, to: DVec2| (s.pos.x - to.x).atan2(s.pos.z - to.y) as f32;
+            let (mut t, mut left) = (0.0, false);
+            while !s.on_ground && t < 240.0 {
+                left |= s.pos.y > d.high as f64 - 6.0;
+                let yaw = if left { toward(&s, d.to) } else { t as f32 * 1.8 };
+                step(&mut s, &InputCmd { yaw, ..Default::default() }, &air);
+                t += DT;
+            }
+            let at = DVec2::new(s.pos.x, s.pos.z);
+            assert!(left, "{d:?}: fell out of the air at {}", s.pos);
+            assert!(s.on_ground && at.distance(d.to) < CELL as f64 * 0.5, "{d:?}: ended at {} after {t:.0} s", s.pos);
+            println!("{:.0} up in {t:.0} s", s.pos.y - d.low as f64 - 45.0);
+        }
+    }
+
+    /// From the top of each column of air a glider can reach the island it's
+    /// for, sinking 1 in 6 or so on the way.
+    #[test]
+    #[ignore = "prints where the rising air is"]
+    fn where_the_updrafts_are() {
+        let w = Islands::new(7);
+        let reach = DVec2::splat(CELL as f64 * 1.4);
+        for d in w.drafts_in(-reach, reach) {
+            println!("{:.0} {:.0}: {} to {}", d.center.x, d.center.y, d.low, d.high);
         }
     }
 }

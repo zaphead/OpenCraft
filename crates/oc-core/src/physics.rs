@@ -46,6 +46,14 @@ const CLIMB_SPEED: f64 = 3.0;
 /// Gliding level: speed forward, and down.
 const GLIDE_SPEED: f64 = 10.0;
 const GLIDE_SINK: f64 = 1.5;
+/// How fast rising air lifts a glider, and how slowly it flies meanwhile:
+/// slow enough to circle inside a column.
+const UPDRAFT_LIFT: f64 = 12.0;
+const UPDRAFT_GLIDE: f64 = 5.5;
+/// Landing on a mushroom cap faster than this bounces, and the fastest it
+/// throws you.
+const BOUNCE_FROM: f64 = 8.0;
+const BOUNCE_MOST: f64 = 26.0;
 const EPS: f64 = 1e-7;
 
 pub mod buttons {
@@ -401,12 +409,16 @@ fn smoothing(rate: f64) -> f64 {
 
 /// Gliding: always forward, sinking slowly. Looking down trades height for
 /// speed; looking up only slows. The wind tugs at the wing.
-fn glide(s: &mut PlayerState, input: &InputCmd, forward: DVec3) {
+fn glide(s: &mut PlayerState, input: &InputCmd, forward: DVec3, lifted: bool) {
     let look = (input.pitch as f64).sin();
     let dive = (-look).clamp(0.0, 1.0);
     let flare = look.clamp(0.0, 0.6);
-    let speed = GLIDE_SPEED + 14.0 * dive - 6.0 * flare;
+    let level = if lifted { UPDRAFT_GLIDE } else { GLIDE_SPEED };
+    let speed = level + 14.0 * dive - level * 0.6 * flare;
     let mut sink = GLIDE_SINK + 16.0 * dive * dive + 1.2 * flare;
+    if lifted {
+        sink -= UPDRAFT_LIFT + GLIDE_SINK;
+    }
     let wind = s.wind as f64 / 255.0;
     let mut push = DVec3::ZERO;
     if wind > 0.0 {
@@ -457,7 +469,7 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
 
     let rope = touched(world, &s.aabb());
     // Walking into a ladder climbs it.
-    let up_ladder = rope.is_some_and(|(_, b)| b != crate::blocks::ROPE && wish.dot(side_dir(b.def().variant).as_dvec3()) > 0.3);
+    let up_ladder = rope.is_some_and(|(_, b)| !b.hangs() && wish.dot(side_dir(b.def().variant).as_dvec3()) > 0.3);
     let tapped = jump && !s.jump_held;
     s.jump_held = jump;
     if s.gliding {
@@ -473,7 +485,8 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         let vertical = (jump as i32 - sneak as i32) as f64 * FLY_VERTICAL_SPEED * if sprint { 2.0 } else { 1.0 };
         s.vel.y = approach(s.vel.y, vertical, k);
     } else if s.gliding {
-        glide(s, input, forward);
+        let lifted = world.block(middle.floor().as_ivec3()) == Some(crate::blocks::UPDRAFT);
+        glide(s, input, forward, lifted);
     } else if let (Some((at, b)), true) = (rope, jump || up_ladder) {
         // Climbing holds on to the rope, in water or out, whichever way you
         // push, until your feet are at the top of it.
@@ -569,7 +582,14 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         s.vel.x = 0.0;
     }
     if r.hit[1] {
-        s.vel.y = 0.0;
+        let under = world.block((s.pos - DVec3::Y * 0.1).floor().as_ivec3());
+        // Dropping onto a springy cap throws you back, unless you crouch.
+        if s.vel.y < -BOUNCE_FROM && !sneak && s.on_ground && under.is_some_and(BlockId::bounces) {
+            s.vel.y = (-s.vel.y * 0.72).min(BOUNCE_MOST);
+            s.on_ground = false;
+        } else {
+            s.vel.y = 0.0;
+        }
     }
     if r.hit[2] {
         s.vel.z = 0.0;
@@ -825,6 +845,26 @@ mod tests {
             top = top.max(s.pos.y);
         }
         assert!(top >= 6.0 && s.pos.x > 2.0, "reached {top} at {:?}", s.pos);
+    }
+
+    #[test]
+    fn rising_air_lifts_a_circling_glider_but_nobody_else() {
+        struct Column;
+        impl BlockAccess for Column {
+            fn block(&self, p: IVec3) -> Option<BlockId> {
+                Some(if p.x * p.x + p.z * p.z < 49 && p.y < 200 { crate::blocks::UPDRAFT } else { crate::blocks::AIR })
+            }
+        }
+        let fly = |can_glide: bool| {
+            let mut s = PlayerState { pos: DVec3::new(3.0, 100.0, 0.0), can_glide, gliding: can_glide, ..Default::default() };
+            for i in 0..60 * 8 {
+                step(&mut s, &InputCmd { yaw: i as f32 * 0.03, ..Default::default() }, &Column);
+            }
+            s.pos
+        };
+        let up = fly(true);
+        assert!(up.y > 170.0 && up.x.hypot(up.z) < 9.0, "ended at {up}");
+        assert!(fly(false).y < 0.0);
     }
 
     #[test]

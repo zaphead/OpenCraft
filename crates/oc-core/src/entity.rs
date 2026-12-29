@@ -75,10 +75,14 @@ pub enum Animal {
     Sheep,
     Pig,
     Chicken,
+    Fox,
+    Goat,
+    /// As big as a barrel, and in no hurry.
+    Snail,
 }
 
 impl Animal {
-    pub const ALL: [Animal; 4] = [Animal::Cow, Animal::Sheep, Animal::Pig, Animal::Chicken];
+    pub const ALL: [Animal; 7] = [Animal::Cow, Animal::Sheep, Animal::Pig, Animal::Chicken, Animal::Fox, Animal::Goat, Animal::Snail];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -86,6 +90,9 @@ impl Animal {
             Animal::Sheep => "sheep",
             Animal::Pig => "pig",
             Animal::Chicken => "chicken",
+            Animal::Fox => "fox",
+            Animal::Goat => "goat",
+            Animal::Snail => "snail",
         }
     }
 
@@ -96,14 +103,18 @@ impl Animal {
             Animal::Sheep => (0.42, 1.2),
             Animal::Pig => (0.42, 0.9),
             Animal::Chicken => (0.2, 0.7),
+            Animal::Fox => (0.32, 0.85),
+            Animal::Goat => (0.4, 1.25),
+            Animal::Snail => (0.55, 1.2),
         };
         if young { (w * 0.55, h * 0.55) } else { (w, h) }
     }
 
     pub fn health(self) -> f32 {
         match self {
-            Animal::Cow | Animal::Pig => 10.0,
-            Animal::Sheep => 8.0,
+            Animal::Cow | Animal::Pig | Animal::Goat => 10.0,
+            Animal::Snail => 14.0,
+            Animal::Sheep | Animal::Fox => 8.0,
             Animal::Chicken => 4.0,
         }
     }
@@ -112,10 +123,31 @@ impl Animal {
     pub fn eats(self, item: ItemId) -> bool {
         let name = item.def().name;
         match self {
-            Animal::Cow | Animal::Sheep => name == "wheat",
+            Animal::Cow | Animal::Sheep | Animal::Goat => name == "wheat",
+            Animal::Fox => matches!(name, "fruit" | "egg" | "chicken"),
+            Animal::Snail => matches!(name, "toadstool" | "glowshroom" | "carrot"),
             Animal::Pig => matches!(name, "carrot" | "potato" | "fruit"),
             Animal::Chicken => name == "wheat_seeds",
         }
+    }
+
+    /// Falls slowly, beating its wings.
+    pub fn flutters(self) -> bool {
+        self == Animal::Chicken
+    }
+
+    /// How fast it goes about, against the others.
+    pub fn pace(self) -> f64 {
+        match self {
+            Animal::Fox => 1.35,
+            Animal::Snail => 0.3,
+            _ => 1.0,
+        }
+    }
+
+    /// Speed upwards when it hops onto something: goats clear two blocks.
+    fn hop(self) -> f64 {
+        if self == Animal::Goat { 10.9 } else { 8.4 }
     }
 }
 
@@ -134,7 +166,7 @@ impl AnimalBody {
 
 /// Advances an animal that wants to move at `wish` (across the ground) by
 /// `dt` seconds. It hops up single blocks, and swims rather than sinks.
-pub fn step_animal(b: &mut AnimalBody, size: (f64, f64), wish: DVec3, flutters: bool, world: &impl BlockAccess, dt: f64) {
+pub fn step_animal(b: &mut AnimalBody, kind: Animal, size: (f64, f64), wish: DVec3, world: &impl BlockAccess, dt: f64) {
     if crate::physics::any_solid(world, &b.aabb(size)) {
         b.pos.y += 3.0 * dt;
         b.vel = DVec3::ZERO;
@@ -148,7 +180,7 @@ pub fn step_animal(b: &mut AnimalBody, size: (f64, f64), wish: DVec3, flutters: 
         b.vel += crate::world::current(world, b.pos) * dt.min(1.0);
         b.vel.y += (2.2 - b.vel.y) * (5.0 * dt).min(1.0);
     } else {
-        b.vel.y = (b.vel.y - 26.0 * dt).max(if flutters { -2.5 } else { -50.0 });
+        b.vel.y = (b.vel.y - 26.0 * dt).max(if kind.flutters() { -2.5 } else { -50.0 });
     }
     let r = move_aabb(world, b.aabb(size), b.vel * dt);
     b.pos += r.delta;
@@ -158,7 +190,7 @@ pub fn step_animal(b: &mut AnimalBody, size: (f64, f64), wish: DVec3, flutters: 
         b.vel.y = 0.0;
     }
     if (r.hit[0] || r.hit[2]) && wish != DVec3::ZERO && (stood || b.on_ground || wet) {
-        b.vel.y = 8.4;
+        b.vel.y = kind.hop();
         b.on_ground = false;
     }
 }
@@ -209,7 +241,7 @@ mod tests {
         let size = Animal::Cow.size(false);
         let mut b = AnimalBody { pos: DVec3::new(0.5, 0.0, 0.5), ..Default::default() };
         for _ in 0..200 {
-            step_animal(&mut b, size, DVec3::X * 1.5, false, &Steps, 0.05);
+            step_animal(&mut b, Animal::Cow, size, DVec3::X * 1.5, &Steps, 0.05);
         }
         assert!((5.4..5.7).contains(&b.pos.x) && b.pos.y < 2.5, "{}", b.pos);
     }

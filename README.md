@@ -74,8 +74,10 @@ its position.
 `say <message>`, `list`, `save`.
 
 For the islands: `goto <home|mill|lighthouse|orchard|falls|island|stony>`
-(`island` is the nearest big one you aren't on), `weather <clear|rain|storm>`
-and `summon <cow|sheep|pig|chicken>`.
+(`island` is the nearest big one you aren't on), `goto <meadow|wildwood|
+amberwood|mesa|frostpeaks|toadstool|crystal|cloud>` for the nearest of a kind,
+`weather <clear|rain|storm>` and
+`summon <cow|sheep|pig|chicken|fox|goat|snail>`.
 
 The grammar is one tree in `oc-protocol/src/commands.rs`: the server parses
 it and the client completes from it. A new command is one `CommandDef` in
@@ -205,6 +207,22 @@ What is in the game today:
 - **Beyond**: islands without end, from a few blocks across to bigger than
   home. Iron gets richer further out. Rope bridges reach the near ones, and a
   glider the rest. Land out to 1,500 blocks is drawn as a simple far mesh.
+- **Eight kinds of country**, each at its own height, and every kind is next to
+  home. Four natural ones besides the meadow: Wildwood (old forest cut by
+  gorges, low down), Amberwood (autumn woods on giant steps), Red Mesa
+  (undercut tables, canyons and arches) and Frostpeaks (horns, crowns and
+  ranges of snow, high up). And three odder ones: Toadstool Isle (hills shaped
+  like mushrooms to walk under, giant ones to bounce on), Crystal Spires
+  (pillars of marble) and, above everything, Cloud Isle (heaps and towers).
+- **Shapes**: islands may have a bay, a hole through the middle or a chasm with
+  bridges of rock, and each kind hangs differently underneath. Towards its
+  neighbours an island takes on their country, so shores are shared.
+- **Underground**: each kind is hollowed out in its own way, from root warrens
+  and slot canyons to ice pipes and geodes. Most big islands have a great hall,
+  often with a pool, and every way in from the surface leads down to it.
+- **Rising air**: columns of it stand beside low islands. Open a glider in one
+  and circle, and it lifts you high enough to reach the island above. Chains of
+  islets climb there too, with vines hanging between them.
 - **Below**: a rugged, dry, stony world. Falling there kills you, and
   everything you carried is lost, but a glider lands you safely. There is
   nothing to do down there yet, and no way back up but `spawn` or dying.
@@ -218,10 +236,11 @@ What is in the game today:
 - **Farming**: till dirt with a hoe near water, and grow wheat, carrots or
   potatoes. Damp soil grows them two and a half times as fast. Saplings grow
   into trees.
-- **Animals**: cows, sheep, pigs and chickens live in herds. Feed two of a kind
+- **Animals**: cows, sheep, pigs and chickens live in herds, foxes in the
+  woods, goats on the heights and giant snails among the toadstools. Feed two of a kind
   what they like and they have young. Shears take a sheep's wool, which makes
   the cloth for a glider.
-- **Building**: stairs and slabs in eight materials, doors, gates, fences,
+- **Building**: stairs and slabs in ten materials, doors, gates, fences,
   windows, lamps. What you place or disturb needs support, and each material
   reaches only so far before it falls. Natural ground is stable until it's
   disturbed.
@@ -239,8 +258,8 @@ What is in the game today:
   soak away. It's drawn as
   one surface that glides from level to level and bends over edges, white only
   where it breaks. You can't swim up a waterfall.
-- **The guide**: a compass with the landmarks and islands near you, and one
-  line on what to do next. Settings → Show Guide turns it off.
+- **The guide**: a compass with the landmarks, islands and rising air near you,
+  and an island's name as you reach it. Settings → Show Guide turns it off.
 - **Living**: health, food and air, and no enemies. If you die on an island
   your bag waits where you fell.
 
@@ -309,7 +328,9 @@ crates/
                coords, block registry, palette-compressed chunk storage,
                chunk codec, lighting, deterministic physics, raycast
   oc-worldgen  deterministic terrain: islands, caves, trees and the stony
-               world below (islands.rs)
+               world below (islands.rs), the shape of the land
+               (islands/shape.rs), what's under it (caves.rs,
+               islands/deep.rs), kinds of country (biome.rs)
   oc-protocol  client/server messages, in-process transport, wire encoding
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,

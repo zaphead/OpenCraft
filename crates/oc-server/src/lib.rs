@@ -13,7 +13,6 @@ mod interact;
 mod jobs;
 #[cfg(test)]
 mod play_tests;
-mod progress;
 mod rubble;
 mod sim;
 pub mod storage;
@@ -35,7 +34,7 @@ use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, Inventory, ViewDistance};
 use oc_protocol::{
-    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, Goal, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg, Vitals,
+    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg, Vitals,
     WorldTime, local_pair,
 };
 use oc_worldgen::{GENERATOR_VERSION, Generator};
@@ -199,8 +198,6 @@ struct Client {
     name: String,
     conn: ServerEndpoint,
     state: PlayerState,
-    /// What they were last told to do next.
-    goal: Goal,
     yaw: f32,
     pitch: f32,
     last_input: u32,
@@ -260,7 +257,6 @@ impl Client {
             inventory: Vec::new(),
             selected: 0,
             vitals: [self.vitals.health, self.vitals.food, self.vitals.air],
-            goal: self.goal,
         };
         saved.store_inventory(&inv);
         saved
@@ -475,14 +471,12 @@ impl Server {
             Some([health, food, air]) if health > 0.0 => Vitals { health, food, air },
             _ => Vitals::FULL,
         };
-        let goal = saved.map_or(Goal::Wood, |p| p.goal);
         let view = view.clamped();
         let mut client = Client {
             id,
             name: name.clone(),
             conn,
             state,
-            goal,
             yaw,
             pitch,
             last_input: 0,
@@ -508,7 +502,6 @@ impl Server {
         };
         client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time() });
         client.state.wind = (self.sim.sky.now.wind * 255.0) as u8;
-        client.send(ServerMsg::Goal(goal));
         client.send(ServerMsg::Weather(self.sim.sky.now));
         tracing::info!(player = id, %name, "player joined");
         self.clients.push(client);

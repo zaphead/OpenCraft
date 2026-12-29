@@ -40,7 +40,7 @@ impl Server {
     /// Starts and stops what an edit has to do with.
     pub(crate) fn note_growth(&mut self, e: &Edit) {
         let below = e.pos - IVec3::Y;
-        if self.world.block(below).is_some_and(|b| b == DIRT || b == GRASS) {
+        if self.world.block(below).is_some_and(|b| b == DIRT || b.is_turf()) {
             self.grows_in(below, GRASS_SPREADS);
         }
         match e.new {
@@ -144,9 +144,9 @@ impl Server {
                 _ if b.is_tilled() => self.tend_soil(p, b),
                 DIRT => {
                     let open = |s: &Self, q: IVec3| s.world.block(q + IVec3::Y).is_some_and(|a| !a.is_opaque() && !a.is_water());
-                    let near = (-1..=1).any(|y| SIDES.iter().any(|d| self.world.block(p + *d + IVec3::Y * y) == Some(GRASS)));
-                    if open(self, p) && near {
-                        self.set_blocks(&[(p, GRASS)]);
+                    let near = (-1..=1).find_map(|y| SIDES.iter().find_map(|d| self.world.block(p + *d + IVec3::Y * y).filter(|b| b.is_turf())));
+                    if let Some(turf) = near.filter(|_| open(self, p)) {
+                        self.set_blocks(&[(p, turf)]);
                         // And on from here.
                         for d in SIDES {
                             for y in -1..=1 {
@@ -158,7 +158,7 @@ impl Server {
                         }
                     }
                 }
-                GRASS => {
+                _ if b.is_turf() => {
                     if self.world.block(p + IVec3::Y).is_some_and(|a| a.is_opaque()) {
                         self.set_blocks(&[(p, DIRT)]);
                     }
@@ -215,7 +215,7 @@ impl Server {
             }
         });
         self.set_blocks(&cells);
-        if self.world.block(root) == Some(GRASS) {
+        if self.world.block(root).is_some_and(|b| b.is_turf()) {
             self.set_blocks(&[(root, DIRT)]);
         }
     }

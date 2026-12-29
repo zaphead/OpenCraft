@@ -94,8 +94,8 @@ pub struct BlockTable {
     fine: Vec<u32>,
     /// The first of a flame's frames.
     flame: u16,
-    /// The side of grass that runs on down a slope.
-    grass_run: u16,
+    /// What the steps of a slope of turf show, by the turf.
+    runs: [(BlockId, u16); 3],
 }
 
 impl BlockTable {
@@ -108,8 +108,11 @@ impl BlockTable {
             marks: Vec::new(),
             fine: Vec::new(),
             flame: texture_layer("flame_0"),
-            grass_run: texture_layer("grass_run"),
+            runs: Default::default(),
         };
+        // Turf whose sides show earth, and what they show down a slope.
+        t.runs = [(blocks::GRASS, "grass_run"), (blocks::LEAF_LITTER, "leaf_litter"), (blocks::SPORE_TURF, "spore_turf")]
+            .map(|(b, name)| (b, texture_layer(name)));
         for id in BlockId::all() {
             let d = id.def();
             t.layer.push(d.layer);
@@ -120,13 +123,19 @@ impl BlockTable {
                 RenderLayer::Cutout => 2,
             });
             t.cull_same.push(d.cull_same);
-            let green = id.is_leaves() && id != blocks::BLOSSOM_LEAVES || id == blocks::GRASS;
+            let green = matches!(id, blocks::GRASS | blocks::LEAVES | blocks::HARDWOOD_LEAVES | blocks::FRUIT_LEAVES | blocks::NEEDLES);
             let tint = if green { KEY_TINT } else { 0 };
-            let ground = matches!(id, blocks::GRASS | blocks::DIRT | blocks::SAND | blocks::GRAVEL | blocks::SNOW | blocks::STONE | blocks::DRY_ROCK | blocks::CRACKED_EARTH);
+            let ground = matches!(
+                id,
+                blocks::GRASS | blocks::DIRT | blocks::SAND | blocks::GRAVEL | blocks::SNOW | blocks::STONE | blocks::DRY_ROCK | blocks::CRACKED_EARTH
+                    | blocks::LEAF_LITTER | blocks::SPORE_TURF | blocks::RED_SAND | blocks::MARBLE | blocks::ICE
+            ) || id.is_cloud();
             t.marks.push([tint, tint | if ground { KEY_SHUFFLE } else { 0 }]);
             let whole = d.whole || matches!(d.shape, Shape::Pad | Shape::Torch | Shape::WallTorch(_));
             let tinted = matches!(id, blocks::TALL_GRASS | blocks::FERN | blocks::LILY_PAD | blocks::REEDS);
-            t.fine.push((whole as u32) << 27 | (tinted as u32) << 29);
+            // Plants that glow do so without burning like a flame.
+            let glowing = d.shape == Shape::Cross && d.emits();
+            t.fine.push((whole as u32) << 27 | (tinted as u32) << 29 | (glowing as u32) << 30);
             t.textures.push(std::array::from_fn(|f| texture_layer(d.textures.for_face(f))));
         }
         t
@@ -498,15 +507,17 @@ fn face_key(
     }
 
     let mut tex = table.textures[b.0 as usize][face] as Key;
-    if b == blocks::GRASS && face != 2 && face != 3 && vol.blocks[front - P2 as usize] == b {
+    if face != 2 && face != 3 && vol.blocks[front - P2 as usize] == b {
         // A step in a grassy slope is grass all the way down.
-        tex = table.grass_run as Key;
+        if let Some((_, run)) = table.runs.iter().find(|(turf, _)| *turf == b) {
+            tex = *run as Key;
+        }
     }
     let mut key = table.marks[b.0 as usize][(face == 2) as usize] | KEY_PRESENT | (tex << KEY_TEX_SHIFT);
     if layer == RenderLayer::Cutout {
         key |= KEY_CUTOUT;
     }
-    if b.def().emits() {
+    if b.def().emits() || b.def().shines {
         key |= KEY_EMISSIVE;
     }
     for k in 0..4 {

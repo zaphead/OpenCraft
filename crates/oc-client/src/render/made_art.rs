@@ -54,7 +54,7 @@ fn waterfall(x: u32, y: u32) -> Rgba {
 // --- building ----------------------------------------------------------------------
 
 /// Big dressed stones: (in a joint, light on its upper edge and shade below).
-fn dressed(x: u32, y: u32) -> (bool, f32) {
+pub(super) fn dressed(x: u32, y: u32) -> (bool, f32) {
     let row = y / 8;
     let (fx, fy) = ((x + row * 8) % 16, y % 8);
     let lift = if fy == 0 || fx == 0 { 0.3 } else if fy == 6 || fx == 14 { -0.3 } else { 0.0 };
@@ -480,6 +480,38 @@ fn cow_hide(x: u32, y: u32) -> Rgba {
     }
 }
 
+fn fox_hide(x: u32, y: u32) -> Rgba {
+    pal(&[0xB8622E, 0xC87038, 0xD47E44], patches(x, y, 571))
+}
+
+fn goat_hide(x: u32, y: u32) -> Rgba {
+    pal(&[0xBDB2A2, 0xCBC1B2, 0xD8CFC2], patches(x, y, 573))
+}
+
+fn horn(x: u32, y: u32) -> Rgba {
+    if y % 4 == 3 { hex(0x5E5348) } else { pal(&[0x74685B, 0x82766A], patches(x, y, 575)) }
+}
+
+fn snail_skin(x: u32, y: u32) -> Rgba {
+    pal(&[0xA9A07E, 0xB7AE8C, 0xC4BC9B], patches(x, y, 577))
+}
+
+fn snail_shell(x: u32, y: u32) -> Rgba {
+    pal(&[0x8D5F86, 0x9C6D94, 0xAA7DA2], patches(x, y, 579))
+}
+
+fn shell_dark(x: u32, y: u32) -> Rgba {
+    pal(&[0x67456B, 0x735078], patches(x, y, 581))
+}
+
+fn wing_blue(x: u32, y: u32) -> Rgba {
+    pal(&[0x6C93C9, 0x82A8D8], patches(x, y, 583))
+}
+
+fn wing_gold(x: u32, y: u32) -> Rgba {
+    pal(&[0xD9A441, 0xE6B85C], patches(x, y, 585))
+}
+
 fn cow_face(x: u32, y: u32) -> Rgba {
     pal(&[0x54382A, 0x614233, 0x6E4D3C], patches(x, y, 555))
 }
@@ -565,6 +597,14 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("sail", sail),
     ("cow_hide", cow_hide),
     ("cow_face", cow_face),
+    ("fox_hide", fox_hide),
+    ("goat_hide", goat_hide),
+    ("horn", horn),
+    ("snail_skin", snail_skin),
+    ("snail_shell", snail_shell),
+    ("shell_dark", shell_dark),
+    ("wing_blue", wing_blue),
+    ("wing_gold", wing_gold),
     ("pig_hide", pig_hide),
     ("snout", snout),
     ("sheep_skin", sheep_skin),

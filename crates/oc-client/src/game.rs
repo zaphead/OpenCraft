@@ -194,6 +194,7 @@ pub struct Game {
     furnace: FurnaceState,
     moving: Moving,
     guide: crate::guide::Guide,
+    ambience: crate::ambience::Ambience,
     /// Height still to be made up after stepping onto a ledge, so the view
     /// glides up instead of jumping.
     step_lag: f64,
@@ -297,6 +298,7 @@ impl Game {
             furnace: FurnaceState::default(),
             moving: Moving::default(),
             guide: Default::default(),
+            ambience: Default::default(),
             step_lag: 0.0,
             far: None,
             last_break: None,
@@ -631,6 +633,13 @@ impl Game {
         if let Some(far) = &mut self.far {
             far.update(self.state.pos);
         }
+        let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
+        if let Some(land) = land.filter(|_| !self.state.is_spectator()) {
+            self.guide.update(land, self.state.pos);
+        }
+        let turn = self.time.day_fraction(self.time_at.elapsed().as_secs_f64()) as f32 * std::f32::consts::TAU;
+        let night = 1.0 - smoothstep(-0.15, 0.15, turn.sin());
+        self.ambience.update(dt, self.state.pos + DVec3::Y * 1.6, land, night, self.weather.rain, &self.world, &mut self.particles, &self.art);
         self.flames.burn(dt, self.state.pos, &mut self.particles, &self.art);
         self.particles.update(dt, &self.world);
 
@@ -737,6 +746,7 @@ impl Game {
         self.items.draw(&mut self.models, &self.art, &self.world, cam.pos, collector);
         self.particles.draw(&mut self.models, &self.world, cam.pos);
         self.moving.draw(&mut self.models, &self.art, &self.world, cam.pos);
+        self.ambience.draw(&mut self.models, &self.art, &self.world, cam.pos);
         self.creatures.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32());
         if let Some(d) = self.dig {
             push_crack(&mut self.models, &self.art, d.pos.as_dvec3(), (d.progress * 10.0).clamp(0.0, 9.0) as u8, cam.pos);
@@ -783,6 +793,12 @@ impl Game {
             self.settings.brightness,
         );
         place_sky(&mut sky, cam.pos.y, self.weather);
+        if !underwater {
+            let (tint, clear) = self.ambience.air();
+            sky.horizon *= tint;
+            sky.zenith *= tint.lerp(Vec3::ONE, 0.5);
+            sky.fog_end *= clear;
+        }
         FrameInput {
             far: self.far.as_ref().and_then(|f| f.land()).map(|l| &**l),
             loaded: Vec3::new((self.view.horizontal as f32 - 1.0) * 32.0, (self.view.vertical as f32 - 0.5) * 32.0, 0.0),
@@ -915,7 +931,6 @@ impl Game {
                 }
                 ServerMsg::Falling(falls) => self.moving.fall(falls),
                 ServerMsg::Rubble(pieces) => self.moving.tumble(pieces),
-                ServerMsg::Goal(g) => self.guide.set_goal(g),
                 ServerMsg::Creak(cells) => {
                     for p in cells.into_iter().take(12) {
                         if let Some(b) = self.world.block(p).filter(|b| !b.is_air()) {

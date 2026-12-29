@@ -1,10 +1,9 @@
-//! Finding your way: a compass with the landmarks and islands you're near,
-//! and what there is to do next.
+//! Finding your way: a compass with the landmarks and islands you're near.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::DVec3;
-use oc_protocol::Goal;
+use oc_worldgen::islands::Kind;
 
 use crate::far::FarLand;
 use crate::gui;
@@ -25,7 +24,9 @@ pub enum Place {
     Mill,
     Orchard,
     Lighthouse,
-    Island,
+    Island(Kind),
+    /// A column of rising air.
+    Updraft,
 }
 
 impl Place {
@@ -35,7 +36,8 @@ impl Place {
             Place::Mill => "Old mill",
             Place::Orchard => "Orchard",
             Place::Lighthouse => "Lighthouse",
-            Place::Island => "Island",
+            Place::Island(kind) => kind.name(),
+            Place::Updraft => "Rising air",
         }
     }
 
@@ -45,7 +47,8 @@ impl Place {
             Place::Mill => &[0b1100011, 0b0110110, 0b0011100, 0b0011100, 0b0111110, 0b1101011, 0b0011100],
             Place::Orchard => &[0b0011100, 0b0111110, 0b0111110, 0b0011100, 0b0001000, 0b0001000, 0b0011100],
             Place::Lighthouse => &[0b0011100, 0b0010100, 0b0011100, 0b0011100, 0b0011100, 0b0111110, 0b0111110],
-            Place::Island => &[0b0000000, 0b0000000, 0b0111110, 0b1111111, 0b0111110, 0b0011100, 0b0001000],
+            Place::Updraft => &[0b0001000, 0b0011100, 0b0101010, 0b0001000, 0b0011100, 0b0101010, 0b0001000],
+            Place::Island(_) => &[0b0000000, 0b0000000, 0b0111110, 0b1111111, 0b0111110, 0b0011100, 0b0001000],
         }
     }
 }
@@ -53,8 +56,11 @@ impl Place {
 /// The first island's landmarks show while you're about it; from elsewhere,
 /// the way home does.
 const HOME_GROUND: f64 = 300.0;
-/// Islands with their edge this near show.
-const ISLAND_RANGE: f64 = 260.0;
+/// Great islands with their edge this near show, and rising air.
+const ISLAND_RANGE: f64 = 480.0;
+const UPDRAFT_RANGE: f64 = 300.0;
+/// How long the name of an island stays up when you reach it.
+const ARRIVAL: Duration = Duration::from_millis(3800);
 
 fn marks_near(land: &FarLand, pos: DVec3) -> Vec<Mark> {
     let flat = |v: DVec3| v.with_y(0.0);
@@ -63,34 +69,22 @@ fn marks_near(land: &FarLand, pos: DVec3) -> Vec<Mark> {
         .isles
         .iter()
         .map(|i| (i, flat(i.middle - pos).length() - i.radius))
-        .filter(|(i, d)| (-0.25 * i.radius..ISLAND_RANGE).contains(d) && *d > 0.0 && flat(i.middle).length() > 1.0)
-        .map(|(i, _)| Mark { place: Place::Island, pos: i.middle })
+        .filter(|(i, d)| i.great && (0.0..ISLAND_RANGE).contains(d) && flat(i.middle).length() > 1.0)
+        .map(|(i, _)| Mark { place: Place::Island(i.kind), pos: i.middle })
         .collect();
+    let drafts = land.drafts.iter().map(|d| land.origin + d.foot.as_dvec3() + DVec3::Y * 50.0);
+    out.extend(drafts.filter(|p| flat(*p - pos).length() < UPDRAFT_RANGE).map(|pos| Mark { place: Place::Updraft, pos }));
     out.extend(land.marks.iter().filter(|m| (m.place == Place::Home) != at_home).cloned());
     out
 }
 
-/// What a goal is called, and how to go about it.
-fn describe(g: Goal) -> (&'static str, &'static str) {
-    match g {
-        Goal::Wood => ("Gather wood", "Hold the attack button on a tree trunk"),
-        Goal::Tools => ("Make your first tools", "Open your things: logs make planks, planks a crafting table"),
-        Goal::Stone => ("Dig for stone", "It lies a few blocks under the grass. You need a pickaxe"),
-        Goal::Furnace => ("Build a furnace", "Eight cobblestone in a ring. It cooks food too"),
-        Goal::Iron => ("Smelt iron", "Look for rusty specks deep down, and burn coal under them"),
-        Goal::Glider => ("Make a glider", "Cloth, sticks and iron. Jump, then jump again in the air to open it"),
-        Goal::Steel => ("Make steel", "Iron and coal in a furnace, with a bellows beside it. Keep pumping"),
-        Goal::Free => ("The sky is yours", "Other islands hold richer ore. Bridge to them, or glide"),
-    }
-}
-
 #[derive(Default)]
 pub struct Guide {
-    goal: Option<(Goal, Instant)>,
+    /// Middle of the last great island you stood on.
+    on: Option<DVec3>,
+    arrived: Option<(Kind, Instant)>,
 }
 
-/// How long a new goal explains itself.
-const EXPLAIN_SECS: f32 = 14.0;
 /// Half the angle the compass spans.
 const SPAN: f32 = 1.15;
 
@@ -102,9 +96,16 @@ fn turn_to(yaw: f32, from: DVec3, to: DVec3) -> f32 {
 }
 
 impl Guide {
-    pub fn set_goal(&mut self, g: Goal) {
-        if self.goal.is_none_or(|(old, _)| old != g) {
-            self.goal = Some((g, Instant::now()));
+    /// Notices when you set foot on another island.
+    pub fn update(&mut self, land: &FarLand, pos: DVec3) {
+        let over = |m: DVec3| (m - pos).with_y(0.0).length();
+        let Some(i) = land.isles.iter().find(|i| i.great && over(i.middle) < i.radius && (-6.0..150.0).contains(&(pos.y - i.middle.y))) else { return };
+        if self.on != Some(i.middle) {
+            // Not where you wake up.
+            if self.on.is_some() {
+                self.arrived = Some((i.kind, Instant::now()));
+            }
+            self.on = Some(i.middle);
         }
     }
 
@@ -153,7 +154,7 @@ impl Guide {
             let x = at(turn).round();
             let a = match m.place {
                 Place::Home => 1.0,
-                Place::Island => fade(x) * 0.5,
+                Place::Island(_) | Place::Updraft => fade(x) * 0.6,
                 _ => fade(x) * 0.8,
             };
             let c = if home { gui::ACCENT } else { [225, 230, 235, 255] };
@@ -162,31 +163,25 @@ impl Guide {
                 named = Some((turn.abs(), m));
             }
         }
-        let mut y = top + 16.0 * s;
+        let y = top + 16.0 * s;
         if let Some((_, m)) = named {
             let d = DVec3::new(m.pos.x - pos.x, 0.0, m.pos.z - pos.z).length();
-            let text = format!("{}  {:.0} m", m.place.name(), d);
+            let up = m.pos.y - pos.y;
+            let rise = match m.place {
+                Place::Island(_) if up > 25.0 => format!(", {up:.0} up"),
+                Place::Island(_) if up < -25.0 => format!(", {:.0} down", -up),
+                _ => String::new(),
+            };
+            let text = format!("{}  {:.0} m{rise}", m.place.name(), d);
             let tw = UiBatch::text_width(&text, s);
             ui.label((w - tw) / 2.0, y, s, [235, 235, 235, 210], &text);
-            y += 11.0 * s;
         }
-        // A new goal says how; after that its name stays in the corner.
-        let Some((g, since)) = self.goal else { return };
-        let (title, how) = describe(g);
-        let t = since.elapsed().as_secs_f32();
-        if t < EXPLAIN_SECS {
-            let a = (t / 0.6).min((EXPLAIN_SECS - t) / 1.2).clamp(0.0, 1.0);
-            let y = y.max(top + 30.0 * s);
-            let big = s * 1.5;
-            let (tw, hw) = (UiBatch::text_width(title, big), UiBatch::text_width(how, s));
-            let box_w = tw.max(hw) + 14.0 * s;
-            ui.rect((w - box_w) / 2.0, y - 4.0 * s, box_w, 31.0 * s, [0, 0, 0, (a * 120.0) as u8]);
-            let c = gui::ACCENT;
-            ui.label((w - tw) / 2.0, y, big, [c[0], c[1], c[2], (a * 255.0) as u8], title);
-            ui.label((w - hw) / 2.0, y + 16.0 * s, s, [230, 230, 230, (a * 235.0) as u8], how);
-        } else if g != Goal::Free {
-            let tw = UiBatch::text_width(title, s);
-            ui.label(w - tw - 6.0 * s, 6.0 * s, s, [235, 235, 235, 150], title);
+        if let Some((kind, at)) = self.arrived.filter(|(_, at)| at.elapsed() < ARRIVAL) {
+            let (age, left) = (at.elapsed().as_secs_f32(), (ARRIVAL - at.elapsed()).as_secs_f32());
+            let a = (age / 0.6).min(left / 1.2).clamp(0.0, 1.0);
+            let big = s * 2.0;
+            let tw = UiBatch::text_width(kind.name(), big);
+            ui.label(((w - tw) / 2.0).round(), 44.0 * s, big, [245, 243, 236, (a * 240.0) as u8], kind.name());
         }
     }
 }
@@ -217,5 +212,24 @@ mod tests {
         for k in -40..40 {
             assert!(turn_to(k as f32 * 0.7, DVec3::ZERO, north).abs() <= PI + 1e-4);
         }
+    }
+
+    #[test]
+    fn islands_are_named_on_arrival_but_not_where_you_wake() {
+        let isle = |x: f64, y: f64, kind, great| crate::far::FarIsle { middle: DVec3::new(x, y, 0.0), radius: if great { 200.0 } else { 15.0 }, kind, great };
+        let isles = vec![isle(0.0, 1000.0, Kind::Meadow, true), isle(400.0, 1050.0, Kind::Mesa, false), isle(700.0, 1100.0, Kind::Mesa, true)];
+        let land = FarLand { isles, ..Default::default() };
+        let mut g = Guide::default();
+        let mut reach = |x: f64, y: f64| {
+            g.arrived = None;
+            g.update(&land, DVec3::new(x, y, 0.0));
+            g.arrived.map(|(k, _)| k)
+        };
+        assert_eq!(reach(10.0, 1005.0), None);
+        assert_eq!(reach(400.0, 1055.0), None, "an islet is nothing to speak of");
+        assert_eq!(reach(690.0, 900.0), None, "it's only overhead");
+        assert_eq!(reach(690.0, 1110.0), Some(Kind::Mesa));
+        assert_eq!(reach(650.0, 1110.0), None, "still there");
+        assert_eq!(reach(10.0, 1005.0), Some(Kind::Meadow));
     }
 }

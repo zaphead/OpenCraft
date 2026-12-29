@@ -7,7 +7,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec2, DVec3, IVec2, Vec3};
-use oc_worldgen::islands::{ISLAND_Y, Islands, Isle};
+use oc_core::{BlockId, blocks};
+use oc_worldgen::islands::{ISLAND_Y, Islands, Isle, Kind};
 use rustc_hash::FxHashMap;
 
 use crate::guide::{Mark, Place};
@@ -41,8 +42,20 @@ pub struct FarFall {
 /// An island in the distance.
 #[derive(Clone, Copy, Debug)]
 pub struct FarIsle {
+    /// At the height of its shore.
     pub middle: DVec3,
     pub radius: f64,
+    pub kind: Kind,
+    /// Not just an islet.
+    pub great: bool,
+}
+
+/// Rising air.
+#[derive(Clone, Copy, Debug)]
+pub struct FarDraft {
+    /// Middle of its foot, relative like the vertices.
+    pub foot: Vec3,
+    pub tall: f32,
 }
 
 #[derive(Debug, Default)]
@@ -53,16 +66,63 @@ pub struct FarLand {
     pub vertices: Vec<FarVertex>,
     pub indices: Vec<u32>,
     pub falls: Vec<FarFall>,
+    pub drafts: Vec<FarDraft>,
     pub isles: Vec<FarIsle>,
     /// The landmarks of the first island.
     pub marks: Vec<Mark>,
 }
 
-const GRASS: [u8; 3] = [109, 144, 72];
+const GRASS_GREEN: [u8; 3] = [109, 144, 72];
 const FOREST: [u8; 3] = [72, 108, 58];
 const EARTH: [u8; 3] = [115, 89, 65];
 const ROCK: [u8; 3] = [122, 122, 128];
-const WATER: [u8; 3] = [70, 120, 190];
+const WATER_BLUE: [u8; 3] = [70, 120, 190];
+/// What each block looks like from so far off that only its colour is left.
+fn colour(b: BlockId) -> [u8; 3] {
+    use blocks::*;
+    match b {
+        GRASS => GRASS_GREEN,
+        WATER => WATER_BLUE,
+        LEAF_LITTER => [160, 112, 54],
+        SPORE_TURF => [112, 106, 154],
+        RED_SAND => [203, 134, 80],
+        RED_ROCK => [168, 94, 58],
+        OCHRE_ROCK => [207, 153, 95],
+        SNOW | SNOWY_NEEDLES => [226, 234, 242],
+        ICE => [166, 205, 227],
+        MARBLE => [217, 214, 223],
+        SKY_QUARTZ => [122, 172, 214],
+        DAWN_QUARTZ => [188, 148, 205],
+        CLOUD => [238, 241, 246],
+        ROSE_CLOUD => [242, 208, 217],
+        DUSK_CLOUD => [205, 202, 232],
+        MUSHROOM_STEM => [217, 204, 182],
+        RED_CAP => [184, 72, 60],
+        VIOLET_CAP => [128, 94, 160],
+        LEAVES => [74, 110, 60],
+        HARDWOOD_LEAVES => [54, 88, 58],
+        NEEDLES => [48, 82, 71],
+        BLOSSOM_LEAVES => [220, 160, 178],
+        AMBER_LEAVES => [202, 125, 48],
+        SCARLET_LEAVES => [172, 70, 54],
+        GOLDEN_LEAVES => [208, 168, 72],
+        HARDWOOD_LOG => [80, 62, 50],
+        _ => ROCK,
+    }
+}
+
+/// What shows in an island's side: its skin, how deep that goes, and what
+/// lies under it.
+fn sides(kind: Kind) -> ([u8; 3], f64, [u8; 3]) {
+    match kind {
+        Kind::Mesa => (colour(blocks::RED_ROCK), 30.0, ROCK),
+        Kind::Frostpeaks => (colour(blocks::SNOW), 3.0, ROCK),
+        Kind::Crystal => (colour(blocks::MARBLE), 9.0, ROCK),
+        Kind::Cloud => (colour(blocks::CLOUD), 40.0, colour(blocks::DUSK_CLOUD)),
+        _ => (EARTH, 6.0, ROCK),
+    }
+}
+
 const DRY: [[u8; 3]; 3] = [[132, 119, 103], [148, 135, 118], [163, 150, 132]];
 
 /// Keeps the far land made around wherever you are.
@@ -154,9 +214,15 @@ impl Maker {
             out.falls.extend(
                 self.islands.falls(isle).map(|(c, w)| FarFall { top: (c - origin).as_vec3(), half_width: w as f32 }),
             );
-            out.isles.push(FarIsle { middle: DVec3::new(isle.center.x, isle.base as f64, isle.center.y), radius: isle.radius });
+            out.isles.push(FarIsle { middle: DVec3::new(isle.center.x, isle.base as f64, isle.center.y), radius: isle.radius, kind: isle.kind, great: isle.great });
         }
         self.made = kept;
+        out.drafts = self
+            .islands
+            .drafts_in(at - RANGE, at + RANGE)
+            .iter()
+            .map(|d| FarDraft { foot: (DVec3::new(d.center.x, d.low as f64, d.center.y) - origin).as_vec3(), tall: (d.high - d.low) as f32 })
+            .collect();
         let ground = self.ground_mesh(at);
         append(&mut out, &ground);
         let l = &self.islands.layout;
@@ -212,14 +278,14 @@ fn speckle(x: i32, z: i32) -> f32 {
 }
 
 /// An island's top, underside and edges.
-fn isle_mesh(islands: &Islands, isle: &Isle, cell: i32) -> Mesh {
+fn isle_mesh(islands: &Islands, isle: &Arc<Isle>, cell: i32) -> Mesh {
     let mut out = Mesh::default();
     let size = cell as f64;
     let mid = (isle.center / size).floor().as_ivec2();
     let n = ((isle.radius * 1.36 + 6.0) / size).ceil() as i32;
     let side = (2 * n + 1) as usize;
     let middle = |i: i32, j: i32| (DVec2::new((mid.x + i) as f64, (mid.y + j) as f64) + 0.5) * size;
-    let cells: Vec<Option<(i32, i32, bool)>> = (0..side * side)
+    let cells: Vec<Option<(i32, i32, BlockId, Kind)>> = (0..side * side)
         .map(|k| {
             let p = middle((k % side) as i32 - n, (k / side) as i32 - n);
             islands.outline(isle, p.x, p.y)
@@ -228,17 +294,20 @@ fn isle_mesh(islands: &Islands, isle: &Isle, cell: i32) -> Mesh {
     let at = |i: i32, j: i32| if i.abs() > n || j.abs() > n { None } else { cells[(j + n) as usize * side + (i + n) as usize] };
     for j in -n..=n {
         for i in -n..=n {
-            let Some((top, bottom, wet)) = at(i, j) else { continue };
+            let Some((top, bottom, cover, kind)) = at(i, j) else { continue };
+            let (skin, deep, under) = sides(kind);
             let p = middle(i, j);
             let (x0, z0, x1, z1) = (p.x - size / 2.0, p.y - size / 2.0, p.x + size / 2.0, p.y + size / 2.0);
             // A little inside the real ground, which wins wherever it's loaded.
             let (t, b) = (top as f64 - 2.0, (bottom as f64 + 3.0).min(top as f64 - 3.0));
             let speck = 0.88 + speckle(mid.x + i, mid.y + j) * 0.12;
-            let green = islands.greenery(isle, p.x, p.y) as f32;
-            let tint = if wet { WATER } else { std::array::from_fn(|k| (GRASS[k] as f32 + (FOREST[k] as f32 - GRASS[k] as f32) * green) as u8) };
+            // A wood darkens the grass where its trees aren't drawn.
+            let green = if cover == blocks::GRASS { islands.greenery(isle, p.x, p.y) as f32 * if cell == 8 { 0.4 } else { 1.0 } } else { 0.0 };
+            let c = colour(cover);
+            let tint = std::array::from_fn(|k| (c[k] as f32 + (FOREST[k] as f32 - c[k] as f32) * green) as u8);
             let v = DVec3::new;
             out.quad([v(x0, t, z0), v(x0, t, z1), v(x1, t, z1), v(x1, t, z0)], [0, 127, 0, 0], tint, speck);
-            out.quad([v(x0, b, z0), v(x1, b, z0), v(x1, b, z1), v(x0, b, z1)], [0, -127, 0, 0], ROCK, speck);
+            out.quad([v(x0, b, z0), v(x1, b, z0), v(x1, b, z1), v(x0, b, z1)], [0, -127, 0, 0], under, speck);
             let sides = [
                 ((1, 0), [v(x1, 0.0, z1), v(x1, 0.0, z0)], [127i8, 0, 0, 0]),
                 ((-1, 0), [v(x0, 0.0, z0), v(x0, 0.0, z1)], [-127, 0, 0, 0]),
@@ -251,8 +320,8 @@ fn isle_mesh(islands: &Islands, isle: &Isle, cell: i32) -> Mesh {
                     if hi - lo < 0.5 {
                         return;
                     }
-                    let soil = (t - 6.0).clamp(lo, hi);
-                    for (l, u, rgb) in [(lo, soil, ROCK), (soil, hi, EARTH)] {
+                    let soil = (t - deep).clamp(lo, hi);
+                    for (l, u, rgb) in [(lo, soil, under), (soil, hi, skin)] {
                         if u - l > 0.01 {
                             out.quad([a.with_y(l), c.with_y(l), c.with_y(u), a.with_y(u)], normal, rgb, speck);
                         }
@@ -260,13 +329,28 @@ fn isle_mesh(islands: &Islands, isle: &Isle, cell: i32) -> Mesh {
                 };
                 match at(i + di, j + dj) {
                     None => strip(b, t),
-                    Some((nt, nb, _)) => {
+                    Some((nt, nb, ..)) => {
                         strip((nt as f64 - 2.0).max(b), t);
                         strip(b, (nb as f64 + 3.0).min(t));
                     }
                 }
             }
         }
+    }
+    // What stands on it: only the biggest things from further off.
+    for (c, half, b) in islands.skyline(isle) {
+        if cell > 8 && half.max_element() < 3.5 {
+            continue;
+        }
+        let (lo, hi, rgb) = (c - half, c + half, colour(b));
+        let speck = 0.9 + speckle(c.x as i32, c.z as i32) * 0.1;
+        let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        out.quad([v(lo.x, hi.y, lo.z), v(lo.x, hi.y, hi.z), v(hi.x, hi.y, hi.z), v(hi.x, hi.y, lo.z)], [0, 127, 0, 0], rgb, speck);
+        out.quad([v(lo.x, lo.y, lo.z), v(hi.x, lo.y, lo.z), v(hi.x, lo.y, hi.z), v(lo.x, lo.y, hi.z)], [0, -127, 0, 0], rgb, speck);
+        out.quad([v(hi.x, lo.y, hi.z), v(hi.x, lo.y, lo.z), v(hi.x, hi.y, lo.z), v(hi.x, hi.y, hi.z)], [127, 0, 0, 0], rgb, speck);
+        out.quad([v(lo.x, lo.y, lo.z), v(lo.x, lo.y, hi.z), v(lo.x, hi.y, hi.z), v(lo.x, hi.y, lo.z)], [-127, 0, 0, 0], rgb, speck);
+        out.quad([v(lo.x, lo.y, hi.z), v(hi.x, lo.y, hi.z), v(hi.x, hi.y, hi.z), v(lo.x, hi.y, hi.z)], [0, 0, 127, 0], rgb, speck);
+        out.quad([v(hi.x, lo.y, lo.z), v(lo.x, lo.y, lo.z), v(lo.x, hi.y, lo.z), v(hi.x, hi.y, lo.z)], [0, 0, -127, 0], rgb, speck);
     }
     out
 }
@@ -287,5 +371,16 @@ mod tests {
         assert!(away.isles.iter().all(|i| i.middle.x > 1000.0));
         // Ground below, everywhere.
         assert!(away.vertices.iter().any(|v| v.pos[1] < -700.0 && v.pos[0] < -1000.0));
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn far_land_speed() {
+        let mut maker = Maker::new(7);
+        for x in [0.0, 64.0, 800.0] {
+            let t = std::time::Instant::now();
+            let land = maker.make(DVec2::new(x, 0.0));
+            println!("at {x}: {:.0} ms, {} vertices", t.elapsed().as_secs_f64() * 1e3, land.vertices.len());
+        }
     }
 }

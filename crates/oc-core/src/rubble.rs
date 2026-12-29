@@ -21,7 +21,7 @@ const ACROSS: f64 = 0.2;
 
 /// What a block becomes when it breaks up.
 pub fn crumbled(b: BlockId) -> BlockId {
-    if b == blocks::GRASS || b.is_tilled() { blocks::DIRT } else { b.family() }
+    if b.is_turf() || b.is_tilled() { blocks::DIRT } else { b.family() }
 }
 
 /// So many pieces of `base` in a cell.

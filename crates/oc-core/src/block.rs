@@ -267,6 +267,8 @@ pub struct BlockDef {
     pub opacity: u8,
     /// Block light emitted per colour channel (red, green, blue), 0..=15.
     pub emission: [u8; 3],
+    /// Its texture glows by itself, though it lights nothing around it.
+    pub shines: bool,
     pub shape: Shape,
     /// Faces between two blocks of this same type are culled (glass, water).
     pub cull_same: bool,
@@ -302,6 +304,7 @@ const fn cube(textures: FaceTextures) -> BlockDef {
         solid: true,
         opacity: 15,
         emission: [0; 3],
+        shines: false,
         shape: Shape::Cube,
         cull_same: false,
         selectable: true,
@@ -364,6 +367,10 @@ const fn glass() -> BlockDef {
     BlockDef { layer: RenderLayer::Cutout, opacity: 0, cull_same: true, ..cube(all("glass")) }.mined(0.3, None, false)
 }
 
+const fn jack_lantern(side: u8) -> BlockDef {
+    cube(faces("pumpkin_top", "pumpkin_top", "pumpkin_side").front(side, "jack_lantern")).mined(1.0, AXE, false).glows([14, 10, 4]).variant(side)
+}
+
 /// Glowing crystal: a coloured light source found in deep caves.
 const fn crystal(texture: &'static str, emission: [u8; 3]) -> BlockDef {
     cube(all(texture)).mined(1.2, PICK, false).glows(emission)
@@ -410,6 +417,11 @@ impl BlockDef {
         Self { replaceable: true, drops: Drops::Nothing, ..self }
     }
 
+    /// Bright in the dark, without lighting anything else.
+    const fn shines(self) -> Self {
+        Self { shines: true, ..self }
+    }
+
     /// Emits any light.
     pub const fn emits(&self) -> bool {
         self.emission[0] > 0 || self.emission[1] > 0 || self.emission[2] > 0
@@ -439,7 +451,7 @@ registry! {
     SAND = "sand", cube(all("sand")).mined(0.5, SHOVEL, false);
     GRAVEL = "gravel", cube(all("gravel")).mined(0.6, SHOVEL, false);
     CLAY = "clay", cube(all("clay")).mined(0.6, SHOVEL, false);
-    SNOW = "snow", cube(faces("snow", "dirt", "snow_side")).mined(0.3, SHOVEL, false);
+    SNOW = "snow", cube(all("snow")).mined(0.3, SHOVEL, false);
     COBBLESTONE = "cobblestone", cube(all("cobblestone")).mined(2.0, PICK, true);
     MOSSY_STONE = "mossy_stone", cube(faces("moss", "stone", "mossy_stone")).mined(1.5, PICK, true).drops(Drops::Item("cobblestone"));
     DEEPSTONE = "deepstone", cube(all("deepstone")).mined(3.0, PICK, true);
@@ -453,6 +465,26 @@ registry! {
     AZURE_CRYSTAL = "azure_crystal", crystal("azure_crystal", [2, 6, 11]);
     ROSE_CRYSTAL = "rose_crystal", crystal("rose_crystal", [11, 3, 8]);
     VERDANT_CRYSTAL = "verdant_crystal", crystal("verdant_crystal", [3, 11, 5]);
+    /// Ground of the other kinds of island.
+    LEAF_LITTER = "leaf_litter", cube(faces("leaf_litter", "dirt", "leaf_litter_side")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt"));
+    SPORE_TURF = "spore_turf", cube(faces("spore_turf", "dirt", "spore_turf_side")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt"));
+    RED_SAND = "red_sand", cube(all("red_sand")).mined(0.5, SHOVEL, false);
+    RED_ROCK = "red_rock", cube(all("red_rock")).mined(1.5, PICK, true);
+    OCHRE_ROCK = "ochre_rock", cube(all("ochre_rock")).mined(1.5, PICK, true);
+    ICE = "ice", cube(all("ice")).mined(0.6, PICK, false);
+    MARBLE = "marble", cube(all("marble")).mined(1.5, PICK, true);
+    /// Great crystals shine by themselves but light nothing around them.
+    SKY_QUARTZ = "sky_quartz", cube(all("sky_quartz")).mined(1.2, PICK, false).shines();
+    DAWN_QUARTZ = "dawn_quartz", cube(all("dawn_quartz")).mined(1.2, PICK, false).shines();
+    /// Firm enough to walk on, soft enough to fall onto.
+    CLOUD = "cloud", cube(all("cloud")).mined(0.3, None, false);
+    ROSE_CLOUD = "rose_cloud", cube(all("rose_cloud")).mined(0.3, None, false);
+    DUSK_CLOUD = "dusk_cloud", cube(all("dusk_cloud")).mined(0.3, None, false);
+    /// Giant mushrooms.
+    MUSHROOM_STEM = "mushroom_stem", cube(faces("mushroom_flesh", "mushroom_flesh", "mushroom_stem")).mined(1.0, AXE, false);
+    RED_CAP = "red_cap", cube(all("red_cap")).mined(0.6, AXE, false);
+    VIOLET_CAP = "violet_cap", cube(all("violet_cap")).mined(0.6, AXE, false);
+    GLOWCAP = "glowcap", cube(all("glowcap")).mined(0.6, AXE, false).glows([4, 11, 9]);
     /// Trees.
     LOG = "log", cube(faces("log_top", "log_top", "log_side")).mined(2.0, AXE, false);
     PALE_LOG = "pale_log", cube(faces("pale_top", "pale_top", "pale_side")).mined(2.0, AXE, false);
@@ -461,10 +493,17 @@ registry! {
     HARDWOOD_LEAVES = "hardwood_leaves", leaves("hardwood_leaves");
     FRUIT_LEAVES = "fruit_leaves", leaves("fruit_leaves").drops(Drops::Item("fruit"));
     BLOSSOM_LEAVES = "blossom_leaves", leaves("blossom_leaves");
+    AMBER_LEAVES = "amber_leaves", leaves("amber_leaves");
+    SCARLET_LEAVES = "scarlet_leaves", leaves("scarlet_leaves");
+    GOLDEN_LEAVES = "golden_leaves", leaves("golden_leaves");
+    NEEDLES = "needles", leaves("needles");
+    SNOWY_NEEDLES = "snowy_needles", leaves("snowy_needles");
     SAPLING = "sapling", plant("sapling", Shape::Cross);
     PALE_SAPLING = "pale_sapling", plant("pale_sapling", Shape::Cross);
     HARDWOOD_SAPLING = "hardwood_sapling", plant("hardwood_sapling", Shape::Cross);
     FRUIT_SAPLING = "fruit_sapling", plant("fruit_sapling", Shape::Cross);
+    AMBER_SAPLING = "amber_sapling", plant("amber_sapling", Shape::Cross);
+    FIR_SAPLING = "fir_sapling", plant("fir_sapling", Shape::Cross);
     /// Plants.
     TALL_GRASS = "tall_grass", plant("tall_grass", Shape::Cross).wild();
     FERN = "fern", plant("fern", Shape::Cross).wild();
@@ -474,6 +513,21 @@ registry! {
     BUTTERCUP = "buttercup", plant("buttercup", Shape::Cross);
     LILY_PAD = "lily_pad", plant("lily_pad", Shape::Pad);
     REEDS = "reeds", plant("reeds", Shape::Cross).mined(0.1, None, false);
+    TOADSTOOL = "toadstool", plant("toadstool", Shape::Cross);
+    GLOWSHROOM = "glowshroom", plant("glowshroom", Shape::Cross).glows([3, 9, 7]);
+    DRY_SHRUB = "dry_shrub", plant("dry_shrub", Shape::Cross).wild();
+    FROSTBELL = "frostbell", plant("frostbell", Shape::Cross);
+    STARFLOWER = "starflower", plant("starflower", Shape::Cross);
+    PRISM_SHARD = "prism_shard", plant("prism_shard", Shape::Cross).mined(0.3, None, false).glows([6, 5, 9]);
+    /// Climbable, and hangs from whatever is above.
+    VINE = "vine", plant("vine", Shape::Cross).mined(0.2, None, false);
+    CACTUS = "cactus", shaped("cactus", &CACTUS_BOXES).mined(0.5, None, false);
+    PUMPKIN = "pumpkin", cube(faces("pumpkin_top", "pumpkin_top", "pumpkin_side")).mined(1.0, AXE, false);
+    /// Carved, with a candle in it.
+    JACK_LANTERN = "jack_lantern", jack_lantern(0);
+    JACK_LANTERN_W = "jack_lantern_w", jack_lantern(1);
+    JACK_LANTERN_S = "jack_lantern_s", jack_lantern(2);
+    JACK_LANTERN_N = "jack_lantern_n", jack_lantern(3);
     /// Farming. Crops ripen from stage 0 to 3.
     TILLED_SOIL = "tilled_soil", cube(faces("tilled_soil", "dirt", "dirt")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt"));
     WET_SOIL = "wet_soil", cube(faces("wet_soil", "dirt", "dirt")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt")).variant(1);
@@ -496,6 +550,8 @@ registry! {
     STONE_BRICKS = "stone_bricks", cube(all("stone_bricks")).mined(2.0, PICK, true);
     BRICKS = "bricks", cube(all("bricks")).mined(2.0, PICK, true);
     OLD_BRICK = "old_brick", cube(all("old_brick")).mined(3.0, PICK, true);
+    RED_BRICKS = "red_bricks", cube(all("red_bricks")).mined(2.0, PICK, true);
+    MARBLE_BRICKS = "marble_bricks", cube(all("marble_bricks")).mined(2.0, PICK, true);
     THATCH = "thatch", cube(all("thatch")).mined(0.4, None, false);
     WOOL = "wool", cube(all("wool")).mined(0.6, None, false);
     GLASS = "glass", glass();
@@ -509,6 +565,8 @@ registry! {
     BRICK_SLAB = "brick_slab", shaped("bricks", &SLAB_BOXES).mined(1.2, PICK, true);
     OLD_BRICK_SLAB = "old_brick_slab", shaped("old_brick", &SLAB_BOXES).mined(2.0, PICK, true);
     THATCH_SLAB = "thatch_slab", shaped("thatch", &SLAB_BOXES).mined(0.3, None, false);
+    RED_BRICK_SLAB = "red_brick_slab", shaped("red_bricks", &SLAB_BOXES).mined(1.2, PICK, true);
+    MARBLE_BRICK_SLAB = "marble_brick_slab", shaped("marble_bricks", &SLAB_BOXES).mined(1.2, PICK, true);
     PLANK_STAIRS = "plank_stairs", shaped("planks", &STAIR_BOXES[0]).mined(1.50, AXE, false).variant(0);
     PLANK_STAIRS_W = "plank_stairs_w", shaped("planks", &STAIR_BOXES[1]).mined(1.50, AXE, false).variant(1);
     PLANK_STAIRS_S = "plank_stairs_s", shaped("planks", &STAIR_BOXES[2]).mined(1.50, AXE, false).variant(2);
@@ -541,6 +599,14 @@ registry! {
     THATCH_STAIRS_W = "thatch_stairs_w", shaped("thatch", &STAIR_BOXES[1]).mined(0.38, None, false).variant(1);
     THATCH_STAIRS_S = "thatch_stairs_s", shaped("thatch", &STAIR_BOXES[2]).mined(0.38, None, false).variant(2);
     THATCH_STAIRS_N = "thatch_stairs_n", shaped("thatch", &STAIR_BOXES[3]).mined(0.38, None, false).variant(3);
+    RED_BRICK_STAIRS = "red_brick_stairs", shaped("red_bricks", &STAIR_BOXES[0]).mined(1.50, PICK, true).variant(0);
+    RED_BRICK_STAIRS_W = "red_brick_stairs_w", shaped("red_bricks", &STAIR_BOXES[1]).mined(1.50, PICK, true).variant(1);
+    RED_BRICK_STAIRS_S = "red_brick_stairs_s", shaped("red_bricks", &STAIR_BOXES[2]).mined(1.50, PICK, true).variant(2);
+    RED_BRICK_STAIRS_N = "red_brick_stairs_n", shaped("red_bricks", &STAIR_BOXES[3]).mined(1.50, PICK, true).variant(3);
+    MARBLE_BRICK_STAIRS = "marble_brick_stairs", shaped("marble_bricks", &STAIR_BOXES[0]).mined(1.50, PICK, true).variant(0);
+    MARBLE_BRICK_STAIRS_W = "marble_brick_stairs_w", shaped("marble_bricks", &STAIR_BOXES[1]).mined(1.50, PICK, true).variant(1);
+    MARBLE_BRICK_STAIRS_S = "marble_brick_stairs_s", shaped("marble_bricks", &STAIR_BOXES[2]).mined(1.50, PICK, true).variant(2);
+    MARBLE_BRICK_STAIRS_N = "marble_brick_stairs_n", shaped("marble_bricks", &STAIR_BOXES[3]).mined(1.50, PICK, true).variant(3);
     /// Doors: 8 for the lower half, 8 for the upper; of each, 4 shut and 4 open.
     DOOR = "door", shaped("door_lower", &DOOR_BOXES[0]).mined(1.5, AXE, false).variant(0);
     DOOR_W = "door_w", shaped("door_lower", &DOOR_BOXES[1]).mined(1.5, AXE, false).variant(1);
@@ -604,6 +670,8 @@ registry! {
     WATER_WHEEL = "water_wheel", shaped("water_wheel", &WHEEL_BOXES).no_body().mined(1.0, AXE, false);
     /// Wet, cracked rock that water wells up from. Broken, it's gone for good.
     SPRING = "spring", cube(all("spring")).mined(3.0, PICK, false).drops(Drops::Nothing);
+    /// Rising air. Nothing to touch or to build around, but it lifts a glider.
+    UPDRAFT = "updraft", intangible(RenderLayer::Invisible, 0, all("missing"));
     /// Water: a full block, falling, and one to seven eighths deep.
     WATER = "water", water();
     WATERFALL = "waterfall", water();
@@ -619,7 +687,7 @@ registry! {
 /// Loose ground that heaps up in pieces (see [`crate::rubble`]). Every way
 /// of filling part of a cell with it is a block of its own, numbered after
 /// those listed above.
-pub(crate) const HEAP_BASES: [BlockId; 6] = [blocks::DIRT, blocks::SAND, blocks::GRAVEL, blocks::CLAY, blocks::SNOW, blocks::CRACKED_EARTH];
+pub(crate) const HEAP_BASES: [BlockId; 7] = [blocks::DIRT, blocks::SAND, blocks::GRAVEL, blocks::CLAY, blocks::SNOW, blocks::CRACKED_EARTH, blocks::RED_SAND];
 /// Zero to two pieces in each quarter, but not none and not all.
 pub(crate) const HEAP_KINDS: usize = 79;
 const HEAPS: usize = HEAP_BASES.len() * HEAP_KINDS;
@@ -757,6 +825,7 @@ const GATE_SWUNG: [SubBox; 6] = [
 /// Across x and z shut, then open. The first stops you walking along x.
 static GATE_BOXES: [[SubBox; 6]; 4] = [GATE_SHUT, turn_all(GATE_SHUT, 2), GATE_SWUNG, turn_all(GATE_SWUNG, 2)];
 static GATES: [&[SubBox]; 4] = [&GATE_BOXES[0], &GATE_BOXES[1], &GATE_BOXES[2], &GATE_BOXES[3]];
+static CACTUS_BOXES: [SubBox; 1] = [([2, 0, 2], [14, 16, 14])];
 /// Hung on the wall at their side.
 static LADDER_BOXES: [[SubBox; 6]; 4] = four([
     ([14, 0, 2], [16, 16, 4]),
@@ -852,11 +921,11 @@ impl BlockId {
     }
 
     pub fn is_stairs(self) -> bool {
-        (blocks::PLANK_STAIRS.0..=blocks::THATCH_STAIRS_N.0).contains(&self.0)
+        (blocks::PLANK_STAIRS.0..=blocks::MARBLE_BRICK_STAIRS_N.0).contains(&self.0)
     }
 
     pub fn is_slab(self) -> bool {
-        (blocks::PLANK_SLAB.0..=blocks::THATCH_SLAB.0).contains(&self.0)
+        (blocks::PLANK_SLAB.0..=blocks::MARBLE_BRICK_SLAB.0).contains(&self.0)
     }
 
     pub fn is_door(self) -> bool {
@@ -885,7 +954,7 @@ impl BlockId {
     }
 
     pub fn is_sapling(self) -> bool {
-        (blocks::SAPLING.0..=blocks::FRUIT_SAPLING.0).contains(&self.0)
+        (blocks::SAPLING.0..=blocks::FIR_SAPLING.0).contains(&self.0)
     }
 
     pub fn is_tilled(self) -> bool {
@@ -899,17 +968,37 @@ impl BlockId {
 
     /// Any kind of leaves.
     pub fn is_leaves(self) -> bool {
-        (blocks::LEAVES.0..=blocks::BLOSSOM_LEAVES.0).contains(&self.0)
+        (blocks::LEAVES.0..=blocks::SNOWY_NEEDLES.0).contains(&self.0)
     }
 
     /// Ground that plants take root in.
     pub fn is_soil(self) -> bool {
-        matches!(self, blocks::GRASS | blocks::DIRT | blocks::CLAY) || self.is_tilled()
+        matches!(self, blocks::GRASS | blocks::DIRT | blocks::CLAY | blocks::LEAF_LITTER | blocks::SPORE_TURF | blocks::SNOW) || self.is_tilled()
+    }
+
+    /// Living ground with dirt under it: loose, it's only dirt.
+    pub fn is_turf(self) -> bool {
+        matches!(self, blocks::GRASS | blocks::LEAF_LITTER | blocks::SPORE_TURF)
+    }
+
+    /// Soft to land on, from any height.
+    pub fn is_cloud(self) -> bool {
+        matches!(self, blocks::CLOUD | blocks::ROSE_CLOUD | blocks::DUSK_CLOUD)
+    }
+
+    /// Throws you back up when you land on it.
+    pub fn bounces(self) -> bool {
+        matches!(self, blocks::RED_CAP | blocks::VIOLET_CAP)
+    }
+
+    /// Hangs free, held on to from any side.
+    pub fn hangs(self) -> bool {
+        matches!(self, blocks::ROPE | blocks::VINE)
     }
 
     /// Holds you as you go up and down it.
     pub fn climbable(self) -> bool {
-        self == blocks::ROPE || self.family() == blocks::LADDER
+        self.hangs() || self.family() == blocks::LADDER
     }
 
     /// Does something when used.
@@ -938,7 +1027,7 @@ impl BlockId {
     /// The whole block two of these slabs make.
     pub fn doubled(self) -> Option<BlockId> {
         use blocks::*;
-        const WHOLE: [BlockId; 8] = [PLANKS, PALE_PLANKS, HARDWOOD_PLANKS, COBBLESTONE, STONE_BRICKS, BRICKS, OLD_BRICK, THATCH];
+        const WHOLE: [BlockId; 10] = [PLANKS, PALE_PLANKS, HARDWOOD_PLANKS, COBBLESTONE, STONE_BRICKS, BRICKS, OLD_BRICK, THATCH, RED_BRICKS, MARBLE_BRICKS];
         self.is_slab().then(|| WHOLE[(self.0 - PLANK_SLAB.0) as usize])
     }
 
@@ -993,6 +1082,8 @@ impl BlockId {
     /// Direction to the block this one rests on, if it needs support.
     pub fn support(self) -> Option<IVec3> {
         match self.def().shape {
+            _ if self == blocks::VINE => Some(IVec3::Y),
+            _ if self == blocks::CACTUS => Some(IVec3::NEG_Y),
             Shape::Torch | Shape::Cross | Shape::Pad => Some(IVec3::NEG_Y),
             Shape::WallTorch(d) => Some(FACE_DIRS[d as usize]),
             _ if self.family() == blocks::LADDER => Some(side_dir(self.def().variant)),
@@ -1011,7 +1102,7 @@ impl BlockId {
             blocks::TORCH => wall.map(|s| self.with_variant(s + 1)),
             blocks::LADDER => wall.map(|s| self.with_variant(s)),
             // Fronts turn to whoever puts them down; stairs climb away.
-            blocks::CHEST | blocks::FURNACE | blocks::DOOR => Some(self.with_variant(opposite(look))),
+            blocks::CHEST | blocks::FURNACE | blocks::DOOR | blocks::JACK_LANTERN => Some(self.with_variant(opposite(look))),
             blocks::BELLOWS => Some(self.with_variant(look)),
             blocks::GATE | blocks::ROPE_BRIDGE => Some(self.with_variant(look / 2)),
             _ if self.is_stairs() => Some(self.with_variant(look)),
@@ -1024,9 +1115,18 @@ impl BlockId {
     pub fn is_supported(self, at: impl Fn(IVec3) -> BlockId) -> bool {
         let Some(d) = self.support() else { return true };
         let b = at(d);
+        if self == blocks::VINE {
+            // From above, or clinging to a wall.
+            return b == self || b.is_full() || (0..4).any(|s| at(side_dir(s)).is_full());
+        }
         match self {
             blocks::LILY_PAD => b != blocks::WATERFALL && b.water_depth() > 0.4,
             blocks::REEDS => b == self || b.is_soil() || b == blocks::SAND,
+            blocks::CACTUS => b == self || matches!(b, blocks::SAND | blocks::RED_SAND),
+            blocks::DRY_SHRUB => b.is_soil() || matches!(b, blocks::SAND | blocks::RED_SAND),
+            // These grow where nothing else will.
+            blocks::STARFLOWER => b.is_soil() || b.is_cloud(),
+            blocks::PRISM_SHARD | blocks::TOADSTOOL | blocks::GLOWSHROOM => b.is_opaque(),
             _ if self.crop_stage().is_some() => b.is_tilled(),
             _ if self.def().shape == Shape::Cross => b.is_soil(),
             _ => b.is_opaque(),

@@ -17,6 +17,7 @@ pub mod arena;
 pub mod config;
 mod gpu;
 pub mod lights;
+mod biome_art;
 mod nature_art;
 mod made_art;
 pub mod distance;
@@ -1274,6 +1275,7 @@ impl Renderer {
             self.distance.draw_falls(&mut pass, p, &t.depth_bg);
             pass.set_bind_group(1, &t.depth_bg, &[]);
             self.water.draw(&mut pass, &p.sheets, &p.curtains, &mut stats);
+            self.distance.draw_drafts(&mut pass, p, &t.depth_bg);
             self.distance.draw_rain(&mut pass, p, &t.depth_bg);
             overlays.draw_lines(&mut pass, p);
         }

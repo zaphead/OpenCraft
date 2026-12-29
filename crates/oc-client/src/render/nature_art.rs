@@ -81,7 +81,7 @@ pub(super) fn grass_top(x: u32, y: u32) -> Rgba {
 /// How far grass hangs over the edge, column by column.
 const FRINGE: [u32; 16] = [3, 4, 4, 3, 5, 4, 3, 3, 4, 6, 4, 3, 4, 5, 3, 3];
 
-fn hanging(x: u32, y: u32, over: &[u32], under: Painter) -> Rgba {
+pub(super) fn hanging(x: u32, y: u32, over: &[u32], under: Painter) -> Rgba {
     let edge = FRINGE[x as usize];
     if y < edge {
         pal(over, patches(x, y, 34) - if y + 1 == edge { 0.35 } else { 0.0 })
@@ -146,10 +146,6 @@ pub(super) fn cobblestone(x: u32, y: u32) -> Rgba {
 
 pub(super) fn snow(x: u32, y: u32) -> Rgba {
     pal(&SNOW, patches(x, y, 121) * 0.7 + 0.3)
-}
-
-pub(super) fn snow_side(x: u32, y: u32) -> Rgba {
-    hanging(x, y, &SNOW, dirt)
 }
 
 fn moss(x: u32, y: u32) -> Rgba {
@@ -315,7 +311,7 @@ const HARD_LEAF: [u32; 4] = [0x25402C, 0x2F4F35, 0x3B6040, 0x4A734D];
 const LEAF: [u32; 4] = [0x34532B, 0x426736, 0x527A41, 0x658E4E];
 
 /// Leaves: speckles of light and dark with gaps.
-fn foliage(x: u32, y: u32, tones: &[u32; 4], salt: u32) -> Rgba {
+pub(super) fn foliage(x: u32, y: u32, tones: &[u32; 4], salt: u32) -> Rgba {
     let n = patches(x, y, salt);
     if n < 0.2 { CLEAR } else { pal(tones, (n - 0.2) / 0.8) }
 }
@@ -471,7 +467,7 @@ fn lantern(x: u32, y: u32) -> Rgba {
 }
 
 /// A young tree: a thin stem and a small crown.
-fn young_tree(x: u32, y: u32, crown: &[u32; 4], stem: u32, fruit: Option<u32>) -> Rgba {
+pub(super) fn young_tree(x: u32, y: u32, crown: &[u32; 4], stem: u32, fruit: Option<u32>) -> Rgba {
     let (dx, dy) = (x as f32 - 7.5, (y as f32 - 5.5) * 0.95);
     let r = (dx * dx + dy * dy).sqrt() + (rnd(x, y, 431) - 0.5) * 2.2;
     if r < 4.8 {

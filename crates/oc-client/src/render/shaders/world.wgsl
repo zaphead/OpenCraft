@@ -112,7 +112,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         let duv = corner_duv(face, k, ((w1 >> 26u) & 1u) == 1u);
         local = origin + (FACE_U[face] * duv.x * sw + FACE_V[face] * duv.y * sh) / 16.0;
         out.ao = 1.0;
-        out.emissive = (w1 >> 25u) & 1u;
+        // 2: glows where it's bright, 1: the same, or burns if it's a sheet.
+        out.emissive = ((w1 >> 25u) & 1u) | ((w1 >> 29u) & 2u);
         let burning = face >= 6u && out.emissive == 1u;
         if (w1 >> 31u) == 1u {
             // A wall torch leans out (`TORCH_LEAN`); its flame still
@@ -220,9 +221,8 @@ struct GBuffer {
 fn gbuffer(albedo: vec3<f32>, in: VsOut) -> GBuffer {
     var o: GBuffer;
     var glow = 0.0;
-    if in.emissive == 1u {
-        // Only flames glow among the crossed sheets.
-        glow = max(glow_strength(albedo), select(0.0, FLAME_GLOW, in.face >= 6u));
+    if in.emissive != 0u {
+        glow = max(glow_strength(albedo), select(0.0, FLAME_GLOW, in.face >= 6u && in.emissive == 1u));
     }
     o.albedo = vec4<f32>(albedo * (0.5 + 0.5 * in.ao), pack_surface(in.face, glow));
     o.light = in.light;

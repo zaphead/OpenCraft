@@ -26,7 +26,6 @@ use crossbeam_channel::{Receiver, Sender};
 use glam::IVec3;
 use oc_core::world::Heights;
 use oc_core::{BlockId, BlockStorage, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
-use oc_protocol::Goal;
 use parking_lot::Mutex;
 use region::RegionFile;
 use rustc_hash::FxHashMap;
@@ -38,7 +37,7 @@ const CHUNK_SLOTS: usize = 1 << (3 * CHUNK_REGION_BITS);
 const COLUMN_SLOTS: usize = 1 << (2 * COLUMN_REGION_BITS);
 const MAX_OPEN_REGIONS: usize = 128;
 /// Worlds of any other format can't be opened.
-pub const LEVEL_FORMAT: u32 = 2;
+pub const LEVEL_FORMAT: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedPlayer {
@@ -52,7 +51,6 @@ pub struct SavedPlayer {
     pub selected: u8,
     /// Health, food and air.
     pub vitals: [f32; 3],
-    pub goal: Goal,
 }
 
 impl SavedPlayer {

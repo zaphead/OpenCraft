@@ -283,6 +283,62 @@ const CHICKEN: &[Part] = &[
     part([-0.8, 0.0, -1.8], [0.4, 3.5, -0.8], "beak", Leg(-1.0)),
 ];
 
+const FOX: &[Part] = &[
+    part([-6.0, 4.5, -2.5], [5.0, 9.5, 2.5], "fox_hide", Body),
+    part([-5.0, 4.0, -1.8], [5.4, 5.5, 1.8], "feathers", Body),
+    part([5.0, 6.5, -3.0], [10.0, 11.5, 3.0], "fox_hide", Head),
+    part([10.0, 6.6, -1.3], [13.0, 8.6, 1.3], "feathers", Head),
+    part([12.6, 7.6, -0.6], [13.4, 8.8, 0.6], "dark", Head),
+    part([9.2, 8.8, -3.1], [10.1, 10.0, -1.9], "dark", Head),
+    part([9.2, 8.8, 1.9], [10.1, 10.0, 3.1], "dark", Head),
+    part([6.0, 11.5, -3.0], [7.2, 14.0, -1.0], "fox_hide", Head),
+    part([6.0, 11.5, 1.0], [7.2, 14.0, 3.0], "fox_hide", Head),
+    part([-13.0, 5.5, -1.7], [-6.0, 9.0, 1.7], "fox_hide", Body),
+    part([-16.0, 6.0, -1.3], [-13.0, 8.5, 1.3], "feathers", Body),
+    part([2.5, 0.0, 0.7], [4.5, 4.6, 2.3], "dark", Leg(1.0)),
+    part([2.5, 0.0, -2.3], [4.5, 4.6, -0.7], "dark", Leg(-1.0)),
+    part([-5.5, 0.0, 0.7], [-3.5, 4.6, 2.3], "dark", Leg(-1.0)),
+    part([-5.5, 0.0, -2.3], [-3.5, 4.6, -0.7], "dark", Leg(1.0)),
+];
+
+const GOAT: &[Part] = &[
+    part([-8.0, 7.5, -4.0], [6.0, 15.5, 4.0], "goat_hide", Body),
+    part([-7.0, 6.0, -3.4], [5.0, 8.0, 3.4], "feathers", Body),
+    part([4.5, 12.0, -2.4], [8.5, 19.0, 2.4], "goat_hide", Head),
+    part([7.0, 15.0, -2.2], [13.0, 19.4, 2.2], "goat_hide", Head),
+    part([10.0, 11.8, -0.9], [12.0, 15.0, 0.9], "feathers", Head),
+    part([12.4, 15.6, -1.2], [13.3, 16.8, 1.2], "snout", Head),
+    part([10.6, 17.3, -2.4], [11.7, 18.4, -1.6], "dark", Head),
+    part([10.6, 17.3, 1.6], [11.7, 18.4, 2.4], "dark", Head),
+    part([7.2, 19.4, -2.1], [9.0, 22.4, -0.8], "horn", Head),
+    part([7.2, 19.4, 0.8], [9.0, 22.4, 2.1], "horn", Head),
+    part([4.8, 21.4, -2.1], [7.2, 23.0, -0.8], "horn", Head),
+    part([4.8, 21.4, 0.8], [7.2, 23.0, 2.1], "horn", Head),
+    part([7.2, 17.4, -4.4], [8.6, 18.6, -2.2], "goat_hide", Head),
+    part([7.2, 17.4, 2.2], [8.6, 18.6, 4.4], "goat_hide", Head),
+    part([-9.6, 13.0, -1.0], [-8.0, 16.5, 1.0], "feathers", Body),
+    part([2.5, 0.0, 1.2], [5.0, 7.6, 3.6], "goat_hide", Leg(1.0)),
+    part([2.5, 0.0, -3.6], [5.0, 7.6, -1.2], "goat_hide", Leg(-1.0)),
+    part([-7.0, 0.0, 1.2], [-4.5, 7.6, 3.6], "goat_hide", Leg(-1.0)),
+    part([-7.0, 0.0, -3.6], [-4.5, 7.6, -1.2], "goat_hide", Leg(1.0)),
+];
+
+const SNAIL: &[Part] = &[
+    part([-12.0, 0.0, -4.0], [9.0, 3.5, 4.0], "snail_skin", Body),
+    part([-15.0, 0.0, -2.4], [-12.0, 2.0, 2.4], "snail_skin", Body),
+    part([7.0, 1.5, -3.2], [13.0, 8.0, 3.2], "snail_skin", Head),
+    // A shell wound inwards, on both sides.
+    part([-9.0, 3.5, -4.6], [6.0, 16.5, 4.6], "snail_shell", Body),
+    part([-7.0, 5.5, -5.8], [4.0, 14.5, 5.8], "shell_dark", Body),
+    part([-5.0, 7.5, -6.8], [2.0, 12.5, 6.8], "snail_shell", Body),
+    part([-3.0, 9.0, -7.5], [0.0, 11.5, 7.5], "shell_dark", Body),
+    part([-6.5, 16.5, -3.6], [3.5, 18.5, 3.6], "snail_shell", Body),
+    part([11.0, 8.0, -2.6], [12.0, 13.0, -1.6], "snail_skin", Head),
+    part([11.0, 8.0, 1.6], [12.0, 13.0, 2.6], "snail_skin", Head),
+    part([10.6, 13.0, -3.0], [12.4, 14.8, -1.2], "dark", Head),
+    part([10.6, 13.0, 1.2], [12.4, 14.8, 3.0], "dark", Head),
+];
+
 /// Metres to a pixel.
 const PX: f32 = 1.0 / 16.0;
 
@@ -300,7 +356,11 @@ impl Beast {
         let along = step.with_y(0.0).length();
         let speed = along / dt.max(1e-4);
         let size = if self.young { 0.55 } else { 1.0 };
-        let pace = if self.kind == Animal::Chicken { 13.0 } else { 7.0 };
+        let pace = match self.kind {
+            Animal::Chicken => 13.0,
+            Animal::Fox => 9.0,
+            _ => 7.0,
+        };
         self.phase = (self.phase + along * pace / size) % TAU;
         let ease = 1.0 - (-dt * 9.0).exp();
         self.stride += ((speed / 1.2).min(1.0) - self.stride) * ease;
@@ -328,6 +388,9 @@ impl Beast {
             Animal::Cow => [COW, &[]],
             Animal::Pig => [PIG, &[]],
             Animal::Chicken => [CHICKEN, &[]],
+            Animal::Fox => [FOX, &[]],
+            Animal::Goat => [GOAT, &[]],
+            Animal::Snail => [SNAIL, &[]],
             Animal::Sheep => [&SHEEP_FACE, if self.shorn { SHORN } else { FLEECE }],
         };
         for (i, p) in sets.iter().flat_map(|s| s.iter()).enumerate() {
@@ -371,6 +434,9 @@ impl Beast {
             Animal::Sheep => Vec3::new(7.0, 14.0, 0.0),
             Animal::Pig => Vec3::new(6.0, 10.0, 0.0),
             Animal::Chicken => Vec3::new(3.0, 7.0, 0.0),
+            Animal::Fox => Vec3::new(5.0, 8.5, 0.0),
+            Animal::Goat => Vec3::new(5.0, 13.5, 0.0),
+            Animal::Snail => Vec3::new(7.0, 3.0, 0.0),
         }
     }
 }

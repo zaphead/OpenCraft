@@ -2,12 +2,13 @@
 //! what comes of feeding, shearing and hitting them.
 
 use glam::{DVec3, IVec3};
-use oc_core::blocks::{GRASS, WOOL};
+use oc_core::blocks::{MARBLE, RED_ROCK, RED_SAND, SNOW, WOOL};
 use oc_core::entity::{Animal, AnimalBody, step_animal};
 use oc_core::item::strike;
 use oc_core::world::BlockAccess;
-use oc_core::{ChunkPos, ColumnPos, GameMode, ItemId, ItemStack, ToolKind, UPPER_LAYER_Y, column_index};
+use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, ItemId, ItemStack, ToolKind, UPPER_LAYER_Y, column_index};
 use oc_protocol::{EntityId, EntityKind, ServerMsg};
+use oc_worldgen::biome::Kind;
 use oc_worldgen::noise::{hash2, splitmix64, unit};
 
 use crate::sim::SavedAnimal;
@@ -93,6 +94,26 @@ impl Beast {
     }
 }
 
+/// What lives on an island. Some are named twice, for being more common.
+fn natives(kind: Kind) -> &'static [Animal] {
+    use Animal::*;
+    match kind {
+        Kind::Meadow => &[Cow, Sheep, Pig, Chicken],
+        Kind::Wildwood => &[Fox, Fox, Pig, Chicken],
+        Kind::Amberwood => &[Fox, Fox, Sheep, Cow],
+        Kind::Mesa => &[Goat],
+        Kind::Frostpeaks => &[Goat, Goat, Sheep],
+        Kind::Toadstool => &[Snail],
+        Kind::Crystal => &[Sheep, Goat],
+        Kind::Cloud => &[Sheep],
+    }
+}
+
+/// Ground a herd may be found on.
+fn is_pasture(b: BlockId) -> bool {
+    b.is_turf() || b.is_cloud() || matches!(b, SNOW | RED_SAND | RED_ROCK | MARBLE)
+}
+
 /// Animals have more sense than to walk off a cliff.
 fn safe(world: &impl BlockAccess, from: DVec3, dir: DVec3) -> bool {
     let p = (from + dir * 1.1).floor().as_ivec3();
@@ -100,7 +121,7 @@ fn safe(world: &impl BlockAccess, from: DVec3, dir: DVec3) -> bool {
 }
 
 impl Server {
-    /// Puts herds on grass that's been seen for the first time.
+    /// Puts herds on land that's been seen for the first time.
     fn settle(&mut self) {
         let mut regions: Vec<(i32, i32)> = Vec::new();
         for c in &self.clients {
@@ -131,7 +152,7 @@ impl Server {
             };
             let spots: Option<Vec<IVec3>> = (1..=14).map(|i| top(self, column(i))).collect();
             let Some(spots) = spots else { continue };
-            let on_grass = |s: &Self, p: IVec3| s.world.block(p) == Some(GRASS);
+            let on_pasture = |s: &Self, p: IVec3| s.world.block(p).is_some_and(is_pasture);
             // Only settle for good once the ground itself has loaded.
             if spots.iter().any(|p| p.y >= UPPER_LAYER_Y + 32 && self.world.block(*p).is_none()) {
                 continue;
@@ -140,12 +161,16 @@ impl Server {
             if unit(seed) > HERD_CHANCE {
                 continue;
             }
-            let Some(home) = spots.into_iter().find(|p| on_grass(self, *p)) else { continue };
-            let kind = Animal::ALL[(seed >> 8) as usize % Animal::ALL.len()];
-            for i in 0..3 + (seed >> 16) % 3 {
+            let Some(home) = spots.into_iter().find(|p| on_pasture(self, *p)) else { continue };
+            let Some(place) = self.world.generator().islands().kind_at(home.x, home.z) else { continue };
+            let natives = natives(place);
+            let kind = natives[(seed >> 8) as usize % natives.len()];
+            // Foxes and snails keep to themselves.
+            let few = matches!(kind, Animal::Fox | Animal::Snail) as u64;
+            for i in 0..3 - few + (seed >> 16) % (3 - few) {
                 let h = splitmix64(seed ^ 0x5EED ^ i);
                 let at = (home.x + (h % 9) as i32 - 4, home.z + ((h >> 10) % 9) as i32 - 4);
-                if let Some(p) = top(self, at).filter(|p| on_grass(self, *p) && (p.y - home.y).abs() <= 3) {
+                if let Some(p) = top(self, at).filter(|p| on_pasture(self, *p) && (p.y - home.y).abs() <= 3) {
                     self.add_animal(kind, p.as_dvec3() + DVec3::new(0.5, 1.0, 0.5), i == 4);
                 }
             }
@@ -193,6 +218,16 @@ impl Server {
                 .min_by(|x, y| x.2.distance_squared(pos).total_cmp(&y.2.distance_squared(pos)));
             let lure = people.iter().find(|(p, held)| p.distance(pos) < 8.0 && held.is_some_and(|i| b.kind.eats(i)));
             let mut roll = || self.items.random();
+            // Foxes slip away from anybody who comes too close without a treat.
+            if b.kind == Animal::Fox
+                && b.fright == 0
+                && lure.is_none()
+                && mate.is_none()
+                && let Some((p, _)) = people.iter().find(|(p, _)| p.distance(pos) < 5.0)
+            {
+                b.wish = (pos - *p).with_y(0.0).normalize_or(DVec3::X) * RUN;
+                (b.fright, b.keep) = (2 * SECOND, 10);
+            }
             if b.fright > 0 {
                 if b.keep == 0 {
                     // Mostly away, never quite straight.
@@ -229,12 +264,12 @@ impl Server {
                 b.body.vel = b.body.vel.with_y(b.body.vel.y) * DVec3::new(0.3, 1.0, 0.3);
             }
             let size = b.size();
-            let flutters = b.kind == Animal::Chicken;
-            step_animal(&mut b.body, size, wish, flutters, &self.world, dt);
+            let flutters = b.kind.flutters();
+            step_animal(&mut b.body, b.kind, size, wish * b.kind.pace(), &self.world, dt);
             if b.body.on_ground || flutters || b.body.vel.y >= 0.0 {
                 let fell = b.fall_from - b.body.pos.y;
                 b.fall_from = b.body.pos.y;
-                if fell > 4.0 && !flutters {
+                if fell > 4.0 && !flutters && b.kind != Animal::Goat {
                     b.health -= (fell - 3.0) as f32;
                 }
             }
@@ -298,6 +333,13 @@ impl Server {
                 }
                 Animal::Pig => drop("pork", 1.0 + extra as f64),
                 Animal::Chicken => drop("chicken", 1.0),
+                Animal::Goat => {
+                    drop("mutton", 1.0 + (extra % 2) as f64);
+                    drop("leather", 1.0);
+                }
+                Animal::Fox => drop("leather", 1.0),
+                // What it had been eating.
+                Animal::Snail => drop("glowshroom", 1.0 + extra as f64),
             }
         }
         for c in &mut self.clients {

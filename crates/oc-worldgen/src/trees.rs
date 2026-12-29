@@ -29,6 +29,11 @@ pub enum TreeKind {
     Blossom,
     Hardwood,
     Fruit,
+    Fir,
+    /// With snow lying on it.
+    SnowFir,
+    /// In autumn colours.
+    Amber,
 }
 
 impl Tree {
@@ -39,9 +44,15 @@ impl Tree {
                 TreeKind::Pale | TreeKind::Hardwood => 8,
                 TreeKind::Fruit => 3,
                 TreeKind::Blossom => 4,
-                TreeKind::Oak => 5,
+                TreeKind::Oak | TreeKind::Amber => 5,
+                TreeKind::Fir | TreeKind::SnowFir => 8,
             };
         Self { root, height, kind, shape }
+    }
+
+    /// The colour it turns in autumn.
+    pub fn autumn(&self) -> BlockId {
+        [AMBER_LEAVES, GOLDEN_LEAVES, SCARLET_LEAVES, AMBER_LEAVES, GOLDEN_LEAVES][(self.shape >> 30) as usize % 5]
     }
 
     /// What a sapling grows into.
@@ -52,6 +63,8 @@ impl Tree {
             PALE_SAPLING => TreeKind::Blossom,
             HARDWOOD_SAPLING => TreeKind::Hardwood,
             FRUIT_SAPLING => TreeKind::Fruit,
+            AMBER_SAPLING => TreeKind::Amber,
+            FIR_SAPLING => TreeKind::Fir,
             _ => return None,
         };
         Some(Self::new(root, kind, splitmix64(shape)))
@@ -61,6 +74,9 @@ impl Tree {
 /// Calls `put` with each block of a tree, by its offset from the root block,
 /// and whether it's wood: wood goes through leaves, leaves only into air.
 pub fn grow(t: &Tree, mut put: impl FnMut(IVec3, BlockId, bool)) {
+    if matches!(t.kind, TreeKind::Fir | TreeKind::SnowFir) {
+        return grow_fir(t, put);
+    }
     // Wood, leaves, the crown's half width and half height, and how far its
     // middle is above the top of the trunk.
     let (log, leaf, wide, tall, up) = match t.kind {
@@ -70,6 +86,12 @@ pub fn grow(t: &Tree, mut put: impl FnMut(IVec3, BlockId, bool)) {
         TreeKind::Blossom => (PALE_LOG, BLOSSOM_LEAVES, 3.7, 1.9, 0.5),
         TreeKind::Hardwood => (HARDWOOD_LOG, HARDWOOD_LEAVES, 3.3, 3.6, -0.6),
         TreeKind::Fruit => (LOG, FRUIT_LEAVES, 2.6, 1.9, 0.6),
+        TreeKind::Amber => {
+            let leaf = t.autumn();
+            // Some slim and pale, some broad.
+            if (t.shape >> 27).is_multiple_of(2) { (PALE_LOG, leaf, 2.5, 3.2, -0.4) } else { (LOG, leaf, 3.2, 2.5, 0.2) }
+        }
+        TreeKind::Fir | TreeKind::SnowFir => unreachable!(),
     };
     let middle = t.height as f64 + up;
     let r = wide as i32 + 1;
@@ -108,5 +130,30 @@ pub fn grow(t: &Tree, mut put: impl FnMut(IVec3, BlockId, bool)) {
                 put(d + IVec3::Y, log, true);
             }
         }
+    }
+}
+
+/// Skirts of needles, each narrower than the one below, up to a point.
+fn grow_fir(t: &Tree, mut put: impl FnMut(IVec3, BlockId, bool)) {
+    let tip = t.height + 3;
+    let low = 2 + (t.shape >> 8 & 1) as i32;
+    for y in low..=tip {
+        let left = (tip - y) as f64 / (tip - low) as f64;
+        // Every third layer starts a new skirt.
+        let r = left * 3.1 + 0.35 + if (tip - y) % 3 == 2 { 0.75 } else { 0.0 };
+        for dz in -4..=4i32 {
+            for dx in -4..=4i32 {
+                let k = splitmix64(t.shape ^ (dx + 8) as u64 ^ (((dz + 8) as u64) << 8) ^ ((y as u64) << 16));
+                let d = ((dx * dx + dz * dz) as f64).sqrt();
+                if d > r - unit(k) * 0.35 {
+                    continue;
+                }
+                let snow = t.kind == TreeKind::SnowFir && (d > r - 1.5 || y == tip) && !(k >> 20).is_multiple_of(4);
+                put(IVec3::new(dx, y, dz), if snow { SNOWY_NEEDLES } else { NEEDLES }, false);
+            }
+        }
+    }
+    for y in 1..=t.height {
+        put(IVec3::Y * y, HARDWOOD_LOG, true);
     }
 }

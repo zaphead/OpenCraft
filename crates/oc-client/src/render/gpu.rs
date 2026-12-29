@@ -181,6 +181,7 @@ pub struct Pipelines {
     pub lines: wgpu::RenderPipeline,
     pub far: wgpu::RenderPipeline,
     pub falls: wgpu::RenderPipeline,
+    pub drafts: wgpu::RenderPipeline,
     pub rain: wgpu::RenderPipeline,
     pub ui: wgpu::RenderPipeline,
     pub deferred: DeferredPipelines,
@@ -384,6 +385,7 @@ impl Pipelines {
             b.render(label, &water_layout, module, vs, fs, buffers, tri(None), depth_state(false, greater), &blend)
         };
         let falls = water("falls", &distance_module, "vs_fall", "fs_fall", &[Some(super::distance::FALL_LAYOUT)]);
+        let drafts = water("rising air", &distance_module, "vs_draft", "fs_draft", &[Some(super::distance::DRAFT_LAYOUT)]);
         let rain = water("rain", &distance_module, "vs_rain", "fs_rain", &[]);
         let sheets_module = wgsl(device, "sheets");
         let sheets = water("water sheets", &sheets_module, "vs_sheet", "fs_sheet", &[Some(super::water::SHEET_LAYOUT)]);
@@ -465,7 +467,7 @@ impl Pipelines {
             )
         });
 
-        Self { sheets, curtains, sheet_light, curtain_light, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
+        Self { sheets, curtains, sheet_light, curtain_light, model, boxes, crack, lines, far, falls, drafts, rain, ui, deferred, post, shafts }
     }
 }
 

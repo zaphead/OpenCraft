@@ -86,6 +86,59 @@ fn fs_fall(in: FallOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb, c.a * (1.0 - smoothstep(0.35, 1.0, in.st.y / FALL_LENGTH)));
 }
 
+// --- rising air ------------------------------------------------------------------
+
+const DRAFT_RADIUS: f32 = 6.5;
+
+struct DraftOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) st: vec2<f32>,
+    @location(2) alpha: f32,
+};
+
+// One broad, faint column, then streaks winding up through it.
+@vertex
+fn vs_draft(@builtin(vertex_index) vi: u32, @location(0) foot_at: vec3<f32>, @location(1) tall: f32) -> DraftOut {
+    let c = QUAD[vi % 6u];
+    let foot = foot_at + g.far_origin.xyz;
+    var out: DraftOut;
+    out.st = c * 2.0 - 1.0;
+    let i = vi / 6u;
+    if i == 0u {
+        let across = normalize(vec3<f32>(-foot.z, 0.0, foot.x) + vec3<f32>(0.001, 0.0, 0.0));
+        out.rel = foot + vec3<f32>(0.0, c.y * tall, 0.0) + across * out.st.x * DRAFT_RADIUS;
+        // Not when you're in it or right beside it.
+        out.alpha = 0.10 * smoothstep(12.0, 60.0, length(foot.xz));
+    } else {
+        let id = f32(i);
+        let h = vec3<f32>(hash3(vec3<f32>(id, 2.0, 3.0)), hash3(vec3<f32>(id, 5.0, 8.0)), hash3(vec3<f32>(id, 13.0, 21.0)));
+        let up = fract(h.x + g.fog.z * (9.0 + 5.0 * h.y) / tall);
+        let long = 3.0 + 5.0 * h.z;
+        let y = up * tall + c.y * long;
+        let turn = h.y * 6.283 + y * 0.035;
+        let r = DRAFT_RADIUS * sqrt(0.08 + 0.92 * h.z);
+        let p = foot + vec3<f32>(cos(turn) * r, y, sin(turn) * r);
+        let across = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), p + vec3<f32>(0.001)));
+        // Never thinner than about a pixel.
+        out.rel = p + across * out.st.x * max(0.045, length(p) * 0.0011);
+        out.alpha = 0.42 * smoothstep(0.0, 0.08, up) * (1.0 - smoothstep(0.85, 1.0, up)) * smoothstep(1.0, 4.0, length(p));
+    }
+    out.clip = g.view_proj * vec4<f32>(out.rel, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_draft(in: DraftOut) -> @location(0) vec4<f32> {
+    if g.fog.w > 0.5 {
+        discard;
+    }
+    let soft = (1.0 - in.st.x * in.st.x) * (1.0 - in.st.y * in.st.y * in.st.y * in.st.y);
+    let far = 1.0 - smoothstep(g.fog.x, g.fog.y, length(in.rel)) * 0.85;
+    let color = g.ambient.rgb * 1.5 + g.light_color.rgb * 0.35 + vec3<f32>(0.004);
+    return vec4<f32>(color, in.alpha * soft * far);
+}
+
 // --- rain ------------------------------------------------------------------------
 
 struct RainOut {

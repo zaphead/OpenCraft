@@ -47,7 +47,8 @@ pub(super) fn value_noise(x: u32, y: u32, cell: u32, salt: u32) -> f32 {
 
 pub(super) type Rgba = [f32; 4];
 
-use super::nature_art::{self, cobblestone, deepstone, dirt, grass_side, grass_top, gravel, hex, pal, patches, planks, sand, snow, snow_side, stone};
+use super::biome_art;
+use super::nature_art::{self, cobblestone, deepstone, dirt, grass_side, grass_top, gravel, hex, pal, patches, planks, sand, snow, stone};
 use super::made_art;
 use super::tool_art::ToolTexture;
 
@@ -335,7 +336,6 @@ pub fn generate() -> TextureSet {
         ("glass", glass),
         ("cobblestone", cobblestone),
         ("snow", snow),
-        ("snow_side", snow_side),
         ("lamp", lamp),
         ("bricks", bricks),
         ("table_top", table_top),
@@ -368,7 +368,7 @@ pub fn generate() -> TextureSet {
         ("crack_8", crack_8),
         ("crack_9", crack_9),
     ];
-    let generators = generators.iter().chain(nature_art::GENERATORS).chain(made_art::GENERATORS);
+    let generators = generators.iter().chain(nature_art::GENERATORS).chain(biome_art::GENERATORS).chain(made_art::GENERATORS);
     let mut names = Vec::new();
     let mut index = FxHashMap::default();
     let mut base_levels: Vec<Vec<[f32; 4]>> = Vec::new();

@@ -36,6 +36,16 @@ pub(crate) fn pack_weight(inv: &Inventory) -> f32 {
 }
 
 impl Server {
+    /// Looks at a pack that changed: whether there's a glider in it.
+    pub(crate) fn note_pack(&mut self, ci: usize) {
+        let c = &mut self.clients[ci];
+        let glider = c.inv.slots.iter().flatten().any(|s| s.item.def().name == "glider");
+        if glider != c.state.can_glide {
+            c.state.can_glide = glider;
+            c.state_changed = true;
+        }
+    }
+
     /// Watches a fall and its landing. `before` is the state ahead of the step.
     pub(crate) fn track_fall(&mut self, ci: usize, before: &oc_core::physics::PlayerState) {
         let c = &mut self.clients[ci];
@@ -73,7 +83,10 @@ impl Server {
             c.fall_from = s.pos.y;
         } else if s.on_ground {
             c.fall_from = s.pos.y;
-            if fell > SAFE_FALL + 0.2 {
+            // Clouds and mushroom caps give.
+            let under = self.world.block((s.pos - DVec3::Y * 0.1).floor().as_ivec3());
+            let soft = under.is_some_and(|b| b.is_cloud() || b.bounces());
+            if fell > SAFE_FALL + 0.2 && !soft {
                 self.hurt(ci, (fell - SAFE_FALL).floor() as f32, "fell too far");
             }
         } else {

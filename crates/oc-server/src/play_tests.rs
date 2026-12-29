@@ -8,7 +8,8 @@ use oc_core::inventory::{Button, FURNACE_FUEL, FURNACE_IN, FURNACE_OUT};
 use oc_core::physics::{InputCmd, buttons};
 use oc_core::world::BlockAccess;
 use oc_core::{BlockId, GameMode, InvAction, ItemId, ItemStack, SlotRef, ViewDistance, Window, blocks::*};
-use oc_protocol::{ClientEndpoint, ClientMsg, Connection, Goal, PROTOCOL_VERSION, ServerMsg, Weather, local_pair};
+use oc_worldgen::biome::Kind;
+use oc_protocol::{ClientEndpoint, ClientMsg, Connection, PROTOCOL_VERSION, ServerMsg, Weather, local_pair};
 
 use crate::{Server, ServerConfig};
 
@@ -494,7 +495,6 @@ fn doors_bridges_and_chests_are_placed_used_and_kept() {
     let mut g = Game::join(server(dir.path()), None);
     assert_eq!(g.s.sim.built.len(), built);
     g.go(chest.as_dvec3() + DVec3::new(1.5, 0.0, 0.5));
-    assert_eq!(g.s.clients[0].goal, Goal::Glider, "iron was had once");
     g.act(InvAction::Open(Window::Chest(chest)));
     assert_eq!(g.s.clients[0].inv.chest.iter().flatten().map(|s| s.count).sum::<u8>(), 9);
 }
@@ -712,4 +712,29 @@ fn a_bucket_carries_water_and_creative_places_springs() {
     assert_eq!(g.block(at), SPRING);
     g.tick(40);
     assert!(g.block(at + IVec3::Y).is_water(), "it wells up");
+}
+
+#[test]
+fn islands_have_animals_of_their_own() {
+    let mut g = Game::new();
+    let generator = g.s.world.generator();
+    let islands = generator.islands();
+    let all = islands.isles_in(glam::DVec2::splat(-1100.0), glam::DVec2::splat(1100.0));
+    let find = |kind| all.iter().find(|i| i.great && !i.home && i.kind == kind).unwrap();
+    let to: Vec<DVec3> = [Kind::Frostpeaks, Kind::Toadstool]
+        .into_iter()
+        .map(|k| {
+            let i = find(k);
+            DVec3::new(i.center.x, islands.outline(i, i.center.x, i.center.y).unwrap().0 as f64 + 2.0, i.center.y)
+        })
+        .collect();
+    for (at, natives) in to.into_iter().zip([&[Animal::Goat, Animal::Sheep][..], &[Animal::Snail]]) {
+        g.s.animals.clear();
+        g.go(at);
+        let id = g.s.add_animal(natives[0], at, false);
+        g.tick(300);
+        assert!(g.s.animals.contains_key(&id), "the one put there is gone");
+        assert!(g.s.clients[0].known_entities.contains(&id), "and is seen");
+        assert!(g.s.animals.values().all(|b| natives.contains(&b.kind)));
+    }
 }

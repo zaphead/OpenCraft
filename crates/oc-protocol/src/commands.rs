@@ -182,7 +182,7 @@ fn build() -> Vec<CommandDef> {
             name: "goto",
             aliases: &[],
             help: "Teleport to somewhere worth seeing",
-            root: ["home", "mill", "lighthouse", "orchard", "falls", "island", "stony"]
+            root: ["home", "mill", "lighthouse", "orchard", "falls", "island", "stony", "meadow", "wildwood", "amberwood", "mesa", "frostpeaks", "toadstool", "crystal", "cloud"]
                 .into_iter()
                 .fold(Node::lit("goto"), |n, p| n.then(Node::lit(p).exec())),
         },

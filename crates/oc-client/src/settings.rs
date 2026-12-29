@@ -262,7 +262,7 @@ pub struct Settings {
     pub invert_y: bool,
     /// Walk up single blocks without jumping.
     pub auto_step: bool,
-    /// The compass and the next goal.
+    /// The compass, and the names of islands as you reach them.
     pub show_guide: bool,
     pub bindings: BTreeMap<Action, Binding>,
     pub lighting: crate::render::LightingConfig,

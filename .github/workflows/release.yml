@@ -20,7 +20,7 @@ env:
 jobs:
   test:
     if: github.repository == 'zaphead/OpenCraft'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
@@ -36,8 +36,8 @@ jobs:
 
   package:
     if: github.repository == 'zaphead/OpenCraft'
-    runs-on: macos-26
-    timeout-minutes: 90
+    runs-on: macos-15
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v7
         with:
