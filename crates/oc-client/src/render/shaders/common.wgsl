@@ -78,13 +78,22 @@ fn tonemap(x: vec3<f32>) -> vec3<f32> {
     return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Seeing in the dark: eyes lose colour in dim light, so moonlit scenes turn
+// grey-blue while torchlit ones keep their colour. `c` is raw radiance,
+// before exposure.
+fn night_vision(c: vec3<f32>) -> vec3<f32> {
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let dim = 1.0 - smoothstep(0.004, 0.05, l);
+    return mix(c, l * vec3<f32>(0.78, 0.9, 1.15), dim * 0.75);
+}
+
 // Final colour of a forward-shaded pixel: raw radiance when an HDR pass
 // follows, otherwise exposed and tonemapped right here.
 fn finish(c: vec3<f32>) -> vec3<f32> {
     if g.params.y > 0.5 {
         return c;
     }
-    return tonemap(c * g.params.w);
+    return tonemap(night_vision(c) * g.params.w);
 }
 
 // ---------------------------------------------------------------------------
@@ -93,7 +102,7 @@ fn finish(c: vec3<f32>) -> vec3<f32> {
 
 fn fog_color(dir: vec3<f32>) -> vec3<f32> {
     if g.fog.w > 0.5 {
-        return vec3<f32>(0.05, 0.16, 0.36) * (0.25 + 0.75 * g.sun.w) * g.sky_zenith.w;
+        return vec3<f32>(0.07, 0.24, 0.42) * (0.25 + 0.75 * g.sun.w) * g.sky_zenith.w;
     }
     // Horizon colour warmed towards the sun at dawn/dusk.
     let sun_amount = max(dot(normalize(dir), g.sun.xyz), 0.0);
@@ -105,6 +114,33 @@ fn hash3(p: vec3<f32>) -> f32 {
     let q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
     let r = q + dot(q, q.yxz + 33.33);
     return fract((r.x + r.y) * r.z);
+}
+
+// The moon (opposite the sun) in pixel art: grey maria on a pale disc, lit
+// from one side by phase (0 = full, 0.5 = new). The unlit side shows faint
+// earthshine.
+fn moon_disc(dir: vec3<f32>, phase: f32) -> vec3<f32> {
+    let md = -g.sun.xyz;
+    let m = dot(dir, md);
+    if m < 0.999 {
+        return vec3<f32>(0.0);
+    }
+    let right = normalize(cross(md, vec3<f32>(0.0, 1.0, 0.0)));
+    let up = cross(right, md);
+    let rel = dir - md * m;
+    // 16 texels across.
+    let uv = (floor(vec2<f32>(dot(rel, right), dot(rel, up)) / 0.0283 * 8.0) + 0.5) / 8.0;
+    let rr = dot(uv, uv);
+    if rr > 1.0 {
+        return vec3<f32>(0.0);
+    }
+    let maria = hash3(vec3<f32>(floor(uv * 3.0 + 7.0), 11.0));
+    let speck = hash3(vec3<f32>(uv * 8.0 + 31.0, 5.0));
+    let albedo = select(1.0, 0.72, maria > 0.6) * select(1.0, 0.86, speck > 0.82);
+    // Lit where the disc, seen as a sphere, faces the sun.
+    let th = phase * 6.2832;
+    let lit = step(0.0, uv.x * sin(th) + sqrt(1.0 - rr) * cos(th));
+    return vec3<f32>(0.78, 0.8, 0.86) * albedo * mix(0.0012, 1.0, lit);
 }
 
 // Sky radiance seen along `dir` (normalised): gradient, sun, moon, stars.
@@ -123,17 +159,30 @@ fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     let s = dot(dir, g.sun.xyz);
     c += vec3<f32>(1.0, 0.95, 0.8) * smoothstep(0.9993, 0.9996, s) * mix(1.0, 24.0, hdr);
     c += vec3<f32>(1.0, 0.8, 0.5) * pow(max(s, 0.0), 300.0) * mix(0.4, 2.0, hdr);
-    let m = dot(dir, -g.sun.xyz);
-    c += vec3<f32>(0.75, 0.8, 0.9) * smoothstep(0.9995, 0.9997, m) * (1.0 - g.sun.w) * mix(1.0, 3.0, hdr);
-    // Stars at night.
+    let night = 1.0 - g.sun.w;
+    let phase = g.sky_horizon.w;
+    let moonlight = pow((1.0 + cos(phase * 6.2832)) * 0.5, 1.7);
+    // Stars: more and brighter on dark nights, each its own brightness.
     let cell = floor(dir * 180.0);
-    let star = step(0.9985, hash3(cell)) * (1.0 - g.sun.w) * smoothstep(0.0, 0.2, dir.y);
-    c += vec3<f32>(star) * mix(1.0, 1.6, hdr);
+    let h = hash3(cell);
+    let star = step(0.9985 - 0.0012 * (1.0 - moonlight), h) * fract(h * 917.0) * night * smoothstep(0.0, 0.2, dir.y);
+    c += vec3<f32>(0.9, 0.93, 1.0) * star * mix(1.0, 2.0, hdr);
+    c += moon_disc(dir, phase) * night;
+    // A faint halo around a bright moon.
+    let m = max(dot(dir, -g.sun.xyz), 0.0);
+    c += vec3<f32>(0.5, 0.55, 0.65) * pow(m, 3000.0) * 0.03 * moonlight * night;
     return c;
 }
 
 fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
-    let f = smoothstep(g.fog.x, g.fog.y, length(rel));
+    let d = length(rel);
+    let f = smoothstep(g.fog.x, g.fog.y, d);
+    if g.fog.w > 0.5 {
+        // Seen through water: clear up close, then a gentle blue-green tint
+        // builds before the fog closes in far out.
+        let tint = mix(vec3<f32>(1.0), vec3<f32>(0.62, 0.9, 1.0), smoothstep(2.0, 24.0, d));
+        return mix(c * tint, fog_color(rel), f);
+    }
     return mix(c, fog_color(rel), f);
 }
 
@@ -183,11 +232,13 @@ fn sky_gate(sky: f32) -> f32 {
 }
 
 // Incoming light (to be multiplied by albedo). `blk` is RGB flood light 0..1,
-// `point` already-weighted direct light from traced point lights.
-fn surface_light(n: vec3<f32>, sky: f32, blk: vec3<f32>, sun_vis: f32, point: vec3<f32>, dist: f32) -> vec3<f32> {
+// `point` already-weighted direct light from traced point lights, `kept` the
+// share of flood light they leave (1 for anything they don't reach: forward
+// shading, models, water).
+fn surface_light(n: vec3<f32>, sky: f32, blk: vec3<f32>, sun_vis: f32, point: vec3<f32>, kept: f32) -> vec3<f32> {
     var l = g.ambient.rgb * light_curve(sky) * ambient_shade(n);
     l += g.light_color.rgb * max(dot(n, g.light_dir.xyz), 0.0) * sun_vis;
-    l += light_curve3(blk) * g.ambient.w * flood_share(dist) * ambient_shade(n);
+    l += light_curve3(blk) * g.ambient.w * kept * ambient_shade(n);
     l += point;
     // The brightness setting also lifts the darkest areas a little.
     l += vec3<f32>(0.8, 0.86, 1.0) * (g.params.x * g.params.x * 0.05);

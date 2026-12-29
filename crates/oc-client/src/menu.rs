@@ -561,7 +561,10 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
     y += row_h;
 
     // Display.
-    changed |= g.toggle("vsync", cell(x0, y), "VSync", &mut st.vsync);
+    if g.button("frame-rate", cell(x0, y), &format!("Frame Rate: {}", st.frame_rate_label())) {
+        st.cycle_frame_rate();
+        changed = true;
+    }
     changed |= g.toggle("fullscreen", cell(x1, y), "Fullscreen", &mut st.fullscreen);
     y += row_h;
 

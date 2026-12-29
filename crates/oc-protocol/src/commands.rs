@@ -197,15 +197,22 @@ pub enum Value {
     Text(String),
 }
 
+/// The farthest a command may name, on any axis: well inside `i32` block
+/// coordinates, so arithmetic on them can't overflow.
+pub const MAX_COORD: f64 = 30_000_000.0;
+
 fn parse_value(kind: ArgKind, token: &str) -> Result<Value, String> {
     match kind {
         ArgKind::Coord => {
             if let Some(rest) = token.strip_prefix('~') {
                 let value = if rest.is_empty() { 0.0 } else { rest.parse::<f64>().map_err(|_| format!("bad coordinate '{token}'"))? };
+                if !value.is_finite() || value.abs() > MAX_COORD {
+                    return Err(format!("coordinate out of range: {token}"));
+                }
                 Ok(Value::Coord { relative: true, value })
             } else {
                 let value: f64 = token.parse().map_err(|_| format!("expected a coordinate, got '{token}'"))?;
-                if !value.is_finite() || value.abs() > 2.0e9 {
+                if !value.is_finite() || value.abs() > MAX_COORD {
                     return Err(format!("coordinate out of range: {token}"));
                 }
                 Ok(Value::Coord { relative: false, value })
@@ -279,7 +286,12 @@ impl Parsed {
         let mut out = [0.0; 3];
         for i in 0..3 {
             match self.get(names[i])? {
-                Value::Coord { relative: true, value } => out[i] = origin[i] + value,
+                Value::Coord { relative: true, value } => {
+                    out[i] = origin[i] + value;
+                    if !out[i].is_finite() || out[i].abs() > MAX_COORD {
+                        return None;
+                    }
+                }
                 Value::Coord { relative: false, value } => out[i] = *value,
                 _ => return None,
             }
@@ -591,6 +603,16 @@ mod tests {
         assert_eq!(p.position(["x", "y", "z"], [1.0, 2.0, 3.0]), Some([1.0, 7.0, -20.5]));
         let p = parse("teleport Bob").unwrap();
         assert_eq!(p.text("player"), Some("Bob"));
+    }
+
+    #[test]
+    fn rejects_coordinates_out_of_range() {
+        for bad in ["tp nan 0 0", "tp inf 0 0", "tp 1e300 0 0", "tp ~nan 0 0", "tp ~1e300 0 0", "tp 0 ~-inf 0", "tp 40000000 0 0"] {
+            assert!(parse(bad).unwrap_err().contains("coordinate"), "{bad}");
+        }
+        // In range by itself, but too far from where the player stands.
+        let p = parse("tp ~29000000 0 0").unwrap();
+        assert_eq!(p.position(["x", "y", "z"], [2_000_000.0, 0.0, 0.0]), None);
     }
 
     #[test]

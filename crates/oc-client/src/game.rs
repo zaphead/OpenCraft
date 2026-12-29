@@ -63,10 +63,11 @@ const EDIT_REPEAT: Duration = Duration::from_millis(220);
 const BREAK_COOLDOWN: f32 = 0.25;
 /// How long the held item's name shows after switching.
 const HELD_NAME_TIME: Duration = Duration::from_millis(2000);
-/// Main-thread time per frame for integrating newly lit chunks.
-const INTEGRATE_BUDGET: Duration = Duration::from_millis(4);
-/// Main-thread time per frame for network messages.
-const MESSAGE_BUDGET: Duration = Duration::from_millis(3);
+/// Main-thread time per frame for integrating newly lit chunks and for
+/// network messages: generous while the world loads, and small in play, where
+/// a frame at 120 Hz has 8 ms in all.
+const INTEGRATE_BUDGET: (Duration, Duration) = (Duration::from_millis(6), Duration::from_micros(1500));
+const MESSAGE_BUDGET: (Duration, Duration) = (Duration::from_millis(4), Duration::from_micros(1500));
 const MAX_PREDICTION_HISTORY: usize = 240;
 
 /// Radians of turn per pixel of mouse motion at 100% sensitivity.
@@ -297,6 +298,18 @@ impl Game {
             self.view = view;
         }
         self.settings = settings.clone();
+    }
+
+    /// Points the view (radians; yaw 0 faces -Z).
+    /// Throws one of the held item, as the drop key does.
+    pub fn drop_held(&mut self) {
+        self.inv_do(InvAction::DropHeld { all: false });
+    }
+
+    pub fn set_look(&mut self, yaw: f32, pitch: f32) {
+        let limit = std::f32::consts::FRAC_PI_2 - 0.001;
+        self.yaw = yaw.rem_euclid(std::f32::consts::TAU);
+        self.pitch = pitch.clamp(-limit, limit);
     }
 
     pub fn look(&mut self, dx: f64, dy: f64) {
@@ -658,11 +671,11 @@ impl Game {
         if !spectator {
             let light = crate::fx::light_at(&self.world, pos + DVec3::Y * 1.2);
             let feet_rel = (pos - cam.pos).as_vec3();
-            let body_hand = body::push_body(&mut self.models, &pose, feet_rel, light, self.art.skin, held, view.body_visible);
+            let body_hand = body::push_body(&mut self.models, &self.art, &pose, feet_rel, light, self.art.skin, held, view.body_visible);
             hand = cam.pos + body_hand.as_dvec3();
             if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden {
                 let light = crate::fx::light_at(&self.world, eye);
-                let vm_hand = body::push_viewmodel(&mut self.models, &pose, cam.forward(), light, self.art.skin, held);
+                let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin, held);
                 hand = cam.pos + vm_hand.as_dvec3();
             }
         }
@@ -670,10 +683,17 @@ impl Game {
             .and_then(|s| s.item.block())
             .map(|b| b.def().emission)
             .filter(|e| e.iter().any(|&c| c > 0))
-            .map(|emission| HeldLight { emission, pos: hand });
+            .map(|emission| HeldLight { emission, pos: camera::open_point(&self.world, eye, hand) });
         FrameInput {
             camera: cam,
-            sky: sky_params(day, self.view, underwater, self.started.elapsed().as_secs_f32(), self.settings.brightness),
+            sky: sky_params(
+                day,
+                self.time.moon_phase(self.time_at.elapsed().as_secs_f64()) as f32,
+                self.view,
+                underwater,
+                self.started.elapsed().as_secs_f32(),
+                self.settings.brightness,
+            ),
             selection: if self.state.is_spectator() || self.hud_hidden {
                 None
             } else {
@@ -704,7 +724,7 @@ impl Game {
     fn handle_messages(&mut self, changes: &mut LightChanges, renderer: &mut impl MeshSink) {
         let start = Instant::now();
         loop {
-            if start.elapsed() > MESSAGE_BUDGET {
+            if start.elapsed() > self.budget(MESSAGE_BUDGET) {
                 break;
             }
             let msg = match self.conn.try_recv() {
@@ -847,6 +867,11 @@ impl Game {
         }
     }
 
+    /// The loading or in-play half of a per-frame budget.
+    fn budget(&self, (loading, playing): (Duration, Duration)) -> Duration {
+        if self.ever_ready { playing } else { loading }
+    }
+
     fn integrate_prepared(&mut self, changes: &mut LightChanges) {
         let start = Instant::now();
         while let Some(p) = self.prepared.pop_front() {
@@ -866,7 +891,7 @@ impl Game {
             for (b, id) in pending.queued {
                 self.world.set_block(b, id, changes);
             }
-            if start.elapsed() > INTEGRATE_BUDGET {
+            if start.elapsed() > self.budget(INTEGRATE_BUDGET) {
                 break;
             }
         }
@@ -1502,27 +1527,32 @@ fn view_of(s: &Settings) -> ViewDistance {
     ViewDistance { horizontal: s.view_distance, vertical: s.view_vertical }.clamped()
 }
 
-/// Sky colours, sun and fog for a time of day (0 = sunrise, 0.25 = noon).
-pub fn sky_params(day: f32, view: ViewDistance, underwater: bool, secs: f32, brightness: f32) -> SkyParams {
+/// Sky colours, sun and fog for a time of day (0 = sunrise, 0.25 = noon) and
+/// moon phase (0 = full, 0.5 = new).
+pub fn sky_params(day: f32, moon_phase: f32, view: ViewDistance, underwater: bool, secs: f32, brightness: f32) -> SkyParams {
     let angle = day * std::f32::consts::TAU;
     let sun_dir = Vec3::new(angle.cos(), angle.sin(), 0.25).normalize();
     let daylight = 0.12 + 0.88 * smoothstep(-0.15, 0.3, sun_dir.y);
     let dusk = (1.0 - (sun_dir.y.abs() / 0.35).min(1.0)) * smoothstep(-0.3, 0.0, sun_dir.y);
     let day_zenith = Vec3::new(0.16, 0.34, 0.80);
-    let night_zenith = Vec3::new(0.004, 0.006, 0.018);
+    // Night is close to black: a faint grey-blue under a full moon, and
+    // barely anything but stars under a new one.
+    let moonlight = oc_protocol::moonlight(moon_phase as f64);
+    let night_zenith = Vec3::new(0.0002, 0.00025, 0.0004) + Vec3::new(0.0011, 0.0014, 0.0026) * moonlight;
     let day_horizon = Vec3::new(0.52, 0.68, 0.92);
-    let night_horizon = Vec3::new(0.012, 0.016, 0.035);
+    let night_horizon = Vec3::new(0.0004, 0.00045, 0.0006) + Vec3::new(0.002, 0.0024, 0.0036) * moonlight;
     let dusk_horizon = Vec3::new(0.85, 0.42, 0.18);
     let t = smoothstep(0.12, 1.0, daylight);
     let zenith = night_zenith.lerp(day_zenith, t);
     let horizon = night_horizon.lerp(day_horizon, t).lerp(dusk_horizon, dusk * 0.6);
     let (fog_start, fog_end) = if underwater {
-        (0.0, 28.0)
+        // Clear for a few blocks, gone by about 64: you can see across a lake.
+        (6.0, 64.0)
     } else {
         let end = view.horizontal as f32 * 32.0 - 12.0;
         (end * 0.6, end)
     };
-    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, time: secs, underwater, brightness }
+    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, time: secs, underwater, brightness, moon_phase, moonlight }
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {

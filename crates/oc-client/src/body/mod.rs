@@ -9,11 +9,11 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use glam::{Affine3A, DVec3, Mat3, Quat, Vec3};
 use oc_core::block::Shape;
-use oc_core::ItemStack;
+use oc_core::{ItemId, ItemStack};
 use oc_core::physics::{PLAYER_HEIGHT, PlayerState};
 
 use crate::fx::ItemArt;
-use crate::render::{BOX_BLOCK, BOX_SKIN, BOX_SPRITE, BOX_VIEWMODEL, BoxInstance, Caster, ModelBatch, ModelInstance};
+use crate::render::{BOX_BLOCK, BOX_SKIN, BOX_VIEWMODEL, BoxInstance, Caster, ModelBatch, ModelInstance};
 use skin::Part;
 
 /// Metres per model pixel: the body is 28 pixels tall.
@@ -26,14 +26,18 @@ const SWING_SECS: f32 = 0.28;
 const EQUIP_SECS: f32 = 0.22;
 const WALK_SPEED: f32 = 4.3;
 
+use crate::fx::{Hold, ItemModel};
+#[cfg(test)]
+use crate::fx::ItemVoxel;
+
 /// What the hand holds, as it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Held {
     Empty,
     /// A block: its top, bottom and side layers.
     Block([u16; 3]),
-    /// A flat item (tools, sticks, torches): its layer.
-    Sprite(u16),
+    /// Anything else (tools, sticks, torches): its 3D model.
+    Model(ItemId),
 }
 
 impl Held {
@@ -41,8 +45,8 @@ impl Held {
         let Some(stack) = stack else { return Held::Empty };
         match stack.item.block() {
             Some(b) if b.def().shape == Shape::Cube => Held::Block(art.faces(b)),
-            Some(b) => Held::Sprite(art.faces(b)[2]),
-            None => Held::Sprite(art.sprite(stack.item)),
+            _ if art.model(stack.item).is_some() => Held::Model(stack.item),
+            _ => Held::Empty,
         }
     }
 }
@@ -197,15 +201,42 @@ fn skin_box(center: Vec3, axes: [Vec3; 3], part: &Part, light: u32, skin_layer: 
     BoxInstance::new(center, axes, light, [BOX_SKIN | flags, origin, dims, skin_layer as u32])
 }
 
-fn item_box(held: Held, frame: Affine3A, light: u32, flags: u32) -> Option<BoxInstance> {
-    let (mode, layers, size) = match held {
-        Held::Empty => return None,
-        Held::Block([t, b, s]) => (BOX_BLOCK, ModelInstance::pack_layers(t, b, s), Vec3::ONE),
-        Held::Sprite(l) => (BOX_SPRITE, ModelInstance::pack_layers(l, l, l), Vec3::new(1.0, 1.0, 0.0)),
-    };
-    let axes = [frame.transform_vector3(Vec3::X) * size.x * 0.5, frame.transform_vector3(Vec3::Y) * size.y * 0.5, frame.transform_vector3(Vec3::Z) * 0.5];
-    let axes = if mode == BOX_SPRITE { [axes[0], axes[1], axes[2] * 0.02] } else { axes };
-    Some(BoxInstance::new(frame.translation.into(), axes, light, [mode | flags, layers, 0, 0]))
+/// Where a held model goes: its grip (or, held flat, its centre) at the
+/// origin of `hand`, turned by `rot` and scaled to `scale` across.
+fn grip_frame(hand: Affine3A, rot: Quat, m: &ItemModel, scale: f32) -> Affine3A {
+    let anchor = if m.hold == Hold::Handle { m.grip } else { Vec3::ZERO };
+    hand * Affine3A::from_quat(rot) * Affine3A::from_scale(Vec3::splat(scale)) * Affine3A::from_translation(-anchor)
+}
+
+/// Held by its handle in third person: the handle runs forward out of the
+/// fist, tipped up by `TOOL_TILT`, with the head's working edge (an axe's
+/// blade, a pickaxe's point) leading the swing, down along the arm.
+fn tool_rot(tilt: f32) -> Quat {
+    let (s, c) = tilt.sin_cos();
+    Quat::from_mat3(&Mat3::from_cols(Vec3::new(0.0, c, s), Vec3::new(0.0, s, -c), Vec3::NEG_X))
+}
+
+const TOOL_TILT: f32 = 0.15;
+/// Third-person sizes, in metres across the 16-pixel drawing.
+const TOOL_SIZE: f32 = 0.7;
+const FLAT_SIZE: f32 = 0.34;
+/// The fist, in the arm's pixels: where a held item's grip goes.
+const FIST: Vec3 = Vec3::new(0.0, -8.0, 0.0);
+
+/// Adds the held item, placed by `frame` (a unit box or item space).
+fn push_held(out: &mut ModelBatch, held: Held, art: &ItemArt, frame: Affine3A, light: u32, flags: u32) {
+    match held {
+        Held::Empty => {}
+        Held::Block([t, b, s]) => {
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| frame.transform_vector3(a) * 0.5);
+            out.boxes.push(BoxInstance::new(frame.translation.into(), axes, light, [BOX_BLOCK | flags, ModelInstance::pack_layers(t, b, s), 0, 0]));
+        }
+        Held::Model(item) => {
+            if let Some(m) = art.model(item) {
+                m.push(&mut out.boxes, frame, light, flags);
+            }
+        }
+    }
 }
 
 /// Where the body's parts are this frame.
@@ -247,7 +278,8 @@ fn size(p: &Part) -> Vec3 {
 /// Adds the body at `feet_rel` (camera-relative feet). Every part casts
 /// traced shadows; `visible` draws it too (first person keeps only the
 /// shadow). Returns the camera-relative position of the right hand.
-pub fn push_body(out: &mut ModelBatch, pose: &Pose, feet_rel: Vec3, light: u32, skin_layer: u16, held: Held, visible: bool) -> Vec3 {
+#[allow(clippy::too_many_arguments)]
+pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec3, light: u32, skin_layer: u16, held: Held, visible: bool) -> Vec3 {
     let r = rig(pose, feet_rel, held != Held::Empty);
     let parts: [(Affine3A, Vec3, &Part); 8] = [
         (r.torso, Vec3::new(0.0, 5.0, 0.0), &skin::TORSO),
@@ -266,25 +298,45 @@ pub fn push_body(out: &mut ModelBatch, pose: &Pose, feet_rel: Vec3, light: u32, 
             out.boxes.push(skin_box(center, axes, part, light, skin_layer, 0));
         }
     }
-    let hand = r.arm_r.transform_point3(Vec3::new(0.0, -9.0, -1.0) * PX);
-    if visible {
-        let frame = match held {
-            Held::Block(_) => joint(r.arm_r, Vec3::new(0.0, -9.5, -2.5), ry(0.6)) * Affine3A::from_scale(Vec3::splat(0.22)),
-            // Tools sit in the fist pointing forward, seen edge-on from the
-            // front and in profile from the side.
-            _ => joint(r.arm_r, Vec3::new(0.0, -9.0, -3.0), rx(-FRAC_PI_2) * ry(FRAC_PI_2) * rz(PI * 0.25)) * Affine3A::from_scale(Vec3::splat(0.6)),
-        };
-        out.boxes.extend(item_box(held, frame, light, 0));
+    let mut hand = r.arm_r.transform_point3(Vec3::new(0.0, -9.0, -1.0) * PX);
+    let frame = match held {
+        Held::Empty => None,
+        Held::Block(_) => Some(joint(r.arm_r, Vec3::new(0.0, -9.5, -2.5), ry(0.6)) * Affine3A::from_scale(Vec3::splat(0.22))),
+        Held::Model(item) => art.model(item).map(|m| {
+            let fist = joint(r.arm_r, FIST, Quat::IDENTITY);
+            let frame = match m.hold {
+                Hold::Handle => grip_frame(fist, tool_rot(TOOL_TILT), m, TOOL_SIZE),
+                // Held up beside the fist, face out.
+                Hold::Flat => grip_frame(fist * Affine3A::from_translation(Vec3::new(0.0, -1.5, -2.0) * PX), ry(FRAC_PI_2), m, FLAT_SIZE),
+            };
+            if m.hold == Hold::Handle {
+                hand = frame.transform_point3(m.tip);
+            }
+            frame
+        }),
+    };
+    if visible && let Some(frame) = frame {
+        push_held(out, held, art, frame, light, 0);
     }
     hand
 }
 
 /// Adds the first-person arm and held item for a camera looking along
-/// `fwd`. Returns the camera-relative position of the hand.
-pub fn push_viewmodel(out: &mut ModelBatch, pose: &Pose, fwd: Vec3, light: u32, skin_layer: u16, held: Held) -> Vec3 {
+/// `fwd` with vertical field of view `fov_y`. Returns the camera-relative
+/// position of the hand (a held torch's flame).
+///
+/// Everything here is placed in view space (x right, y up, -z forward) and
+/// framed for `VIEW_FOV`; other fields of view are corrected for, so the
+/// hand sits at the same place on screen whatever the setting.
+#[allow(clippy::too_many_arguments)]
+pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec3, fov_y: f32, light: u32, skin_layer: u16, held: Held) -> Vec3 {
     let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
     let up = right.cross(fwd).normalize_or(Vec3::Y);
-    let cam = Affine3A::from_mat3(Mat3::from_cols(right, up, -fwd));
+    let basis = Mat3::from_cols(right, up, -fwd);
+    // Scaling view-space x and y by the ratio of the half-angle tangents
+    // projects exactly as `VIEW_FOV` would.
+    let k = (fov_y * 0.5).tan() / (VIEW_FOV * 0.5).tan();
+    let cam = Affine3A::from_mat3(basis * Mat3::from_diagonal(Vec3::new(k, k, 1.0)));
     let s = pose.swing;
     let g = swing_curve(s);
     let f = if s >= 1.0 { 0.0 } else { (PI * s).sin() };
@@ -295,23 +347,55 @@ pub fn push_viewmodel(out: &mut ModelBatch, pose: &Pose, fwd: Vec3, light: u32, 
         0.06 * (2.0 * PI * s.sqrt()).sin() - 0.018 * (pose.phase * 0.5).cos().abs() * bob - dip,
         -0.12 * f,
     );
+    // View space, moved by the swing, bob and switch dip.
     let hand = cam * Affine3A::from_rotation_translation(ry(0.35 * g) * rx(-0.7 * f), offset);
-    let arm = joint(hand, Vec3::new(0.50, -0.62, -0.34) / PX, ry(0.30) * rx(1.62) * rz(0.1));
-    let (center, axes) = place(arm, Vec3::new(0.0, -4.0, 0.0), size(&skin::ARM_R));
-    out.boxes.push(skin_box(center, axes, &skin::ARM_R, light, skin_layer, BOX_VIEWMODEL));
-    let item = match held {
-        Held::Block(_) => {
-            Affine3A::from_rotation_translation(ry(0.75) * rx(0.12), Vec3::new(0.40, -0.36, -0.80)) * Affine3A::from_scale(Vec3::splat(0.22))
+    let frame = match held {
+        // The bare arm reaches up from the bottom right corner.
+        Held::Empty => {
+            let arm = joint(hand, VIEW_SHOULDER / PX, ry(0.25) * rx(2.1) * rz(0.1));
+            let (center, axes) = place(arm, Vec3::new(0.0, -4.0, 0.0), size(&skin::ARM_R));
+            out.boxes.push(skin_box(center, axes, &skin::ARM_R, light, skin_layer, BOX_VIEWMODEL));
+            return arm.transform_point3(FIST * PX);
         }
-        // Seen from behind (mirrored), so the handle runs down into the fist
-        // and the head points up and away.
-        _ => {
-            Affine3A::from_rotation_translation(ry(PI - 0.45) * rz(-0.1), Vec3::new(0.38, -0.27, -0.78)) * Affine3A::from_scale(Vec3::splat(0.34))
+        // Anything held is drawn on its own, without the arm.
+        Held::Block(_) => hand * Affine3A::from_rotation_translation(ry(0.75) * rx(0.12), Vec3::new(0.40, -0.36, -0.80)) * Affine3A::from_scale(Vec3::splat(0.22)),
+        Held::Model(item) => {
+            let Some(m) = art.model(item) else { return hand.transform_point3(VIEW_GRIP) };
+            let frame = match m.hold {
+                Hold::Handle => {
+                    // Shorter things (a torch) slide up the handle's line so
+                    // they rise out of the corner about as far as a tool.
+                    let lift = (TOOL_REACH - (m.tip.y - m.grip.y)).max(0.0) * VIEW_TOOL_SIZE * 0.8;
+                    grip_frame(hand * Affine3A::from_translation(VIEW_GRIP + VIEW_TOOL_ROT * Vec3::Y * lift), VIEW_TOOL_ROT, m, VIEW_TOOL_SIZE)
+                }
+                // Held up in the corner, face to the eye.
+                Hold::Flat => grip_frame(hand * Affine3A::from_translation(VIEW_GRIP + Vec3::new(-0.06, 0.12, 0.0)), ry(-0.5), m, VIEW_FLAT_SIZE),
+            };
+            push_held(out, held, art, frame, light, BOX_VIEWMODEL);
+            return frame.transform_point3(if m.hold == Hold::Handle { m.tip } else { Vec3::ZERO });
         }
     };
-    out.boxes.extend(item_box(held, hand * item, light, BOX_VIEWMODEL));
-    hand.transform_point3(Vec3::new(0.38, -0.32, -0.78))
+    push_held(out, held, art, frame, light, BOX_VIEWMODEL);
+    frame.translation.into()
 }
+
+/// The field of view the first-person hand is framed for (the default).
+const VIEW_FOV: f32 = 75.0 * PI / 180.0;
+/// The empty arm's shoulder, in view space (metres).
+const VIEW_SHOULDER: Vec3 = Vec3::new(0.45, -0.45, -0.10);
+// A held tool, solved in view space (see `tool_pose_matches_the_framing`)
+// to sit as a tool held ready to swing does: its plane runs forward into
+// the view, square to the body, with the handle rising out of the bottom
+// right corner and tipped forward, so perspective leans it in toward the
+// middle, and the working edge (an axe's blade, a pickaxe's point) aimed
+// ahead at the crosshair. It keeps to the corner, about a fifth of the
+// width across, the back of the head running off the right edge.
+const VIEW_GRIP: Vec3 = Vec3::new(0.5279, -0.3384, -0.45);
+const VIEW_TOOL_ROT: Quat = Quat::from_xyzw(-0.0836, -0.6656, 0.0925, 0.7358);
+const VIEW_TOOL_SIZE: f32 = 0.4;
+/// A tool's grip to the top of its head, in item space (11 pixels).
+const TOOL_REACH: f32 = 11.0 / 16.0;
+const VIEW_FLAT_SIZE: f32 = 0.25;
 
 #[cfg(test)]
 mod tests {
@@ -321,10 +405,51 @@ mod tests {
         Animator::default().pose(0.0, 0.0)
     }
 
+    /// Screen position (0..1 across and down) of a view-space point.
+    fn screen(p: Vec3, fov_y: f32, aspect: f32) -> (f32, f32) {
+        let t = (fov_y * 0.5).tan();
+        (0.5 + p.x / -p.z / (t * aspect) * 0.5, 0.5 - p.y / -p.z / t * 0.5)
+    }
+
+    #[test]
+    fn tool_pose_matches_the_framing() {
+        // A pickaxe: grip three rows above its end, tip on its top row.
+        let (grip, tip) = (Vec3::new(0.0, 0.5 - 12.5 / 16.0, 0.0), Vec3::new(0.0, 0.5 - 1.5 / 16.0, 0.0));
+        let view = |p: Vec3| VIEW_GRIP + VIEW_TOOL_ROT * ((p - grip) * VIEW_TOOL_SIZE);
+        let at = |p: Vec3| screen(view(p), VIEW_FOV, 16.0 / 9.0);
+        let (g, t) = (at(grip), at(tip));
+        assert!((g.0 - 0.93).abs() < 0.01 && (g.1 - 0.99).abs() < 0.01, "grip in the bottom right corner: {g:?}");
+        assert!((t.0 - 0.86).abs() < 0.01 && (t.1 - 0.59).abs() < 0.01, "head above it, leaning in: {t:?}");
+        // The point (the head's -X end) aims in toward the crosshair.
+        let point = at(Vec3::new(0.5 / 16.0 - 0.5, 0.5 - 5.5 / 16.0, 0.0));
+        assert!(point.0 < t.0 - 0.05 && (0.7..0.85).contains(&point.0), "{point:?}");
+        // Square to the body: the plane runs forward (its normal points
+        // sideways), the handle tips away, and the edge leads forward.
+        let (x, y, z) = (VIEW_TOOL_ROT * Vec3::X, VIEW_TOOL_ROT * Vec3::Y, VIEW_TOOL_ROT * Vec3::Z);
+        assert!(z.x.abs() > 0.9, "plane normal {z}");
+        assert!(y.z < -0.1 && y.y > 0.9, "handle {y}");
+        assert!(x.z > 0.9, "the edge (-X) points ahead: {x}");
+    }
+
+    #[test]
+    fn hand_keeps_its_place_on_screen_at_any_field_of_view() {
+        let model = ItemModel { voxels: vec![ItemVoxel { center: Vec3::ZERO, half: Vec3::splat(0.03), rect: 0 }].into(), tip: Vec3::Y * 0.4, ..Default::default() };
+        let art = ItemArt { models: vec![model], ..Default::default() };
+        let pose = Pose { equip: 1.0, swing: 1.0, ..standing() };
+        let place = |fov: f32| {
+            let mut out = ModelBatch::default();
+            // Looking down -Z, so camera-relative is view space.
+            let p = push_viewmodel(&mut out, &art, &pose, Vec3::NEG_Z, fov, 0, 0, Held::Model(ItemId(0)));
+            screen(p, fov, 16.0 / 9.0)
+        };
+        let (a, b) = (place(VIEW_FOV), place(100f32.to_radians()));
+        assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "{a:?} vs {b:?}");
+    }
+
     #[test]
     fn standing_body_fills_the_player_box() {
         let mut out = ModelBatch::default();
-        push_body(&mut out, &standing(), Vec3::ZERO, 0, 0, Held::Empty, true);
+        push_body(&mut out, &ItemArt::default(), &standing(), Vec3::ZERO, 0, 0, Held::Empty, true);
         assert_eq!(out.boxes.len(), 8);
         assert_eq!(out.casters.len(), 8);
         let mut lo = Vec3::splat(f32::MAX);
@@ -348,7 +473,7 @@ mod tests {
         let yaw = -FRAC_PI_2;
         a.update(1.0 / 60.0, DVec3::ZERO, &s, yaw, false);
         let mut out = ModelBatch::default();
-        push_body(&mut out, &a.pose(yaw, 0.0), Vec3::ZERO, 0, 0, Held::Empty, false);
+        push_body(&mut out, &ItemArt::default(), &a.pose(yaw, 0.0), Vec3::ZERO, 0, 0, Held::Empty, false);
         let head = out.casters[1];
         let front = -head.axes[2].normalize();
         assert!(front.x > 0.99, "{front}");

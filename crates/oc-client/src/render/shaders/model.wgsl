@@ -114,7 +114,7 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
     if g.shadow.x > 0.5 {
         sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
     }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), length(in.rel));
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
     return vec4<f32>(finish(apply_fog(c.rgb * l, in.rel)), 1.0);
 }
 
@@ -146,8 +146,9 @@ struct BoxIn {
 
 const BOX_SKIN: u32 = 0u;
 const BOX_BLOCK: u32 = 1u;
-const BOX_SPRITE: u32 = 2u;
+const BOX_ITEM: u32 = 3u;
 const FLAG_VIEWMODEL: u32 = 1u;
+const FLAG_EMISSIVE: u32 = 2u;
 // Skin textures are 64x64, stored as 4x4 tiles of 16x16 array layers.
 const SKIN_TILES: u32 = 4u;
 
@@ -162,6 +163,9 @@ struct BoxOut {
     @location(3) light: vec4<f32>,
     @location(4) normal: vec3<f32>,
     @location(5) rel: vec3<f32>,
+    // Traced sun visibility, per corner: the body is small, so a few
+    // hundred rays a frame stand in for one per pixel.
+    @location(6) sun: f32,
 };
 
 @vertex
@@ -173,11 +177,7 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
     let l = n + US[face] * (corner.x * 2.0 - 1.0) + VS[face] * (corner.y * 2.0 - 1.0);
     let mode = b.tex.x & 255u;
     let flags = b.tex.x >> 8u;
-    var offset = b.ax.xyz * l.x + b.ay.xyz * l.y + b.az.xyz * l.z;
-    // A flat sprite keeps only its two broad faces.
-    if mode == BOX_SPRITE && face < 4u {
-        offset = vec3<f32>(0.0);
-    }
+    let offset = b.ax.xyz * l.x + b.ay.xyz * l.y + b.az.xyz * l.z;
     let rel = b.center + offset;
     var clip = g.view_proj * vec4<f32>(rel, 1.0);
     if (flags & FLAG_VIEWMODEL) != 0u {
@@ -190,6 +190,20 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
     out.rel = rel;
     let lt = b.light;
     out.light = vec4<f32>(f32((lt >> 12u) & 15u), f32((lt >> 8u) & 15u), f32((lt >> 4u) & 15u), f32(lt & 15u)) / 15.0;
+    out.sun = 0.0;
+    if g.shadow.x > 0.5 {
+        let viewmodel = (flags & FLAG_VIEWMODEL) != 0u;
+        // The first-person arm takes the sun at the eyes: its corners can
+        // sit inside a wall the arm is drawn over.
+        let p = select(rel, vec3<f32>(0.0), viewmodel) + g.cam_frac.xyz;
+        var sun = trace_sun(p, out.normal) * sky_gate(out.light.x);
+        // Off the face, then along the light: the ray starts outside this
+        // box and only moves away from it, so it never shadows itself.
+        if sun > 0.0 && !viewmodel && occluded(p + out.normal * 0.02 + g.light_dir.xyz * 0.02, g.light_dir.xyz, 1e6) {
+            sun = 0.0;
+        }
+        out.sun = sun;
+    }
 
     // Viewed from outside a face: s runs left to right, t top to bottom.
     let st = vec2<f32>(corner.x, 1.0 - corner.y);
@@ -212,6 +226,19 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
         out.face_rect = rect;
         out.st = st * rect.zw;
         layer = b.tex.w;
+    } else if mode == BOX_ITEM {
+        // Texel coordinates from the corner's place in the box: the broad
+        // (±Z) faces show the whole rectangle, the others its edge pixels.
+        let r = b.tex.z;
+        let x0 = f32(r & 31u);
+        let y0 = f32((r >> 5u) & 31u);
+        let x1 = f32((r >> 10u) & 31u);
+        let y1 = f32((r >> 15u) & 31u);
+        out.st = vec2<f32>(mix(x0, x1, l.x * 0.5 + 0.5), mix(y1, y0, l.y * 0.5 + 0.5));
+        let ex = select(0.01, 0.5, face < 2u);
+        let ey = select(0.01, 0.5, face == 2u || face == 3u);
+        out.face_rect = vec4<f32>(x0 + ex, y0 + ey, x1 - ex, y1 - ey);
+        layer = b.tex.y;
     } else {
         out.st = st;
         if face == 2u {
@@ -242,6 +269,9 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
         let tile = vec2<u32>(floor(tiled));
         let layer = in.info.z + min(tile.y, SKIN_TILES - 1u) * SKIN_TILES + min(tile.x, SKIN_TILES - 1u);
         c = textureSampleGrad(block_tex, block_sampler, fract(tiled), layer, dx, dy);
+    } else if mode == BOX_ITEM {
+        let uv = clamp(in.st, in.face_rect.xy, in.face_rect.zw) / 16.0;
+        c = textureSampleGrad(block_tex, block_sampler, uv, in.info.z, sdx / 16.0, sdy / 16.0);
     } else {
         c = textureSampleGrad(block_tex, block_sampler, in.st, in.info.z, sdx, sdy);
     }
@@ -250,14 +280,17 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
     }
     let n = normalize(in.normal);
     let sky = in.light.x;
-    var sun_vis = sun_from_sky(sky);
-    let p = in.rel + g.cam_frac.xyz;
-    if g.shadow.x > 0.5 {
-        sun_vis = trace_sun(p, n) * sky_gate(sky);
-        if sun_vis > 0.0 && (in.info.y & FLAG_VIEWMODEL) == 0u && occluded(p + n * 0.02, g.light_dir.xyz, 1e6) {
-            sun_vis = 0.0;
+    let sun_vis = select(sun_from_sky(sky), in.sun, g.shadow.x > 0.5);
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
+    var col = c.rgb * l;
+    if (in.info.y & FLAG_EMISSIVE) != 0u {
+        if max(c.r, max(c.g, c.b)) > 0.75 {
+            // A torch's flame shines on its own...
+            col += emissive_glow(c.rgb);
+        } else {
+            // ...and lights the stick it sits on.
+            col = c.rgb * max(l, vec3<f32>(0.5, 0.4, 0.28));
         }
     }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), length(in.rel));
-    return vec4<f32>(finish(apply_fog(c.rgb * l, in.rel)), 1.0);
+    return vec4<f32>(finish(apply_fog(col, in.rel)), 1.0);
 }

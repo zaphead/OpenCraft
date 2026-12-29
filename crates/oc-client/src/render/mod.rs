@@ -21,6 +21,7 @@ pub mod config;
 mod gpu;
 pub mod lights;
 pub mod textures;
+pub mod tool_art;
 mod timer;
 pub mod ui;
 pub mod voxels;
@@ -112,7 +113,6 @@ pub struct ModelInstance {
 
 pub const MODEL_CUBE: u32 = 0;
 pub const MODEL_BILLBOARD: u32 = 1;
-pub const MODEL_SPRITE: u32 = 2;
 
 impl ModelInstance {
     pub fn pack_layers(top: u16, bottom: u16, side: u16) -> u32 {
@@ -140,11 +140,15 @@ pub struct BoxInstance {
 pub const BOX_SKIN: u32 = 0;
 /// Block-textured box: `tex[1]` = [`ModelInstance::pack_layers`].
 pub const BOX_BLOCK: u32 = 1;
-/// Flat sprite on the box's ±Z faces: `tex[1]` as for blocks.
-pub const BOX_SPRITE: u32 = 2;
+/// A box of an item's 3D model (see [`crate::fx::ItemModel`]): `tex[1]` =
+/// layer, `tex[2]` = its pixel rectangle x0 | y0 << 5 | x1 << 10 | y1 << 15.
+/// Broad faces show the rectangle, the others its edge pixels.
+pub const BOX_ITEM: u32 = 3;
 /// Drawn in front of everything (the first-person arm), and not shadowed
 /// by the body.
 pub const BOX_VIEWMODEL: u32 = 1 << 8;
+/// Bright pixels glow (a held torch's flame).
+pub const BOX_EMISSIVE: u32 = 2 << 8;
 
 impl BoxInstance {
     pub fn new(center: Vec3, axes: [Vec3; 3], light: u32, tex: [u32; 4]) -> Self {
@@ -252,6 +256,9 @@ pub struct SkyParams {
     pub underwater: bool,
     /// Player brightness setting, 0 (moody) to 1 (bright).
     pub brightness: f32,
+    /// Lunar cycle position (0 = full, 0.5 = new) and the light it gives.
+    pub moon_phase: f32,
+    pub moonlight: f32,
 }
 
 /// The outlined block: its position and the box (in block-local units).
@@ -495,6 +502,8 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     arena: QuadArena,
     meshes: FxHashMap<ChunkPos, ChunkMesh>,
+    /// Visible chunks by distance, reused between frames.
+    visible_scratch: Vec<(f32, ChunkPos)>,
     multi_draw: bool,
     screenshot: Option<PathBuf>,
     can_capture: bool,
@@ -726,6 +735,7 @@ impl Renderer {
             timer,
             arena,
             meshes: FxHashMap::default(),
+            visible_scratch: Vec::new(),
             multi_draw,
             screenshot: None,
             can_capture,
@@ -955,7 +965,7 @@ impl Renderer {
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             sun: sky.sun_dir.extend(sky.daylight).to_array(),
             sky_zenith: sky.zenith.extend(1.0).to_array(),
-            sky_horizon: sky.horizon.extend(1.0).to_array(),
+            sky_horizon: sky.horizon.extend(sky.moon_phase).to_array(),
             fog: [sky.fog_start, sky.fog_end, sky.time, if sky.underwater { 1.0 } else { 0.0 }],
             screen: [
                 self.config.width as f32,
@@ -1003,12 +1013,22 @@ impl Renderer {
         let pages = self.arena.pages.len();
         let mut draws = TerrainDraws { opaque: vec![Vec::new(); pages], cutout: vec![Vec::new(); pages], ..Default::default() };
         let size = CHUNK_SIZE as f32;
-        for (pos, mesh) in &self.meshes {
+        // Front to back, so the depth test rejects hidden fragments before
+        // they're shaded.
+        let mut visible = std::mem::take(&mut self.visible_scratch);
+        visible.clear();
+        for pos in self.meshes.keys() {
+            let rel = (pos.origin().as_dvec3() - cam.pos).as_vec3();
+            if aabb_visible(&planes, rel, rel + Vec3::splat(size)) {
+                let d = (rel + Vec3::splat(size / 2.0)).length_squared();
+                visible.push((d, *pos));
+            }
+        }
+        visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, pos) in &visible {
+            let mesh = &self.meshes[&pos];
             let rel = (pos.origin().as_dvec3() - cam.pos).as_vec3();
             let max = rel + Vec3::splat(size);
-            if !aabb_visible(&planes, rel, max) {
-                continue;
-            }
             let slot = offsets.len() as u32;
             offsets.push([rel.x, rel.y, rel.z, 0.0]);
             stats.visible_chunks += 1;
@@ -1031,6 +1051,7 @@ impl Renderer {
                 }
             }
         }
+        self.visible_scratch = visible;
         draws.translucent.sort_by(|a, b| b.0.total_cmp(&a.0));
         rebind |= self.offsets.write(&self.device, &self.queue, bytemuck::cast_slice(&offsets));
         if rebind {
@@ -1404,14 +1425,16 @@ fn light_environment(sky: &SkyParams) -> LightEnv {
     let moon_k = smoothstep(0.0, 0.12, -s);
     let warm = smoothstep(0.0, 0.5, s);
     let sun = Vec3::new(1.0, 0.42, 0.16).lerp(Vec3::new(1.0, 0.93, 0.82), warm) * 1.05 * sun_k;
-    let moon = Vec3::new(0.075, 0.095, 0.16) * moon_k;
+    // Full moon: enough to find your way; a new moon gives none at all.
+    let moon = Vec3::new(0.06, 0.07, 0.1) * moon_k * sky.moonlight;
     let (dir, color) = if s >= 0.0 { (sky.sun_dir, sun) } else { (-sky.sun_dir, moon) };
-    // Ambient follows the sky's colour, part-desaturated, with a cool floor
-    // of moonlit sky at night.
+    // Ambient follows the sky's colour, part-desaturated. At night that's
+    // the moonlit sky, down to faint starlight under a new moon.
     let sky_avg = sky.zenith * 0.6 + sky.horizon * 0.4;
     let lum = sky_avg.dot(Vec3::new(0.2126, 0.7152, 0.0722));
     let day = smoothstep(0.12, 1.0, sky.daylight);
-    let ambient = Vec3::splat(lum).lerp(sky_avg, 0.6) * 0.95 + Vec3::new(0.012, 0.016, 0.03) * (1.0 - day);
+    let night_glow = Vec3::new(0.008, 0.0095, 0.014) * sky.moonlight + Vec3::new(0.0005, 0.0006, 0.0009);
+    let ambient = Vec3::splat(lum).lerp(sky_avg, 0.6) * 0.95 + night_glow * (1.0 - day);
     LightEnv { dir, color, ambient }
 }
 

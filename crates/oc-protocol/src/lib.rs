@@ -118,6 +118,25 @@ impl WorldTime {
         let t = self.ticks as f64 + extra_seconds * self.tick_rate as f64;
         (t / self.day_length.max(1) as f64).fract()
     }
+
+    /// Where the moon is in its cycle, in [0, 1): 0 = full, 0.5 = new. It
+    /// moves on at sunrise, so a night never changes phase partway through.
+    pub fn moon_phase(&self, extra_seconds: f64) -> f64 {
+        let t = self.ticks as f64 + extra_seconds * self.tick_rate as f64;
+        let day = (t / self.day_length.max(1) as f64).floor();
+        (day / LUNAR_CYCLE_DAYS as f64).fract()
+    }
+}
+
+/// Days from one full moon to the next.
+pub const LUNAR_CYCLE_DAYS: u64 = 8;
+
+/// How much light the moon gives at `phase` (0 = full, 0.5 = new), 0..1.
+/// The lit fraction of the disc, and steeper than that: a half moon is far
+/// less than half as bright as a full one.
+pub fn moonlight(phase: f64) -> f32 {
+    let lit = (1.0 + (phase * std::f64::consts::TAU).cos()) * 0.5;
+    lit.powf(1.7) as f32
 }
 
 /// Message endpoints. Implemented by the in-process transport today and by a

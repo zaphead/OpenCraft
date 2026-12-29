@@ -110,6 +110,34 @@ fn clearance(world: &impl BlockAccess, from: DVec3, dir: DVec3, max: f64) -> f64
     best.max(0.0)
 }
 
+/// How far a held light stays from the face of a block it would poke into.
+const LIGHT_MARGIN: f64 = 0.2;
+
+/// Where a light carried from `from` (the eyes) to `to` (the hand) can
+/// shine from: `to` itself, or, when the hand pokes into a wall, the open
+/// point just short of it. A light inside a block would be shadowed by
+/// that block for every surface it reaches.
+pub fn open_point(world: &impl BlockAccess, from: DVec3, to: DVec3) -> DVec3 {
+    let v = to - from;
+    let len = v.length();
+    if len < 1e-6 {
+        return to;
+    }
+    let blocks = |b: oc_core::BlockId| {
+        let d = b.def();
+        matches!(d.shape, oc_core::block::Shape::Cube) && d.opacity > 0
+    };
+    // Eyes already inside a block (a teleport into a wall): there is no
+    // open path to judge by, so leave the light in the hand.
+    if world.block(from.floor().as_ivec3()).is_some_and(blocks) {
+        return to;
+    }
+    match raycast(world, from, v, len + LIGHT_MARGIN, blocks) {
+        Some(hit) => from + v / len * (hit.distance - LIGHT_MARGIN).clamp(0.0, len),
+        None => to,
+    }
+}
+
 impl CameraRig {
     pub fn cycle(&mut self) {
         self.mode = self.mode.next();
@@ -195,6 +223,23 @@ mod tests {
             v = rig.update(0.05, eye, yaw, pitch, 1.0, world, true);
         }
         v
+    }
+
+    #[test]
+    fn held_light_stays_out_of_walls() {
+        let stone = oc_core::blocks::STONE;
+        let world = Blocks(HashMap::from([(IVec3::new(0, 10, -1), stone)]));
+        let eye = DVec3::new(0.5, 10.5, 0.4);
+        // Hand 0.8 ahead would sit inside the stone at z in [-1, 0].
+        let p = open_point(&world, eye, eye - DVec3::Z * 0.8);
+        assert!(world.block(p.floor().as_ivec3()) == Some(oc_core::blocks::AIR), "{p}");
+        assert!((p.z - LIGHT_MARGIN).abs() < 1e-6, "{p}");
+        // In the open it stays in the hand.
+        let free = eye + DVec3::Z * 0.8;
+        assert_eq!(open_point(&world, eye, free), free);
+        // From inside a block there is nothing to judge by.
+        let buried = DVec3::new(0.5, 10.5, -0.5);
+        assert_eq!(open_point(&world, buried, buried + DVec3::Z * 0.8), buried + DVec3::Z * 0.8);
     }
 
     #[test]

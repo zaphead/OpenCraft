@@ -1,9 +1,12 @@
 //! Client-side visuals for gameplay: dropped items, pickup animations,
 //! block particles, crack overlays, and item icons for the UI.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{DVec3, IVec3, Vec3};
+use glam::Affine3A;
+use oc_core::block::Shape;
 use oc_core::item::ItemKind;
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{BlockId, ItemId, ItemStack};
@@ -12,7 +15,127 @@ use rustc_hash::FxHashMap;
 
 use crate::render::textures::{CRACK_NAMES, CRACK_STAGES, TextureSet};
 use crate::render::ui::UiBatch;
-use crate::render::{MODEL_BILLBOARD, MODEL_CUBE, MODEL_SPRITE, ModelBatch, ModelInstance};
+use crate::render::textures::TEX_SIZE;
+use crate::render::tool_art;
+use std::f32::consts::FRAC_PI_4;
+use crate::render::{BOX_EMISSIVE, BOX_ITEM, BoxInstance, MODEL_BILLBOARD, MODEL_CUBE, ModelBatch, ModelInstance};
+
+/// One box of an item's 3D model: a run of pixels from its sprite, extruded.
+/// Positions are in item space, where the sprite spans -0.5..0.5.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemVoxel {
+    pub center: Vec3,
+    pub half: Vec3,
+    /// Pixel rectangle x0 | y0 << 5 | x1 << 10 | y1 << 15 (ends exclusive).
+    pub rect: u32,
+}
+
+/// How an item sits in the hand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hold {
+    /// Gripped by its handle, head up: tools, sticks and torches.
+    #[default]
+    Handle,
+    /// Held up flat: materials such as coal.
+    Flat,
+}
+
+/// An item drawn in 3D: its sprite extruded into a solid of pixel boxes.
+#[derive(Clone, Debug, Default)]
+pub struct ItemModel {
+    pub layer: u16,
+    pub voxels: Arc<[ItemVoxel]>,
+    /// Bright pixels glow (a torch's flame).
+    pub emissive: bool,
+    pub hold: Hold,
+    /// Where the hand closes, in item space: near the handle's end.
+    pub grip: Vec3,
+    /// The top of the drawing (a torch's flame).
+    pub tip: Vec3,
+}
+
+impl ItemModel {
+    /// Adds the model's boxes, placed by `frame` (item space to
+    /// camera-relative), with box `flags` (e.g. [`crate::render::BOX_VIEWMODEL`]).
+    pub fn push(&self, out: &mut Vec<BoxInstance>, frame: Affine3A, light: u32, flags: u32) {
+        let flags = flags | if self.emissive { BOX_EMISSIVE } else { 0 };
+        for v in self.voxels.iter() {
+            let center = frame.transform_point3(v.center);
+            let axes = [
+                frame.transform_vector3(Vec3::X * v.half.x),
+                frame.transform_vector3(Vec3::Y * v.half.y),
+                frame.transform_vector3(Vec3::Z * v.half.z),
+            ];
+            out.push(BoxInstance::new(center, axes, light, [BOX_ITEM | flags, self.layer as u32, v.rect, 0]));
+        }
+    }
+}
+
+/// Extrudes a 16×16 RGBA sprite into pixel boxes, each opaque pixel
+/// `depth[y * 16 + x]` pixels thick (centred on the sprite's plane): each
+/// row's runs of equally thick pixels become boxes, and runs repeated on
+/// the rows below merge into one taller box.
+pub fn extrude(rgba: &[u8], depth: &[f32; 256]) -> Vec<ItemVoxel> {
+    let n = TEX_SIZE as usize;
+    let thick = |x: usize, y: usize| if rgba.get((y * n + x) * 4 + 3).is_some_and(|&a| a >= 128) { depth[y * n + x] } else { 0.0 };
+    // (x0, x1, y0, y1, depth) runs, ends exclusive.
+    let mut runs: Vec<(usize, usize, usize, usize, f32)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for y in 0..n {
+        let mut row = Vec::new();
+        let mut x = 0;
+        while x < n {
+            let d = thick(x, y);
+            if d > 0.0 {
+                let start = x;
+                while x < n && thick(x, y) == d {
+                    x += 1;
+                }
+                row.push((start, x, d));
+            } else {
+                x += 1;
+            }
+        }
+        let mut still_open = Vec::new();
+        for (x0, x1, d) in row {
+            match open.iter().position(|&i| runs[i].0 == x0 && runs[i].1 == x1 && runs[i].3 == y && runs[i].4 == d) {
+                Some(k) => {
+                    let i = open.remove(k);
+                    runs[i].3 = y + 1;
+                    still_open.push(i);
+                }
+                None => {
+                    runs.push((x0, x1, y, y + 1, d));
+                    still_open.push(runs.len() - 1);
+                }
+            }
+        }
+        open = still_open;
+    }
+    let px = 1.0 / n as f32;
+    runs.into_iter()
+        .map(|(x0, x1, y0, y1, d)| ItemVoxel {
+            center: Vec3::new((x0 + x1) as f32 * 0.5 * px - 0.5, 0.5 - (y0 + y1) as f32 * 0.5 * px, 0.0),
+            half: Vec3::new((x1 - x0) as f32 * 0.5 * px, (y1 - y0) as f32 * 0.5 * px, d * 0.5 * px),
+            rect: x0 as u32 | (y0 as u32) << 5 | (x1 as u32) << 10 | (y1 as u32) << 15,
+        })
+        .collect()
+}
+
+/// A sprite's grip (three pixels up from its lowest row, the centre of
+/// that row's pixels) and tip (the centre of its top row), in item space.
+fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
+    let n = TEX_SIZE as usize;
+    let rows: Vec<usize> = (0..n).filter(|&y| (0..n).any(|x| rgba.get((y * n + x) * 4 + 3).is_some_and(|&a| a >= 128))).collect();
+    let (Some(&top), Some(&bottom)) = (rows.first(), rows.last()) else { return (Vec3::ZERO, Vec3::ZERO) };
+    let centre = |y: usize| {
+        let xs: Vec<usize> = (0..n).filter(|&x| rgba.get((y * n + x) * 4 + 3).is_some_and(|&a| a >= 128)).collect();
+        let x = xs.iter().sum::<usize>() as f32 / xs.len().max(1) as f32 + 0.5;
+        Vec3::new(x / n as f32 - 0.5, 0.5 - (y as f32 + 0.5) / n as f32, 0.0)
+    };
+    let grip_row = rows.iter().copied().rev().find(|&y| y + 3 <= bottom).unwrap_or(bottom);
+    (centre(grip_row), centre(top))
+}
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.
 #[derive(Clone, Default)]
@@ -24,6 +147,8 @@ pub struct ItemArt {
     pub cracks: [u16; CRACK_STAGES],
     /// First of the player skin's 16 layers.
     pub skin: u16,
+    /// Per item: its 3D model, for everything that isn't drawn as a cube.
+    pub models: Vec<ItemModel>,
 }
 
 impl ItemArt {
@@ -40,7 +165,29 @@ impl ItemArt {
                 _ => t.layer(i.def().texture),
             })
             .collect();
-        Self { block_faces, sprites, cracks: CRACK_NAMES.map(|n| t.layer(n)), skin: t.layer("skin_0") }
+        let models = ItemId::all()
+            .map(|i| {
+                // A torch is a square stick; tools are extruded from their
+                // upright profiles, thicker at the head; materials are flat.
+                let (layer, depth, emissive, hold) = match i.block() {
+                    Some(b) if b.def().shape == Shape::Cube => return ItemModel::default(),
+                    Some(b) => (t.layer(b.def().textures.side), [2.0; 256], b.def().emission.iter().any(|&e| e > 0), Hold::Handle),
+                    None => match tool_art::by_icon(i.def().texture) {
+                        Some(tool) => (t.layer(tool.model), tool.depth(), false, Hold::Handle),
+                        None => (t.layer(i.def().texture), [1.0; 256], false, Hold::Flat),
+                    },
+                };
+                let Some(px) = t.mips.first().and_then(|m| m.get(layer as usize)) else { return ItemModel::default() };
+                let (grip, tip) = anchors(px);
+                ItemModel { layer, voxels: extrude(px, &depth).into(), emissive, hold, grip, tip }
+            })
+            .collect();
+        Self { block_faces, sprites, cracks: CRACK_NAMES.map(|n| t.layer(n)), skin: t.layer("skin_0"), models }
+    }
+
+    /// The item's 3D model (empty for cube blocks and unknown items).
+    pub fn model(&self, i: ItemId) -> Option<&ItemModel> {
+        self.models.get(i.0 as usize).filter(|m| !m.voxels.is_empty())
     }
 
     pub fn faces(&self, b: BlockId) -> [u16; 3] {
@@ -202,45 +349,45 @@ impl DroppedItems {
     }
 }
 
-/// A dropped stack as a few small spinning cubes or a turning sprite.
+/// A dropped stack as a few small spinning cubes or 3D item models.
 fn push_item(out: &mut ModelBatch, art: &ItemArt, stack: &ItemStack, pos: DVec3, rot: f32, scale: f32, light: u32, eye: DVec3) {
     let copies = match stack.count {
         0..=1 => 1,
         2..=16 => 2,
         _ => 3,
     };
+    if let Some(model) = art.model(stack.item) {
+        let size = 0.44 * scale;
+        // Tools lie at the slant of their icons, handle down to the left.
+        let tilt = if model.hold == Hold::Handle { -FRAC_PI_4 } else { 0.0 };
+        for k in 0..copies.min(2) {
+            // A second copy fanned out behind the first.
+            let offset = DVec3::new(k as f64 * 0.06, k as f64 * 0.04, 0.0);
+            let center = (pos + offset + DVec3::Y * (size * 0.62) as f64 - eye).as_vec3();
+            let frame = Affine3A::from_translation(center)
+                * Affine3A::from_rotation_y(rot + k as f32 * 0.5)
+                * Affine3A::from_translation(Vec3::Z * k as f32 * -0.05)
+                * Affine3A::from_rotation_z(tilt)
+                * Affine3A::from_scale(Vec3::splat(size));
+            model.push(&mut out.boxes, frame, light, 0);
+        }
+        return;
+    }
+    let Some(b) = stack.item.block() else { return };
+    let [top, bottom, side] = art.faces(b);
+    let half = 0.125 * scale;
     for k in 0..copies {
         let offset = DVec3::new(k as f64 * 0.07, k as f64 * 0.05, -(k as f64) * 0.06);
-        match stack.item.block() {
-            Some(b) => {
-                let [top, bottom, side] = art.faces(b);
-                let half = 0.125 * scale;
-                let center = (pos + offset + DVec3::Y * half as f64 - eye).as_vec3();
-                out.cubes.push(ModelInstance {
-                    center: center.to_array(),
-                    size: half,
-                    rot,
-                    kind: MODEL_CUBE,
-                    layers: ModelInstance::pack_layers(top, bottom, side),
-                    light,
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                });
-            }
-            None => {
-                let half = 0.22 * scale;
-                let center = (pos + offset + DVec3::Y * half as f64 - eye).as_vec3();
-                let layer = art.sprite(stack.item);
-                out.sprites.push(ModelInstance {
-                    center: center.to_array(),
-                    size: half,
-                    rot,
-                    kind: MODEL_SPRITE,
-                    layers: ModelInstance::pack_layers(layer, layer, layer),
-                    light,
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                });
-            }
-        }
+        let center = (pos + offset + DVec3::Y * half as f64 - eye).as_vec3();
+        out.cubes.push(ModelInstance {
+            center: center.to_array(),
+            size: half,
+            rot,
+            kind: MODEL_CUBE,
+            layers: ModelInstance::pack_layers(top, bottom, side),
+            light,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+        });
     }
 }
 
@@ -413,6 +560,40 @@ impl Particles {
 mod tests {
     use super::*;
     use oc_core::blocks::*;
+
+    #[test]
+    fn extrusion_covers_every_opaque_pixel_once() {
+        // An L: a 3-wide bar on rows 2..5 and a 6-wide foot on row 5.
+        let mut px = vec![0u8; 16 * 16 * 4];
+        let mut set = |x: usize, y: usize| px[(y * 16 + x) * 4 + 3] = 255;
+        for y in 2..5 {
+            for x in 4..7 {
+                set(x, y);
+            }
+        }
+        for x in 4..10 {
+            set(x, 5);
+        }
+        let v = extrude(&px, &[2.0; 256]);
+        assert_eq!(v.len(), 2, "the bar's rows merge into one box: {v:?}");
+        let area: f32 = v.iter().map(|b| b.half.x * b.half.y * 4.0 * 256.0).sum();
+        assert!((area - 15.0).abs() < 1e-3, "covers the 15 pixels: {area}");
+        assert!(v.iter().all(|b| (b.half.z - 1.0 / 16.0).abs() < 1e-6), "2 pixels deep");
+        // The bar's box is the 3x3 rectangle at (4, 2).
+        assert!(v.contains(&ItemVoxel {
+            center: Vec3::new(5.5 / 16.0 - 0.5, 0.5 - 3.5 / 16.0, 0.0),
+            half: Vec3::new(1.5 / 16.0, 1.5 / 16.0, 1.0 / 16.0),
+            rect: 4 | 2 << 5 | 7 << 10 | 5 << 15,
+        }));
+        assert!(extrude(&[0u8; 16 * 16 * 4], &[1.0; 256]).is_empty());
+        // Thicker pixels split a run, and the grip sits near the bottom.
+        let mut depth = [2.0; 256];
+        depth[5 * 16 + 9] = 1.0;
+        assert_eq!(extrude(&px, &depth).len(), 3);
+        let (grip, tip) = anchors(&px);
+        assert!((grip.y - (0.5 - 2.5 / 16.0)).abs() < 1e-6, "three rows up from row 5: {grip}");
+        assert!((tip.y - (0.5 - 2.5 / 16.0)).abs() < 1e-6 && (tip.x - (5.5 / 16.0 - 0.5)).abs() < 1e-6, "{tip}");
+    }
 
     struct Floor;
     impl BlockAccess for Floor {

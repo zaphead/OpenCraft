@@ -144,6 +144,9 @@ impl Server {
                 let pos = p.block_pos(["x", "y", "z"], origin).ok_or("bad position")?;
                 let block = p.block("block").ok_or("bad block")?;
                 if self.set_blocks(&[(pos, block)]) == 1 {
+                    if !block.is_opaque() {
+                        self.pop_unsupported(pos, false);
+                    }
                     Ok(Some(format!("Set {} at {} {} {}", block.def().name, pos.x, pos.y, pos.z)))
                 } else {
                     Err("that position isn't loaded".into())
@@ -170,6 +173,13 @@ impl Server {
                 let n = self.set_blocks(&changes);
                 if n == 0 {
                     return Err("that area isn't loaded".into());
+                }
+                // Torches on the faces of what was cleared fall, as they would
+                // if the blocks were broken by hand (in or next to the area).
+                if !block.is_opaque() {
+                    for &(pos, _) in &changes {
+                        self.pop_unsupported(pos, false);
+                    }
                 }
                 Ok(Some(format!("Filled {n} blocks with {}", block.def().name)))
             }

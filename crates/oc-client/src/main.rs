@@ -71,6 +71,9 @@ pub struct Args {
     /// Uncapped frame rate.
     #[arg(long)]
     pub no_vsync: bool,
+    /// Cap the frame rate (0 = no cap).
+    #[arg(long)]
+    pub max_fps: Option<u16>,
     /// Lighting quality: potato, low, medium, high or ultra.
     #[arg(long)]
     pub lighting: Option<String>,
@@ -100,12 +103,20 @@ pub struct Args {
     /// Camera to start in: first, shoulder or front (F5 cycles in game).
     #[arg(long, value_parser = parse_camera)]
     pub camera: Option<camera::CameraMode>,
+    /// Look direction once the world loads: "yaw,pitch" in degrees (yaw 0
+    /// faces north, -Z; positive pitch looks up). For captures.
+    #[arg(long, hide = true, value_parser = parse_look, allow_hyphen_values = true)]
+    pub look: Option<(f32, f32)>,
     /// Hold the attack button once the world loads (for captures).
     #[arg(long, hide = true)]
     pub hold_attack: bool,
     /// Hold the walk-forward key once the world loads (for captures).
     #[arg(long, hide = true)]
     pub hold_forward: bool,
+    /// Drop this many of the held item, one a frame, once the world loads
+    /// (for captures).
+    #[arg(long, hide = true, default_value_t = 0)]
+    pub drop: u32,
     /// Show the debug overlay (F3) from the start.
     #[arg(long, hide = true)]
     pub debug_overlay: bool,
@@ -151,6 +162,9 @@ impl Args {
         }
         if let Some(v) = self.brightness {
             s.brightness = v;
+        }
+        if let Some(v) = self.max_fps {
+            s.max_fps = v;
         }
         if self.no_vsync {
             s.vsync = false;
@@ -232,7 +246,9 @@ fn main() -> Result<()> {
         open_screen: args.open_screen.clone(),
         hold_attack: args.hold_attack,
         hold_forward: args.hold_forward,
+        drop: args.drop,
         camera: args.camera,
+        look: args.look,
         debug_overlay: args.debug_overlay,
         exec: args.exec.clone(),
     };
@@ -245,6 +261,12 @@ fn main() -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn parse_look(s: &str) -> Result<(f32, f32), String> {
+    let (y, p) = s.split_once(',').ok_or("expected yaw,pitch")?;
+    let num = |v: &str| v.trim().parse::<f32>().map_err(|e| e.to_string());
+    Ok((num(y)?, num(p)?))
 }
 
 fn parse_camera(s: &str) -> Result<camera::CameraMode, String> {

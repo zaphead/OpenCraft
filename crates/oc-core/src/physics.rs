@@ -62,6 +62,17 @@ impl InputCmd {
     pub fn has(&self, b: u8) -> bool {
         self.buttons & b != 0
     }
+
+    /// Makes a command from an untrusted client safe to simulate: finite look
+    /// angles, yaw wrapped to a turn, pitch within straight up and down.
+    pub fn sanitize(&mut self) {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        self.yaw = if self.yaw.is_finite() { self.yaw.rem_euclid(TAU) } else { 0.0 };
+        self.pitch = if self.pitch.is_finite() { self.pitch.clamp(-FRAC_PI_2, FRAC_PI_2) } else { 0.0 };
+        self.forward = self.forward.clamp(-1, 1);
+        self.strafe = self.strafe.clamp(-1, 1);
+        self.speed_level = self.speed_level.min(SPECTATOR_SPEEDS.len() as u8 - 1);
+    }
 }
 
 /// How a player interacts with the world.
@@ -466,6 +477,20 @@ mod tests {
         assert!(s.on_ground);
         assert!((s.pos.y - 0.0).abs() < 1e-9, "y = {}", s.pos.y);
         assert_eq!(s.vel.y, 0.0);
+    }
+
+    #[test]
+    fn hostile_input_cannot_corrupt_the_state() {
+        let w = world();
+        let mut s = PlayerState { pos: DVec3::new(0.5, 1.0, 0.5), ..Default::default() };
+        for (yaw, pitch) in [(f32::NAN, 0.0), (f32::INFINITY, f32::NAN), (1e30, -1e30)] {
+            let mut cmd = InputCmd { yaw, pitch, forward: i8::MAX, strafe: i8::MIN, speed_level: u8::MAX, ..Default::default() };
+            cmd.sanitize();
+            assert!(cmd.yaw.is_finite() && cmd.pitch.abs() <= std::f32::consts::FRAC_PI_2);
+            assert_eq!((cmd.forward, cmd.strafe), (1, -1));
+            step(&mut s, &cmd, &w);
+            assert!(s.pos.is_finite() && s.vel.is_finite(), "{s:?}");
+        }
     }
 
     #[test]

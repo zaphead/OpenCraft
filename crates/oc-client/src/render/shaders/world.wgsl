@@ -131,7 +131,7 @@ fn forward(albedo: vec3<f32>, in: VsOut, traced: bool) -> vec3<f32> {
     if traced && g.shadow.x > 0.5 {
         sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
     }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), length(in.rel));
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
     var c = albedo * (0.5 + 0.5 * in.ao) * l;
     if in.emissive == 1u {
         c += emissive_glow(albedo);

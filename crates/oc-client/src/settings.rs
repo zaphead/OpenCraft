@@ -243,6 +243,12 @@ pub struct Settings {
     /// 0 = moody (physically dark), 1 = bright (see in the dark).
     pub brightness: f32,
     pub vsync: bool,
+    /// Frame cap (0 = none). Holding a rate the GPU can sustain is smoother
+    /// than swinging between the display's rate and half of it.
+    pub max_fps: u16,
+    /// With vsync and no cap: drop to half the display's rate while the GPU
+    /// can't keep up with the full rate.
+    pub smooth_fps: bool,
     pub fullscreen: bool,
     /// 0 = automatic, else pixels per GUI unit.
     pub gui_scale: u8,
@@ -254,6 +260,34 @@ pub struct Settings {
     pub lighting: crate::render::LightingConfig,
 }
 
+/// The frame caps the settings screen cycles through (with vsync on).
+pub const FPS_CAPS: [u16; 6] = [30, 60, 90, 120, 144, 240];
+
+impl Settings {
+    /// "Smooth", "VSync", a cap, or "Unlimited" (vsync off, no cap).
+    pub fn frame_rate_label(&self) -> String {
+        match (self.vsync, self.max_fps) {
+            (false, _) => "Unlimited".into(),
+            (true, 0) if self.smooth_fps => "Smooth".into(),
+            (true, 0) => "VSync".into(),
+            (true, n) => format!("{n} FPS"),
+        }
+    }
+
+    /// The next frame-rate choice: Smooth, VSync, each cap, then Unlimited.
+    pub fn cycle_frame_rate(&mut self) {
+        (self.vsync, self.max_fps, self.smooth_fps) = match (self.vsync, self.max_fps) {
+            (false, _) => (true, 0, true),
+            (true, 0) if self.smooth_fps => (true, 0, false),
+            (true, 0) => (true, FPS_CAPS[0], false),
+            (true, n) => match FPS_CAPS.iter().position(|&c| c > n) {
+                Some(i) => (true, FPS_CAPS[i], false),
+                None => (false, 0, false),
+            },
+        };
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -263,6 +297,8 @@ impl Default for Settings {
             view_vertical: 4,
             brightness: 0.35,
             vsync: true,
+            max_fps: 0,
+            smooth_fps: true,
             fullscreen: false,
             gui_scale: 0,
             show_fps: false,
@@ -294,6 +330,9 @@ impl Settings {
         self.view_vertical = self.view_vertical.clamp(VIEW_VERTICAL_RANGE.0, VIEW_VERTICAL_RANGE.1);
         self.brightness = fin(self.brightness, d.brightness).clamp(0.0, 1.0);
         self.gui_scale = self.gui_scale.min(MAX_GUI_SCALE);
+        if self.max_fps != 0 {
+            self.max_fps = self.max_fps.clamp(15, 1000);
+        }
         self.mouse_sensitivity =
             fin(self.mouse_sensitivity, d.mouse_sensitivity).clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1);
         self.player_name = sanitize_name(&self.player_name);
@@ -366,6 +405,21 @@ pub fn sanitize_name(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_rate_cycle_visits_every_choice_and_wraps() {
+        let mut s = Settings::default();
+        let mut labels = vec![s.frame_rate_label()];
+        for _ in 0..FPS_CAPS.len() + 3 {
+            s.cycle_frame_rate();
+            labels.push(s.frame_rate_label());
+        }
+        assert_eq!(labels.first().unwrap(), "Smooth");
+        assert_eq!(labels[1], "VSync");
+        assert_eq!(labels[2], "30 FPS");
+        assert_eq!(labels[labels.len() - 2], "Unlimited");
+        assert_eq!(labels.last().unwrap(), "Smooth", "wraps around: {labels:?}");
+    }
 
     #[test]
     fn defaults_swap_sprint_and_sneak() {

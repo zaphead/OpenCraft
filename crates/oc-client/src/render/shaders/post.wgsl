@@ -93,7 +93,7 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
         let b = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb / 6.0;
         c = mix(c, b, g.post.y);
     }
-    var o = tonemap(c * exposure[0]);
+    var o = tonemap(night_vision(c) * exposure[0]);
     // Dither away banding in dark gradients (night sky, fog).
     let n = ign(in.clip.xy + vec2<f32>(f32(g.cam_floor.w % 64) * 7.0)) - 0.5;
     o += vec3<f32>(n / 255.0) * (1.0 - o);

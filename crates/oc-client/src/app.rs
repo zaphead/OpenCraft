@@ -9,7 +9,7 @@ use oc_core::ViewDistance;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
@@ -47,7 +47,9 @@ pub struct AppOptions {
     pub open_screen: Option<String>,
     pub hold_attack: bool,
     pub hold_forward: bool,
+    pub drop: u32,
     pub camera: Option<crate::camera::CameraMode>,
+    pub look: Option<(f32, f32)>,
     pub debug_overlay: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
@@ -90,6 +92,9 @@ pub struct App {
     launch: Option<Launch>,
     grabbed: bool,
     focused: bool,
+    /// The window is fully covered or minimized.
+    occluded: bool,
+    pacing: Pacing,
     last_frame: Instant,
     started: Instant,
     /// Settings changed since the last save.
@@ -103,13 +108,28 @@ struct Capture {
     path: PathBuf,
     ready_since: Option<Instant>,
     requested: bool,
+    /// Per-frame timings (ms) while waiting to capture: interval, update,
+    /// scene build, render submit.
+    frames: Vec<[f32; 4]>,
+}
+
+/// Mean, 50th, 99th percentile and max of one column of capture timings.
+fn timing_summary(frames: &[[f32; 4]], col: usize) -> String {
+    let mut v: Vec<f32> = frames.iter().map(|f| f[col]).collect();
+    if v.is_empty() {
+        return "-".into();
+    }
+    v.sort_by(f32::total_cmp);
+    let pick = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
+    let mean = v.iter().sum::<f32>() / v.len() as f32;
+    format!("mean {mean:.2} p50 {:.2} p99 {:.2} max {:.2}", pick(0.5), pick(0.99), v[v.len() - 1])
 }
 
 impl App {
     pub fn new(mut opts: AppOptions) -> Self {
         let launch = std::mem::replace(&mut opts.launch, Launch::Title);
         let settings = opts.settings.clone();
-        let capture = opts.screenshot.clone().map(|path| Capture { path, ready_since: None, requested: false });
+        let capture = opts.screenshot.clone().map(|path| Capture { path, ready_since: None, requested: false, frames: Vec::new() });
         Self {
             launch: Some(launch),
             settings,
@@ -121,6 +141,8 @@ impl App {
             session: None,
             grabbed: false,
             focused: true,
+            occluded: false,
+            pacing: Pacing::default(),
             last_frame: Instant::now(),
             started: Instant::now(),
             settings_dirty: false,
@@ -150,6 +172,7 @@ impl App {
         let table = BlockTable::new(|name| texture_set.layer(name));
         let art = Arc::new(ItemArt::new(&texture_set));
         let gpu = GpuInfo { present_mode: format!("{:?}", renderer.present_mode()), adapter: renderer.adapter_summary() };
+        self.pacing.refresh = refresh_period(&window);
         self.gfx = Some(Gfx { window, renderer, gpu, table, art });
 
         match self.launch.take().unwrap_or(Launch::Title) {
@@ -350,8 +373,12 @@ impl App {
 
     fn frame(&mut self) -> anyhow::Result<()> {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.25);
+        let mut update_ms = 0.0;
+        let interval = now - self.last_frame;
+        let dt = interval.as_secs_f32().min(0.25);
         self.last_frame = now;
+        let smooth = self.settings.vsync && self.settings.max_fps == 0 && self.settings.smooth_fps && !(self.occluded && self.capture.is_none());
+        self.pacing.frame(smooth, interval);
         let (w, h) = self.gfx.as_ref().map(|g| g.renderer.size()).unwrap_or((1, 1));
         let s = self.settings.resolved_gui_scale(h);
         let (wf, hf) = (w as f32, h as f32);
@@ -384,6 +411,13 @@ impl App {
             {
                 self.input.key(k, true, true);
             }
+            if self.opts.drop > 0 {
+                self.opts.drop -= 1;
+                sess.game.drop_held();
+            }
+            if let Some((yaw, pitch)) = self.opts.look.take() {
+                sess.game.set_look(yaw.to_radians(), pitch.to_radians());
+            }
             if let Some(mode) = self.opts.camera.take() {
                 sess.game.set_camera_mode(mode);
             }
@@ -400,6 +434,7 @@ impl App {
             }
             let screen_input = self.menus.is_empty() && self.focused;
             sess.game.update(dt, &self.input, controls, screen_input, &mut self.gui.clipboard, (s, wf, hf), &mut gfx.renderer);
+            update_ms = now.elapsed().as_secs_f32() * 1000.0;
             if !sess.reported_loaded && sess.game.is_idle() {
                 sess.reported_loaded = true;
                 tracing::info!(secs = format!("{:.2}", sess.started.elapsed().as_secs_f32()), "view fully loaded and meshed");
@@ -451,8 +486,19 @@ impl App {
         let gfx = self.gfx.as_mut().expect("graphics initialised");
         match &mut self.session {
             Some(sess) => {
-                let stats = gfx.renderer.render(&sess.game.frame(&self.ui))?;
+                let t_build = Instant::now();
+                let input = sess.game.frame(&self.ui);
+                let t_render = Instant::now();
+                let stats = gfx.renderer.render(&input)?;
+                let t_end = Instant::now();
                 sess.game.set_render_stats(stats);
+                if let Some(c) = &mut self.capture
+                    && c.ready_since.is_some()
+                    && !c.requested
+                {
+                    let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1000.0;
+                    c.frames.push([dt * 1000.0, update_ms, ms(t_build, t_render), ms(t_render, t_end)]);
+                }
             }
             None => {
                 let t = self.started.elapsed().as_secs_f32();
@@ -463,7 +509,7 @@ impl App {
                         pitch: 0.28,
                         fov_y: 70f32.to_radians(),
                     },
-                    sky: game::sky_params(0.06, ViewDistance { horizontal: 12, vertical: 4 }, false, t, 0.0),
+                    sky: game::sky_params(0.06, 0.0, ViewDistance { horizontal: 12, vertical: 4 }, false, t, 0.0),
                     selection: None,
                     models: &ModelBatch::default(),
                     ui: &self.ui,
@@ -489,7 +535,10 @@ impl App {
             Some(s) => s.game.is_idle(),
             None => true,
         };
-        if !ready {
+        // Walking forward keeps streaming in new chunks: count from the first
+        // time the world was idle.
+        let moving = self.opts.hold_forward && c.ready_since.is_some();
+        if !ready && !moving {
             c.ready_since = None;
             return;
         }
@@ -499,6 +548,17 @@ impl App {
         {
             gfx.renderer.request_screenshot(c.path.clone());
             c.requested = true;
+            // Skip the first second: streaming and shader warm-up.
+            let skip = c.frames.len().min(60);
+            let f = &c.frames[skip..];
+            tracing::info!(
+                frames = f.len(),
+                interval = timing_summary(f, 0),
+                update = timing_summary(f, 1),
+                build = timing_summary(f, 2),
+                render = timing_summary(f, 3),
+                "capture frame timings (ms)"
+            );
         }
     }
 
@@ -558,8 +618,15 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 if let Some(g) = &mut self.gfx {
                     g.renderer.resize(size.width, size.height);
+                    self.pacing.refresh = refresh_period(&g.window);
                 }
             }
+            WindowEvent::Moved(_) => {
+                if let Some(g) = &self.gfx {
+                    self.pacing.refresh = refresh_period(&g.window);
+                }
+            }
+            WindowEvent::Occluded(occluded) => self.occluded = occluded,
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if !focused {
@@ -631,9 +698,36 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(g) = &self.gfx else { return };
+        // Hidden behind other windows: tick slowly instead of rendering
+        // frames nobody sees.
+        let period = if self.occluded && self.capture.is_none() {
+            Some(Duration::from_millis(100))
+        } else if self.settings.max_fps > 0 {
+            Some(Duration::from_secs_f64(1.0 / self.settings.max_fps as f64))
+        } else if self.pacing.half {
+            self.pacing.refresh.map(|r| r * 2)
+        } else {
+            None
+        };
+        match period {
+            Some(p) => {
+                // With vsync, aim a little early: the present waits for the
+                // next refresh anyway, which keeps frames on the beat.
+                let slack = if self.settings.vsync { Duration::from_micros(1500) } else { Duration::ZERO };
+                let due = self.last_frame + p.saturating_sub(slack);
+                if Instant::now() >= due {
+                    el.set_control_flow(ControlFlow::Poll);
+                    g.window.request_redraw();
+                } else {
+                    el.set_control_flow(ControlFlow::WaitUntil(due));
+                }
+            }
+            None => {
+                el.set_control_flow(ControlFlow::Poll);
+                g.window.request_redraw();
+            }
         }
     }
 
@@ -649,5 +743,109 @@ mod tests {
         let s = super::chrono_stamp();
         assert_eq!(s.len(), 15);
         assert!(s.starts_with("20"));
+    }
+}
+
+/// The display's refresh period, where the monitor reports one.
+fn refresh_period(window: &Window) -> Option<Duration> {
+    let mhz = window.current_monitor()?.refresh_rate_millihertz()?;
+    (mhz >= 20_000).then(|| Duration::from_secs_f64(1000.0 / mhz as f64))
+}
+
+/// "Smooth" frame pacing: when the GPU keeps missing the display's refresh,
+/// frames alternate between one and two refreshes, which reads as judder.
+/// Then run at exactly half the rate. While at half rate nothing says whether
+/// the full rate would fit again (the GPU clocks down), so it tries the full
+/// rate now and then, backing off while the scene stays heavy.
+#[derive(Default)]
+struct Pacing {
+    refresh: Option<Duration>,
+    half: bool,
+    /// Frames and missed refreshes in the current window (at the full rate).
+    frames: u32,
+    missed: u32,
+    window_start: Option<Instant>,
+    /// When the rate last changed.
+    changed: Option<Instant>,
+    /// How long to stay at half rate before trying the full rate again.
+    probe_wait: Duration,
+}
+
+impl Pacing {
+    const WINDOW: Duration = Duration::from_millis(750);
+    /// Share of frames that may miss a refresh before the rate halves.
+    const MISS_SHARE: f32 = 0.15;
+    const PROBE_MIN: Duration = Duration::from_secs(3);
+    const PROBE_MAX: Duration = Duration::from_secs(60);
+
+    /// Called once per frame with the time since the previous one.
+    fn frame(&mut self, enabled: bool, interval: Duration) {
+        let Some(refresh) = self.refresh.filter(|_| enabled) else {
+            *self = Self { refresh: self.refresh, ..Default::default() };
+            return;
+        };
+        let now = Instant::now();
+        let since_change = self.changed.map_or(Duration::MAX, |t| now - t);
+        if self.half {
+            if since_change >= self.probe_wait.max(Self::PROBE_MIN) {
+                self.half = false;
+                self.changed = Some(now);
+                self.window_start = None;
+            }
+            return;
+        }
+        let start = *self.window_start.get_or_insert(now);
+        self.frames += 1;
+        if interval > refresh.mul_f32(1.5) {
+            self.missed += 1;
+        }
+        if now - start < Self::WINDOW {
+            return;
+        }
+        let share = self.missed as f32 / self.frames.max(1) as f32;
+        (self.frames, self.missed, self.window_start) = (0, 0, None);
+        if share > Self::MISS_SHARE {
+            // Dropping right after a probe: the scene is still heavy, so wait
+            // longer before the next one.
+            let failed_probe = since_change < Self::WINDOW * 2;
+            self.probe_wait = if failed_probe { (self.probe_wait * 2).clamp(Self::PROBE_MIN, Self::PROBE_MAX) } else { Self::PROBE_MIN };
+            self.half = true;
+            self.changed = Some(now);
+            tracing::debug!(missed = share, next_probe = ?self.probe_wait, "frame pacing: half rate");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    fn run(p: &mut Pacing, interval_ms: f32, for_ms: u64) {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(for_ms) {
+            p.frame(true, Duration::from_secs_f32(interval_ms / 1000.0));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn pacing_halves_on_missed_refreshes_and_probes_back() {
+        let mut p = Pacing { refresh: Some(Duration::from_micros(8333)), ..Default::default() };
+        run(&mut p, 8.4, 900);
+        assert!(!p.half, "on time");
+        run(&mut p, 16.7, 900);
+        assert!(p.half, "missing every refresh halves the rate");
+        assert_eq!(p.probe_wait, Pacing::PROBE_MIN);
+        // Pretend the probe time has come.
+        p.changed = Some(Instant::now() - Pacing::PROBE_MIN);
+        p.frame(true, Duration::from_millis(17));
+        assert!(!p.half, "tries the full rate again");
+        // Still too heavy: back to half, and the next probe waits longer.
+        run(&mut p, 16.7, 900);
+        assert!(p.half);
+        assert_eq!(p.probe_wait, Pacing::PROBE_MIN * 2);
+        // Turning it off goes straight back to the full rate.
+        p.frame(false, Duration::from_millis(17));
+        assert!(!p.half);
     }
 }

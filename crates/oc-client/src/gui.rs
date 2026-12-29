@@ -377,8 +377,12 @@ impl<'a> Gui<'a> {
         self.frame(r, [26, 29, 36, 240], if hover { [150, 190, 255, 255] } else { [8, 9, 12, 255] });
         let inner = r.w - 2.0 * s;
         self.batch.rect(r.x + s, r.y + s, inner * t.clamp(0.0, 1.0), r.h - 2.0 * s, [70, 110, 170, 170]);
+        // The handle: notches at the top and bottom edges, clear of the label.
         let kx = r.x + s + (inner - 4.0 * s) * t.clamp(0.0, 1.0);
-        self.batch.rect(kx, r.y, 4.0 * s, r.h, if hover { [235, 240, 255, 255] } else { [190, 196, 210, 255] });
+        let knob = if hover { [235, 240, 255, 255] } else { [190, 196, 210, 255] };
+        let notch = (r.h * 0.22).max(2.0 * s);
+        self.batch.rect(kx, r.y, 4.0 * s, notch, knob);
+        self.batch.rect(kx, r.y + r.h - notch, 4.0 * s, notch, knob);
         let ty = r.y + (r.h - self.line_h()) / 2.0;
         let text = self.fit(label, 1.0, r.w - 6.0 * s);
         self.label_centered(r.center_x(), ty, &text, TEXT, 1.0);

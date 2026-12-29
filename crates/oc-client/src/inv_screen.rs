@@ -272,7 +272,7 @@ impl InvScreen {
 
     pub fn draw(&self, ui: &mut UiBatch, inv: &Inventory, mode: GameMode, art: &ItemArt, cursor: (f32, f32), s: f32, w: f32, h: f32) {
         let layout = self.layout(s, w, h, mode);
-        ui.rect(0.0, 0.0, w, h, [0, 0, 0, 110]);
+        ui.rect(0.0, 0.0, w, h, [4, 6, 10, 150]);
         let p = layout.panel;
         ui.rect(p.x - s, p.y - s, p.w + 2.0 * s, p.h + 2.0 * s, [12, 14, 20, 255]);
         ui.gradient(p.x, p.y, p.w, p.h, [58, 64, 78, 250], [42, 46, 58, 250]);

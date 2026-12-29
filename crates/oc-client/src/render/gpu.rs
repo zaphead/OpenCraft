@@ -326,7 +326,7 @@ impl Pipelines {
                 0 => Float32x3, 1 => Uint32, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Uint32x4
             ],
         })];
-        // Not culled: flat sprites (held tools) are seen from both sides.
+        // Back faces culled: every box is closed, item models included.
         let boxes = b.render(
             "boxes",
             &globals_only,
@@ -334,7 +334,7 @@ impl Pipelines {
             "vs_box",
             "fs_box",
             &box_layout,
-            tri(None),
+            tri(Some(wgpu::Face::Back)),
             depth_state(true, greater),
             &targets(scene_format, None),
         );

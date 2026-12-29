@@ -24,10 +24,11 @@ Useful flags (`--help` for all):
 | `--mode <survival\|creative>` | game mode for a newly created world (default survival) |
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
 | `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
-| `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync` | override settings for this run |
+| `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync`, `--max-fps <n>` | override settings for this run |
 | `--lighting <potato\|low\|medium\|high\|ultra>` | lighting preset for this run |
 | `--camera <first\|shoulder\|front>` | camera to start in |
-| `--screenshot <png>` | capture once ready (world meshed, or menu drawn), then exit |
+| `--screenshot <png>` | capture once ready (world meshed, or menu drawn), then exit; logs frame-time percentiles and GPU pass times |
+| `--look <yaw,pitch>`, `--hold-forward` | (testing) start facing a direction in degrees; keep walking forward |
 
 ### Controls (defaults, rebindable in Settings → Controls)
 
@@ -76,6 +77,19 @@ lifts the light curve in the world shader and leaves full daylight
 unchanged; with eye adaptation on it also lets exposure open up further in
 the dark.
 
+**Frame Rate** cycles through:
+
+- **Smooth** (default): vsync, and when the GPU keeps missing the display's
+  refresh (more than 15% of frames over ¾ s), run at exactly half the rate
+  rather than alternate between the two, which reads as judder. It tries the
+  full rate again after 3 s, waiting twice as long after each failed try
+  (up to a minute).
+- **VSync**: the display's rate, never halved.
+- **30–240 FPS**: a fixed cap, with vsync.
+- **Unlimited**: vsync off.
+
+A window that is fully covered or minimized renders at 10 fps.
+
 ### Lighting
 
 Settings → Lighting picks a preset or toggles each technique (hover an
@@ -83,13 +97,14 @@ option for what it does and costs). F3 shows the GPU time of every pass.
 
 | Preset | Adds | GPU ms* |
 |---|---|---|
-| Potato | classic forward renderer: smooth flood-fill RGB light, fixed exposure | 4.8 |
-| Low | HDR, glow (bloom), eye adaptation | 5.3 |
+| Potato | classic forward renderer: smooth flood-fill RGB light, fixed exposure | 4.4 |
+| Low | HDR, glow (bloom), eye adaptation | 5.0 |
 | Medium | deferred lighting, ray-traced sun and moon shadows | 6.0 |
-| High | ray-traced torch and crystal shadows, light shafts | 8.9 |
-| Ultra | full-resolution tracing, finer light shafts | 15.3 |
+| High | ray-traced torch and crystal shadows, light shafts | 7.6 |
+| Ultra | full-resolution tracing, finer light shafts | 13.6 |
 
-\* M1 Pro, 2560×1440, outdoors at noon, `--no-vsync`.
+\* M1 Pro, 2560×1440, in a forest by day. High fits a 120 Hz frame; Ultra
+runs at a steady 60 under Smooth frame pacing.
 
 How it stays fast:
 
@@ -102,14 +117,30 @@ How it stays fast:
   block, updated in place as chunks change, a few chunks per frame) plus a
   brick level of 4³ cells so rays skip empty air. Leaves let light through
   partly, so sunlight dapples. Past the grid, sun rays march a heightmap.
-- **Point lights** come from emitters the mesher records per chunk. The
+- **Point lights** come from emitters the mesher records per chunk. Lights
+  of one kind in the same 2×2×2 cell merge into one light that shines from
+  the box around them, so a wall of torches costs no more than a few. The
   nearest 160 within 55 blocks are culled per 8×8 screen tile in a compute
-  pass; each surviving light traces one shadow ray. Beyond 40 blocks they
+  pass, which keeps each tile's 16 brightest (a histogram by brightness, so
+  the choice is stable from frame to frame). Each light traces one shadow
+  ray, and only where it would brighten the pixel. Beyond 40 blocks they
   fade back into the flood-fill light.
+- **Light combines like the flood fill**: at each point the brightest light
+  wins rather than lights adding up, so traced and Potato lighting agree,
+  and a hundred torches don't blow out to white.
 - **Half resolution**: below Ultra the light pass traces one pixel in four
   and a depth- and normal-aware upsample restores edges.
 - **Light shafts** march the sun's visibility at quarter resolution and are
-  added on top; fog thickens them.
+  added on top; fog thickens them. Steps keep an even spacing, so a ray that
+  stops at nearby ground takes only a few. Under water they turn blue-green
+  and fade with distance, and water absorbs red first, then green.
+
+- **Night**: the moon goes through its phases over an 8-day cycle, and
+  moonlight follows it: bright-ish at full moon, none at new moon. The
+  night sky is near black, with more stars on darker nights. In very dim
+  light colours fade toward a cool grey, as eyes see at night.
+- **Under water** the view stays clear close up and fades into blue-green
+  with distance (fog from 6 to 64 blocks), with a gentle tint.
 
 Content that goes with it: coal ore (coal + a stick crafts 4 torches),
 floor and wall torches, and glowing crystals in azure, rose and verdant
@@ -142,8 +173,22 @@ that generate in caves.
   break and place, sneak crouch, a lean when sprinting, and a head that
   follows the camera, with the body turning to follow once the neck runs
   out of range. The held item is drawn in the right hand.
-- **First person** draws your arm and held item with a depth remap so they
-  never clip into walls. They bob as you walk and dip when you switch items.
+- **Items in 3D**: tools, sticks and torches are solid models, held by the
+  handle in the fist and lying tilted on the ground. Each tool is drawn by
+  hand in `render/tool_art.rs` twice: a diagonal icon for the hotbar and an
+  upright profile that is extruded into pixel boxes, with the head thicker
+  than the handle and thinner at its edge. A torch's flame glows. Other
+  items, such as coal, are flat slabs.
+- **First person** shows your bare arm reaching up from the bottom right;
+  once you hold something, the arm steps aside and the item alone is drawn,
+  held ready to swing: its handle rises out of the corner and its flat side
+  runs forward into the view, square to your body, with the working edge
+  aimed at the crosshair. It keeps to the corner. The pose is solved in view
+  space for the default field of view and corrected for any other, so it
+  sits at the same place on screen whatever the setting. A depth remap keeps it from clipping into walls; it bobs as you
+  walk and dips when you switch items.
+  A held torch lights from your hand, pulled back toward your eyes when the
+  hand is inside a wall, so it never ends up shining from behind one.
 - **Over the shoulder** puts the camera behind your right shoulder (X swaps
   sides) so the crosshair has a clear view past you. The crosshair aims
   where the camera looks: the hit is traced from your eyes towards the
@@ -221,7 +266,8 @@ is a new `Connection` impl, not a redesign.
 | Terrain generation | ~0.4 ms / chunk / thread |
 | Chunk lighting | ~0.03 ms / chunk |
 | Meshing | ~0.4 ms / non-empty chunk / thread, ~2k quads |
-| Full 12×4 view (3,969 chunks) from a fresh world | ~1.5–2 s, including window and GPU init |
+| Full 12×4 view (3,969 chunks) from a fresh world | ~3 s |
+| Main thread per frame while streaming | ≤1.5 ms for incoming chunks, ≤1.5 ms for messages (more while loading) |
 | Frame rate | display-capped (120 fps ProMotion), ~0.8–1.2M quads visible |
 
 ```bash
@@ -234,7 +280,8 @@ cargo test -p oc-client --release -- --ignored --nocapture pipeline_throughput  
 - **Blocks**: add a `BlockDef` in `oc-core/src/block.rs` (with hardness, tool
   and drops), an item in `oc-core/src/item.rs`, and a texture in
   `oc-client/src/render/textures.rs`. Saves store block names, so ids
-  can be reordered.
+  can be reordered. A new tool also needs its two drawings in
+  `oc-client/src/render/tool_art.rs` (a test checks every tool has them).
 - **Messages**: add variants to `ClientMsg` / `ServerMsg`. The wire roundtrip
   test covers every variant, so extend it alongside.
 - **Generation**: `oc-worldgen` must stay deterministic per `(seed, chunk)`.

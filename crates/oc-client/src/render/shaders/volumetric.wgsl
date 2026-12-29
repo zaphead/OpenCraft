@@ -24,25 +24,36 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let depth = textureLoad(depth_tex, full, 0);
     let px = vec2<f32>(full) + 0.5;
     let dir = view_dir(px);
-    var max_d = 96.0;
+    let underwater = g.fog.w > 0.5;
+    // Under water the haze ends where the water fog does.
+    var max_d = select(96.0, g.fog.y, underwater);
     if depth > 0.0 {
         max_d = min(length(reconstruct(px, depth)), max_d);
     }
-    let steps = max(g.extra.y, 1.0);
+    // Steps keep the spacing a full-length ray has, so a ray that stops at
+    // nearby ground takes only a few (most of the screen, most of the time).
+    let max_steps = max(g.extra.y, 1.0);
+    let full_d = select(96.0, g.fog.y, underwater);
+    let steps = clamp(ceil(max_d / full_d * max_steps), 2.0, max_steps);
     let dt = max_d / steps;
     let jitter = ign(vec2<f32>(gid.xy));
     let ph = phase(dot(dir, g.light_dir.xyz), 0.55) * 0.7 + 0.3 / 12.566;
+    // Water absorbs: light scattered far away fades before it reaches the eye.
+    let absorb = select(0.0, 3.0 / max(g.fog.y, 1.0), underwater);
     var lit = 0.0;
     for (var i = 0.0; i < steps; i += 1.0) {
         let t = (i + jitter) * dt;
         let p = dir * t + g.cam_frac.xyz;
-        lit += trace_grid(p, g.light_dir.xyz, 64.0).vis;
+        lit += trace_grid(p, g.light_dir.xyz, 32.0).vis * exp(-t * absorb);
     }
     var density = g.extra.z;
-    if g.fog.w > 0.5 {
-        density *= 4.0;
+    var tint = vec3<f32>(1.0);
+    if underwater {
+        // Sunlight through water: denser, and blue-green rather than white.
+        density *= 2.5;
+        tint = vec3<f32>(0.18, 0.55, 0.85);
     }
-    let inscatter = g.light_color.rgb * ph * lit * dt * density;
+    let inscatter = g.light_color.rgb * tint * ph * lit * dt * density;
     textureStore(out_tex, gid.xy, vec4<f32>(inscatter, 1.0));
 }
 

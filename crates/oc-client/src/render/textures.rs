@@ -47,6 +47,8 @@ fn value_noise(x: u32, y: u32, cell: u32, salt: u32) -> f32 {
 
 type Rgba = [f32; 4];
 
+use super::tool_art::ToolTexture;
+
 fn shade(c: [f32; 3], k: f32) -> Rgba {
     [(c[0] * k).clamp(0.0, 1.0), (c[1] * k).clamp(0.0, 1.0), (c[2] * k).clamp(0.0, 1.0), 1.0]
 }
@@ -326,110 +328,6 @@ fn table_side(x: u32, y: u32) -> Rgba {
     planks(x, y)
 }
 
-/// Kinds of pixel in an item sprite.
-#[derive(Clone, Copy, PartialEq)]
-enum Px {
-    Empty,
-    Handle,
-    Head,
-}
-
-/// Rasterises an item sprite along the diagonal from the bottom-left
-/// (handle end) to the top-right, then outlines it.
-fn item_sprite(x: u32, y: u32, shape: fn(f32, f32) -> Px, head: [f32; 3], salt: u32) -> Rgba {
-    let classify = |x: i32, y: i32| -> Px {
-        if !(0..16).contains(&x) || !(0..16).contains(&y) {
-            return Px::Empty;
-        }
-        // Coordinates along the handle (from its end) and across it.
-        let (px, py) = (x as f32 + 0.5 - 1.5, 14.5 - (y as f32 + 0.5));
-        let along = (px + py) * std::f32::consts::FRAC_1_SQRT_2;
-        let across = (px - py) * std::f32::consts::FRAC_1_SQRT_2;
-        shape(along, across)
-    };
-    let (xi, yi) = (x as i32, y as i32);
-    match classify(xi, yi) {
-        Px::Handle => {
-            let k = if (xi + yi) % 3 == 0 { 0.82 } else { 1.0 };
-            shade([0.52, 0.37, 0.21], k * (0.9 + rnd(x, y, salt) * 0.15))
-        }
-        Px::Head => speckled(x, y, head, salt + 1, 0.1),
-        Px::Empty => {
-            let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| classify(xi + dx, yi + dy) != Px::Empty);
-            if near { [0.13, 0.10, 0.08, 1.0] } else { [0.0, 0.0, 0.0, 0.0] }
-        }
-    }
-}
-
-fn handle(along: f32, across: f32, len: f32) -> bool {
-    across.abs() < 0.75 && (0.0..len).contains(&along)
-}
-
-fn stick_shape(along: f32, across: f32) -> Px {
-    if handle(along, across, 15.5) { Px::Handle } else { Px::Empty }
-}
-
-fn pickaxe_shape(along: f32, across: f32) -> Px {
-    // A crescent across the end of the handle.
-    let arc = along - 12.0 + 0.09 * across * across;
-    if arc.abs() < 1.1 && across.abs() < 6.8 {
-        Px::Head
-    } else if handle(along, across, 12.5) {
-        Px::Handle
-    } else {
-        Px::Empty
-    }
-}
-
-fn axe_shape(along: f32, across: f32) -> Px {
-    // A blade on one side, flaring towards its edge.
-    let width = 2.0 + (across - 0.5) * 0.35;
-    if (0.5..4.8).contains(&across) && (along - 11.5).abs() < width {
-        Px::Head
-    } else if handle(along, across, 14.0) {
-        Px::Handle
-    } else {
-        Px::Empty
-    }
-}
-
-fn shovel_shape(along: f32, across: f32) -> Px {
-    // A rounded spade at the end.
-    let d = ((along - 12.3) / 2.9).powi(2) + (across / 2.2).powi(2);
-    if d < 1.0 {
-        Px::Head
-    } else if handle(along, across, 11.0) {
-        Px::Handle
-    } else {
-        Px::Empty
-    }
-}
-
-const WOOD_HEAD: [f32; 3] = [0.70, 0.54, 0.32];
-const STONE_HEAD: [f32; 3] = [0.56, 0.56, 0.58];
-
-fn stick(x: u32, y: u32) -> Rgba {
-    item_sprite(x, y, stick_shape, WOOD_HEAD, 170)
-}
-fn wooden_pickaxe(x: u32, y: u32) -> Rgba {
-    item_sprite(x, y, pickaxe_shape, WOOD_HEAD, 171)
-}
-fn wooden_axe(x: u32, y: u32) -> Rgba {
-    item_sprite(x, y, axe_shape, WOOD_HEAD, 172)
-}
-fn wooden_shovel(x: u32, y: u32) -> Rgba {
-    item_sprite(x, y, shovel_shape, WOOD_HEAD, 173)
-}
-fn stone_pickaxe(x: u32, y: u32) -> Rgba {
-    item_sprite(x, y, pickaxe_shape, STONE_HEAD, 174)
-}
-fn stone_axe(x: u32, y: u32) -> Rgba {
-    item_sprite(x, y, axe_shape, STONE_HEAD, 175)
-}
-fn stone_shovel(x: u32, y: u32) -> Rgba {
-    item_sprite(x, y, shovel_shape, STONE_HEAD, 176)
-}
-
 pub const CRACK_STAGES: usize = 10;
 
 /// When each texel cracks, as a fraction of the mining time (> 1: never).
@@ -485,6 +383,7 @@ fn missing(x: u32, y: u32) -> Rgba {
 /// Textures whose alpha is a hard mask (rendered with alpha test).
 fn is_cutout(name: &str) -> bool {
     matches!(name, "leaves" | "glass" | "torch")
+        || super::tool_art::TOOL_TEXTURES.iter().any(|t| t.model == name)
         || oc_core::ItemId::all().any(|i| i.def().kind != oc_core::item::ItemKind::Block && i.def().texture == name)
 }
 
@@ -522,13 +421,6 @@ pub fn generate() -> TextureSet {
         ("rose_crystal", rose_crystal),
         ("verdant_crystal", verdant_crystal),
         ("coal", coal),
-        ("stick", stick),
-        ("wooden_pickaxe", wooden_pickaxe),
-        ("wooden_axe", wooden_axe),
-        ("wooden_shovel", wooden_shovel),
-        ("stone_pickaxe", stone_pickaxe),
-        ("stone_axe", stone_axe),
-        ("stone_shovel", stone_shovel),
         ("crack_0", crack_0),
         ("crack_1", crack_1),
         ("crack_2", crack_2),
@@ -553,6 +445,15 @@ pub fn generate() -> TextureSet {
             }
         }
         base_levels.push(img);
+    }
+    // Tools: the icon under the item's own name, and the upright profile
+    // its 3D model is extruded from.
+    for t in &super::tool_art::TOOL_TEXTURES {
+        for (name, paint) in [(t.icon, ToolTexture::icon_px as fn(&ToolTexture, u32, u32) -> Rgba), (t.model, ToolTexture::model_px)] {
+            index.insert(name, names.len() as u16);
+            names.push(name);
+            base_levels.push((0..TEX_SIZE * TEX_SIZE).map(|i| paint(t, i % TEX_SIZE, i / TEX_SIZE)).collect());
+        }
     }
     // The player skin, as 4×4 tiles of 16×16 in row order: "skin_0" is the
     // first (see `fs_box` in model.wgsl).

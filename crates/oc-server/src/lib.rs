@@ -393,6 +393,10 @@ impl Server {
 
     fn join(&mut self, conn: ServerEndpoint, name: String, view: ViewDistance) {
         let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
+        let name = match name.trim() {
+            "" => "Player".to_string(),
+            n => n.to_string(),
+        };
         if self.clients.iter().any(|c| c.name == name) {
             conn.send(ServerMsg::Disconnect { reason: format!("{name} is already connected") });
             return;
@@ -470,7 +474,8 @@ impl Server {
         }
     }
 
-    fn handle_input(&mut self, ci: usize, cmd: InputCmd) {
+    fn handle_input(&mut self, ci: usize, mut cmd: InputCmd) {
+        cmd.sanitize();
         let c = &mut self.clients[ci];
         if cmd.seq <= c.last_input && c.last_input != 0 {
             return; // duplicate or reordered
@@ -849,6 +854,22 @@ mod tests {
         assert!(c.updates[before..].iter().all(|(_, b)| *b == GLASS));
         let (kind, _) = run(&mut c, "fill 0 0 0 100 100 100 stone");
         assert_eq!(kind, ChatKind::Error);
+
+        // A torch on a block falls when /setblock or /fill clears the block.
+        run(&mut c, "fill ~6 ~5 ~6 ~6 ~5 ~6 stone");
+        run(&mut c, "setblock ~6 ~6 ~6 torch");
+        let before = c.updates.len();
+        run(&mut c, "setblock ~6 ~5 ~6 air");
+        c.pump_until(Duration::from_secs(5), |c| c.updates[before..].iter().filter(|(_, b)| *b == AIR).count() >= 2);
+        // The cleared block, then the torch that stood on it.
+        let cleared = c.updates[before].0;
+        let torch_pos = cleared + IVec3::Y;
+        assert!(c.updates[before..].contains(&(torch_pos, AIR)), "torch should fall: {:?}", &c.updates[before..]);
+        run(&mut c, "fill ~6 ~5 ~6 ~6 ~5 ~6 stone");
+        run(&mut c, "setblock ~6 ~6 ~6 torch");
+        let before = c.updates.len();
+        run(&mut c, "fill ~5 ~4 ~5 ~7 ~5 ~7 air");
+        c.pump_until(Duration::from_secs(5), |c| c.updates[before..].contains(&(torch_pos, AIR)));
 
         let (_, text) = run(&mut c, "seed");
         assert!(text.contains("12345"));
