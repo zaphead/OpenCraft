@@ -7,19 +7,21 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, IVec3, Vec3};
+use oc_core::block::side_from_yaw;
 use oc_core::blocks::*;
+use oc_core::entity::Animal;
 use oc_core::light::LightChanges;
 use oc_core::physics::{self, InputCmd, PlayerState, buttons};
 use oc_core::raycast::{RayHit, raycast};
-use oc_core::sea::Pocket;
-use oc_core::structure::{Structure, StructureId};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{
-    BlockId, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, ViewDistance, Window, codec, item,
-    light, split_block,
+    BlockId, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, ToolKind, ViewDistance, Window, codec, item, light,
+    place, split_block,
 };
 use oc_protocol::commands::SuggestContext;
-use oc_protocol::{ClientEndpoint, ClientMsg, Connection, EntityKind, PROTOCOL_VERSION, PlayerId, ServerMsg, WorldTime};
+use oc_protocol::{
+    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, ServerMsg, Weather, WorldTime,
+};
 use oc_server::ServerStats;
 use rustc_hash::{FxHashMap, FxHashSet};
 use winit::keyboard::KeyCode;
@@ -35,10 +37,11 @@ use crate::body::{self, Animator, Held};
 use crate::camera::{self, CameraMode, CameraRig};
 use crate::render::{Camera, FrameInput, HeldLight, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
 use crate::fx::{DroppedItems, ItemArt, Particles, push_crack};
-use crate::far::FarIsland;
+use crate::far::FarWatch;
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
-use crate::shore::Shore;
+use crate::creatures::Creatures;
+use crate::vitals_hud::Condition;
 
 /// Where finished chunk meshes go (the GPU renderer, or nothing in tests).
 pub trait MeshSink {
@@ -63,6 +66,8 @@ pub struct GpuInfo {
 use crate::workers::{WorkResult, Workers};
 
 const REACH: f64 = 5.0;
+/// How far off you can touch an animal.
+const ARM: f64 = 4.0;
 const EDIT_REPEAT: Duration = Duration::from_millis(220);
 /// Pause between breaking one block and starting on the next (survival).
 const BREAK_COOLDOWN: f32 = 0.25;
@@ -93,10 +98,16 @@ enum InvOp {
 #[derive(Clone, Copy, Debug)]
 struct Dig {
     pos: IVec3,
-    /// The raft or platform `pos` is a cell of.
-    on: Option<StructureId>,
     /// 0..1 of the time needed.
     progress: f32,
+}
+
+/// A block changed before the server has agreed to it.
+struct PendingEdit {
+    seq: u32,
+    pos: IVec3,
+    /// What to put back if it doesn't.
+    old: BlockId,
 }
 
 struct PendingChunk {
@@ -168,23 +179,25 @@ pub struct Game {
 
     /// Sequence shared by block edits and inventory actions.
     edit_seq: u32,
-    pending_edits: VecDeque<(u32, IVec3)>,
+    pending_edits: VecDeque<PendingEdit>,
     server_blocks: FxHashMap<IVec3, BlockId>,
     target: Option<RayHit>,
-    /// The target is a block of this raft or platform; its position is then
-    /// a cell of the structure.
-    deck: Option<StructureId>,
-    /// When each moving structure was last heard of.
-    structures_at: FxHashMap<StructureId, Instant>,
-    shore: Shore,
+    /// The animal under the crosshair, nearer than any block.
+    beast: Option<EntityId>,
+    creatures: Creatures,
+    you: Condition,
+    /// The weather as last told, and as shown: it comes and goes gradually.
+    weather_told: Weather,
+    weather: Weather,
+    /// The furnace that's open.
+    furnace: FurnaceState,
     moving: Moving,
     guide: crate::guide::Guide,
     /// Height still to be made up after stepping onto a ledge, so the view
     /// glides up instead of jumping.
     step_lag: f64,
-    /// The island from afar, once a worker thread has built it.
-    far: Option<Arc<FarIsland>>,
-    far_job: Option<std::sync::mpsc::Receiver<FarIsland>>,
+    /// The land beyond the loaded chunks.
+    far: Option<FarWatch>,
     last_break: Option<Instant>,
     last_place: Option<Instant>,
 
@@ -264,14 +277,16 @@ impl Game {
             pending_edits: VecDeque::new(),
             server_blocks: FxHashMap::default(),
             target: None,
-            deck: None,
-            structures_at: FxHashMap::default(),
-            shore: Shore::default(),
+            beast: None,
+            creatures: Creatures::default(),
+            you: Condition::default(),
+            weather_told: Weather::default(),
+            weather: Weather::default(),
+            furnace: FurnaceState::default(),
             moving: Moving::default(),
             guide: Default::default(),
             step_lag: 0.0,
             far: None,
-            far_job: None,
             last_break: None,
             last_place: None,
             my_id: 0,
@@ -427,6 +442,10 @@ impl Game {
             ScreenKind::Inventory => self.inv_do(InvAction::Open(Window::Inventory)),
             ScreenKind::Table(pos) => self.inv_do(InvAction::Open(Window::CraftingTable(pos))),
             ScreenKind::Chest(pos) => self.inv_do(InvAction::Open(Window::Chest(pos))),
+            ScreenKind::Furnace(pos) => {
+                self.furnace = FurnaceState::default();
+                self.inv_do(InvAction::Open(Window::Furnace(pos)));
+            }
             ScreenKind::Creative => {
                 if self.inv.window != Window::None {
                     self.inv_do(InvAction::Close);
@@ -437,22 +456,16 @@ impl Game {
     }
 
     /// Opens a screen by name (for captures): inventory, creative, or
-    /// table (the crafting table in view). False while it can't open yet.
+    /// table, chest or furnace (the one in view). False while it can't open yet.
     pub fn open_named_screen(&mut self, name: &str) -> bool {
         match name {
             "inventory" => self.open_screen(ScreenKind::Inventory),
             "creative" => self.open_screen(ScreenKind::Creative),
-            "table" => match self.target {
-                Some(hit) if self.world.block(hit.block) == Some(CRAFTING_TABLE) => {
-                    self.open_screen(ScreenKind::Table(hit.block))
-                }
-                _ => return false,
-            },
-            "chest" => match self.target {
-                Some(hit) if self.world.block(hit.block) == Some(CHEST) => self.open_screen(ScreenKind::Chest(hit.block)),
-                _ => return false,
-            },
-            other => tracing::warn!("unknown screen '{other}' (inventory, creative, table, chest)"),
+            "table" | "chest" | "furnace" => {
+                let Some(kind) = self.target.and_then(|t| screen_of(t.id, t.block)) else { return false };
+                self.open_screen(kind);
+            }
+            other => tracing::warn!("unknown screen '{other}' (inventory, creative, table, chest, furnace)"),
         }
         true
     }
@@ -473,7 +486,7 @@ impl Game {
     }
 
     fn suggest_context(&self) -> SuggestContext {
-        SuggestContext { players: self.players.clone(), target: self.target.filter(|_| self.deck.is_none()).map(|t| t.block) }
+        SuggestContext { players: self.players.clone(), target: self.target.map(|t| t.block) }
     }
 
     /// Sends a command (without the leading '/') to the server once the
@@ -575,7 +588,6 @@ impl Game {
             self.handle_actions(input);
         }
 
-        self.shore.advance_sea(&mut self.world, dt as f64);
         self.simulate(dt as f64, input, controls);
         self.update_target();
         self.break_cooldown = (self.break_cooldown - dt).max(0.0);
@@ -585,14 +597,15 @@ impl Game {
             self.stop_digging();
         }
         self.items.update(dt);
-        self.shore.update(dt);
+        self.creatures.update(dt);
+        let ease = 1.0 - (-dt * 0.5).exp();
+        self.weather.rain += (self.weather_told.rain - self.weather.rain) * ease;
+        self.weather.wind += (self.weather_told.wind - self.weather.wind) * ease;
         self.moving.update(dt, &self.world);
         self.step_lag *= (-dt as f64 * 13.0).exp();
-        if let Some(Ok(far)) = self.far_job.as_ref().map(|j| j.try_recv()) {
-            self.far = Some(Arc::new(far));
-            self.far_job = None;
+        if let Some(far) = &mut self.far {
+            far.update(self.state.pos);
         }
-        self.spray();
         self.particles.update(dt, &self.world);
 
         for c in changes.chunks {
@@ -604,18 +617,6 @@ impl Game {
         let now = Instant::now();
         while self.toasts.front().is_some_and(|(_, t)| now - *t > TOAST_TIME) {
             self.toasts.pop_front();
-        }
-    }
-
-    /// Spray where the falls strike the sea.
-    fn spray(&mut self) {
-        let Some(far) = self.far.clone() else { return };
-        let level = self.world.sea.state.level;
-        for f in &far.falls {
-            let foot = DVec3::new(f.top.x as f64, level, f.top.z as f64);
-            if foot.distance_squared(self.state.pos) < 90.0 * 90.0 {
-                self.particles.spray(foot, f.half_width as f64 + 1.5, &self.art);
-            }
         }
     }
 
@@ -710,20 +711,20 @@ impl Game {
         self.items.draw(&mut self.models, &self.art, &self.world, cam.pos, collector);
         self.particles.draw(&mut self.models, &self.world, cam.pos);
         self.moving.draw(&mut self.models, &self.art, &self.world, cam.pos);
-        self.shore.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32());
+        self.creatures.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32());
         if let Some(d) = self.dig {
-            let at = d.on.and_then(|id| self.world.structures.get(&id)).map_or(DVec3::ZERO, |s| s.pos) + d.pos.as_dvec3();
-            push_crack(&mut self.models, &self.art, at, (d.progress * 10.0).clamp(0.0, 9.0) as u8, cam.pos);
+            push_crack(&mut self.models, &self.art, d.pos.as_dvec3(), (d.progress * 10.0).clamp(0.0, 9.0) as u8, cam.pos);
         }
         for &(p, stage) in self.others_digs.values() {
-            if self.dig.is_none_or(|d| d.pos != p || d.on.is_some()) {
+            if self.dig.is_none_or(|d| d.pos != p) {
                 push_crack(&mut self.models, &self.art, p.as_dvec3(), stage, cam.pos);
             }
         }
 
         // The body (or, in first person, just its shadow) and the arm.
         let held_stack = self.inv.held();
-        let held = Held::of(held_stack.as_ref(), &self.art);
+        // Both hands are on the bar under a glider.
+        let held = if self.state.gliding { Held::Empty } else { Held::of(held_stack.as_ref(), &self.art) };
         let pose = self.anim.pose(self.yaw, self.pitch);
         let mut hand = eye;
         if !spectator {
@@ -731,14 +732,17 @@ impl Game {
             let feet_rel = (pos - cam.pos).as_vec3();
             let body_hand = body::push_body(&mut self.models, &self.art, &pose, feet_rel, light, self.art.skin, held, view.body_visible);
             hand = cam.pos + body_hand.as_dvec3();
-            if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden {
+            self.creatures.cast(&mut self.models, cam.pos);
+            let ahead = if self.rig.mode == CameraMode::FirstPerson { 0.7 } else { 0.0 };
+            body::push_glider(&mut self.models, &self.art, pose.body_yaw, feet_rel, ahead, light, pose.glide, pose.time);
+            if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden && !self.state.gliding {
                 let light = crate::fx::light_at(&self.world, eye);
                 let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin, held);
                 hand = cam.pos + vm_hand.as_dvec3();
             }
         }
         let held_light = held_stack
-            .and_then(|s| s.item.block())
+            .and_then(|s| s.item.shown_block())
             .map(|b| b.def().emission)
             .filter(|e| e.iter().any(|&c| c > 0))
             .map(|emission| HeldLight { emission, pos: camera::open_point(&self.world, eye, hand) });
@@ -750,15 +754,9 @@ impl Game {
             self.started.elapsed().as_secs_f32(),
             self.settings.brightness,
         );
-        let sea = self.shore.sea_frame(&self.world, cam.pos);
-        let far = self.far.as_deref();
-        if let Some(sea) = &sea {
-            places_sky(&mut sky, cam.pos.y, sea.storm);
-        }
-        let deck = self.deck.and_then(|id| self.world.structures.get(&id)).map_or(DVec3::ZERO, |s| s.pos);
+        place_sky(&mut sky, cam.pos.y, self.weather);
         FrameInput {
-            sea,
-            far,
+            far: self.far.as_ref().and_then(|f| f.land()).map(|l| &**l),
             loaded: Vec3::new((self.view.horizontal as f32 - 1.0) * 32.0, (self.view.vertical as f32 - 0.5) * 32.0, 0.0),
             camera: cam,
             sky,
@@ -766,8 +764,9 @@ impl Game {
                 None
             } else {
                 self.target.map(|t| {
-                    let (min, max) = t.id.def().shape.bounds();
-                    Selection { origin: deck + t.block.as_dvec3(), min, max }
+                    let boxes = t.id.boxes_at(|d| self.world.block(t.block + d).unwrap_or(AIR));
+                    let (min, max) = oc_core::block::bounds_of(&boxes);
+                    Selection { origin: t.block.as_dvec3(), min, max }
                 })
             },
             world: Some(&self.world),
@@ -804,13 +803,8 @@ impl Game {
                 }
             };
             match msg {
-                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, two_places } => {
-                    if two_places {
-                        self.shore.seed = Some(seed);
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.far_job = Some(rx);
-                        std::thread::spawn(move || tx.send(crate::far::build(seed)).ok());
-                    }
+                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time } => {
+                    self.far = Some(FarWatch::new(seed));
                     self.my_id = player;
                     self.joined = true;
                     self.state = state;
@@ -837,22 +831,25 @@ impl Game {
                         self.world.set_column_top(pos, pos.0.x * 32 + x, pos.0.y * 32 + z, top, changes);
                     }
                 }
-                ServerMsg::EditAck { seq } => self.edit_ack(seq, changes),
+                ServerMsg::EditAck { seq, ok } => self.edit_ack(seq, ok, changes),
                 ServerMsg::PlayerState { ack, state, teleport } => self.reconcile(ack, state, teleport),
                 ServerMsg::Time(t) => self.set_time(t),
                 ServerMsg::Chat { kind, text } => self.console.push(kind, text),
                 ServerMsg::PlayerList(names) => self.players = names,
                 ServerMsg::Inventory { ack, inv } => self.receive_inventory(ack, *inv),
                 ServerMsg::EntitySpawn { id, kind: EntityKind::Item(stack), pos, .. } => self.items.spawn(id, stack, pos),
-                ServerMsg::EntitySpawn { id, kind: EntityKind::Bag { chest }, pos, .. } => self.shore.spawn_bag(id, pos, chest),
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Bag { chest }, pos, .. } => self.creatures.spawn_bag(id, pos, chest),
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Animal { kind, young, shorn }, pos, .. } => {
+                    self.creatures.spawn_animal(id, pos, kind, young, shorn)
+                }
                 ServerMsg::EntityMoves(moves) => {
                     for (id, pos) in moves {
                         self.items.moved(id, pos);
-                        self.shore.move_bag(id, pos);
+                        self.creatures.moved(id, pos);
                     }
                 }
                 ServerMsg::EntityRemove { id, collector } => {
-                    self.shore.remove_bag(id);
+                    self.creatures.remove(id);
                     self.items.remove(id, collector.is_some() && collector == Some(self.my_id));
                 }
                 ServerMsg::DigProgress { player, pos, stage } => match stage {
@@ -864,50 +861,22 @@ impl Game {
                     }
                 },
                 ServerMsg::BlockBroken { pos, block } => self.particles.burst(pos, block, &self.art),
-                ServerMsg::Sea(s) => self.shore.set_sea(&mut self.world, s),
-                ServerMsg::Pocket { id, level, lip, runs } => {
-                    let mut p = Pocket::new(oc_protocol::unpack_runs(&runs).collect(), lip);
-                    p.level = level;
-                    self.shore.put_pocket(&mut self.world, id, p);
-                }
-                ServerMsg::PocketLevels(levels) => {
-                    for (id, level) in levels {
-                        if let Some(p) = self.world.sea.pockets.get_mut(&id) {
-                            p.level = level;
-                        }
+                ServerMsg::EntityHurt { id, died } => self.creatures.hurt(id, died),
+                ServerMsg::Weather(w) => {
+                    // Whatever it's doing when you arrive, it's doing already.
+                    if !self.ever_ready {
+                        self.weather = w;
                     }
+                    self.weather_told = w;
                 }
-                ServerMsg::PocketGone(id) => {
-                    self.world.sea.remove(id);
-                }
-                ServerMsg::Structure { id, kind, pos, vel, blocks } => {
-                    let s = Structure { kind, pos, vel, blocks: blocks.into_iter().collect() };
-                    self.world.structures.insert(id, s);
-                    self.structures_at.insert(id, Instant::now());
-                }
-                ServerMsg::StructureMoves(moves) => {
-                    for (id, y, vel) in moves {
-                        if let Some(s) = self.world.structures.get_mut(&id) {
-                            // Take up small differences gradually, so decks don't jitter.
-                            let off = y - s.pos.y;
-                            s.pos.y += if off.abs() > 0.3 || vel == 0.0 { off } else { off * 0.35 };
-                            s.vel = vel;
-                            self.structures_at.insert(id, Instant::now());
-                        }
-                    }
-                }
-                ServerMsg::StructureGone(id) => {
-                    self.world.structures.remove(&id);
-                    self.structures_at.remove(&id);
-                }
-                ServerMsg::Vitals(v) => self.shore.set_vitals(v),
+                ServerMsg::Furnace(f) => self.furnace = f,
+                ServerMsg::Vitals(v) => self.you.set_vitals(v),
                 ServerMsg::Died { reason } => {
                     self.screen = None;
-                    self.shore.died = Some((Instant::now(), reason));
+                    self.you.died = Some((Instant::now(), reason));
                 }
                 ServerMsg::Falling(falls) => self.moving.fall(falls),
                 ServerMsg::Goal(g) => self.guide.set_goal(g),
-                ServerMsg::Turning(parts) => self.moving.set_speeds(parts),
                 ServerMsg::Creak(cells) => {
                     for p in cells.into_iter().take(12) {
                         if let Some(b) = self.world.block(p).filter(|b| !b.is_air()) {
@@ -991,8 +960,7 @@ impl Game {
                     if self.world.has_chunk(pos) {
                         renderer.upload_mesh(pos, &mesh);
                         let base = pos.origin();
-                        let parts = mesh.turners.iter().map(|&t| unpack_emitter(t)).map(|(p, b)| (base + p, b));
-                        self.moving.set_parts(pos, parts.collect());
+                        self.moving.set_wheels(pos, mesh.turners.iter().map(|&t| base + unpack_emitter(t).0).collect());
                     }
                 }
             }
@@ -1079,7 +1047,6 @@ impl Game {
             self.accumulator -= physics::DT;
             let cmd = self.sample_input(input, controls);
             self.prev_state = self.state;
-            Shore::advance_structures(&mut self.world, &self.structures_at, physics::DT);
             physics::step(&mut self.state, &cmd, &self.world);
             let rise = self.state.pos.y - self.prev_state.pos.y;
             if self.state.on_ground && self.prev_state.on_ground && (0.3..1.2).contains(&rise) {
@@ -1119,6 +1086,8 @@ impl Game {
             self.history.clear();
             return;
         }
+        // What you carry and the wind are only the server's to say.
+        (self.state.can_glide, self.state.wind, self.state.heavy) = (server.can_glide, server.wind, server.heavy);
         while self.history.front().is_some_and(|(c, _)| c.seq < ack) {
             self.history.pop_front();
         }
@@ -1130,10 +1099,10 @@ impl Game {
         if predicted.approx_eq(&server) {
             return;
         }
-        // The two sides see a moving deck or sea at slightly different
-        // moments; only a real difference is worth a correction.
-        let afloat = server.in_water || predicted.in_water || self.near_structure(server.pos);
-        if afloat && predicted.close_enough(&server) {
+        // The two sides see running water and gusts of wind at slightly
+        // different moments; only a real difference is worth a correction.
+        let adrift = server.in_water || predicted.in_water || server.gliding || predicted.gliding;
+        if adrift && predicted.close_enough(&server) {
             return;
         }
         self.corrections += 1;
@@ -1152,13 +1121,6 @@ impl Game {
     // Block edits
     // ------------------------------------------------------------------------
 
-    fn near_structure(&self, p: DVec3) -> bool {
-        self.world.structures.values().any(|s| {
-            let b = s.bounds();
-            p.cmpge(b.min - 2.0).all() && p.cmple(b.max + 2.0).all()
-        })
-    }
-
     /// Direction from the eyes to what the crosshair is on.
     fn aim(&self) -> DVec3 {
         match (self.rig.mode, self.view_cam) {
@@ -1169,8 +1131,13 @@ impl Game {
         }
     }
 
+    /// Falling with nothing to slow it (for captures).
+    pub fn falling(&self) -> bool {
+        !self.state.on_ground && !self.state.gliding && self.state.vel.y < -4.0
+    }
+
     fn update_target(&mut self) {
-        self.deck = None;
+        self.beast = None;
         if !self.terrain_ready() || self.state.is_spectator() {
             self.target = None;
             return;
@@ -1179,30 +1146,13 @@ impl Game {
         let dir = self.aim();
         // Lily pads are set down on water.
         let pad = self.inv.held().and_then(|s| s.item.block()) == Some(LILY_PAD);
-        self.target = raycast(&self.world, eye, dir, REACH, |b| b.def().selectable || pad && matches!(b, WATER | RIVER));
-        // A raft or platform in the way takes over.
-        for (id, s) in &self.world.structures {
-            let reach = self.target.map_or(REACH, |t| t.distance);
-            if let Some((distance, cell, normal)) = s.raycast(eye, dir, reach) {
-                self.target = Some(RayHit { block: cell, id: s.blocks[&cell], normal, distance });
-                self.deck = Some(*id);
-            }
+        self.target = raycast(&self.world, eye, dir, REACH, |b| b.def().selectable || pad && b.holds_water() && b.is_water());
+        // An animal in the way takes over.
+        let reach = self.target.map_or(ARM, |t| t.distance.min(ARM));
+        if let Some((id, _)) = self.creatures.aimed_at(eye, dir, reach) {
+            self.beast = Some(id);
+            self.target = None;
         }
-    }
-
-    /// The cell at the sea's surface under the crosshair, for setting
-    /// something afloat.
-    fn surface_target(&self) -> Option<IVec3> {
-        let (eye, dir) = (self.state.eye(), self.aim());
-        let level = self.world.sea.state.level;
-        if !self.world.sea.state.enabled || dir.y >= -0.02 || eye.y <= level {
-            return None;
-        }
-        let t = (level - eye.y) / dir.y;
-        let reach = self.target.map_or(REACH, |h| h.distance.min(REACH));
-        let p = eye + dir * t;
-        let cell = DVec3::new(p.x, level - 1e-3, p.z).floor().as_ivec3();
-        (t <= reach && self.world.water_top(cell) > cell.y as f64).then_some(cell)
     }
 
     fn handle_hotbar(&mut self, input: &Input) {
@@ -1243,21 +1193,15 @@ impl Game {
     /// Breaks a block: predicts it, tells the server, and shatters it.
     fn break_block(&mut self, hit: RayHit, changes: &mut LightChanges) {
         let seq = self.next_seq();
-        let mut at = hit.block;
-        if let Some(id) = self.deck {
-            if let Some(s) = self.world.structures.get_mut(&id) {
-                s.blocks.remove(&hit.block);
-                at = (s.pos + hit.block.as_dvec3() + 0.5).floor().as_ivec3();
-            }
-            self.conn.send(ClientMsg::BreakOn { seq, structure: id, cell: hit.block });
-        } else {
-            self.predict_edit(seq, hit.block, AIR, changes);
-            self.conn.send(ClientMsg::BreakBlock { seq, pos: hit.block });
+        let half = place::broken_with(&self.world, hit.block);
+        for p in std::iter::once(hit.block).chain(half) {
+            self.predict_edit(seq, p, AIR, changes);
         }
+        self.conn.send(ClientMsg::BreakBlock { seq, pos: hit.block });
         if self.state.mode == GameMode::Survival && hit.id.def().hardness > 0.0 && self.inv.held_tool().is_some() {
             self.predict_inv(seq, InvOp::Damage);
         }
-        self.particles.burst(at, hit.id, &self.art);
+        self.particles.burst(hit.block, hit.id, &self.art);
     }
 
     fn handle_edits(&mut self, dt: f32, input: &Input, changes: &mut LightChanges) {
@@ -1273,25 +1217,32 @@ impl Game {
         if attack && !self.state.is_spectator() {
             self.anim.swing();
         }
-        if use_ && !sneaking && self.state.mode == GameMode::Survival && self.inv.held().is_some_and(|s| s.item.food().is_some()) {
-            if self.shore.vitals.food < oc_protocol::Vitals::MAX {
+        if let Some(id) = self.beast {
+            self.stop_digging();
+            if attack {
+                self.conn.send(ClientMsg::Strike { id });
+            } else if use_ && self.offers(id) {
+                self.conn.send(ClientMsg::Tend { id });
+                self.anim.swing();
+            }
+            return;
+        }
+        if use_ && !sneaking && self.use_target(changes) {
+            self.last_place = Some(now);
+            return;
+        }
+        // Eating, unless what you hold can be planted here.
+        if use_
+            && self.state.mode == GameMode::Survival
+            && self.inv.held().is_some_and(|s| s.item.food().is_some())
+            && self.placement().is_none()
+        {
+            if self.you.vitals.food < oc_protocol::Vitals::MAX {
                 self.inv_do(InvAction::Eat);
                 self.anim.swing();
             } else {
                 self.toast("You're full");
             }
-            return;
-        }
-        // Setting something afloat needs nothing to build against.
-        if ready(self.last_place, use_, use_held)
-            && let Some(block) = self.inv.held().and_then(|s| s.item.block()).filter(|b| b.floats())
-            && let Some(pos) = self.surface_target()
-        {
-            self.last_place = Some(now);
-            let seq = self.next_seq();
-            self.predict_inv(seq, InvOp::Consume);
-            self.conn.send(ClientMsg::PlaceBlock { seq, pos, block });
-            self.anim.swing();
             return;
         }
         let Some(hit) = self.target else {
@@ -1305,13 +1256,11 @@ impl Game {
                 if !attack_held {
                     self.stop_digging();
                 } else if self.break_cooldown <= 0.0 {
-                    if self.dig.is_none_or(|d| d.pos != hit.block || d.on != self.deck) {
+                    if self.dig.is_none_or(|d| d.pos != hit.block) {
                         self.stop_digging();
-                        self.dig = Some(Dig { pos: hit.block, on: self.deck, progress: 0.0 });
+                        self.dig = Some(Dig { pos: hit.block, progress: 0.0 });
                         self.chip_timer = 0.0;
-                        if self.deck.is_none() {
-                            self.conn.send(ClientMsg::StartDig { pos: hit.block });
-                        }
+                        self.conn.send(ClientMsg::StartDig { pos: hit.block });
                     }
                     let need = item::break_time(hit.id, self.inv.held_tool()).unwrap_or(f32::INFINITY);
                     self.anim.swing();
@@ -1320,8 +1269,7 @@ impl Game {
                     self.chip_timer -= dt;
                     if self.chip_timer <= 0.0 {
                         self.chip_timer = 0.16;
-                        let base = self.deck.and_then(|id| self.world.structures.get(&id)).map_or(IVec3::ZERO, |s| s.pos.round().as_ivec3());
-                        self.particles.chips(base + hit.block, hit.normal, hit.id, &self.art);
+                        self.particles.chips(hit.block, hit.normal, hit.id, &self.art);
                     }
                     if self.dig.is_some_and(|d| d.progress >= 1.0) {
                         self.dig = None;
@@ -1346,39 +1294,16 @@ impl Game {
 
         if ready(self.last_place, use_, use_held) {
             self.last_place = Some(now);
-            if let Some(id) = self.deck {
-                self.place_on(id, hit);
-                return;
-            }
-            // Using a block beats placing against it.
-            if use_ && !sneaking {
-                match hit.id {
-                    CRAFTING_TABLE => return self.open_screen(ScreenKind::Table(hit.block)),
-                    CHEST => return self.open_screen(ScreenKind::Chest(hit.block)),
-                    b if b.usable() => {
-                        self.conn.send(ClientMsg::Use { pos: hit.block });
-                        self.anim.swing();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            let Some(item_block) = self.inv.held().and_then(|s| s.item.block()) else { return };
-            // Building into long grass replaces it.
-            let (pos, normal) = if hit.id.def().replaceable { (hit.block, IVec3::Y) } else { (hit.block + hit.normal, hit.normal) };
-            // Torches become wall torches on walls; nothing hangs from ceilings.
-            let Some(block) = item_block.placed_variant(normal) else { return };
-            let supported = block.is_supported(|d| self.world.block(pos + d).unwrap_or(AIR));
-            let replaceable = supported && self.world.block(pos).is_some_and(|b| b.def().replaceable);
-            let blocked = block.def().solid && physics::block_intersects_player(&self.state, pos);
-            if hit.normal != IVec3::ZERO && replaceable && !blocked {
+            if let Some(cells) = self.placement() {
                 let seq = self.next_seq();
-                self.predict_edit(seq, pos, block, changes);
+                for (p, b) in cells {
+                    self.predict_edit(seq, p, b, changes);
+                }
                 self.predict_inv(seq, InvOp::Consume);
-                self.conn.send(ClientMsg::PlaceBlock { seq, pos, block });
+                self.conn.send(ClientMsg::PlaceBlock { seq, hit: hit.block, normal: hit.normal, look: side_from_yaw(self.yaw) });
                 self.anim.swing();
             }
-        } else if pick && let Some(item) = ItemId::for_block(hit.id) {
+        } else if pick && let Some(item) = ItemId::for_block(hit.id.family()) {
             match self.state.mode {
                 GameMode::Creative => self.inv_do(InvAction::CreativePick { item }),
                 _ => self.inv_do(InvAction::Pick { item }),
@@ -1386,45 +1311,58 @@ impl Game {
         }
     }
 
-    /// Builds onto a raft or platform.
-    fn place_on(&mut self, id: StructureId, hit: RayHit) {
-        let Some(block) = self.inv.held().and_then(|s| s.item.block()) else { return };
-        let cell = hit.block + hit.normal;
-        let Some(s) = self.world.structures.get_mut(&id) else { return };
-        let on_player = block.def().solid && self.state.aabb().intersects(&s.cell_box(cell));
-        if hit.normal == IVec3::ZERO || s.blocks.contains_key(&cell) || on_player {
-            return;
+    /// The blocks that using what's held on the target would set down.
+    fn placement(&self) -> Option<Vec<(IVec3, BlockId)>> {
+        let hit = self.target?;
+        let held = self.inv.held()?.item.block()?;
+        place::plan(&self.world, held, hit.block, hit.normal, side_from_yaw(self.yaw))
+            .filter(|cells| !cells.iter().any(|(p, b)| place::overlaps(&self.state, *p, *b)))
+    }
+
+    /// Whether what's held is anything to this animal.
+    fn offers(&self, id: EntityId) -> bool {
+        let (Some(held), Some((kind, young, shorn))) = (self.inv.held(), self.creatures.kind(id)) else { return false };
+        let shears = held.item.tool().is_some_and(|t| t.kind == ToolKind::Shears);
+        kind.eats(held.item) || shears && kind == Animal::Sheep && !young && !shorn
+    }
+
+    /// Uses the block in view, which beats placing against it. False when
+    /// it's nothing to use.
+    fn use_target(&mut self, changes: &mut LightChanges) -> bool {
+        let Some(hit) = self.target else { return false };
+        if let Some(kind) = screen_of(hit.id, hit.block) {
+            self.open_screen(kind);
+            return true;
         }
-        // The server sends the structure back whole if it disagrees.
-        s.blocks.insert(cell, block);
+        let hoe = self.inv.held_tool().is_some_and(|t| t.kind == ToolKind::Hoe);
+        let tilled = if hoe { place::tilled(&self.world, hit.block) } else { None };
+        if tilled.is_none() && !hit.id.usable() {
+            return false;
+        }
         let seq = self.next_seq();
-        self.predict_inv(seq, InvOp::Consume);
-        self.conn.send(ClientMsg::PlaceOn { seq, structure: id, cell, block });
+        if let Some(soil) = tilled {
+            self.predict_edit(seq, hit.block, soil, changes);
+            self.predict_inv(seq, InvOp::Damage);
+            self.particles.chips(hit.block, IVec3::Y, hit.id, &self.art);
+        } else if let Some(turned) = hit.id.toggled() {
+            self.predict_edit(seq, hit.block, turned, changes);
+            // Both halves of a door go together.
+            if let Some((off, other)) = turned.other_half()
+                && self.world.block(hit.block + off).is_some_and(|b| b.is_door())
+            {
+                self.predict_edit(seq, hit.block + off, other, changes);
+            }
+        }
+        self.conn.send(ClientMsg::Use { seq, pos: hit.block });
         self.anim.swing();
+        true
     }
 
     fn predict_edit(&mut self, seq: u32, pos: IVec3, block: BlockId, changes: &mut LightChanges) {
-        self.set_block(pos, block, changes);
-        self.pending_edits.push_back((seq, pos));
+        let old = self.world.block(pos).unwrap_or(AIR);
+        self.world.set_block(pos, block, changes);
+        self.pending_edits.push_back(PendingEdit { seq, pos, old });
         self.mark_urgent(pos);
-    }
-
-    /// Changes a block, and guesses what the sea does about it until the
-    /// server says.
-    fn set_block(&mut self, pos: IVec3, block: BlockId, changes: &mut LightChanges) -> bool {
-        let Some(old) = self.world.set_block(pos, block, changes) else { return false };
-        if self.world.sea.state.enabled {
-            if block.holds_water() {
-                self.world.sea.fill_cell(pos);
-            } else if old.holds_water() {
-                let VoxelWorld { chunks, sea, .. } = &mut self.world;
-                sea.open_cell(pos, |p| {
-                    let (c, i) = split_block(p);
-                    chunks.get(&c).is_some_and(|ch| !ch.blocks.get(i).holds_water())
-                });
-            }
-        }
-        true
     }
 
     fn mark_urgent(&mut self, pos: IVec3) {
@@ -1446,27 +1384,26 @@ impl Game {
             p.queued.push((pos, block));
             return;
         }
-        if self.pending_edits.iter().any(|(_, p)| *p == pos) {
+        if self.pending_edits.iter().any(|e| e.pos == pos) {
             self.server_blocks.insert(pos, block);
-        } else if self.set_block(pos, block, changes) {
+        } else if self.world.set_block(pos, block, changes).is_some() {
             self.mark_urgent(pos);
         }
     }
 
-    fn edit_ack(&mut self, seq: u32, changes: &mut LightChanges) {
-        let mut settled = Vec::new();
-        while self.pending_edits.front().is_some_and(|(s, _)| *s <= seq) {
-            settled.push(self.pending_edits.pop_front().unwrap().1);
-        }
-        for pos in settled {
-            if self.pending_edits.iter().any(|(_, p)| *p == pos) {
+    fn edit_ack(&mut self, seq: u32, ok: bool, changes: &mut LightChanges) {
+        while self.pending_edits.front().is_some_and(|e| e.seq <= seq) {
+            let e = self.pending_edits.pop_front().unwrap();
+            if self.pending_edits.iter().any(|later| later.pos == e.pos) {
                 continue;
             }
-            if let Some(b) = self.server_blocks.remove(&pos)
-                && self.world.block(pos) != Some(b) {
-                    self.set_block(pos, b, changes);
-                    self.mark_urgent(pos);
-                }
+            let refused = (!ok && e.seq == seq).then_some(e.old);
+            if let Some(b) = self.server_blocks.remove(&e.pos).or(refused)
+                && self.world.block(e.pos) != Some(b)
+            {
+                self.world.set_block(e.pos, b, changes);
+                self.mark_urgent(e.pos);
+            }
         }
     }
 
@@ -1588,7 +1525,7 @@ impl Game {
                 }
             }
             if self.state.mode == GameMode::Survival {
-                crate::vitals_hud::bars(ui, &self.shore.vitals, x0, y0 - pad, total, s, self.started.elapsed().as_secs_f32());
+                crate::vitals_hud::bars(ui, &self.you.vitals, x0, y0 - pad, total, s, self.started.elapsed().as_secs_f32());
             }
             // The held item's name, briefly, after switching.
             if self.screen.is_none()
@@ -1611,18 +1548,13 @@ impl Game {
             let tw = UiBatch::text_width(&text, s);
             ui.label((w - tw) / 2.0, h - 16.0 * s, s, [200, 220, 255, 220], &text);
         }
-        if self.settings.show_guide
-            && self.screen.is_none()
-            && let Some(far) = &self.far
-        {
-            self.guide.draw(ui, &far.marks, self.state.pos, self.yaw, s, w);
-            if self.state.pos.y < oc_core::UPPER_LAYER_Y as f64 {
-                crate::guide::sea_gauge(ui, &self.world.sea.state, self.state.pos.y, s, w, h, self.started.elapsed().as_secs_f32());
-            }
+        if self.settings.show_guide && self.screen.is_none() {
+            let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
+            self.guide.draw(ui, land, self.state.pos, self.yaw, s, w);
         }
-        crate::vitals_hud::overlays(ui, &self.shore, s, w, h);
+        crate::vitals_hud::overlays(ui, &self.you, s, w, h);
         if let Some(screen) = &self.screen {
-            screen.draw(ui, &self.inv, self.state.mode, &self.art, cursor, s, w, h);
+            screen.draw(ui, &self.inv, &self.furnace, self.state.mode, &self.art, cursor, s, w, h);
         }
 
         if !self.terrain_ready() {
@@ -1718,7 +1650,11 @@ impl Game {
                 oc_core::light_rgb(light),
                 if self.state.flying { "flying " } else { "" },
                 if self.state.on_ground { "grounded " } else { "" },
-                if self.state.in_water { "swimming" } else { "" }
+                match (self.state.in_water, self.state.gliding) {
+                    (true, _) => "swimming",
+                    (_, true) => "gliding",
+                    _ => "",
+                }
             ),
             String::new(),
             format!(
@@ -1787,18 +1723,13 @@ impl Game {
                 self.time.day_fraction(self.time_at.elapsed().as_secs_f64())
             ),
         ];
-        if self.world.sea.state.enabled {
-            let sea = &self.world.sea.state;
-            lines.push(format!(
-                "Sea {:.2} ({:+.3}/s)  storm {:.2}  warning {:.2}  {} pockets  {} structures",
-                sea.level,
-                sea.rate,
-                sea.storm,
-                sea.warning,
-                self.world.sea.pockets.len(),
-                self.world.structures.len()
-            ));
-        }
+        lines.push(format!(
+            "Weather: rain {:.2} wind {:.2}   {} animals   far land {}",
+            self.weather.rain,
+            self.weather.wind,
+            self.creatures.len(),
+            self.far.as_ref().and_then(|f| f.land()).map_or("not made yet".into(), |l| format!("{:.0}k quads", l.indices.len() as f64 / 6e3))
+        ));
         if let Some(d) = self.dig {
             lines.push(format!("Mining {:.0}%", d.progress * 100.0));
         }
@@ -1813,6 +1744,16 @@ impl Game {
             ));
         }
         lines
+    }
+}
+
+/// The screen that using a block opens.
+fn screen_of(b: BlockId, pos: IVec3) -> Option<ScreenKind> {
+    match b {
+        CRAFTING_TABLE => Some(ScreenKind::Table(pos)),
+        b if b.is_chest() => Some(ScreenKind::Chest(pos)),
+        b if b.is_furnace() => Some(ScreenKind::Furnace(pos)),
+        _ => None,
     }
 }
 
@@ -1845,31 +1786,31 @@ pub fn sky_params(day: f32, moon_phase: f32, view: ViewDistance, underwater: boo
         let end = view.horizontal as f32 * 32.0 - 12.0;
         (end * 0.6, end)
     };
-    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, time: secs, underwater, brightness, moon_phase, moonlight, golden: 0.0, overcast: 0.0 }
+    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, time: secs, underwater, brightness, moon_phase, moonlight, golden: 0.0, overcast: 0.0, rain: 0.0, wind: 0.0 }
 }
 
-/// Adjusts the sky for the two places: clear, hazy distances around the
-/// meadow, and storms over the sea.
-fn places_sky(sky: &mut SkyParams, cam_y: f64, storm: f32) {
-    let up = smoothstep(500.0, 900.0, cam_y as f32);
+/// Adjusts the sky for where you are: clear, hazy distances between the
+/// islands, dust over the stony ground, and the weather.
+fn place_sky(sky: &mut SkyParams, cam_y: f64, weather: Weather) {
+    let up = smoothstep(300.0, 800.0, cam_y as f32);
     if !sky.underwater {
-        // The far island stands in for whatever isn't loaded, so the haze
-        // can stretch over all of it.
-        sky.fog_start += (150.0 - sky.fog_start) * up;
-        sky.fog_end += (1400.0 - sky.fog_end) * up;
+        // Far land stands in for whatever isn't loaded, so the haze can
+        // stretch over all of it.
+        (sky.fog_start, sky.fog_end) = (90.0 + 60.0 * up, 800.0 + 600.0 * up);
     }
     sky.golden = up;
-    sky.horizon = sky.horizon.lerp(Vec3::new(1.14, 1.0, 0.78) * sky.horizon.dot(Vec3::new(0.3, 0.5, 0.2)), up * 0.12);
-    let storm = storm * (1.0 - up);
-    let grey = |c: Vec3, k: f32| {
-        let l = c.dot(Vec3::new(0.3, 0.5, 0.2));
-        c.lerp(Vec3::new(0.86, 0.95, 1.0) * l * k, storm * 0.92)
-    };
+    let bright = |c: Vec3| c.dot(Vec3::new(0.3, 0.5, 0.2));
+    sky.horizon = sky.horizon.lerp(Vec3::new(1.14, 1.0, 0.78) * bright(sky.horizon), 0.12 * up + 0.55 * (1.0 - up));
+    let cloud = (weather.rain * 1.7).max(weather.wind * 0.6).min(1.0) * up;
+    let grey = |c: Vec3, k: f32| c.lerp(Vec3::new(0.86, 0.95, 1.0) * bright(c) * k, cloud * 0.92);
     sky.zenith = grey(sky.zenith, 0.45);
     sky.horizon = grey(sky.horizon, 0.42);
-    sky.overcast = storm;
+    sky.overcast = cloud;
+    // No rain gets down to the stony ground.
+    sky.rain = weather.rain * up;
+    sky.wind = weather.wind;
     if !sky.underwater {
-        let near = 1.0 - 0.35 * storm;
+        let near = 1.0 - 0.45 * weather.rain * up;
         sky.fog_start *= near * near;
         sky.fog_end *= near;
     }
@@ -1907,10 +1848,6 @@ mod tests {
         }
 
         fn with_mode(mode: GameMode) -> Self {
-            Self::of_kind(mode, oc_server::WorldKind::Classic)
-        }
-
-        fn of_kind(mode: GameMode, kind: oc_server::WorldKind) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let server = oc_server::start(oc_server::ServerConfig {
                 world_dir: dir.path().join("world"),
@@ -1918,7 +1855,6 @@ mod tests {
                 worker_threads: 2,
                 autosave_interval: Duration::from_secs(600),
                 game_mode: mode,
-                kind,
             })
             .unwrap();
             let settings =
@@ -1959,60 +1895,158 @@ mod tests {
         }
     }
 
+    impl Harness {
+        /// A stone room, open to the sky and lit, with you in the middle
+        /// facing along -Z.
+        fn on_a_platform(mode: GameMode) -> (Self, IVec3) {
+            let mut h = Self::with_mode(mode);
+            h.run_until("terrain", 40.0, |g| g.is_idle());
+            h.run_until("landing", 10.0, |g| g.state.on_ground || g.state.in_water);
+            let p = h.game.state.pos.floor().as_ivec3() + IVec3::Y * 30;
+            let (a, b) = (p - IVec3::new(5, 2, 5), p + IVec3::new(5, -1, 5));
+            h.game.run_command(&format!("fill {} {} {} {} {} {} stone", a.x, a.y, a.z, b.x, b.y, b.z));
+            h.run_until("a floor", 5.0, |g| g.world.block(p - IVec3::Y) == Some(STONE));
+            h.game.run_command(&format!("tp {} {} {}", p.x as f64 + 0.5, p.y, p.z as f64 + 0.5));
+            h.run_until("standing on it", 5.0, |g| g.state.on_ground && g.state.pos.y as i32 == p.y);
+            h.game.yaw = 0.0;
+            h.run_for(0.2);
+            h.game.corrections = 0;
+            (h, p)
+        }
+
+        fn click(&mut self, button: usize) {
+            self.input.mouse(button, true);
+            self.frame();
+            self.input.mouse(button, false);
+            self.frame();
+        }
+
+        fn settle(&mut self) {
+            self.run_until("acks", 5.0, |g| g.pending_edits.is_empty() && g.pending_inv.is_empty());
+            self.run_for(0.3);
+        }
+    }
+
     #[test]
-    fn rafts_are_launched_built_on_and_ridden() {
-        let mut h = Harness::of_kind(GameMode::Creative, oc_server::WorldKind::TwoPlaces);
-        h.run_until("terrain", 40.0, |g| g.is_idle());
-        assert!(h.game.shore.seed.is_some());
-        h.game.run_command("goto tower");
-        h.game.run_command("sea level 4");
-        h.run_until("the tower", 40.0, |g| g.state.pos.y < 100.0 && g.is_idle() && g.world.sea.state.level == 4.0);
-        // Float beside the tower and look down at the water.
-        let p = h.game.state.pos.floor();
-        h.game.run_command(&format!("tp {} 6 {}", p.x - 14.0, p.z));
-        h.game.run_command(&format!("fill {} 5 {} {} 5 {} planks", p.x - 14.0, p.z, p.x - 14.0, p.z));
-        h.run_until("a perch", 20.0, |g| g.state.pos.y < 7.0 && g.state.on_ground);
-        h.game.inv_do(InvAction::CreativePick { item: ItemId::for_block(PLANKS).unwrap() });
-        h.game.yaw = 0.0;
-        h.game.pitch = (-56f32).to_radians();
+    fn doors_go_up_open_and_come_down_whole() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Creative);
+        let at = p + IVec3::new(0, 0, -2);
+        h.game.inv_do(InvAction::CreativePick { item: ItemId::by_name("door").unwrap() });
+        h.game.pitch = -0.75;
         h.frame();
-        assert!(h.game.surface_target().is_some(), "not aiming at the sea");
-        h.input.mouse(1, true);
-        h.frame();
-        h.input.mouse(1, false);
-        let raft = |g: &Game| g.world.structures.values().find(|s| s.kind == oc_core::structure::Kind::Raft).map_or(0, |s| s.blocks.len());
-        h.run_until("a raft", 5.0, |g| raft(g) == 1);
-
-        // Build onto it.
+        h.click(1);
+        let halves = |g: &Game| [g.world.block(at).unwrap(), g.world.block(at + IVec3::Y).unwrap()];
+        assert!(halves(&h.game).iter().all(|b| b.is_door()), "both halves are predicted");
+        h.settle();
+        let shut = halves(&h.game);
+        assert!(shut.iter().all(|b| b.is_door()), "and stay");
+        h.game.pitch = -0.2;
         h.run_for(0.4);
-        h.run_until("aim at the raft", 3.0, |g| g.deck.is_some());
-        h.input.mouse(1, true);
-        h.frame();
-        h.input.mouse(1, false);
-        h.run_for(0.5);
-        assert_eq!(raft(&h.game), 2, "building on the raft was refused");
+        h.click(1);
+        assert_eq!(halves(&h.game), shut.map(|b| b.toggled().unwrap()), "it opens at once");
+        h.settle();
+        assert_eq!(halves(&h.game), shut.map(|b| b.toggled().unwrap()));
+        // Open, it stands at the side; aim there.
+        h.run_until("the door in view", 2.0, |g| g.target.is_some_and(|t| t.id.is_door()) || g.target.is_none());
+        h.game.world.block(at).unwrap();
+        for yaw in [0.0, 0.2, -0.2, 0.3, -0.3] {
+            h.game.yaw = yaw;
+            h.frame();
+            if h.game.target.is_some_and(|t| t.id.is_door()) {
+                break;
+            }
+        }
+        h.click(0);
+        h.settle();
+        assert_eq!(halves(&h.game), [AIR, AIR], "it breaks whole");
+    }
 
-        // Stand on a bigger one while the sea rises.
-        h.game.run_command("sea raft");
-        h.run_until("a big raft", 5.0, |g| g.world.structures.values().any(|s| s.blocks.len() == 25));
-        let deck = h.game.world.structures.values().find(|s| s.blocks.len() == 25).unwrap().bounds();
-        h.game.run_command(&format!("tp {} {} {}", deck.min.x + 2.5, deck.max.y + 0.5, deck.min.z + 2.5));
-        h.run_until("aboard", 5.0, |g| (g.state.pos.x - deck.min.x - 2.5).abs() < 0.1 && g.state.on_ground);
-        let y = h.game.state.pos.y;
-        h.game.run_command("sea level 8");
-        h.run_for(4.0);
-        assert!(h.game.state.pos.y - y > 3.0, "left behind at {:.2} (from {y:.2})", h.game.state.pos.y);
-        assert!(h.game.state.on_ground, "not standing on the deck");
-        assert!(!h.game.state.in_water, "awash");
-        assert!(h.game.corrections < 12, "{} corrections riding a raft", h.game.corrections);
+    #[test]
+    fn what_the_server_refuses_is_put_back() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Creative);
+        let at = p + IVec3::new(0, 0, -2);
+        let mut changes = LightChanges::default();
+        let seq = h.game.next_seq();
+        let door = ItemId::by_name("door").unwrap().block().unwrap();
+        h.game.predict_edit(seq, at, door, &mut changes);
+        h.game.predict_edit(seq, at + IVec3::Y, door.other_half().unwrap().1, &mut changes);
+        // Nothing is held, so the server won't have it.
+        h.game.conn.send(ClientMsg::PlaceBlock { seq, hit: at - IVec3::Y, normal: IVec3::Y, look: 0 });
+        h.settle();
+        assert_eq!((h.game.world.block(at), h.game.world.block(at + IVec3::Y)), (Some(AIR), Some(AIR)));
+    }
+
+    #[test]
+    fn animals_arrive_and_can_be_struck() {
+        let (mut h, _) = Harness::on_a_platform(GameMode::Creative);
+        h.game.pitch = -0.35;
+        h.game.run_command("summon cow");
+        h.run_until("a cow", 5.0, |g| g.creatures.first().is_some());
+        let (id, _) = h.game.creatures.first().unwrap();
+        // Keep looking at it, and close in if it wanders.
+        let start = Instant::now();
+        while h.game.beast != Some(id) {
+            assert!(start.elapsed().as_secs_f32() < 10.0, "never came into view");
+            let (_, at) = h.game.creatures.first().unwrap();
+            let to = at + DVec3::Y * 0.7 - h.game.state.eye();
+            h.game.yaw = (-to.x).atan2(-to.z) as f32;
+            h.game.pitch = (to.y / to.with_y(0.0).length()).atan() as f32;
+            let far = to.length() > 3.0;
+            h.input.key(KeyCode::KeyW, far, false);
+            h.frame();
+        }
+        h.input.key(KeyCode::KeyW, false, false);
+        h.click(0);
+        h.run_until("it to fall", 5.0, |g| g.creatures.first().is_none());
+    }
+
+    #[test]
+    fn furnaces_open_burn_and_smelt() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Survival);
+        let at = p + IVec3::new(0, 1, -2);
+        h.game.run_command(&format!("setblock {} {} {} furnace", at.x, at.y, at.z));
+        h.game.run_command("give raw_iron 2");
+        h.game.run_command("give coal 4");
+        h.game.pitch = -0.1;
+        h.run_until("a furnace", 5.0, |g| g.target.is_some_and(|t| t.id.is_furnace()));
+        let coal = ItemId::by_name("coal").unwrap();
+        h.run_until("the coal", 5.0, |g| g.inv.count(coal) == 4);
+        h.click(1);
+        assert!(matches!(h.game.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Furnace(_))));
+        for i in 0..2 {
+            h.game.inv_do(InvAction::Click { slot: oc_core::SlotRef::Inv(i), button: oc_core::inventory::Button::Left, shift: true });
+        }
+        h.run_until("a fire", 5.0, |g| g.furnace.fire > 0.0 && g.furnace.done > 0.05);
+        let iron = ItemId::by_name("iron").unwrap();
+        h.run_until("iron", 20.0, |g| g.inv.chest.iter().flatten().any(|s| s.item == iron));
+    }
+
+    #[test]
+    fn a_glider_opens_and_carries_you() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Survival);
+        h.game.run_command("give glider");
+        h.run_until("the glider", 5.0, |g| g.state.can_glide);
+        h.game.run_command(&format!("tp {} {} {}", p.x as f64 + 0.5, p.y + 40, p.z as f64 + 0.5));
+        h.run_until("falling", 5.0, |g| g.state.pos.y > p.y as f64 + 20.0 && g.state.vel.y < -3.0);
+        h.input.key(KeyCode::Space, true, false);
+        h.frame();
+        h.frame();
+        h.frame();
+        h.input.key(KeyCode::Space, false, false);
+        h.run_until("gliding", 2.0, |g| g.state.gliding);
+        let from = h.game.state.pos;
+        h.run_for(2.0);
+        let gone = h.game.state.pos - from;
+        assert!(h.game.state.gliding, "it stays open");
+        assert!(gone.with_y(0.0).length() > 2.0 * -gone.y, "it carries further than it falls: {gone}");
     }
 
     #[test]
     fn eating_dying_and_chests() {
-        let mut h = Harness::of_kind(GameMode::Survival, oc_server::WorldKind::TwoPlaces);
+        let mut h = Harness::with_mode(GameMode::Survival);
         h.run_until("terrain", 40.0, |g| g.is_idle());
         h.run_until("landing", 10.0, |g| g.state.on_ground || g.state.in_water);
-        h.run_until("vitals", 5.0, |g| g.shore.vitals.health > 0.0);
+        h.run_until("vitals", 5.0, |g| g.you.vitals.health > 0.0);
 
         // A chest in front: using it opens it, and it takes items.
         let chest = h.game.state.pos.floor().as_ivec3() + IVec3::new(0, 1, -2);
@@ -2020,7 +2054,7 @@ mod tests {
         h.game.run_command("give stone 5");
         h.game.yaw = 0.0;
         h.game.pitch = -0.1;
-        h.run_until("a chest", 5.0, |g| g.target.is_some_and(|t| t.id == CHEST) && g.inv.held().is_some());
+        h.run_until("a chest", 5.0, |g| g.target.is_some_and(|t| t.id.is_chest()) && g.inv.held().is_some());
         h.input.mouse(1, true);
         h.frame();
         h.input.mouse(1, false);
@@ -2039,8 +2073,8 @@ mod tests {
         // A fall far too long.
         let p = h.game.state.pos;
         h.game.run_command(&format!("tp {} {} {}", p.x, p.y + 60.0, p.z));
-        h.run_until("death", 20.0, |g| g.shore.died.is_some());
-        h.run_until("waking up", 10.0, |g| g.shore.vitals.health > 15.0);
+        h.run_until("death", 20.0, |g| g.you.died.is_some());
+        h.run_until("waking up", 10.0, |g| g.you.vitals.health > 15.0);
         assert!(h.game.inv.slots.iter().all(|s| s.is_none()), "kept something");
     }
 
@@ -2066,24 +2100,24 @@ mod tests {
         h.game.pitch = (-50f32).to_radians();
         h.frame();
         let hit = h.game.target.expect("no block targeted");
-        let place = hit.block + hit.normal;
-        assert!(!physics::block_intersects_player(&h.game.state, place));
+        let at = hit.block + hit.normal;
+        assert!(!place::overlaps(&h.game.state, at, STONE));
         h.input.mouse(1, true);
         h.frame();
         h.input.mouse(1, false);
-        assert_eq!(h.game.world.block(place), Some(STONE), "placement not predicted");
+        assert_eq!(h.game.world.block(at), Some(STONE), "placement not predicted");
         h.run_until("place ack", 5.0, |g| g.pending_edits.is_empty());
         h.run_for(0.2);
-        assert_eq!(h.game.world.block(place), Some(STONE), "server rejected placement");
+        assert_eq!(h.game.world.block(at), Some(STONE), "server rejected placement");
 
         h.frame();
-        assert_eq!(h.game.target.map(|t| t.block), Some(place));
+        assert_eq!(h.game.target.map(|t| t.block), Some(at));
         h.input.mouse(0, true);
         h.frame();
         h.input.mouse(0, false);
         h.run_until("break ack", 5.0, |g| g.pending_edits.is_empty());
         h.run_for(0.2);
-        assert_eq!(h.game.world.block(place), Some(AIR));
+        assert_eq!(h.game.world.block(at), Some(AIR));
         assert_eq!(h.game.corrections, 0);
     }
 
@@ -2123,14 +2157,13 @@ mod tests {
 
     #[test]
     fn survival_mining_takes_time_drops_and_collects() {
-        let mut h = Harness::with_mode(GameMode::Survival);
-        h.run_until("terrain", 30.0, |g| g.is_idle());
-        h.run_until("landing", 10.0, |g| g.state.on_ground || g.state.in_water);
+        let (mut h, feet) = Harness::on_a_platform(GameMode::Survival);
         assert_eq!(h.game.state.mode, GameMode::Survival);
 
-        // Put a dirt block at head height in front and look at it.
-        let feet = h.game.state.pos.floor().as_ivec3();
+        // Put a dirt block at head height in front, on something so it
+        // doesn't fall, and look at it.
         let target = feet + IVec3::new(0, 1, -2);
+        h.game.run_command(&format!("setblock {} {} {} glass", target.x, target.y - 1, target.z));
         h.game.run_command(&format!("setblock {} {} {} dirt", target.x, target.y, target.z));
         h.game.yaw = 0.0;
         h.game.pitch = -0.2;
@@ -2153,6 +2186,7 @@ mod tests {
         h.run_for(0.2);
         assert_eq!(h.game.world.block(target), Some(AIR), "server rejected the timed break");
         let dirt = ItemId::by_name("dirt").unwrap();
+        h.game.run_command(&format!("setblock {} {} {} air", target.x, target.y - 1, target.z));
         h.input.key(KeyCode::KeyW, true, false);
         h.run_until("pickup", 5.0, |g| g.inv.count(dirt) == 1);
         h.input.key(KeyCode::KeyW, false, false);

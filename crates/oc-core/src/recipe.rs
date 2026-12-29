@@ -1,5 +1,6 @@
 //! Crafting recipes. Shaped recipes match anywhere in the grid (and
 //! mirrored); shapeless recipes match any arrangement of their ingredients.
+//! And what a furnace makes of things.
 
 use std::sync::OnceLock;
 
@@ -26,69 +27,86 @@ const fn shapeless(ingredients: &'static [&'static str], result: &'static str, c
 
 static RECIPES: &[RecipeDef] = &[
     shapeless(&["log"], "planks", 4),
-    shaped(&["P", "P"], &[('P', "planks")], "stick", 4),
-    shaped(&["PP", "PP"], &[('P', "planks")], "crafting_table", 1),
-    shaped(&["XXX", " S ", " S "], &[('X', "planks"), ('S', "stick")], "wooden_pickaxe", 1),
-    shaped(&["XX", "XS", " S"], &[('X', "planks"), ('S', "stick")], "wooden_axe", 1),
-    shaped(&["X", "S", "S"], &[('X', "planks"), ('S', "stick")], "wooden_shovel", 1),
+    shapeless(&["pale_log"], "pale_planks", 4),
+    shapeless(&["hardwood_log"], "hardwood_planks", 4),
+    shaped(&["P", "P"], &[('P', "#planks")], "stick", 4),
+    shaped(&["PP", "PP"], &[('P', "#planks")], "crafting_table", 1),
+    // Tools.
+    shaped(&["XXX", " S ", " S "], &[('X', "#planks"), ('S', "stick")], "wooden_pickaxe", 1),
+    shaped(&["XX", "XS", " S"], &[('X', "#planks"), ('S', "stick")], "wooden_axe", 1),
+    shaped(&["X", "S", "S"], &[('X', "#planks"), ('S', "stick")], "wooden_shovel", 1),
+    shaped(&["XX", " S", " S"], &[('X', "#planks"), ('S', "stick")], "wooden_hoe", 1),
     shaped(&["XXX", " S ", " S "], &[('X', "cobblestone"), ('S', "stick")], "stone_pickaxe", 1),
     shaped(&["XX", "XS", " S"], &[('X', "cobblestone"), ('S', "stick")], "stone_axe", 1),
     shaped(&["X", "S", "S"], &[('X', "cobblestone"), ('S', "stick")], "stone_shovel", 1),
-    shaped(&["C", "S"], &[('C', "coal"), ('S', "stick")], "torch", 4),
-    // The water world's own way to the same tools.
-    shapeless(&["driftwood"], "stick", 4),
-    shaped(&["DD", "DD"], &[('D', "driftwood")], "crafting_table", 1),
-    shapeless(&["mangrove_log"], "planks", 4),
-    shapeless(&["hardwood_log"], "hardwood_planks", 4),
-    shaped(&["XXX", " S ", " S "], &[('X', "black_stone"), ('S', "stick")], "stone_pickaxe", 1),
-    shaped(&["XX", "XS", " S"], &[('X', "black_stone"), ('S', "stick")], "stone_axe", 1),
-    shaped(&["X", "S", "S"], &[('X', "black_stone"), ('S', "stick")], "stone_shovel", 1),
-    shaped(&["XXX", " S ", " S "], &[('X', "driftwood"), ('S', "stick")], "wooden_pickaxe", 1),
-    shaped(&["R", "S"], &[('R', "resin"), ('S', "stick")], "torch", 4),
-    shapeless(&["pale_log"], "planks", 4),
-    // Building.
-    shaped(&["XXX"], &[('X', "thatch")], "thatch_slab", 6),
-    shaped(&["XXX"], &[('X', "planks")], "plank_slab", 6),
-    shaped(&["XXX"], &[('X', "hardwood_planks")], "hardwood_slab", 6),
-    shaped(&["XXX"], &[('X', "cobblestone")], "cobblestone_slab", 6),
-    shaped(&["XXX"], &[('X', "old_brick")], "old_brick_slab", 6),
+    shaped(&["XX", " S", " S"], &[('X', "cobblestone"), ('S', "stick")], "stone_hoe", 1),
+    shaped(&["XXX", " S ", " S "], &[('X', "iron"), ('S', "stick")], "iron_pickaxe", 1),
+    shaped(&["XX", "XS", " S"], &[('X', "iron"), ('S', "stick")], "iron_axe", 1),
+    shaped(&["X", "S", "S"], &[('X', "iron"), ('S', "stick")], "iron_shovel", 1),
+    shaped(&["XX", " S", " S"], &[('X', "iron"), ('S', "stick")], "iron_hoe", 1),
+    shaped(&["XXX", " S ", " S "], &[('X', "steel"), ('S', "stick")], "steel_pickaxe", 1),
+    shaped(&["XX", "XS", " S"], &[('X', "steel"), ('S', "stick")], "steel_axe", 1),
+    shaped(&["X", "S", "S"], &[('X', "steel"), ('S', "stick")], "steel_shovel", 1),
+    shaped(&["XX", " S", " S"], &[('X', "steel"), ('S', "stick")], "steel_hoe", 1),
+    shaped(&[" I", "I "], &[('I', "iron")], "shears", 1),
+    // Light and heat.
+    shaped(&["C", "S"], &[('C', "#coal"), ('S', "stick")], "torch", 4),
     shapeless(&["torch", "glass"], "lantern", 1),
+    shaped(&[" G ", "GTG", " G "], &[('G', "glass"), ('T', "torch")], "lamp", 2),
+    shaped(&["CCC", "C C", "CCC"], &[('C', "cobblestone")], "furnace", 1),
+    shaped(&["PPP", "LLL", "PIP"], &[('P', "#planks"), ('L', "leather"), ('I', "iron")], "bellows", 1),
+    // Keeping things, and getting about.
+    shaped(&["PPP", "P P", "PPP"], &[('P', "#planks")], "chest", 1),
+    shaped(&["S S", "SSS", "S S"], &[('S', "stick")], "ladder", 4),
+    shaped(&["R", "R", "R"], &[('R', "reeds")], "rope", 3),
+    shaped(&["R R", "PPP"], &[('R', "rope"), ('P', "#planks")], "rope_bridge", 8),
+    shapeless(&["wool"], "cloth", 2),
+    shaped(&["CCC", "SIS", "R R"], &[('C', "cloth"), ('S', "stick"), ('I', "iron"), ('R', "rope")], "glider", 1),
+    // Building.
+    shaped(&["SS", "SS"], &[('S', "stone")], "stone_bricks", 4),
+    shaped(&["BB", "BB"], &[('B', "brick")], "bricks", 1),
     shaped(&["RR", "RR"], &[('R', "reeds")], "thatch", 2),
-    shaped(&["R", "R", "R"], &[('R', "reeds")], "rope", 2),
-    shapeless(&["sand", "coal"], "glass", 1),
-    shapeless(&["sand", "resin"], "glass", 1),
-    shaped(&["CC", "CC"], &[('C', "clay")], "bricks", 4),
-    shaped(&["MM", "MS"], &[('M', "mud"), ('S', "shell_rock")], "bricks", 3),
-    shaped(&["CC", "SR"], &[('C', "clay"), ('S', "shell_rock"), ('R', "resin")], "sealed_bricks", 4),
-    shaped(&["MM", "SR"], &[('M', "mud"), ('S', "shell_rock"), ('R', "resin")], "sealed_bricks", 3),
-    shapeless(&["planks", "planks", "resin"], "sealed_planks", 2),
-    shaped(&["PPP", "P P", "PPP"], &[('P', "planks")], "chest", 1),
-    shaped(&["DDD", "D D", "DDD"], &[('D', "driftwood")], "chest", 1),
-    // Machine parts: each one step from raw materials.
-    shaped(&["L", "L"], &[('L', "log")], "shaft", 4),
-    shaped(&["L", "L"], &[('L', "mangrove_log")], "shaft", 4),
-    shaped(&[" L ", "L L", " L "], &[('L', "log")], "gear", 2),
-    shaped(&[" L ", "L L", " L "], &[('L', "mangrove_log")], "gear", 2),
-    shaped(&["I", "L"], &[('I', "iron"), ('L', "log")], "crank", 1),
-    shaped(&["I", "L"], &[('I', "copper"), ('L', "mangrove_log")], "crank", 1),
-    shaped(&["LLL", "L L", "LLL"], &[('L', "log")], "water_wheel", 1),
-    shaped(&["LLL", "L L", "LLL"], &[('L', "mangrove_log")], "water_wheel", 1),
-    shaped(&[" C ", "CCC", " C "], &[('C', "copper")], "blades", 1),
-    shaped(&[" C ", "CLC", " C "], &[('C', "copper"), ('L', "lodestone")], "motor_generator", 1),
-    shapeless(&["copper", "resin"], "wire", 6),
-    shaped(&["CR", "CR"], &[('C', "copper"), ('R', "resin")], "switch", 2),
-    shaped(&["CCC", "   ", "CCC"], &[('C', "copper")], "pipe", 6),
-    shaped(&["CCC", " C ", "CCC"], &[('C', "copper")], "valve", 2),
-    shapeless(&["driftwood", "resin"], "float", 1),
-    shapeless(&["glass", "copper"], "electric_lamp", 2),
+    shaped(&["WW", "WW"], &[('W', "wheat")], "thatch", 2),
+    shaped(&["XXX"], &[('X', "planks")], "plank_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "planks")], "plank_stairs", 8),
+    shaped(&["XXX"], &[('X', "pale_planks")], "pale_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "pale_planks")], "pale_stairs", 8),
+    shaped(&["XXX"], &[('X', "hardwood_planks")], "hardwood_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "hardwood_planks")], "hardwood_stairs", 8),
+    shaped(&["XXX"], &[('X', "cobblestone")], "cobblestone_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "cobblestone")], "cobblestone_stairs", 8),
+    shaped(&["XXX"], &[('X', "stone_bricks")], "stone_brick_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "stone_bricks")], "stone_brick_stairs", 8),
+    shaped(&["XXX"], &[('X', "bricks")], "brick_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "bricks")], "brick_stairs", 8),
+    shaped(&["XXX"], &[('X', "old_brick")], "old_brick_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "old_brick")], "old_brick_stairs", 8),
+    shaped(&["XXX"], &[('X', "thatch")], "thatch_slab", 6),
+    shaped(&["X  ", "XX ", "XXX"], &[('X', "thatch")], "thatch_stairs", 8),
+    shaped(&["PP", "PP", "PP"], &[('P', "#planks")], "door", 2),
+    shaped(&["PSP", "PSP"], &[('P', "#planks"), ('S', "stick")], "fence", 4),
+    shaped(&["SPS", "SPS"], &[('P', "#planks"), ('S', "stick")], "gate", 1),
+    // Food.
+    shaped(&["WWW"], &[('W', "wheat")], "bread", 1),
 ];
+
+/// Names starting with `#`: any of these will do.
+fn choices(name: &'static str) -> &'static [&'static str] {
+    match name {
+        "#planks" => &["planks", "pale_planks", "hardwood_planks"],
+        "#coal" => &["coal", "charcoal"],
+        _ => &[],
+    }
+}
+
+type Ingredient = Vec<ItemId>;
 
 /// A recipe resolved to item ids.
 struct Recipe {
     w: usize,
     h: usize,
     /// Row-major cells for shaped recipes.
-    cells: Vec<Option<ItemId>>,
+    cells: Vec<Option<Ingredient>>,
     /// Sorted ingredients for shapeless recipes.
     ingredients: Vec<ItemId>,
     result: ItemStack,
@@ -98,6 +116,12 @@ fn recipes() -> &'static [Recipe] {
     static R: OnceLock<Vec<Recipe>> = OnceLock::new();
     R.get_or_init(|| {
         let item = |name: &str| ItemId::by_name(name).unwrap_or_else(|| panic!("recipe uses unknown item {name}"));
+        let any = |name: &'static str| -> Ingredient {
+            match choices(name) {
+                [] => vec![item(name)],
+                list => list.iter().map(|n| item(n)).collect(),
+            }
+        };
         RECIPES
             .iter()
             .map(|r| {
@@ -114,7 +138,7 @@ fn recipes() -> &'static [Recipe] {
                     for (x, ch) in row.chars().enumerate() {
                         if ch != ' ' {
                             let name = r.key.iter().find(|(k, _)| *k == ch).map(|(_, n)| *n).expect("pattern key");
-                            cells[y * w + x] = Some(item(name));
+                            cells[y * w + x] = Some(any(name));
                         }
                     }
                 }
@@ -160,13 +184,94 @@ pub fn craft(grid: &[Slot], width: usize) -> Option<ItemStack> {
                 (0..bh).all(|y| {
                     (0..bw).all(|x| {
                         let rx = if mirror { bw - 1 - x } else { x };
-                        r.cells[y * r.w + rx] == item_at(x0 + x, y0 + y)
+                        match (&r.cells[y * r.w + rx], item_at(x0 + x, y0 + y)) {
+                            (None, None) => true,
+                            (Some(want), Some(have)) => want.contains(&have),
+                            _ => false,
+                        }
                     })
                 })
             };
             matches(false) || matches(true)
         })
         .map(|r| r.result)
+}
+
+// ----------------------------------------------------------------------------
+// The furnace
+// ----------------------------------------------------------------------------
+
+/// Seconds to smelt one thing.
+pub const SMELT_SECS: f32 = 8.0;
+/// Steel takes longer, and a fire kept hot.
+pub const STEEL_SECS: f32 = 12.0;
+
+/// What a furnace makes of an item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Smelt {
+    pub result: ItemId,
+    pub secs: f32,
+    /// Only over a fire blown hot by bellows.
+    pub hot: bool,
+}
+
+/// `(from, to)`; steel is apart.
+const SMELTS: &[(&str, &str)] = &[
+    ("raw_iron", "iron"),
+    ("iron_ore", "iron"),
+    ("cobblestone", "stone"),
+    ("sand", "glass"),
+    ("clay", "brick"),
+    ("log", "charcoal"),
+    ("pale_log", "charcoal"),
+    ("hardwood_log", "charcoal"),
+    ("beef", "steak"),
+    ("pork", "cooked_pork"),
+    ("mutton", "cooked_mutton"),
+    ("chicken", "cooked_chicken"),
+    ("potato", "baked_potato"),
+    ("egg", "fried_egg"),
+];
+
+/// Seconds each fuel burns. Coal burns hot enough for steel.
+const FUELS: &[(&str, f32)] = &[
+    ("coal", 80.0),
+    ("charcoal", 64.0),
+    ("log", 16.0),
+    ("pale_log", 16.0),
+    ("hardwood_log", 24.0),
+    ("planks", 6.0),
+    ("pale_planks", 6.0),
+    ("hardwood_planks", 8.0),
+    ("stick", 3.0),
+    ("thatch", 3.0),
+    ("ladder", 4.0),
+    ("fence", 4.0),
+];
+
+pub fn smelt(item: ItemId) -> Option<Smelt> {
+    static T: OnceLock<Vec<Option<Smelt>>> = OnceLock::new();
+    T.get_or_init(|| {
+        let id = |n: &str| ItemId::by_name(n).unwrap_or_else(|| panic!("smelting uses unknown item {n}"));
+        let mut t = vec![None; ItemId::COUNT];
+        for (from, to) in SMELTS {
+            t[id(from).0 as usize] = Some(Smelt { result: id(to), secs: SMELT_SECS, hot: false });
+        }
+        t[id("iron").0 as usize] = Some(Smelt { result: id("steel"), secs: STEEL_SECS, hot: true });
+        t
+    })
+    .get(item.0 as usize)
+    .copied()
+    .flatten()
+}
+
+/// Seconds an item burns in a furnace.
+pub fn fuel(item: ItemId) -> Option<f32> {
+    static T: OnceLock<Vec<Option<f32>>> = OnceLock::new();
+    T.get_or_init(|| ItemId::all().map(|i| FUELS.iter().find(|(n, _)| *n == i.def().name).map(|(_, s)| *s)).collect())
+        .get(item.0 as usize)
+        .copied()
+        .flatten()
 }
 
 #[cfg(test)]
@@ -208,5 +313,49 @@ mod tests {
         assert_eq!(name(craft(&grid(3, &mirrored), 3)), Some(("stone_axe", 1)));
         let shovel = ["", "planks", "", "", "stick", "", "", "stick", ""];
         assert_eq!(name(craft(&grid(3, &shovel), 3)), Some(("wooden_shovel", 1)));
+    }
+
+    #[test]
+    fn any_planks_do_and_every_age_leads_to_the_next() {
+        assert_eq!(name(craft(&grid(2, &["pale_planks", "planks", "hardwood_planks", "planks"]), 2)), Some(("crafting_table", 1)));
+        assert_eq!(name(craft(&grid(2, &["charcoal", "", "stick", ""]), 2)), Some(("torch", 4)));
+        // Everything that can be made or found, starting from bare hands.
+        let mut have: Vec<ItemId> = Vec::new();
+        for b in crate::BlockId::all().filter(|b| b.def().hardness >= 0.0) {
+            let easy = !b.def().needs_tool;
+            have.extend(crate::item::drop_for(b, None).filter(|_| easy && !matches!(b.def().name, "wool" | "tilled_soil")));
+        }
+        for n in ["cobblestone", "raw_iron", "leather", "wool", "wheat"] {
+            have.push(ItemId::by_name(n).unwrap());
+        }
+        for i in have.clone() {
+            have.extend(smelt(i).filter(|s| !s.hot).map(|s| s.result));
+        }
+        let steel = smelt(ItemId::by_name("iron").unwrap()).unwrap();
+        assert!(steel.hot && steel.result.def().name == "steel");
+        have.push(steel.result);
+        for _ in 0..4 {
+            for r in recipes() {
+                let ok = if r.cells.is_empty() {
+                    r.ingredients.iter().all(|i| have.contains(i))
+                } else {
+                    r.cells.iter().flatten().all(|c| c.iter().any(|i| have.contains(i)))
+                };
+                if ok && !have.contains(&r.result.item) {
+                    have.push(r.result.item);
+                }
+            }
+        }
+        for want in ["steel_pickaxe", "glider", "bellows", "rope_bridge", "door", "gate", "lamp", "brick_stairs", "bread"] {
+            assert!(have.contains(&ItemId::by_name(want).unwrap()), "no way to make {want}");
+        }
+    }
+
+    #[test]
+    fn furnaces_know_their_fuels() {
+        let id = |n: &str| ItemId::by_name(n).unwrap();
+        assert!(fuel(id("coal")) > fuel(id("log")) && fuel(id("stone")).is_none());
+        assert_eq!(smelt(id("clay")).unwrap().result, id("brick"));
+        assert!(smelt(id("steel")).is_none());
     }
 }

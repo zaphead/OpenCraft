@@ -1,18 +1,52 @@
 //! Chat and command execution. The grammar lives in
 //! `oc_protocol::commands` so clients complete exactly what parses here.
 
-use glam::{DVec3, IVec3};
+use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
 use oc_core::GameMode;
-use oc_protocol::{ChatKind, ServerMsg};
+use oc_core::entity::Animal;
+use oc_protocol::{ChatKind, ServerMsg, Weather};
 
-use crate::{DAY_LENGTH_TICKS, Server, TICK_RATE};
+use crate::{DAY_LENGTH_TICKS, Server};
 
 /// Largest box `/fill` will touch in one go.
 const FILL_LIMIT: i64 = 32_768;
 const MAX_CHAT_LEN: usize = 256;
 
 impl Server {
+    /// Somewhere to stand at a place `/goto` knows.
+    fn place_named(&self, ci: usize, place: &str) -> Option<DVec3> {
+        let generator = self.world.generator();
+        let islands = generator.islands();
+        let l = &islands.layout;
+        let beside = |c: IVec3, y: i32, dx: i32| DVec3::new((c.x + dx) as f64 + 0.5, (c.y + y) as f64, c.z as f64 + 0.5);
+        let me = self.clients[ci].state.pos;
+        let here = DVec2::new(me.x, me.z);
+        let near = islands.isles_in(here - 1500.0, here + 1500.0);
+        let top = |i: &oc_worldgen::islands::Isle, x: f64, z: f64| {
+            islands.outline(i, x, z).map(|(y, ..)| DVec3::new(x.floor() + 0.5, y as f64 + 2.0, z.floor() + 0.5))
+        };
+        match place {
+            "home" => Some(DVec3::from_array(self.meta.spawn)),
+            "mill" => Some(beside(l.mill, 14, 6)),
+            "lighthouse" => Some(beside(l.lighthouse, 19, 1)),
+            "orchard" => top(near.iter().find(|i| i.home)?, l.orchard.x as f64, l.orchard.z as f64),
+            "falls" => {
+                let home = near.iter().find(|i| i.home)?;
+                let (at, _) = islands.falls(home).next()?;
+                Some(at + DVec3::Y * 3.0)
+            }
+            // The nearest big one that you aren't on.
+            "island" => {
+                let others = near.iter().filter(|i| i.great && i.center.distance(here) > i.radius * 1.2);
+                let i = others.min_by(|a, b| a.center.distance(here).total_cmp(&b.center.distance(here)))?;
+                (0..40).find_map(|n| top(i, i.center.x + n as f64 * 3.0, i.center.y))
+            }
+            "stony" => Some(DVec3::new(me.x, islands.stony_height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn handle_chat(&mut self, ci: usize, text: String) {
         let text: String = text.chars().filter(|c| !c.is_control()).take(MAX_CHAT_LEN).collect();
         let text = text.trim();
@@ -183,81 +217,30 @@ impl Server {
                 }
                 Ok(Some(format!("Filled {n} blocks with {}", block.def().name)))
             }
-            "sea" => {
-                use crate::sim::Drain;
-                let level = self.world.sea.state.level;
-                if p.literals.first() == Some(&"raft") && self.sim.is_some() {
-                    // Five by five planks, a few blocks off.
-                    let at = DVec3::new(origin[0].floor() + 3.0, level, origin[2].floor() - 2.0);
-                    let mut s = oc_core::structure::Structure::new(oc_core::structure::Kind::Raft, at);
-                    s.blocks.extend((0..25).map(|i| (IVec3::new(i % 5, 0, i / 5), oc_core::blocks::PLANKS)));
-                    self.add_structure(s);
-                    return Ok(Some("A raft drifts up beside you".into()));
+            "weather" => {
+                let t = self.meta.time_ticks;
+                let kind = p.literals.first().copied().unwrap_or("clear");
+                match kind {
+                    "rain" => self.sim.sky.force(t, Weather { rain: 0.6, wind: 0.3 }),
+                    "storm" => self.sim.sky.force(t, Weather { rain: 1.0, wind: 1.0 }),
+                    _ => self.sim.sky.clear(t),
                 }
-                let Some(sim) = self.sim.as_mut() else { return Err("this world has no sea".into()) };
-                let msg = match p.literals.first().copied() {
-                    Some("storm") => {
-                        sim.held = None;
-                        // Well under way, so there's no long wait for it.
-                        let under_way = crate::waters::RISE as u64 * 3 / 4;
-                        sim.clock += under_way;
-                        sim.storm_at = sim.clock - under_way;
-                        "A storm is rising".to_string()
-                    }
-                    Some("calm") => {
-                        sim.held = None;
-                        sim.drain = Drain::Shut;
-                        sim.storm_at = sim.clock + crate::sim::FIRST_STORM;
-                        "The sea settles".into()
-                    }
-                    Some("flood") => {
-                        sim.held = None;
-                        sim.drain = Drain::Opening(0);
-                        sim.free_power = true;
-                        sim.drain_power = 1.0;
-                        "The drain's gates open".into()
-                    }
-                    Some("tame") => {
-                        sim.held = None;
-                        sim.drain = Drain::Tamed(-3.0);
-                        "The sea is tamed".into()
-                    }
-                    Some("level") => {
-                        let h = p.int("height").unwrap_or(0) as f64;
-                        sim.held = Some(h);
-                        self.world.sea.state.level = h;
-                        format!("The sea is held at {h:+.0}")
-                    }
-                    _ => {
-                        let storm = (sim.storm_at as i64 - sim.clock as i64) / TICK_RATE as i64;
-                        let power = sim.drain_power * crate::machines::DRAIN_DEMAND;
-                        return Ok(Some(format!(
-                            "Sea at {level:+.1}, next storm in {storm}s, {} dry spaces, {} structures, {} machine parts, drain {:?} with {power:.0} power",
-                            self.world.sea.pockets.len(),
-                            self.world.structures.len(),
-                            sim.parts.len(),
-                            sim.drain
-                        )));
-                    }
-                };
-                Ok(Some(msg))
+                Ok(Some(match kind {
+                    "rain" => "It starts to rain".into(),
+                    "storm" => "A storm blows up".into(),
+                    _ => "The sky clears".to_string(),
+                }))
+            }
+            "summon" => {
+                let kind = Animal::ALL.into_iter().find(|a| p.literals.first() == Some(&a.name())).ok_or("no such animal")?;
+                let c = &self.clients[ci];
+                let (s, z) = (c.yaw as f64).sin_cos();
+                self.add_animal(kind, c.state.pos + DVec3::new(-s * 3.0, 0.5, -z * 3.0), false);
+                Ok(Some(format!("Here is a {}", kind.name())))
             }
             "goto" => {
-                let generator = self.world.generator();
-                let Some(places) = generator.places() else { return Err("this world has only one place".into()) };
-                let l = &places.layout;
-                let beside = |c: IVec3, y: i32, dx: i32| DVec3::new((c.x + dx) as f64 + 0.5, y as f64, c.z as f64 + 0.5);
-                let place = p.literals.first().copied().unwrap_or("meadow");
-                let dest = match place {
-                    "tower" => beside(l.tower, oc_worldgen::places::TOWER_ROOF + 1, -4),
-                    "falls" => beside(l.falls, 12, 30),
-                    "drain" => beside(l.drain, 21, oc_worldgen::places::DRAIN_RADIUS as i32 + 3),
-                    "mill" => beside(l.mill, l.mill.y + 14, 6),
-                    "dam" => beside(l.dam, l.dam.y + 8, 0),
-                    "lighthouse" => beside(l.lighthouse, l.lighthouse.y + 19, 1),
-                    "lift" => beside(l.tower, l.shaft_top + 2, 6),
-                    _ => DVec3::from_array(self.meta.spawn),
-                };
+                let place = p.literals.first().copied().unwrap_or("home");
+                let dest = self.place_named(ci, place).ok_or("there's nothing like that nearby")?;
                 self.teleport(ci, dest);
                 Ok(Some(format!("Teleported to the {place}")))
             }

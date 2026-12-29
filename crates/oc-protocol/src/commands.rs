@@ -167,23 +167,22 @@ fn build() -> Vec<CommandDef> {
             })),
         },
         CommandDef {
-            name: "sea",
+            name: "weather",
             aliases: &[],
-            help: "Query the sea, or set its weather",
-            root: Node::lit("sea")
-                .then(Node::lit("query").exec())
-                .then(Node::lit("calm").exec())
-                .then(Node::lit("storm").exec())
-                .then(Node::lit("flood").exec())
-                .then(Node::lit("tame").exec())
-                .then(Node::lit("raft").exec())
-                .then(Node::lit("level").then(Node::arg("height", Int { min: -8, max: 18 }).exec())),
+            help: "Change the weather",
+            root: ["clear", "rain", "storm"].into_iter().fold(Node::lit("weather"), |n, w| n.then(Node::lit(w).exec())),
+        },
+        CommandDef {
+            name: "summon",
+            aliases: &[],
+            help: "Bring an animal",
+            root: oc_core::entity::Animal::ALL.into_iter().fold(Node::lit("summon"), |n, a| n.then(Node::lit(a.name()).exec())),
         },
         CommandDef {
             name: "goto",
             aliases: &[],
-            help: "Teleport to one of the places",
-            root: ["meadow", "tower", "falls", "drain", "mill", "dam", "lighthouse", "lift"]
+            help: "Teleport to somewhere worth seeing",
+            root: ["home", "mill", "lighthouse", "orchard", "falls", "island", "stony"]
                 .into_iter()
                 .fold(Node::lit("goto"), |n, p| n.then(Node::lit(p).exec())),
         },

@@ -6,8 +6,8 @@
 //! * A *column* is a vertical stack of chunks sharing an (x, z) chunk
 //!   coordinate and a *layer*. Columns carry the sky-light heightmap. The
 //!   world has two layers, one per place: everything from [`UPPER_LAYER_Y`]
-//!   up (the meadow) and everything below it (the sea). Each has its own
-//!   sky, so a floating island doesn't black out the world beneath it.
+//!   up (the islands) and everything below it (the stony world). Each has its
+//!   own sky, so an island doesn't black out the world beneath it.
 
 use glam::{IVec2, IVec3};
 use serde::{Deserialize, Serialize};

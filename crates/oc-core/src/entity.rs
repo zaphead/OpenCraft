@@ -1,8 +1,9 @@
-//! Physics for dropped items, shared so clients could simulate them the
-//! same way the server does.
+//! Things that move by themselves: dropped items and animals.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
+use crate::ItemId;
 use crate::physics::{Aabb, move_aabb};
 use crate::world::BlockAccess;
 
@@ -45,7 +46,7 @@ pub fn step_item(b: &mut ItemBody, world: &impl BlockAccess, dt: f64) {
     }
     // Things sink slowly, and moving water takes them along.
     if world.water_top(b.pos.floor().as_ivec3()) > b.pos.y {
-        let drift = world.current(b.pos);
+        let drift = crate::world::current(world, b.pos);
         b.vel += drift * (2.0 * dt).min(1.0);
         b.vel *= 0.04f64.powf(dt);
         b.vel.y += GRAVITY * 0.85 * dt;
@@ -65,6 +66,100 @@ pub fn step_item(b: &mut ItemBody, world: &impl BlockAccess, dt: f64) {
     b.on_ground = res.hit[1] && res.delta.y > b.vel.y * dt - 1e-9 && b.vel.y <= 0.0;
     if b.on_ground && b.vel.length_squared() < 1e-4 {
         b.vel = DVec3::ZERO;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Animal {
+    Cow,
+    Sheep,
+    Pig,
+    Chicken,
+}
+
+impl Animal {
+    pub const ALL: [Animal; 4] = [Animal::Cow, Animal::Sheep, Animal::Pig, Animal::Chicken];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Animal::Cow => "cow",
+            Animal::Sheep => "sheep",
+            Animal::Pig => "pig",
+            Animal::Chicken => "chicken",
+        }
+    }
+
+    /// Half its width, and its height.
+    pub fn size(self, young: bool) -> (f64, f64) {
+        let (w, h) = match self {
+            Animal::Cow => (0.45, 1.35),
+            Animal::Sheep => (0.42, 1.2),
+            Animal::Pig => (0.42, 0.9),
+            Animal::Chicken => (0.2, 0.7),
+        };
+        if young { (w * 0.55, h * 0.55) } else { (w, h) }
+    }
+
+    pub fn health(self) -> f32 {
+        match self {
+            Animal::Cow | Animal::Pig => 10.0,
+            Animal::Sheep => 8.0,
+            Animal::Chicken => 4.0,
+        }
+    }
+
+    /// Whether it comes for this, and can be fed it.
+    pub fn eats(self, item: ItemId) -> bool {
+        let name = item.def().name;
+        match self {
+            Animal::Cow | Animal::Sheep => name == "wheat",
+            Animal::Pig => matches!(name, "carrot" | "potato" | "fruit"),
+            Animal::Chicken => name == "wheat_seeds",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnimalBody {
+    pub pos: DVec3,
+    pub vel: DVec3,
+    pub on_ground: bool,
+}
+
+impl AnimalBody {
+    pub fn aabb(&self, (half, height): (f64, f64)) -> Aabb {
+        Aabb { min: self.pos - DVec3::new(half, 0.0, half), max: self.pos + DVec3::new(half, height, half) }
+    }
+}
+
+/// Advances an animal that wants to move at `wish` (across the ground) by
+/// `dt` seconds. It hops up single blocks, and swims rather than sinks.
+pub fn step_animal(b: &mut AnimalBody, size: (f64, f64), wish: DVec3, flutters: bool, world: &impl BlockAccess, dt: f64) {
+    if crate::physics::any_solid(world, &b.aabb(size)) {
+        b.pos.y += 3.0 * dt;
+        b.vel = DVec3::ZERO;
+        return;
+    }
+    let k = 1.0 - (if b.on_ground { -12.0 * dt } else { -3.0 * dt }).exp();
+    b.vel.x += (wish.x - b.vel.x) * k;
+    b.vel.z += (wish.z - b.vel.z) * k;
+    let wet = world.water_top((b.pos + DVec3::Y * size.1 * 0.5).floor().as_ivec3()) > b.pos.y + size.1 * 0.5;
+    if wet {
+        b.vel += crate::world::current(world, b.pos) * dt.min(1.0);
+        b.vel.y += (2.2 - b.vel.y) * (5.0 * dt).min(1.0);
+    } else {
+        b.vel.y = (b.vel.y - 26.0 * dt).max(if flutters { -2.5 } else { -50.0 });
+    }
+    let r = move_aabb(world, b.aabb(size), b.vel * dt);
+    b.pos += r.delta;
+    let stood = b.on_ground;
+    b.on_ground = r.hit[1] && b.vel.y <= 0.0;
+    if r.hit[1] {
+        b.vel.y = 0.0;
+    }
+    if (r.hit[0] || r.hit[2]) && wish != DVec3::ZERO && (stood || b.on_ground || wet) {
+        b.vel.y = 8.4;
+        b.on_ground = false;
     }
 }
 
@@ -100,5 +195,22 @@ mod tests {
             step_item(&mut b, &Floor, 0.05);
         }
         assert!(b.pos.y >= 0.0);
+    }
+
+    #[test]
+    fn animals_hop_up_a_block_but_not_two() {
+        struct Steps;
+        impl BlockAccess for Steps {
+            fn block(&self, p: IVec3) -> Option<BlockId> {
+                let top = if p.x >= 6 { 3 } else if p.x >= 3 { 1 } else { 0 };
+                Some(if p.y < top { crate::blocks::STONE } else { crate::blocks::AIR })
+            }
+        }
+        let size = Animal::Cow.size(false);
+        let mut b = AnimalBody { pos: DVec3::new(0.5, 0.0, 0.5), ..Default::default() };
+        for _ in 0..200 {
+            step_animal(&mut b, size, DVec3::X * 1.5, false, &Steps, 0.05);
+        }
+        assert!((5.4..5.7).contains(&b.pos.x) && b.pos.y < 2.5, "{}", b.pos);
     }
 }

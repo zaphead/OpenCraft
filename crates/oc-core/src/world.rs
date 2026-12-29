@@ -3,14 +3,12 @@
 //! The client keeps one of these as its replica of the server's world. Block
 //! data is reference counted so mesh jobs can snapshot chunks without copying.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use glam::{DVec3, IVec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::light::{self, LightChanges};
-use crate::sea::Sea;
-use crate::structure::{Structure, StructureId};
 use crate::{
     BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, LightStorage, blocks,
     column_index, split_block,
@@ -22,29 +20,17 @@ pub trait BlockAccess {
     fn block(&self, p: IVec3) -> Option<BlockId>;
 
     /// Height of the water in a cell, or negative infinity if it's dry.
-    /// Compare with the cell's floor: the sea may stand partway up it.
     fn water_top(&self, p: IVec3) -> f64 {
         match self.block(p) {
             Some(b) if b.is_water() => p.y as f64 + b.water_depth(),
             _ => f64::NEG_INFINITY,
         }
     }
-
-    /// Velocity of moving water at a point.
-    fn current(&self, p: DVec3) -> DVec3 {
-        block_flow(self, p)
-    }
-
-    /// Moving block groups to collide with.
-    fn structures(&self) -> &FxHashMap<StructureId, Structure> {
-        static NONE: OnceLock<FxHashMap<StructureId, Structure>> = OnceLock::new();
-        NONE.get_or_init(FxHashMap::default)
-    }
 }
 
-/// Rivers run from the island's middle to its edge, falls go straight down,
-/// and spilled water runs towards wherever it's shallower.
-pub fn block_flow(world: &(impl BlockAccess + ?Sized), p: DVec3) -> DVec3 {
+/// Velocity of moving water at a point: rivers keep their course, falls go
+/// straight down, and spilled water runs towards wherever it's shallower.
+pub fn current(world: &(impl BlockAccess + ?Sized), p: DVec3) -> DVec3 {
     let c = p.floor().as_ivec3();
     match world.block(c) {
         Some(b) if b.flow_depth().is_some() => {
@@ -59,22 +45,9 @@ pub fn block_flow(world: &(impl BlockAccess + ?Sized), p: DVec3) -> DVec3 {
             }
             run.normalize_or_zero() * 1.6
         }
-        Some(blocks::RIVER) => DVec3::new(p.x, 0.0, p.z).normalize_or_zero() * 1.4,
         Some(blocks::WATERFALL) => DVec3::NEG_Y * 14.0,
-        _ => DVec3::ZERO,
-    }
-}
-
-/// Water of a world with a sea: blocks of water, or the sea and its pockets.
-#[inline]
-pub fn water_top_with_sea(block: Option<BlockId>, sea: &Sea, p: IVec3) -> f64 {
-    match block {
-        Some(b) if b.is_water() => p.y as f64 + b.water_depth(),
-        Some(b) if !b.holds_water() => {
-            let top = sea.surface(p);
-            if top > p.y as f64 { top } else { f64::NEG_INFINITY }
-        }
-        _ => f64::NEG_INFINITY,
+        Some(b) => b.river_course().map_or(DVec3::ZERO, |(x, z)| DVec3::new(x, 0.0, z) * 1.4),
+        None => DVec3::ZERO,
     }
 }
 
@@ -102,8 +75,6 @@ pub struct ColumnData {
 pub struct VoxelWorld {
     pub chunks: FxHashMap<ChunkPos, ChunkData>,
     pub columns: FxHashMap<ColumnPos, ColumnData>,
-    pub sea: Sea,
-    pub structures: FxHashMap<StructureId, Structure>,
 }
 
 impl BlockAccess for VoxelWorld {
@@ -111,18 +82,6 @@ impl BlockAccess for VoxelWorld {
     fn block(&self, p: IVec3) -> Option<BlockId> {
         let (c, i) = split_block(p);
         self.chunks.get(&c).map(|ch| ch.blocks.get(i))
-    }
-
-    fn water_top(&self, p: IVec3) -> f64 {
-        water_top_with_sea(self.block(p), &self.sea, p)
-    }
-
-    fn current(&self, p: DVec3) -> DVec3 {
-        block_flow(self, p) + self.sea.current(p)
-    }
-
-    fn structures(&self) -> &FxHashMap<StructureId, Structure> {
-        &self.structures
     }
 }
 

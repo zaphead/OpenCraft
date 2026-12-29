@@ -2,8 +2,7 @@
 //!
 //! ```text
 //! <world>/level.json            seed, time, players, block registry names
-//! <world>/places.bin            the sea, dry rooms, rafts, machines, what players built
-//! <world>/things.bin            chests and lost bags
+//! <world>/world.bin             what was built and planted, animals, chests, furnaces, lost bags
 //! <world>/session.lock          exclusive lock while a server has the world open
 //! <world>/chunks/c.X.Y.Z.ocr    8×8×8 chunks per region (edited chunks only)
 //! <world>/columns/h.X.Z.ocr     16×16 column heightmaps per region (u.X.Z.ocr: upper layer)
@@ -26,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender};
 use glam::IVec3;
 use oc_core::{BlockId, BlockStorage, CHUNK_AREA, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
-use oc_worldgen::WorldKind;
+use oc_protocol::Goal;
 use parking_lot::Mutex;
 use region::RegionFile;
 use rustc_hash::FxHashMap;
@@ -37,7 +36,8 @@ const COLUMN_REGION_BITS: i32 = 4;
 const CHUNK_SLOTS: usize = 1 << (3 * CHUNK_REGION_BITS);
 const COLUMN_SLOTS: usize = 1 << (2 * COLUMN_REGION_BITS);
 const MAX_OPEN_REGIONS: usize = 128;
-pub const LEVEL_FORMAT: u32 = 1;
+/// Worlds of any other format can't be opened.
+pub const LEVEL_FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedPlayer {
@@ -45,32 +45,16 @@ pub struct SavedPlayer {
     pub yaw: f32,
     pub pitch: f32,
     pub flying: bool,
-    /// Written by older versions, before game modes.
-    #[serde(default, skip_serializing)]
-    pub spectator: bool,
-    #[serde(default)]
-    pub mode: Option<GameMode>,
+    pub mode: GameMode,
     /// Inventory slots (hotbar first); `None` for empty slots.
-    #[serde(default)]
     pub inventory: Vec<Option<SavedStack>>,
-    #[serde(default)]
     pub selected: u8,
     /// Health, food and air.
-    #[serde(default)]
-    pub vitals: Option<[f32; 3]>,
+    pub vitals: [f32; 3],
+    pub goal: Goal,
 }
 
 impl SavedPlayer {
-    pub fn game_mode(&self) -> GameMode {
-        match (self.mode, self.spectator) {
-            (Some(m), _) => m,
-            (None, true) => GameMode::Spectator,
-            // Saves from before survival existed: those players were
-            // building with unlimited blocks.
-            (None, false) => GameMode::Creative,
-        }
-    }
-
     pub fn load_inventory(&self) -> Inventory {
         let mut inv = Inventory::default();
         for (slot, saved) in inv.slots.iter_mut().zip(&self.inventory) {
@@ -124,7 +108,6 @@ pub struct SavedItem {
     /// Seconds it has existed (items despawn after a while).
     pub age: f32,
     /// Seconds before it can be picked up.
-    #[serde(default)]
     pub pickup_delay: f32,
 }
 
@@ -137,31 +120,25 @@ pub struct LevelMeta {
     pub time_ticks: u64,
     pub spawn: [f64; 3],
     pub block_names: Vec<String>,
-    #[serde(default)]
     pub players: BTreeMap<String, SavedPlayer>,
     /// Mode for players joining for the first time.
-    #[serde(default)]
     pub default_mode: GameMode,
-    #[serde(default)]
     pub items: Vec<SavedItem>,
-    /// Worlds from before the two places are classic.
-    #[serde(default)]
-    pub kind: WorldKind,
-}
-
-impl LevelMeta {
-    /// The two places were laid out differently when this world was made:
-    /// land not yet saved won't meet what is.
-    pub fn outdated(&self) -> bool {
-        self.kind == WorldKind::TwoPlaces && self.generator_version != oc_worldgen::GENERATOR_VERSION
-    }
 }
 
 /// Reads a world's `level.json` without opening (or locking) the world,
 /// for world lists.
 pub fn read_level_meta(dir: &Path) -> Result<LevelMeta> {
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
     let path = dir.join("level.json");
     let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let Format { format } = serde_json::from_slice(&text).context("parsing level.json")?;
+    if format != LEVEL_FORMAT {
+        bail!("this world was made by another version of the game");
+    }
     serde_json::from_slice(&text).context("parsing level.json")
 }
 
@@ -260,6 +237,11 @@ impl WorldStorage {
     /// Opens (or creates) a world directory. Returns the storage and the
     /// level metadata; `new_meta` builds metadata for a fresh world.
     pub fn open(dir: &Path, new_meta: impl FnOnce() -> LevelMeta) -> Result<(Self, LevelMeta)> {
+        // Before anything is touched: is it one of ours?
+        let level_path = dir.join("level.json");
+        if level_path.exists() {
+            read_level_meta(dir)?;
+        }
         std::fs::create_dir_all(dir.join("chunks"))?;
         std::fs::create_dir_all(dir.join("columns"))?;
         let lock = File::create(dir.join("session.lock"))?;
@@ -269,13 +251,8 @@ impl WorldStorage {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
 
-        let level_path = dir.join("level.json");
         let meta = if level_path.exists() {
-            let text = std::fs::read(&level_path).with_context(|| format!("reading {}", level_path.display()))?;
-            let mut meta: LevelMeta = serde_json::from_slice(&text).context("parsing level.json")?;
-            if meta.format != LEVEL_FORMAT {
-                bail!("unsupported level format {}", meta.format);
-            }
+            let mut meta = read_level_meta(dir)?;
             // New blocks only ever go on the end, so older saves' ids still
             // hold; from now on this world may contain the new ones too.
             let current = oc_core::block::registry_names();
@@ -529,7 +506,6 @@ mod tests {
             players: BTreeMap::new(),
             default_mode: GameMode::Survival,
             items: Vec::new(),
-            kind: WorldKind::Classic,
         }
     }
 
@@ -556,6 +532,17 @@ mod tests {
         assert_eq!(loaded.get(6), STONE);
         assert_eq!(&s.load_column(col).unwrap()[..], &heights[..]);
         assert!(s.load_chunk(ChunkPos::new(0, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn worlds_of_another_format_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = br#"{ "format": 1, "seed": 5, "kind": "TwoPlaces" }"#;
+        std::fs::write(dir.path().join("level.json"), old).unwrap();
+        let e = WorldStorage::open(dir.path(), meta).err().expect("refused").to_string();
+        assert!(e.contains("another version"), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dir.path().join("level.json")).unwrap(), old);
     }
 
     #[test]

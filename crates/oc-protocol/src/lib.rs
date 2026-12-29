@@ -11,13 +11,12 @@ pub mod commands;
 use std::sync::Arc;
 
 use glam::{DVec3, IVec3};
+use oc_core::entity::Animal;
 use oc_core::physics::{InputCmd, PlayerState};
-use oc_core::sea::{PocketId, SeaState};
-use oc_core::structure::{Kind, StructureId};
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -36,15 +35,16 @@ pub enum ClientMsg {
     /// acknowledged with [`ServerMsg::EditAck`] and inventory snapshots name
     /// the last sequence they include, so predictions can be reconciled.
     BreakBlock { seq: u32, pos: IVec3 },
-    /// Places the held item's block.
-    PlaceBlock { seq: u32, pos: IVec3, block: BlockId },
+    /// Uses the held block on a face of the one at `hit`, looking towards a
+    /// side. Both ends work out where it goes with `oc_core::place`.
+    PlaceBlock { seq: u32, hit: IVec3, normal: IVec3, look: u8 },
     Inventory { seq: u32, action: InvAction },
-    /// Breaks a block of a raft or platform, by its cell in the structure.
-    BreakOn { seq: u32, structure: StructureId, cell: IVec3 },
-    /// Adds the held block to a raft or platform.
-    PlaceOn { seq: u32, structure: StructureId, cell: IVec3, block: BlockId },
-    /// Works a machine part: turns a crank, throws a switch, calls the lift.
-    Use { pos: IVec3 },
+    /// Works a door, gate or bellows, or tills the ground with a hoe.
+    Use { seq: u32, pos: IVec3 },
+    /// Hits an animal with whatever is held.
+    Strike { id: EntityId },
+    /// Offers an animal what's held: food, or the shears.
+    Tend { id: EntityId },
     SetViewDistance(ViewDistance),
     /// A chat line, broadcast to everyone.
     Chat(String),
@@ -63,8 +63,6 @@ pub enum ServerMsg {
         pitch: f32,
         view: ViewDistance,
         time: WorldTime,
-        /// A meadow above a sea, rather than classic terrain.
-        two_places: bool,
     },
     /// Sky heightmap for a column; always sent before the column's first chunk.
     Column { pos: ColumnPos, heights: Arc<[u8]> },
@@ -76,7 +74,9 @@ pub enum ServerMsg {
     UnloadChunk { pos: ChunkPos },
     BlockUpdates(Vec<(IVec3, BlockId)>),
     HeightUpdates { pos: ColumnPos, cells: Vec<(u16, i32)> },
-    EditAck { seq: u32 },
+    /// An edit was carried out, or refused: then whatever was predicted for it
+    /// must be put back.
+    EditAck { seq: u32, ok: bool },
     /// Authoritative player state after processing input `ack`.
     PlayerState { ack: u32, state: PlayerState, teleport: bool },
     Time(WorldTime),
@@ -98,42 +98,55 @@ pub enum ServerMsg {
     DigProgress { player: PlayerId, pos: IVec3, stage: Option<u8> },
     /// Another player broke a block here (for particles and sound).
     BlockBroken { pos: IVec3, block: BlockId },
-    /// The sea's level and weather. Between these the client carries the
-    /// level on at `rate`.
-    Sea(SeaState),
-    /// An enclosed space with its own water, as runs of cells along x.
-    Pocket { id: PocketId, level: f64, lip: i32, runs: Vec<(IVec3, u16)> },
-    PocketLevels(Vec<(PocketId, f64)>),
-    PocketGone(PocketId),
-    /// A raft or platform appeared, or its blocks changed.
-    Structure { id: StructureId, kind: Kind, pos: DVec3, vel: f64, blocks: Vec<(IVec3, BlockId)> },
-    /// New height and vertical speed of structures that moved.
-    StructureMoves(Vec<(StructureId, f64, f64)>),
-    StructureGone(StructureId),
+    /// An animal was hit; the last blow has it fall over.
+    EntityHurt { id: EntityId, died: bool },
+    /// How hard it rains and the wind blows, each 0 to 1.
+    Weather(Weather),
+    /// The furnace you have open.
+    Furnace(FurnaceState),
     Vitals(Vitals),
-    /// You died; the bag with your things is where it happened.
+    /// You died.
     Died { reason: String },
     /// Blocks are about to give way.
     Creak(Vec<IVec3>),
     /// Blocks on their way down. They are gone from `from` already.
     Falling(Vec<Fall>),
-    /// Machine parts that turn, in revolutions per second. Parts not named
-    /// stand still.
-    Turning(Vec<(IVec3, f32)>),
     /// What there is to do next.
     Goal(Goal),
     Disconnect { reason: String },
 }
 
-/// The next thing to do, going by where a player is and what still works.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The next step up the ages. Each is done once and for all.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Goal {
-    Explore,
-    Dive,
-    PumpRoom,
-    Winch,
-    Drain,
+    #[default]
+    Wood,
+    Tools,
+    Stone,
+    Furnace,
+    Iron,
+    Glider,
+    Steel,
     Free,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Weather {
+    pub rain: f32,
+    pub wind: f32,
+}
+
+/// What a furnace is up to.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FurnaceState {
+    /// Fuel left of the piece that's burning, and how far along the smelting
+    /// is: each 0 to 1.
+    pub fire: f32,
+    pub done: f32,
+    /// Blown hot enough for steel.
+    pub hot: bool,
+    /// There's iron in it, waiting for coal and the bellows.
+    pub wants_heat: bool,
 }
 
 /// A block between two places.
@@ -188,6 +201,7 @@ pub enum EntityKind {
     Item(ItemStack),
     /// Somebody's things, or a chest that lost its footing.
     Bag { chest: bool },
+    Animal { kind: Animal, young: bool, shorn: bool },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,11 +373,11 @@ mod tests {
             ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "p".into(), view: ViewDistance::default() },
             ClientMsg::Input(InputCmd { seq: 9, yaw: 1.5, pitch: -0.2, forward: 1, strafe: -1, buttons: 5, speed_level: 4 }),
             ClientMsg::BreakBlock { seq: 1, pos: IVec3::new(-5, 70, 1_000_000) },
-            ClientMsg::PlaceBlock { seq: 2, pos: IVec3::new(1, 2, 3), block: BlockId(4) },
+            ClientMsg::PlaceBlock { seq: 2, hit: IVec3::new(1, 2, 3), normal: IVec3::Y, look: 3 },
             ClientMsg::StartDig { pos: IVec3::new(4, 5, 6) },
-            ClientMsg::BreakOn { seq: 4, structure: 2, cell: IVec3::new(-1, 0, 2) },
-            ClientMsg::PlaceOn { seq: 5, structure: 2, cell: IVec3::new(1, 1, 2), block: BlockId(9) },
-            ClientMsg::Use { pos: IVec3::new(1, -8, 0) },
+            ClientMsg::Use { seq: 4, pos: IVec3::new(1, -8, 0) },
+            ClientMsg::Strike { id: 8 },
+            ClientMsg::Tend { id: 9 },
             ClientMsg::AbortDig,
             ClientMsg::Inventory {
                 seq: 3,
@@ -387,14 +401,13 @@ mod tests {
                 pitch: -0.5,
                 view: ViewDistance::default(),
                 time: WorldTime { ticks: 5, day_length: 24000, tick_rate: 20 },
-                two_places: true,
             },
             ServerMsg::Column { pos: ColumnPos::new(-1, 2), heights: Arc::from(vec![1u8, 2, 3]) },
             ServerMsg::Chunk { pos: ChunkPos::new(1, -2, 3), data: Arc::from(vec![9u8; 100]) },
             ServerMsg::UnloadChunk { pos: ChunkPos::new(0, 0, 0) },
             ServerMsg::BlockUpdates(vec![(IVec3::new(1, 2, 3), BlockId(1))]),
             ServerMsg::HeightUpdates { pos: ColumnPos::new(3, 4), cells: vec![(5, -100)] },
-            ServerMsg::EditAck { seq: 77 },
+            ServerMsg::EditAck { seq: 77, ok: false },
             ServerMsg::PlayerState { ack: 3, state: PlayerState { mode: oc_core::GameMode::Creative, ..Default::default() }, teleport: true },
             ServerMsg::Chat { kind: ChatKind::Error, text: "nope".into() },
             ServerMsg::PlayerList(vec!["a".into(), "b".into()]),
@@ -405,13 +418,11 @@ mod tests {
             ServerMsg::DigProgress { player: 2, pos: IVec3::ONE, stage: Some(4) },
             ServerMsg::BlockBroken { pos: IVec3::ONE, block: BlockId(2) },
             ServerMsg::Time(WorldTime { ticks: 1, day_length: 2, tick_rate: 20 }),
-            ServerMsg::Sea(SeaState { enabled: true, level: -1.5, rate: 0.03, storm: 0.5, ..Default::default() }),
-            ServerMsg::Pocket { id: 3, level: -8.0, lip: 4, runs: cell_runs([IVec3::ZERO, IVec3::X, IVec3::Y]) },
-            ServerMsg::PocketLevels(vec![(3, -7.5)]),
-            ServerMsg::PocketGone(3),
-            ServerMsg::Structure { id: 1, kind: Kind::Raft, pos: DVec3::ONE, vel: 0.1, blocks: vec![(IVec3::X, BlockId(9))] },
-            ServerMsg::StructureMoves(vec![(1, 2.5, -0.1)]),
-            ServerMsg::StructureGone(1),
+            ServerMsg::EntityHurt { id: 9, died: true },
+            ServerMsg::Weather(Weather { rain: 0.5, wind: 0.25 }),
+            ServerMsg::Furnace(FurnaceState { fire: 0.5, done: 0.1, hot: true, wants_heat: false }),
+            ServerMsg::Goal(Goal::Iron),
+            ServerMsg::EntitySpawn { id: 9, kind: EntityKind::Animal { kind: Animal::Cow, young: true, shorn: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::Vitals(Vitals { health: 12.5, ..Vitals::FULL }),
             ServerMsg::Died { reason: "fell".into() },
             ServerMsg::Creak(vec![IVec3::ONE]),

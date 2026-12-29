@@ -5,9 +5,10 @@
 //! the client receives a snapshot it can reconcile its predictions against.
 
 use glam::{DVec3, IVec3};
+use oc_core::inventory::{CHEST, FURNACE};
 use oc_core::item::{self, ItemId};
 use oc_core::world::BlockAccess;
-use oc_core::{BlockId, ChunkPos, GameMode, InvAction, Window, blocks, physics};
+use oc_core::{BlockId, ChunkPos, GameMode, InvAction, ItemStack, Slot, ToolKind, Window, blocks, place};
 use oc_protocol::ServerMsg;
 
 use crate::{Server, TICK_RATE};
@@ -85,7 +86,7 @@ impl Server {
         {
             c.send(ServerMsg::BlockUpdates(vec![(pos, b)]));
         }
-        c.send(ServerMsg::EditAck { seq });
+        c.send(ServerMsg::EditAck { seq, ok: false });
     }
 
     pub(crate) fn note_seq(&mut self, ci: usize, seq: u32) {
@@ -126,19 +127,23 @@ impl Server {
         }
         let block = current.unwrap();
         self.clients[ci].dig = None;
-        if self.set_blocks(&[(pos, blocks::AIR)]) != 1 {
+        let kept = if block.is_chest() { self.take_chest(pos) } else { Vec::new() };
+        let half = place::broken_with(&self.world, pos);
+        let gone: Vec<_> = std::iter::once(pos).chain(half).map(|p| (p, blocks::AIR)).collect();
+        if self.set_blocks(&gone) != gone.len() {
             self.reject_edit(ci, seq, pos);
             return;
         }
-        for s in self.chests.remove(&pos).into_iter().flatten().flatten() {
+        for s in kept {
             self.drop_block_item(pos, s);
         }
-        self.clients[ci].send(ServerMsg::EditAck { seq });
+        self.spill_furnace(pos);
+        self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
         self.broadcast_broken(ci, pos, block);
         if mode == GameMode::Survival {
-            if let Some(drop) = item::drop_for(block, tool) {
-                self.drop_block_item(pos, oc_core::ItemStack::new(drop, 1));
-            }
+            // Either half of a door gives it back.
+            let whole = if block.is_door() { block.family() } else { block };
+            self.drop_from(pos, whole, tool);
             if block.def().hardness > 0.0 {
                 self.clients[ci].inv.damage_held(mode);
             }
@@ -162,8 +167,8 @@ impl Server {
             for c in self.clients.iter_mut().filter(|c| c.sent.contains(&chunk)) {
                 c.send(ServerMsg::BlockBroken { pos: n, block: b });
             }
-            if drop && let Some(item) = item::drop_for(b, None) {
-                self.drop_block_item(n, oc_core::ItemStack::new(item, 1));
+            if drop {
+                self.drop_from(n, b, None);
             }
             // Whatever stood on that.
             self.pop_unsupported(n, drop);
@@ -185,44 +190,36 @@ impl Server {
         }
     }
 
-    pub(crate) fn handle_place(&mut self, ci: usize, seq: u32, pos: IVec3, block: BlockId) {
+    pub(crate) fn handle_place(&mut self, ci: usize, seq: u32, hit: IVec3, normal: IVec3, look: u8) {
         self.note_seq(ci, seq);
         let c = &self.clients[ci];
         let mode = c.state.mode;
-        let held_block = c.inv.held().and_then(|s| s.item.block());
-        let valid = mode != GameMode::Spectator
-            && block.is_valid()
-            && !block.is_air()
-            && held_block == Some(block.family())
-            && self.supported(pos, block)
-            && self.in_reach(ci, pos, REACH)
-            && match self.world.block(pos) {
-                Some(cur) => {
-                    cur.def().replaceable
-                        && !(block.def().solid
-                            && self.clients.iter().any(|o| {
-                                !o.state.is_spectator() && physics::block_intersects_player(&o.state, pos)
-                            }))
-                }
-                None => false,
-            };
-        if valid && self.launch_block(pos, block) {
-            // It floats: a raft of one block instead of part of the world.
-            self.clients[ci].inv.consume_held(mode);
-            self.reject_edit(ci, seq, pos);
+        let beside = normal.abs().element_sum() == 1;
+        let able = mode != GameMode::Spectator && beside && look < 4 && self.in_reach(ci, hit, REACH);
+        let cells = c
+            .inv
+            .held()
+            .and_then(|s| s.item.block())
+            .filter(|_| able)
+            .and_then(|held| place::plan(&self.world, held, hit, normal, look))
+            .filter(|cells| {
+                !cells.iter().any(|(p, b)| self.clients.iter().any(|o| !o.state.is_spectator() && place::overlaps(&o.state, *p, *b)))
+            });
+        let Some(cells) = cells else {
+            self.reject_edit(ci, seq, hit);
+            return;
+        };
+        if self.set_blocks(&cells) != cells.len() {
+            self.reject_edit(ci, seq, cells[0].0);
             return;
         }
-        if !valid || self.set_blocks(&[(pos, block)]) != 1 {
-            self.reject_edit(ci, seq, pos);
-            return;
-        }
-        if let Some(sim) = &mut self.sim
-            && crate::works::needs_support(block)
-        {
-            sim.built.insert(pos);
+        for (p, b) in cells {
+            if crate::works::needs_support(b) {
+                self.sim.built.insert(p);
+            }
         }
         self.clients[ci].inv.consume_held(mode);
-        self.clients[ci].send(ServerMsg::EditAck { seq });
+        self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
     }
 
     pub(crate) fn handle_inventory(&mut self, ci: usize, seq: u32, action: InvAction) {
@@ -235,11 +232,11 @@ impl Server {
                     && self.world.block(pos) == Some(blocks::CRAFTING_TABLE)
                     && self.in_reach(ci, pos, REACH)
             }
-            InvAction::Open(Window::Chest(pos)) => {
+            InvAction::Open(w @ (Window::Chest(pos) | Window::Furnace(pos))) => {
                 mode != GameMode::Spectator
-                    && self.world.block(pos) == Some(blocks::CHEST)
+                    && self.holds_window(w)
                     && self.in_reach(ci, pos, REACH)
-                    && !self.clients.iter().any(|o| o.inv.window == Window::Chest(pos))
+                    && !self.clients.iter().any(|o| o.inv.window == w)
             }
             InvAction::Eat => mode != GameMode::Spectator && self.eat(ci),
             InvAction::Open(Window::None) => false,
@@ -256,17 +253,92 @@ impl Server {
             return;
         }
         let dropped = self.clients[ci].inv.apply(&action, mode);
-        // The chest's own record always matches what its user sees.
-        if let Window::Chest(pos) = self.clients[ci].inv.window {
-            let inv = &mut self.clients[ci].inv;
-            if action == InvAction::Open(Window::Chest(pos)) {
-                inv.chest = self.chests.get(&pos).cloned().unwrap_or_default();
-                inv.chest.resize(oc_core::inventory::CHEST, None);
-            } else {
-                self.chests.insert(pos, inv.chest.clone());
+        // A chest's or furnace's own record always matches what its user sees.
+        let opened = matches!(action, InvAction::Open(_));
+        match self.clients[ci].inv.window {
+            Window::Chest(pos) if opened => {
+                self.fill_loot(pos);
+                let slots = self.chests.entry(pos).or_insert_with(|| vec![None; CHEST]);
+                slots.resize(CHEST, None);
+                self.clients[ci].inv.chest = slots.clone();
             }
+            Window::Chest(pos) => {
+                self.chests.insert(pos, self.clients[ci].inv.chest.clone());
+            }
+            Window::Furnace(pos) => {
+                let f = self.sim.furnaces.entry(pos).or_default();
+                let chest = &mut self.clients[ci].inv.chest;
+                if opened {
+                    *chest = f.slots.to_vec();
+                } else if let Ok(slots) = <[Slot; FURNACE]>::try_from(chest.as_slice()) {
+                    f.slots = slots;
+                }
+            }
+            _ => {}
         }
         self.throw_items(ci, dropped);
+    }
+
+    fn holds_window(&self, w: Window) -> bool {
+        match w {
+            Window::Chest(p) => self.world.block(p).is_some_and(|b| b.is_chest()),
+            Window::Furnace(p) => self.world.block(p).is_some_and(|b| b.is_furnace()),
+            _ => false,
+        }
+    }
+
+    /// What the miller left behind, for whoever opens the chest first.
+    fn fill_loot(&mut self, pos: IVec3) {
+        if self.sim.looted || pos != self.world.generator().islands().mill_chest() {
+            return;
+        }
+        self.sim.looted = true;
+        let slots = self.chests.entry(pos).or_insert_with(|| vec![None; CHEST]);
+        for (at, name, n) in [(2, "bread", 3), (6, "wheat_seeds", 6), (10, "rope", 8), (13, "iron", 2), (16, "carrot", 4), (22, "torch", 6)] {
+            slots[at] = ItemId::by_name(name).map(|i| ItemStack::new(i, n));
+        }
+    }
+
+    /// Empties a chest that's going away.
+    pub(crate) fn take_chest(&mut self, pos: IVec3) -> Vec<ItemStack> {
+        self.fill_loot(pos);
+        self.chests.remove(&pos).unwrap_or_default().into_iter().flatten().collect()
+    }
+
+    /// Drops what was in a furnace that's going away.
+    pub(crate) fn spill_furnace(&mut self, pos: IVec3) {
+        for s in self.sim.furnaces.remove(&pos).into_iter().flat_map(|f| f.slots).flatten() {
+            self.drop_block_item(pos, s);
+        }
+    }
+
+    /// Doors, gates, bellows, and the hoe.
+    pub(crate) fn handle_use(&mut self, ci: usize, seq: u32, pos: IVec3) {
+        self.note_seq(ci, seq);
+        let mode = self.clients[ci].state.mode;
+        let Some(b) = self.world.block(pos).filter(|_| mode != GameMode::Spectator && self.in_reach(ci, pos, REACH)) else {
+            self.reject_edit(ci, seq, pos);
+            return;
+        };
+        let hoe = self.clients[ci].inv.held_tool().is_some_and(|t| t.kind == ToolKind::Hoe);
+        if b.is_bellows() {
+            self.pump(ci, pos, b);
+        } else if let Some(turned) = b.toggled() {
+            let mut cells = vec![(pos, turned)];
+            if let Some((off, _)) = b.other_half()
+                && let Some(o) = self.world.block(pos + off).filter(|o| o.is_door()).and_then(|o| o.toggled())
+            {
+                cells.push((pos + off, o));
+            }
+            self.set_blocks(&cells);
+        } else if hoe && let Some(soil) = place::tilled(&self.world, pos) {
+            self.set_blocks(&[(pos, soil)]);
+            self.clients[ci].inv.damage_held(mode);
+        } else {
+            self.reject_edit(ci, seq, pos);
+            return;
+        }
+        self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
     }
 
     /// Closes crafting tables the player walked away from or that were
@@ -278,7 +350,7 @@ impl Server {
                 Window::CraftingTable(pos) => {
                     self.world.block(pos) != Some(blocks::CRAFTING_TABLE) || !self.in_reach(ci, pos, TABLE_REACH)
                 }
-                Window::Chest(pos) => self.world.block(pos) != Some(blocks::CHEST) || !self.in_reach(ci, pos, TABLE_REACH),
+                w @ (Window::Chest(pos) | Window::Furnace(pos)) => !self.holds_window(w) || !self.in_reach(ci, pos, TABLE_REACH),
                 Window::Inventory => c.state.mode == GameMode::Spectator,
                 Window::None => false,
             };

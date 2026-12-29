@@ -6,6 +6,7 @@ mod app;
 mod body;
 mod camera;
 mod console;
+mod creatures;
 mod far;
 mod fx;
 mod game;
@@ -18,7 +19,6 @@ mod mesher;
 mod moving;
 mod render;
 mod settings;
-mod shore;
 mod vitals_hud;
 mod workers;
 
@@ -53,10 +53,6 @@ pub struct Args {
     /// Game mode for a newly created world: survival or creative.
     #[arg(long, value_parser = ["survival", "creative"])]
     pub mode: Option<String>,
-    /// Kind of world to create: "places" (the meadow above the sea) or
-    /// "classic" endless terrain. Ignored for existing worlds.
-    #[arg(long, value_parser = ["places", "classic"], default_value = "places")]
-    pub world_type: String,
     /// Folder for settings, worlds and screenshots
     /// (default: ~/Library/Application Support/OpenCraft).
     #[arg(long)]
@@ -122,6 +118,9 @@ pub struct Args {
     /// Hold the walk-forward key once the world loads (for captures).
     #[arg(long, hide = true)]
     pub hold_forward: bool,
+    /// Tap jump whenever falling, to open a glider (for captures).
+    #[arg(long, hide = true)]
+    pub glide: bool,
     /// Drop this many of the held item, one a frame, once the world loads
     /// (for captures).
     #[arg(long, hide = true, default_value_t = 0)]
@@ -195,8 +194,7 @@ impl Args {
             Some("creative") => oc_core::GameMode::Creative,
             _ => oc_core::GameMode::Survival,
         };
-        let kind = if self.world_type == "classic" { oc_server::WorldKind::Classic } else { oc_server::WorldKind::TwoPlaces };
-        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed, mode, kind });
+        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed, mode });
         Ok(if let Some(dir) = &self.world_dir {
             let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
             req(name, dir.clone())
@@ -204,7 +202,7 @@ impl Args {
             let name = menu::validate_world_name(name).map_err(anyhow::Error::msg).context("--world")?;
             req(name.clone(), worlds.join(name))
         } else if self.continue_ {
-            match menu::list_worlds(&worlds).into_iter().next() {
+            match menu::last_played(&worlds) {
                 Some(w) => req(w.name, w.dir),
                 None => {
                     let name = menu::unique_world_name(&worlds, "New World");
@@ -260,6 +258,7 @@ fn main() -> Result<()> {
         open_screen: args.open_screen.clone(),
         hold_attack: args.hold_attack,
         hold_forward: args.hold_forward,
+        glide: args.glide,
         drop: args.drop,
         camera: args.camera,
         look: args.look,

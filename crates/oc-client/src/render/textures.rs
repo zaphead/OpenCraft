@@ -48,16 +48,11 @@ pub(super) fn value_noise(x: u32, y: u32, cell: u32, salt: u32) -> f32 {
 pub(super) type Rgba = [f32; 4];
 
 use super::nature_art::{self, cobblestone, deepstone, dirt, grass_side, grass_top, gravel, hex, pal, patches, planks, sand, snow, snow_side, stone};
-use super::place_art;
+use super::made_art;
 use super::tool_art::ToolTexture;
 
 pub(super) fn shade(c: [f32; 3], k: f32) -> Rgba {
     [(c[0] * k).clamp(0.0, 1.0), (c[1] * k).clamp(0.0, 1.0), (c[2] * k).clamp(0.0, 1.0), 1.0]
-}
-
-pub(super) fn speckled(x: u32, y: u32, base: [f32; 3], salt: u32, amount: f32) -> Rgba {
-    let n = value_noise(x, y, 4, salt) * 0.5 + value_noise(x, y, 2, salt + 1) * 0.3 + rnd(x, y, salt + 2) * 0.2;
-    shade(base, 1.0 - amount + n * amount * 2.0)
 }
 
 fn water(x: u32, y: u32) -> Rgba {
@@ -88,10 +83,10 @@ fn lamp(x: u32, y: u32) -> Rgba {
 }
 
 fn coal_ore(x: u32, y: u32) -> Rgba {
-    super::place_art::ore(x, y, stone(x, y), 151, &[0x1F1E20, 0x2C2B2D, 0x3E3D40])
+    super::made_art::ore(x, y, stone(x, y), 151, &[0x1F1E20, 0x2C2B2D, 0x3E3D40])
 }
 
-pub(super) fn bricks(x: u32, y: u32) -> Rgba {
+fn bricks(x: u32, y: u32) -> Rgba {
     let row = y / 4;
     let off = (x + if row.is_multiple_of(2) { 0 } else { 4 }) % 16;
     if y % 4 == 3 || off % 8 == 7 {
@@ -253,8 +248,8 @@ fn missing(x: u32, y: u32) -> Rgba {
 
 /// Textures whose alpha is a hard mask (rendered with alpha test).
 fn is_cutout(name: &str) -> bool {
-    matches!(name, "leaves" | "fruit_leaves" | "blossom_leaves" | "glass" | "torch" | "lantern" | "reeds" | "kelp")
-        || oc_core::BlockId::all().any(|b| b.def().shape.is_flat() && b.def().name == name)
+    matches!(name, "glass" | "torch" | "lantern")
+        || oc_core::BlockId::all().any(|b| (b.def().shape.is_flat() || b.is_leaves()) && b.def().textures.side == name)
         || super::tool_art::TOOL_TEXTURES.iter().any(|t| t.model == name)
         || oc_core::ItemId::all().any(|i| i.def().kind != oc_core::item::ItemKind::Block && i.def().texture == name)
 }
@@ -301,7 +296,7 @@ pub fn generate() -> TextureSet {
         ("crack_8", crack_8),
         ("crack_9", crack_9),
     ];
-    let generators = generators.iter().chain(nature_art::GENERATORS).chain(place_art::GENERATORS);
+    let generators = generators.iter().chain(nature_art::GENERATORS).chain(made_art::GENERATORS);
     let mut names = Vec::new();
     let mut index = FxHashMap::default();
     let mut base_levels: Vec<Vec<[f32; 4]>> = Vec::new();
@@ -351,7 +346,7 @@ pub fn generate() -> TextureSet {
     }
     for id in oc_core::ItemId::all() {
         let d = id.def();
-        debug_assert!(d.kind == oc_core::item::ItemKind::Block || index.contains_key(d.texture), "missing {}", d.texture);
+        debug_assert!(d.texture.is_empty() || index.contains_key(d.texture), "missing {}", d.texture);
     }
 
     let mut mips: Vec<Vec<Vec<u8>>> = Vec::new();

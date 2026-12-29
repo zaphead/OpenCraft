@@ -3,6 +3,12 @@
 //! Blocks are identified by a dense `u16` id indexing a static table. Saved
 //! worlds store the registry's names alongside the data so ids can be remapped
 //! if the table is reordered in the future.
+//!
+//! Blocks that face a way, or have stages, are a run of ids whose first is
+//! the *family*: the block its item places. The four sides are numbered as
+//! in [`SIDES`].
+
+use std::ops::Deref;
 
 use glam::{IVec3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -12,6 +18,26 @@ use crate::FACE_DIRS;
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct BlockId(pub u16);
+
+/// The four sides a block can face, as indices into [`FACE_DIRS`]:
+/// +X, -X, +Z, -Z.
+pub const SIDES: [usize; 4] = [0, 1, 4, 5];
+
+/// Outward direction of a side.
+pub fn side_dir(side: u8) -> IVec3 {
+    FACE_DIRS[SIDES[side as usize & 3]]
+}
+
+/// The side across from this one.
+pub const fn opposite(side: u8) -> u8 {
+    side ^ 1
+}
+
+/// The side a player looking along `yaw` faces.
+pub fn side_from_yaw(yaw: f32) -> u8 {
+    let (x, z) = (-yaw.sin(), -yaw.cos());
+    if x.abs() > z.abs() { (x < 0.0) as u8 } else { 2 + (z < 0.0) as u8 }
+}
 
 /// How a block is rendered. Determines which pass draws it and how faces cull.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -33,19 +59,38 @@ pub struct FaceTextures {
     pub top: &'static str,
     pub bottom: &'static str,
     pub side: &'static str,
+    /// A side that looks different, and how.
+    pub front: Option<(u8, &'static str)>,
+}
+
+const fn all(name: &'static str) -> FaceTextures {
+    faces(name, name, name)
+}
+
+const fn faces(top: &'static str, bottom: &'static str, side: &'static str) -> FaceTextures {
+    FaceTextures { top, bottom, side, front: None }
 }
 
 impl FaceTextures {
-    pub const fn all(name: &'static str) -> Self {
-        Self { top: name, bottom: name, side: name }
+    const fn front(self, side: u8, name: &'static str) -> Self {
+        Self { front: Some((side, name)), ..self }
     }
 
     /// Texture for a face direction index (see [`crate::FACE_DIRS`]).
     pub const fn for_face(&self, face: usize) -> &'static str {
-        match face {
-            2 => self.top,
-            3 => self.bottom,
+        match (face, self.front) {
+            (2, _) => self.top,
+            (3, _) => self.bottom,
+            (_, Some((s, name))) if SIDES[s as usize] == face => name,
             _ => self.side,
+        }
+    }
+
+    /// The side worth showing when only one can be.
+    pub const fn face(&self) -> &'static str {
+        match self.front {
+            Some((_, name)) => name,
+            None => self.side,
         }
     }
 }
@@ -56,6 +101,8 @@ pub enum ToolKind {
     Pickaxe,
     Axe,
     Shovel,
+    Hoe,
+    Shears,
 }
 
 /// What breaking a block yields (when it is harvestable).
@@ -76,22 +123,75 @@ pub enum Shape {
     Torch,
     /// A stick against the block in direction `FACE_DIRS[d]` (horizontal).
     WallTorch(u8),
-    /// Any set of small boxes (machine parts, plants, cable).
+    /// Any set of small boxes.
     Model(&'static [SubBox]),
     /// Two crossed sheets standing on the block below (grass, flowers).
     Cross,
     /// A sheet lying on the water below (lily pads).
     Pad,
+    /// A post, with rails to the fences and walls beside it.
+    Fence,
+    /// Slats on ropes along x (0) or z (1), with a handrail on open sides.
+    Bridge(u8),
 }
 
-/// A box in block-local sixteenths: (min, max).
+/// A box in block-local sixteenths: (min, max). Fences and handrails reach
+/// above the block they stand in.
 pub type SubBox = ([u8; 3], [u8; 3]);
 
+/// The box round all of these, in block units. Thin shapes get a slightly
+/// larger one so they're easy to hit.
+pub fn bounds_of(boxes: &[SubBox]) -> (Vec3, Vec3) {
+    let Some(&first) = boxes.first() else { return (Vec3::ZERO, Vec3::ONE) };
+    let (lo, hi) = boxes.iter().fold(first, |(lo, hi), (l, h)| {
+        (std::array::from_fn(|i| lo[i].min(l[i])), std::array::from_fn(|i| hi[i].max(h[i])))
+    });
+    let at = |v: [u8; 3]| Vec3::from(v.map(|v| v as f32 / 16.0));
+    let (lo, hi) = (at(lo), at(hi));
+    let grow = (Vec3::splat(4.0 / 16.0) - (hi - lo)).max(Vec3::ZERO) * 0.5;
+    ((lo - grow).max(Vec3::ZERO), (hi + grow).min(Vec3::ONE))
+}
+
+/// A short list of boxes, for shapes that depend on their neighbours.
+#[derive(Clone, Copy, Debug)]
+pub struct Boxes {
+    len: u8,
+    boxes: [SubBox; 16],
+}
+
+impl Boxes {
+    const EMPTY: Self = Self { len: 0, boxes: [([0; 3], [0; 3]); 16] };
+
+    pub fn of(list: &[SubBox]) -> Self {
+        let mut b = Self::EMPTY;
+        list.iter().for_each(|x| b.push(*x));
+        b
+    }
+
+    fn push(&mut self, b: SubBox) {
+        self.boxes[self.len as usize] = b;
+        self.len += 1;
+    }
+}
+
+impl Deref for Boxes {
+    type Target = [SubBox];
+    fn deref(&self) -> &[SubBox] {
+        &self.boxes[..self.len as usize]
+    }
+}
+
+const FULL: SubBox = ([0, 0, 0], [16, 16, 16]);
+/// How high fences and handrails stop you, above their own floor.
+const FENCE_TOP: u8 = 24;
+const RAIL_TOP: u8 = 36;
+
 impl Shape {
-    /// Visible boxes in block-local sixteenths: (min, max).
+    /// Visible boxes in block-local sixteenths: (min, max), as the block
+    /// looks on its own.
     pub fn boxes(self) -> &'static [SubBox] {
         match self {
-            Shape::Cube => &[([0, 0, 0], [16, 16, 16])],
+            Shape::Cube => &[FULL],
             Shape::Torch => &[([7, 0, 7], [9, 10, 9])],
             Shape::WallTorch(0) => &[([14, 3, 7], [16, 13, 9])],
             Shape::WallTorch(1) => &[([0, 3, 7], [2, 13, 9])],
@@ -100,6 +200,8 @@ impl Shape {
             Shape::Model(b) => b,
             Shape::Cross => &[([2, 0, 2], [14, 13, 14])],
             Shape::Pad => &[([1, 0, 1], [15, 1, 15])],
+            Shape::Fence => &POST_BOXES,
+            Shape::Bridge(a) => &DECK_BOXES[a as usize],
         }
     }
 
@@ -108,30 +210,24 @@ impl Shape {
         matches!(self, Shape::Cross | Shape::Pad)
     }
 
+    /// Drawn as solid pieces of its texture.
+    pub fn is_model(self) -> bool {
+        matches!(self, Shape::Model(_) | Shape::Fence | Shape::Bridge(_))
+    }
+
     /// Box used for targeting and the selection outline, in block units.
     pub fn bounds(self) -> (Vec3, Vec3) {
-        let pad = |(lo, hi): ([u8; 3], [u8; 3])| {
-            let lo = Vec3::new(lo[0] as f32, lo[1] as f32, lo[2] as f32) / 16.0;
-            let hi = Vec3::new(hi[0] as f32, hi[1] as f32, hi[2] as f32) / 16.0;
-            // Thin shapes get a slightly larger target so they're easy to hit.
-            let grow = (Vec3::splat(4.0 / 16.0) - (hi - lo)).max(Vec3::ZERO) * 0.5;
-            ((lo - grow).max(Vec3::ZERO), (hi + grow).min(Vec3::ONE))
-        };
-        let boxes = self.boxes();
-        let union = boxes.iter().skip(1).fold(boxes[0], |(lo, hi), (l, h)| {
-            (std::array::from_fn(|i| lo[i].min(l[i])), std::array::from_fn(|i| hi[i].max(h[i])))
-        });
-        pad(union)
+        bounds_of(self.boxes())
     }
 
     /// Where a light-emitting shape's light appears to come from, in block units.
     pub fn light_origin(self) -> Vec3 {
         match self {
-            Shape::Cube | Shape::Model(_) | Shape::Cross | Shape::Pad => Vec3::splat(0.5),
-            _ => {
+            Shape::Torch | Shape::WallTorch(_) => {
                 let (lo, hi) = self.boxes()[0];
                 Vec3::new((lo[0] + hi[0]) as f32 / 32.0, hi[1] as f32 / 16.0 + 0.05, (lo[2] + hi[2]) as f32 / 32.0)
             }
+            _ => Vec3::splat(0.5),
         }
     }
 }
@@ -154,57 +250,102 @@ pub struct BlockDef {
     /// Placing a block into this one replaces it (air, water).
     pub replaceable: bool,
     pub textures: FaceTextures,
+    /// Its texture shows whole, cut to shape, rather than a stick's worth.
+    pub whole: bool,
     /// Base mining time in seconds; negative means unbreakable in survival.
     pub hardness: f32,
     /// Tool class that mines this block faster.
     pub tool: Option<ToolKind>,
     /// Without the right tool the block breaks slowly and drops nothing.
     pub needs_tool: bool,
+    /// The least tool that will do, where one is needed.
+    pub tier: u8,
     pub drops: Drops,
+    /// Which of its family this is; 0 is the one its item places.
+    pub variant: u8,
+}
+
+const PICK: Option<ToolKind> = Some(ToolKind::Pickaxe);
+const AXE: Option<ToolKind> = Some(ToolKind::Axe);
+const SHOVEL: Option<ToolKind> = Some(ToolKind::Shovel);
+
+/// An ordinary opaque block.
+const fn cube(textures: FaceTextures) -> BlockDef {
+    BlockDef {
+        name: "",
+        layer: RenderLayer::Opaque,
+        solid: true,
+        opacity: 15,
+        emission: [0; 3],
+        shape: Shape::Cube,
+        cull_same: false,
+        selectable: true,
+        replaceable: false,
+        textures,
+        whole: false,
+        hardness: 1.0,
+        tool: None,
+        needs_tool: false,
+        tier: 1,
+        drops: Drops::Itself,
+        variant: 0,
+    }
+}
+
+/// Unbreakable, unselectable fluid-like block.
+const fn intangible(layer: RenderLayer, opacity: u8, textures: FaceTextures) -> BlockDef {
+    BlockDef {
+        layer,
+        solid: false,
+        opacity,
+        cull_same: true,
+        selectable: false,
+        replaceable: true,
+        hardness: -1.0,
+        drops: Drops::Nothing,
+        ..cube(textures)
+    }
+}
+
+/// A small light-emitting stick: no collision, breaks instantly.
+const fn torch(shape: Shape) -> BlockDef {
+    BlockDef { layer: RenderLayer::Cutout, solid: false, opacity: 0, shape, ..cube(all("torch")) }.mined(0.0, None, false).glows([14, 11, 6])
+}
+
+/// Something growing: no collision, gone at a touch.
+const fn plant(texture: &'static str, shape: Shape) -> BlockDef {
+    BlockDef { layer: RenderLayer::Cutout, solid: false, opacity: 0, shape, ..cube(all(texture)) }.mined(0.0, None, false)
+}
+
+/// Pieces cut from a block of `texture`.
+const fn shaped(texture: &'static str, boxes: &'static [SubBox]) -> BlockDef {
+    BlockDef { layer: RenderLayer::Cutout, opacity: 0, shape: Shape::Model(boxes), whole: true, ..cube(all(texture)) }
+}
+
+const fn bellows_of(side: &'static str, boxes: &'static [SubBox]) -> BlockDef {
+    BlockDef { textures: faces("bellows_top", "planks", side), ..shaped(side, boxes) }
+}
+
+const fn leaves(texture: &'static str) -> BlockDef {
+    BlockDef { layer: RenderLayer::Cutout, opacity: 1, ..cube(all(texture)) }.mined(0.2, None, false).drops(Drops::Nothing)
+}
+
+const fn glass() -> BlockDef {
+    BlockDef { layer: RenderLayer::Cutout, opacity: 0, cull_same: true, ..cube(all("glass")) }.mined(0.3, None, false)
+}
+
+/// Glowing crystal: a coloured light source found in deep caves.
+const fn crystal(texture: &'static str, emission: [u8; 3]) -> BlockDef {
+    cube(all(texture)).mined(1.2, PICK, false).glows(emission)
 }
 
 impl BlockDef {
-    const fn opaque(name: &'static str, textures: FaceTextures) -> Self {
-        Self {
-            name,
-            layer: RenderLayer::Opaque,
-            solid: true,
-            opacity: 15,
-            emission: [0; 3],
-            shape: Shape::Cube,
-            cull_same: false,
-            selectable: true,
-            replaceable: false,
-            textures,
-            hardness: 1.0,
-            tool: None,
-            needs_tool: false,
-            drops: Drops::Itself,
-        }
-    }
-
-    /// Unbreakable, unselectable fluid-like block.
-    const fn intangible(name: &'static str, layer: RenderLayer, opacity: u8, textures: FaceTextures) -> Self {
-        Self {
-            name,
-            layer,
-            solid: false,
-            opacity,
-            emission: [0; 3],
-            shape: Shape::Cube,
-            cull_same: true,
-            selectable: false,
-            replaceable: true,
-            textures,
-            hardness: -1.0,
-            tool: None,
-            needs_tool: false,
-            drops: Drops::Nothing,
-        }
-    }
-
     const fn mined(self, hardness: f32, tool: Option<ToolKind>, needs_tool: bool) -> Self {
         Self { hardness, tool, needs_tool, ..self }
+    }
+
+    const fn tier(self, tier: u8) -> Self {
+        Self { tier, ..self }
     }
 
     const fn drops(self, drops: Drops) -> Self {
@@ -215,66 +356,28 @@ impl BlockDef {
         Self { emission, ..self }
     }
 
-    /// A small light-emitting stick: no collision, breaks instantly.
-    const fn torch(name: &'static str, shape: Shape) -> Self {
-        Self {
-            name,
-            layer: RenderLayer::Cutout,
-            solid: false,
-            opacity: 0,
-            emission: [14, 11, 6],
-            shape,
-            cull_same: false,
-            selectable: true,
-            replaceable: false,
-            textures: FaceTextures::all("torch"),
-            hardness: 0.0,
-            tool: None,
-            needs_tool: false,
-            drops: Drops::Item("torch"),
-        }
+    const fn variant(self, variant: u8) -> Self {
+        Self { variant, ..self }
     }
 
-    /// A small part with its own shape: no collision, always drawn.
-    const fn part(name: &'static str, texture: &'static str, boxes: &'static [SubBox]) -> Self {
-        Self {
-            layer: RenderLayer::Cutout,
-            solid: false,
-            opacity: 0,
-            shape: Shape::Model(boxes),
-            ..BlockDef::opaque(name, FaceTextures::all(texture))
-        }
+    /// Shaped by what's next to it.
+    const fn joined(self, shape: Shape) -> Self {
+        Self { shape, ..self }
     }
 
-    /// Something growing: no collision, gone at a touch.
-    const fn plant(name: &'static str, shape: Shape) -> Self {
-        Self {
-            layer: RenderLayer::Cutout,
-            solid: false,
-            opacity: 0,
-            shape,
-            ..BlockDef::opaque(name, FaceTextures::all(name)).mined(0.0, None, false)
-        }
+    /// You walk straight through it.
+    const fn no_body(self) -> Self {
+        Self { solid: false, ..self }
+    }
+
+    /// Textured like a torch, from the middle of its drawing.
+    const fn stick(self) -> Self {
+        Self { whole: false, ..self }
     }
 
     /// Greenery that building simply replaces.
     const fn wild(self) -> Self {
         Self { replaceable: true, drops: Drops::Nothing, ..self }
-    }
-
-    /// The lower half of a block.
-    const fn slab(name: &'static str, textures: FaceTextures) -> Self {
-        Self { layer: RenderLayer::Cutout, opacity: 0, shape: Shape::Model(SLAB_BOXES), ..BlockDef::opaque(name, textures) }
-    }
-
-    /// Water on its way somewhere, `level` eighths deep.
-    const fn flow(name: &'static str) -> Self {
-        BlockDef::intangible(name, RenderLayer::Translucent, 0, FaceTextures::all("water"))
-    }
-
-    /// Glowing crystal: a coloured light source found in deep caves.
-    const fn crystal(name: &'static str, emission: [u8; 3]) -> Self {
-        BlockDef::opaque(name, FaceTextures::all(name)).mined(1.2, Some(ToolKind::Pickaxe), false).glows(emission)
     }
 
     /// Emits any light.
@@ -283,250 +386,301 @@ impl BlockDef {
     }
 }
 
-pub mod blocks {
-    use super::BlockId;
-    pub const AIR: BlockId = BlockId(0);
-    pub const STONE: BlockId = BlockId(1);
-    pub const DIRT: BlockId = BlockId(2);
-    pub const GRASS: BlockId = BlockId(3);
-    pub const SAND: BlockId = BlockId(4);
-    pub const GRAVEL: BlockId = BlockId(5);
-    pub const WATER: BlockId = BlockId(6);
-    pub const LOG: BlockId = BlockId(7);
-    pub const LEAVES: BlockId = BlockId(8);
-    pub const PLANKS: BlockId = BlockId(9);
-    pub const GLASS: BlockId = BlockId(10);
-    pub const COBBLESTONE: BlockId = BlockId(11);
-    pub const SNOW: BlockId = BlockId(12);
-    pub const LAMP: BlockId = BlockId(13);
-    pub const BRICKS: BlockId = BlockId(14);
-    pub const DEEPSTONE: BlockId = BlockId(15);
-    pub const CRAFTING_TABLE: BlockId = BlockId(16);
-    pub const COAL_ORE: BlockId = BlockId(17);
-    pub const TORCH: BlockId = BlockId(18);
-    /// Wall torches, indexed like `FACE_DIRS` (+X, -X, +Z, -Z walls).
-    pub const WALL_TORCH_PX: BlockId = BlockId(19);
-    pub const WALL_TORCH_NX: BlockId = BlockId(20);
-    pub const WALL_TORCH_PZ: BlockId = BlockId(21);
-    pub const WALL_TORCH_NZ: BlockId = BlockId(22);
-    pub const AZURE_CRYSTAL: BlockId = BlockId(23);
-    pub const ROSE_CRYSTAL: BlockId = BlockId(24);
-    pub const VERDANT_CRYSTAL: BlockId = BlockId(25);
-    pub const FLOATSTONE: BlockId = BlockId(26);
-    pub const CLAY: BlockId = BlockId(27);
-    pub const HARDWOOD_LOG: BlockId = BlockId(28);
-    pub const HARDWOOD_PLANKS: BlockId = BlockId(29);
-    pub const THATCH: BlockId = BlockId(30);
-    pub const BLACK_STONE: BlockId = BlockId(31);
-    pub const MUD: BlockId = BlockId(32);
-    pub const SHELL_ROCK: BlockId = BlockId(33);
-    pub const COPPER_ORE: BlockId = BlockId(34);
-    pub const LODESTONE: BlockId = BlockId(35);
-    pub const IRON_ORE: BlockId = BlockId(36);
-    pub const MANGROVE_LOG: BlockId = BlockId(37);
-    pub const DRIFTWOOD: BlockId = BlockId(38);
-    pub const REEDS: BlockId = BlockId(39);
-    pub const KELP: BlockId = BlockId(40);
-    pub const FRUIT_LEAVES: BlockId = BlockId(41);
-    pub const WATERFALL: BlockId = BlockId(42);
-    pub const RIVER: BlockId = BlockId(43);
-    pub const OLD_BRICK: BlockId = BlockId(44);
-    pub const RELIC_CABLE: BlockId = BlockId(45);
-    pub const SEALED_BRICKS: BlockId = BlockId(46);
-    pub const SEALED_PLANKS: BlockId = BlockId(47);
-    pub const CHEST: BlockId = BlockId(48);
-    pub const RESIN_KNOT: BlockId = BlockId(49);
-    pub const SHAFT: BlockId = BlockId(50);
-    pub const GEAR: BlockId = BlockId(51);
-    pub const CRANK: BlockId = BlockId(52);
-    pub const WATER_WHEEL: BlockId = BlockId(53);
-    pub const BLADES: BlockId = BlockId(54);
-    pub const MOTOR_GENERATOR: BlockId = BlockId(55);
-    pub const WIRE: BlockId = BlockId(56);
-    pub const SWITCH_OFF: BlockId = BlockId(57);
-    pub const SWITCH_ON: BlockId = BlockId(58);
-    pub const PIPE: BlockId = BlockId(59);
-    pub const VALVE_SHUT: BlockId = BlockId(60);
-    pub const VALVE_OPEN: BlockId = BlockId(61);
-    pub const FLOAT: BlockId = BlockId(62);
-    pub const ELECTRIC_LAMP: BlockId = BlockId(63);
-    pub const ELECTRIC_LAMP_LIT: BlockId = BlockId(64);
-    pub const LIFT_CONTROL: BlockId = BlockId(65);
-    pub const WINCH: BlockId = BlockId(66);
-    pub const DRAIN_GATE: BlockId = BlockId(67);
-    pub const DRAIN_CONTROL: BlockId = BlockId(68);
-    /// Climbable; hangs from a block or more rope.
-    pub const ROPE: BlockId = BlockId(69);
-    // Plants.
-    pub const TALL_GRASS: BlockId = BlockId(70);
-    pub const FERN: BlockId = BlockId(71);
-    pub const POPPY: BlockId = BlockId(72);
-    pub const DAISY: BlockId = BlockId(73);
-    pub const CORNFLOWER: BlockId = BlockId(74);
-    pub const BUTTERCUP: BlockId = BlockId(75);
-    pub const LILY_PAD: BlockId = BlockId(76);
-    pub const SEA_GRASS: BlockId = BlockId(77);
-    pub const ROSE_CORAL: BlockId = BlockId(78);
-    pub const GOLD_CORAL: BlockId = BlockId(79);
-    pub const PALE_LOG: BlockId = BlockId(80);
-    pub const BLOSSOM_LEAVES: BlockId = BlockId(81);
-    pub const MOSSY_STONE: BlockId = BlockId(82);
-    pub const THATCH_SLAB: BlockId = BlockId(83);
-    pub const PLANK_SLAB: BlockId = BlockId(84);
-    pub const HARDWOOD_SLAB: BlockId = BlockId(85);
-    pub const OLD_BRICK_SLAB: BlockId = BlockId(86);
-    pub const COBBLESTONE_SLAB: BlockId = BlockId(87);
-    pub const LANTERN: BlockId = BlockId(88);
-    /// Flowing water, one to seven eighths deep: `FLOW_1.0 + depth - 1`.
-    pub const FLOW_1: BlockId = BlockId(89);
-    pub const FLOW_7: BlockId = BlockId(95);
+/// Defines the table and a constant per block, numbered in order.
+macro_rules! registry {
+    ($($(#[$doc:meta])* $id:ident = $name:literal, $def:expr;)*) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        enum Index { $($id),* }
+
+        pub mod blocks {
+            use super::{BlockId, Index};
+            $($(#[$doc])* pub const $id: BlockId = BlockId(Index::$id as u16);)*
+        }
+
+        static BLOCKS: [BlockDef; [$($name),*].len()] = [$(BlockDef { name: $name, ..$def }),*];
+    };
 }
 
-static BLOCKS: [BlockDef; 96] = [
-    BlockDef::intangible("air", RenderLayer::Invisible, 0, FaceTextures::all("missing")),
-    BlockDef::opaque("stone", FaceTextures::all("stone"))
-        .mined(1.5, Some(ToolKind::Pickaxe), true)
-        .drops(Drops::Item("cobblestone")),
-    BlockDef::opaque("dirt", FaceTextures::all("dirt")).mined(0.5, Some(ToolKind::Shovel), false),
-    BlockDef::opaque("grass", FaceTextures { top: "grass_top", bottom: "dirt", side: "grass_side" })
-        .mined(0.6, Some(ToolKind::Shovel), false)
-        .drops(Drops::Item("dirt")),
-    BlockDef::opaque("sand", FaceTextures::all("sand")).mined(0.5, Some(ToolKind::Shovel), false),
-    BlockDef::opaque("gravel", FaceTextures::all("gravel")).mined(0.6, Some(ToolKind::Shovel), false),
-    BlockDef::intangible("water", RenderLayer::Translucent, 1, FaceTextures::all("water")),
-    BlockDef::opaque("log", FaceTextures { top: "log_top", bottom: "log_top", side: "log_side" })
-        .mined(2.0, Some(ToolKind::Axe), false),
-    BlockDef {
-        name: "leaves",
-        layer: RenderLayer::Cutout,
-        opacity: 1,
-        ..BlockDef::opaque("leaves", FaceTextures::all("leaves")).mined(0.2, None, false).drops(Drops::Nothing)
-    },
-    BlockDef::opaque("planks", FaceTextures::all("planks")).mined(2.0, Some(ToolKind::Axe), false),
-    BlockDef {
-        layer: RenderLayer::Cutout,
-        opacity: 0,
-        cull_same: true,
-        ..BlockDef::opaque("glass", FaceTextures::all("glass")).mined(0.3, None, false).drops(Drops::Nothing)
-    },
-    BlockDef::opaque("cobblestone", FaceTextures::all("cobblestone")).mined(2.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::opaque("snow", FaceTextures { top: "snow", bottom: "dirt", side: "snow_side" })
-        .mined(0.3, Some(ToolKind::Shovel), false),
-    BlockDef::opaque("lamp", FaceTextures::all("lamp")).mined(0.3, None, false).glows([15, 14, 11]),
-    BlockDef::opaque("bricks", FaceTextures::all("bricks")).mined(2.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::opaque("deepstone", FaceTextures::all("deepstone")).mined(3.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::opaque("crafting_table", FaceTextures { top: "table_top", bottom: "planks", side: "table_side" })
-        .mined(2.5, Some(ToolKind::Axe), false),
-    BlockDef::opaque("coal_ore", FaceTextures::all("coal_ore"))
-        .mined(2.0, Some(ToolKind::Pickaxe), true)
-        .drops(Drops::Item("coal")),
-    BlockDef::torch("torch", Shape::Torch),
-    BlockDef::torch("wall_torch_px", Shape::WallTorch(0)),
-    BlockDef::torch("wall_torch_nx", Shape::WallTorch(1)),
-    BlockDef::torch("wall_torch_pz", Shape::WallTorch(4)),
-    BlockDef::torch("wall_torch_nz", Shape::WallTorch(5)),
-    BlockDef::crystal("azure_crystal", [2, 6, 11]),
-    BlockDef::crystal("rose_crystal", [11, 3, 8]),
-    BlockDef::crystal("verdant_crystal", [3, 11, 5]),
-    // Ground of the two places.
-    BlockDef::opaque("floatstone", FaceTextures::all("floatstone")).mined(-1.0, None, true),
-    BlockDef::opaque("clay", FaceTextures::all("clay")).mined(0.6, Some(ToolKind::Shovel), false),
-    BlockDef::opaque("hardwood_log", FaceTextures { top: "hardwood_top", bottom: "hardwood_top", side: "hardwood_side" })
-        .mined(3.0, Some(ToolKind::Axe), false),
-    BlockDef::opaque("hardwood_planks", FaceTextures::all("hardwood_planks")).mined(3.0, Some(ToolKind::Axe), false),
-    BlockDef::opaque("thatch", FaceTextures::all("thatch")).mined(0.4, None, false),
-    BlockDef::opaque("black_stone", FaceTextures::all("black_stone")).mined(2.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::opaque("mud", FaceTextures::all("mud")).mined(0.5, Some(ToolKind::Shovel), false),
-    BlockDef::opaque("shell_rock", FaceTextures::all("shell_rock")).mined(1.0, Some(ToolKind::Pickaxe), false),
-    BlockDef::opaque("copper_ore", FaceTextures::all("copper_ore")).mined(2.0, Some(ToolKind::Pickaxe), true).drops(Drops::Item("copper")),
-    BlockDef::opaque("lodestone", FaceTextures::all("lodestone")).mined(2.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::opaque("iron_ore", FaceTextures::all("iron_ore")).mined(2.5, Some(ToolKind::Pickaxe), true).drops(Drops::Item("iron")),
-    BlockDef::opaque("mangrove_log", FaceTextures { top: "mangrove_top", bottom: "mangrove_top", side: "mangrove_side" })
-        .mined(2.0, Some(ToolKind::Axe), false),
-    BlockDef::opaque("driftwood", FaceTextures::all("driftwood")).mined(1.0, Some(ToolKind::Axe), false),
-    BlockDef::plant("reeds", Shape::Cross).mined(0.1, None, false),
-    BlockDef::plant("kelp", Shape::Cross).mined(0.1, None, false),
-    BlockDef {
-        layer: RenderLayer::Cutout,
-        opacity: 1,
-        ..BlockDef::opaque("fruit_leaves", FaceTextures::all("fruit_leaves")).mined(0.2, None, false).drops(Drops::Item("fruit"))
-    },
-    BlockDef::intangible("waterfall", RenderLayer::Translucent, 0, FaceTextures::all("waterfall")),
-    BlockDef::intangible("river", RenderLayer::Translucent, 1, FaceTextures::all("water")),
-    // What the people before you built.
-    BlockDef::opaque("old_brick", FaceTextures::all("old_brick")).mined(6.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::part("relic_cable", "relic_cable", CABLE_BOXES).mined(-1.0, None, true),
-    BlockDef::opaque("sealed_bricks", FaceTextures::all("sealed_bricks")).mined(3.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::opaque("sealed_planks", FaceTextures::all("sealed_planks")).mined(2.0, Some(ToolKind::Axe), false),
-    BlockDef::opaque("chest", FaceTextures { top: "chest_top", bottom: "planks", side: "chest_side" }).mined(2.0, Some(ToolKind::Axe), false),
-    BlockDef::opaque("resin_knot", FaceTextures { top: "mangrove_top", bottom: "mangrove_top", side: "resin_knot" })
-        .mined(1.0, Some(ToolKind::Axe), false)
-        .drops(Drops::Item("resin")),
-    // Machine parts.
-    BlockDef::part("shaft", "shaft", SHAFT_BOXES).mined(0.6, Some(ToolKind::Axe), false),
-    BlockDef::part("gear", "gear", GEAR_BOXES).mined(0.6, Some(ToolKind::Axe), false),
-    BlockDef::part("crank", "gear", CRANK_BOXES).mined(0.6, Some(ToolKind::Axe), false),
-    BlockDef::part("water_wheel", "water_wheel", WHEEL_BOXES).mined(1.0, Some(ToolKind::Axe), false),
-    BlockDef::opaque("blades", FaceTextures { top: "copper_plate", bottom: "copper_plate", side: "blades" }).mined(1.5, None, false),
-    BlockDef::opaque("motor_generator", FaceTextures { top: "motor_top", bottom: "motor_top", side: "motor_side" }).mined(1.5, None, false),
-    BlockDef::part("wire", "wire", WIRE_BOXES).mined(0.2, None, false),
-    BlockDef::part("switch", "switch_off", SWITCH_BOXES).mined(0.4, None, false),
-    BlockDef::part("switch_on", "switch_on", SWITCH_BOXES).mined(0.4, None, false).drops(Drops::Item("switch")),
-    BlockDef::opaque("pipe", FaceTextures::all("pipe")).mined(1.0, None, false),
-    BlockDef::opaque("valve", FaceTextures::all("valve_shut")).mined(1.0, None, false),
-    BlockDef::opaque("valve_open", FaceTextures::all("valve_open")).mined(1.0, None, false).drops(Drops::Item("valve")),
-    BlockDef::part("float", "float", FLOAT_BOXES).mined(0.5, None, false),
-    BlockDef::opaque("electric_lamp", FaceTextures::all("electric_lamp")).mined(0.4, None, false),
-    BlockDef::opaque("electric_lamp_lit", FaceTextures::all("lamp")).mined(0.4, None, false).glows([15, 13, 9]).drops(Drops::Item("electric_lamp")),
-    BlockDef::opaque("lift_control", FaceTextures { top: "copper_plate", bottom: "copper_plate", side: "lift_control" }).mined(-1.0, None, true),
-    BlockDef::opaque("winch", FaceTextures { top: "motor_top", bottom: "motor_top", side: "winch" }).mined(-1.0, None, true),
-    BlockDef::opaque("drain_gate", FaceTextures::all("drain_gate")).mined(-1.0, None, true),
-    BlockDef::opaque("drain_control", FaceTextures { top: "copper_plate", bottom: "copper_plate", side: "drain_control" }).mined(-1.0, None, true),
-    BlockDef::part("rope", "rope", CABLE_BOXES).mined(0.2, None, false),
-    BlockDef::plant("tall_grass", Shape::Cross).wild(),
-    BlockDef::plant("fern", Shape::Cross).wild(),
-    BlockDef::plant("poppy", Shape::Cross),
-    BlockDef::plant("daisy", Shape::Cross),
-    BlockDef::plant("cornflower", Shape::Cross),
-    BlockDef::plant("buttercup", Shape::Cross),
-    BlockDef::plant("lily_pad", Shape::Pad),
-    BlockDef::plant("sea_grass", Shape::Cross).wild(),
-    BlockDef::plant("rose_coral", Shape::Cross),
-    BlockDef::plant("gold_coral", Shape::Cross),
-    BlockDef::opaque("pale_log", FaceTextures { top: "pale_top", bottom: "pale_top", side: "pale_side" })
-        .mined(2.0, Some(ToolKind::Axe), false),
-    BlockDef {
-        layer: RenderLayer::Cutout,
-        opacity: 1,
-        ..BlockDef::opaque("blossom_leaves", FaceTextures::all("blossom_leaves")).mined(0.2, None, false).drops(Drops::Nothing)
-    },
-    BlockDef::opaque("mossy_stone", FaceTextures { top: "moss", bottom: "stone", side: "mossy_stone" })
-        .mined(1.5, Some(ToolKind::Pickaxe), true)
-        .drops(Drops::Item("cobblestone")),
-    BlockDef::slab("thatch_slab", FaceTextures::all("thatch")).mined(0.3, None, false),
-    BlockDef::slab("plank_slab", FaceTextures::all("planks")).mined(1.2, Some(ToolKind::Axe), false),
-    BlockDef::slab("hardwood_slab", FaceTextures::all("hardwood_planks")).mined(1.8, Some(ToolKind::Axe), false),
-    BlockDef::slab("old_brick_slab", FaceTextures::all("old_brick")).mined(3.0, Some(ToolKind::Pickaxe), true),
-    BlockDef::slab("cobblestone_slab", FaceTextures::all("cobblestone")).mined(1.2, Some(ToolKind::Pickaxe), true),
-    BlockDef::part("lantern", "lantern", LANTERN_BOXES).mined(0.3, None, false).glows([15, 11, 5]),
-    BlockDef::flow("flow_1"),
-    BlockDef::flow("flow_2"),
-    BlockDef::flow("flow_3"),
-    BlockDef::flow("flow_4"),
-    BlockDef::flow("flow_5"),
-    BlockDef::flow("flow_6"),
-    BlockDef::flow("flow_7"),
-];
+registry! {
+    AIR = "air", intangible(RenderLayer::Invisible, 0, all("missing"));
+    STONE = "stone", cube(all("stone")).mined(1.5, PICK, true).drops(Drops::Item("cobblestone"));
+    DIRT = "dirt", cube(all("dirt")).mined(0.5, SHOVEL, false);
+    GRASS = "grass", cube(faces("grass_top", "dirt", "grass_side")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt"));
+    SAND = "sand", cube(all("sand")).mined(0.5, SHOVEL, false);
+    GRAVEL = "gravel", cube(all("gravel")).mined(0.6, SHOVEL, false);
+    CLAY = "clay", cube(all("clay")).mined(0.6, SHOVEL, false);
+    SNOW = "snow", cube(faces("snow", "dirt", "snow_side")).mined(0.3, SHOVEL, false);
+    COBBLESTONE = "cobblestone", cube(all("cobblestone")).mined(2.0, PICK, true);
+    MOSSY_STONE = "mossy_stone", cube(faces("moss", "stone", "mossy_stone")).mined(1.5, PICK, true).drops(Drops::Item("cobblestone"));
+    DEEPSTONE = "deepstone", cube(all("deepstone")).mined(3.0, PICK, true);
+    COAL_ORE = "coal_ore", cube(all("coal_ore")).mined(2.0, PICK, true).drops(Drops::Item("coal"));
+    IRON_ORE = "iron_ore", cube(all("iron_ore")).mined(2.5, PICK, true).tier(2).drops(Drops::Item("raw_iron"));
+    /// The rock islands hang from. It stays wherever it is put.
+    FLOATSTONE = "floatstone", cube(all("floatstone")).mined(5.0, PICK, true).tier(3);
+    /// Ground of the stony world.
+    DRY_ROCK = "dry_rock", cube(faces("dry_rock_top", "dry_rock_top", "dry_rock")).mined(2.0, PICK, true);
+    CRACKED_EARTH = "cracked_earth", cube(all("cracked_earth")).mined(1.0, SHOVEL, false);
+    AZURE_CRYSTAL = "azure_crystal", crystal("azure_crystal", [2, 6, 11]);
+    ROSE_CRYSTAL = "rose_crystal", crystal("rose_crystal", [11, 3, 8]);
+    VERDANT_CRYSTAL = "verdant_crystal", crystal("verdant_crystal", [3, 11, 5]);
+    /// Trees.
+    LOG = "log", cube(faces("log_top", "log_top", "log_side")).mined(2.0, AXE, false);
+    PALE_LOG = "pale_log", cube(faces("pale_top", "pale_top", "pale_side")).mined(2.0, AXE, false);
+    HARDWOOD_LOG = "hardwood_log", cube(faces("hardwood_top", "hardwood_top", "hardwood_side")).mined(3.0, AXE, false);
+    LEAVES = "leaves", leaves("leaves");
+    HARDWOOD_LEAVES = "hardwood_leaves", leaves("hardwood_leaves");
+    FRUIT_LEAVES = "fruit_leaves", leaves("fruit_leaves").drops(Drops::Item("fruit"));
+    BLOSSOM_LEAVES = "blossom_leaves", leaves("blossom_leaves");
+    SAPLING = "sapling", plant("sapling", Shape::Cross);
+    PALE_SAPLING = "pale_sapling", plant("pale_sapling", Shape::Cross);
+    HARDWOOD_SAPLING = "hardwood_sapling", plant("hardwood_sapling", Shape::Cross);
+    FRUIT_SAPLING = "fruit_sapling", plant("fruit_sapling", Shape::Cross);
+    /// Plants.
+    TALL_GRASS = "tall_grass", plant("tall_grass", Shape::Cross).wild();
+    FERN = "fern", plant("fern", Shape::Cross).wild();
+    POPPY = "poppy", plant("poppy", Shape::Cross);
+    DAISY = "daisy", plant("daisy", Shape::Cross);
+    CORNFLOWER = "cornflower", plant("cornflower", Shape::Cross);
+    BUTTERCUP = "buttercup", plant("buttercup", Shape::Cross);
+    LILY_PAD = "lily_pad", plant("lily_pad", Shape::Pad);
+    REEDS = "reeds", plant("reeds", Shape::Cross).mined(0.1, None, false);
+    /// Farming. Crops ripen from stage 0 to 3.
+    TILLED_SOIL = "tilled_soil", cube(faces("tilled_soil", "dirt", "dirt")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt"));
+    WET_SOIL = "wet_soil", cube(faces("wet_soil", "dirt", "dirt")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt")).variant(1);
+    WHEAT = "wheat", plant("wheat_0", Shape::Cross).drops(Drops::Item("wheat_seeds")).variant(0);
+    WHEAT_1 = "wheat_1", plant("wheat_1", Shape::Cross).drops(Drops::Item("wheat_seeds")).variant(1);
+    WHEAT_2 = "wheat_2", plant("wheat_2", Shape::Cross).drops(Drops::Item("wheat_seeds")).variant(2);
+    WHEAT_3 = "wheat_3", plant("wheat_3", Shape::Cross).drops(Drops::Item("wheat_seeds")).variant(3);
+    CARROTS = "carrots", plant("carrots_0", Shape::Cross).drops(Drops::Item("carrot")).variant(0);
+    CARROTS_1 = "carrots_1", plant("carrots_1", Shape::Cross).drops(Drops::Item("carrot")).variant(1);
+    CARROTS_2 = "carrots_2", plant("carrots_2", Shape::Cross).drops(Drops::Item("carrot")).variant(2);
+    CARROTS_3 = "carrots_3", plant("carrots_3", Shape::Cross).drops(Drops::Item("carrot")).variant(3);
+    POTATOES = "potatoes", plant("potatoes_0", Shape::Cross).drops(Drops::Item("potato")).variant(0);
+    POTATOES_1 = "potatoes_1", plant("potatoes_1", Shape::Cross).drops(Drops::Item("potato")).variant(1);
+    POTATOES_2 = "potatoes_2", plant("potatoes_2", Shape::Cross).drops(Drops::Item("potato")).variant(2);
+    POTATOES_3 = "potatoes_3", plant("potatoes_3", Shape::Cross).drops(Drops::Item("potato")).variant(3);
+    /// What you build with.
+    PLANKS = "planks", cube(all("planks")).mined(2.0, AXE, false);
+    PALE_PLANKS = "pale_planks", cube(all("pale_planks")).mined(2.0, AXE, false);
+    HARDWOOD_PLANKS = "hardwood_planks", cube(all("hardwood_planks")).mined(3.0, AXE, false);
+    STONE_BRICKS = "stone_bricks", cube(all("stone_bricks")).mined(2.0, PICK, true);
+    BRICKS = "bricks", cube(all("bricks")).mined(2.0, PICK, true);
+    OLD_BRICK = "old_brick", cube(all("old_brick")).mined(3.0, PICK, true);
+    THATCH = "thatch", cube(all("thatch")).mined(0.4, None, false);
+    WOOL = "wool", cube(all("wool")).mined(0.6, None, false);
+    GLASS = "glass", glass();
+    LAMP = "lamp", cube(all("lamp")).mined(0.3, None, false).glows([15, 14, 11]);
+    /// Half blocks and stairs, in the same order.
+    PLANK_SLAB = "plank_slab", shaped("planks", &SLAB_BOXES).mined(1.2, AXE, false);
+    PALE_SLAB = "pale_slab", shaped("pale_planks", &SLAB_BOXES).mined(1.2, AXE, false);
+    HARDWOOD_SLAB = "hardwood_slab", shaped("hardwood_planks", &SLAB_BOXES).mined(1.8, AXE, false);
+    COBBLESTONE_SLAB = "cobblestone_slab", shaped("cobblestone", &SLAB_BOXES).mined(1.2, PICK, true);
+    STONE_BRICK_SLAB = "stone_brick_slab", shaped("stone_bricks", &SLAB_BOXES).mined(1.2, PICK, true);
+    BRICK_SLAB = "brick_slab", shaped("bricks", &SLAB_BOXES).mined(1.2, PICK, true);
+    OLD_BRICK_SLAB = "old_brick_slab", shaped("old_brick", &SLAB_BOXES).mined(2.0, PICK, true);
+    THATCH_SLAB = "thatch_slab", shaped("thatch", &SLAB_BOXES).mined(0.3, None, false);
+    PLANK_STAIRS = "plank_stairs", shaped("planks", &STAIR_BOXES[0]).mined(1.50, AXE, false).variant(0);
+    PLANK_STAIRS_W = "plank_stairs_w", shaped("planks", &STAIR_BOXES[1]).mined(1.50, AXE, false).variant(1);
+    PLANK_STAIRS_S = "plank_stairs_s", shaped("planks", &STAIR_BOXES[2]).mined(1.50, AXE, false).variant(2);
+    PLANK_STAIRS_N = "plank_stairs_n", shaped("planks", &STAIR_BOXES[3]).mined(1.50, AXE, false).variant(3);
+    PALE_STAIRS = "pale_stairs", shaped("pale_planks", &STAIR_BOXES[0]).mined(1.50, AXE, false).variant(0);
+    PALE_STAIRS_W = "pale_stairs_w", shaped("pale_planks", &STAIR_BOXES[1]).mined(1.50, AXE, false).variant(1);
+    PALE_STAIRS_S = "pale_stairs_s", shaped("pale_planks", &STAIR_BOXES[2]).mined(1.50, AXE, false).variant(2);
+    PALE_STAIRS_N = "pale_stairs_n", shaped("pale_planks", &STAIR_BOXES[3]).mined(1.50, AXE, false).variant(3);
+    HARDWOOD_STAIRS = "hardwood_stairs", shaped("hardwood_planks", &STAIR_BOXES[0]).mined(2.25, AXE, false).variant(0);
+    HARDWOOD_STAIRS_W = "hardwood_stairs_w", shaped("hardwood_planks", &STAIR_BOXES[1]).mined(2.25, AXE, false).variant(1);
+    HARDWOOD_STAIRS_S = "hardwood_stairs_s", shaped("hardwood_planks", &STAIR_BOXES[2]).mined(2.25, AXE, false).variant(2);
+    HARDWOOD_STAIRS_N = "hardwood_stairs_n", shaped("hardwood_planks", &STAIR_BOXES[3]).mined(2.25, AXE, false).variant(3);
+    COBBLESTONE_STAIRS = "cobblestone_stairs", shaped("cobblestone", &STAIR_BOXES[0]).mined(1.50, PICK, true).variant(0);
+    COBBLESTONE_STAIRS_W = "cobblestone_stairs_w", shaped("cobblestone", &STAIR_BOXES[1]).mined(1.50, PICK, true).variant(1);
+    COBBLESTONE_STAIRS_S = "cobblestone_stairs_s", shaped("cobblestone", &STAIR_BOXES[2]).mined(1.50, PICK, true).variant(2);
+    COBBLESTONE_STAIRS_N = "cobblestone_stairs_n", shaped("cobblestone", &STAIR_BOXES[3]).mined(1.50, PICK, true).variant(3);
+    STONE_BRICK_STAIRS = "stone_brick_stairs", shaped("stone_bricks", &STAIR_BOXES[0]).mined(1.50, PICK, true).variant(0);
+    STONE_BRICK_STAIRS_W = "stone_brick_stairs_w", shaped("stone_bricks", &STAIR_BOXES[1]).mined(1.50, PICK, true).variant(1);
+    STONE_BRICK_STAIRS_S = "stone_brick_stairs_s", shaped("stone_bricks", &STAIR_BOXES[2]).mined(1.50, PICK, true).variant(2);
+    STONE_BRICK_STAIRS_N = "stone_brick_stairs_n", shaped("stone_bricks", &STAIR_BOXES[3]).mined(1.50, PICK, true).variant(3);
+    BRICK_STAIRS = "brick_stairs", shaped("bricks", &STAIR_BOXES[0]).mined(1.50, PICK, true).variant(0);
+    BRICK_STAIRS_W = "brick_stairs_w", shaped("bricks", &STAIR_BOXES[1]).mined(1.50, PICK, true).variant(1);
+    BRICK_STAIRS_S = "brick_stairs_s", shaped("bricks", &STAIR_BOXES[2]).mined(1.50, PICK, true).variant(2);
+    BRICK_STAIRS_N = "brick_stairs_n", shaped("bricks", &STAIR_BOXES[3]).mined(1.50, PICK, true).variant(3);
+    OLD_BRICK_STAIRS = "old_brick_stairs", shaped("old_brick", &STAIR_BOXES[0]).mined(2.50, PICK, true).variant(0);
+    OLD_BRICK_STAIRS_W = "old_brick_stairs_w", shaped("old_brick", &STAIR_BOXES[1]).mined(2.50, PICK, true).variant(1);
+    OLD_BRICK_STAIRS_S = "old_brick_stairs_s", shaped("old_brick", &STAIR_BOXES[2]).mined(2.50, PICK, true).variant(2);
+    OLD_BRICK_STAIRS_N = "old_brick_stairs_n", shaped("old_brick", &STAIR_BOXES[3]).mined(2.50, PICK, true).variant(3);
+    THATCH_STAIRS = "thatch_stairs", shaped("thatch", &STAIR_BOXES[0]).mined(0.38, None, false).variant(0);
+    THATCH_STAIRS_W = "thatch_stairs_w", shaped("thatch", &STAIR_BOXES[1]).mined(0.38, None, false).variant(1);
+    THATCH_STAIRS_S = "thatch_stairs_s", shaped("thatch", &STAIR_BOXES[2]).mined(0.38, None, false).variant(2);
+    THATCH_STAIRS_N = "thatch_stairs_n", shaped("thatch", &STAIR_BOXES[3]).mined(0.38, None, false).variant(3);
+    /// Doors: 8 for the lower half, 8 for the upper; of each, 4 shut and 4 open.
+    DOOR = "door", shaped("door_lower", &DOOR_BOXES[0]).mined(1.5, AXE, false).variant(0);
+    DOOR_W = "door_w", shaped("door_lower", &DOOR_BOXES[1]).mined(1.5, AXE, false).variant(1);
+    DOOR_S = "door_s", shaped("door_lower", &DOOR_BOXES[2]).mined(1.5, AXE, false).variant(2);
+    DOOR_N = "door_n", shaped("door_lower", &DOOR_BOXES[3]).mined(1.5, AXE, false).variant(3);
+    DOOR_OPEN_E = "door_open_e", shaped("door_lower", &DOOR_BOXES[2]).mined(1.5, AXE, false).variant(4);
+    DOOR_OPEN_W = "door_open_w", shaped("door_lower", &DOOR_BOXES[3]).mined(1.5, AXE, false).variant(5);
+    DOOR_OPEN_S = "door_open_s", shaped("door_lower", &DOOR_BOXES[0]).mined(1.5, AXE, false).variant(6);
+    DOOR_OPEN_N = "door_open_n", shaped("door_lower", &DOOR_BOXES[1]).mined(1.5, AXE, false).variant(7);
+    DOOR_UPPER_E = "door_upper_e", shaped("door_upper", &DOOR_BOXES[0]).mined(1.5, AXE, false).variant(8);
+    DOOR_UPPER_W = "door_upper_w", shaped("door_upper", &DOOR_BOXES[1]).mined(1.5, AXE, false).variant(9);
+    DOOR_UPPER_S = "door_upper_s", shaped("door_upper", &DOOR_BOXES[2]).mined(1.5, AXE, false).variant(10);
+    DOOR_UPPER_N = "door_upper_n", shaped("door_upper", &DOOR_BOXES[3]).mined(1.5, AXE, false).variant(11);
+    DOOR_UPPER_OPEN_E = "door_upper_open_e", shaped("door_upper", &DOOR_BOXES[2]).mined(1.5, AXE, false).variant(12);
+    DOOR_UPPER_OPEN_W = "door_upper_open_w", shaped("door_upper", &DOOR_BOXES[3]).mined(1.5, AXE, false).variant(13);
+    DOOR_UPPER_OPEN_S = "door_upper_open_s", shaped("door_upper", &DOOR_BOXES[0]).mined(1.5, AXE, false).variant(14);
+    DOOR_UPPER_OPEN_N = "door_upper_open_n", shaped("door_upper", &DOOR_BOXES[1]).mined(1.5, AXE, false).variant(15);
+    GATE = "gate", shaped("planks", GATES[0]).mined(1.2, AXE, false).variant(0);
+    GATE_Z = "gate_z", shaped("planks", GATES[1]).mined(1.2, AXE, false).variant(1);
+    GATE_OPEN = "gate_open", shaped("planks", GATES[2]).mined(1.2, AXE, false).variant(2);
+    GATE_OPEN_Z = "gate_open_z", shaped("planks", GATES[3]).mined(1.2, AXE, false).variant(3);
+    FENCE = "fence", shaped("planks", &POST_BOXES).joined(Shape::Fence).mined(1.2, AXE, false);
+    LADDER = "ladder", shaped("planks", &LADDER_BOXES[0]).no_body().mined(0.4, AXE, false).variant(0);
+    LADDER_W = "ladder_w", shaped("planks", &LADDER_BOXES[1]).no_body().mined(0.4, AXE, false).variant(1);
+    LADDER_S = "ladder_s", shaped("planks", &LADDER_BOXES[2]).no_body().mined(0.4, AXE, false).variant(2);
+    LADDER_N = "ladder_n", shaped("planks", &LADDER_BOXES[3]).no_body().mined(0.4, AXE, false).variant(3);
+    /// Planks slung from ropes, running along x or z.
+    ROPE_BRIDGE = "rope_bridge", shaped("planks", &DECK_BOXES[0]).joined(Shape::Bridge(0)).mined(0.5, AXE, false);
+    ROPE_BRIDGE_Z = "rope_bridge_z", shaped("planks", &DECK_BOXES[1]).joined(Shape::Bridge(1)).mined(0.5, AXE, false).variant(1);
+    /// Climbable; hangs from a block or more rope.
+    ROPE = "rope", shaped("rope", &ROPE_BOXES).no_body().stick().mined(0.2, None, false);
+    TORCH = "torch", torch(Shape::Torch);
+    /// Wall torches, by the side of their wall.
+    WALL_TORCH_PX = "wall_torch_px", torch(Shape::WallTorch(0)).variant(1);
+    WALL_TORCH_NX = "wall_torch_nx", torch(Shape::WallTorch(1)).variant(2);
+    WALL_TORCH_PZ = "wall_torch_pz", torch(Shape::WallTorch(4)).variant(3);
+    WALL_TORCH_NZ = "wall_torch_nz", torch(Shape::WallTorch(5)).variant(4);
+    LANTERN = "lantern", shaped("lantern", &LANTERN_BOXES).mined(0.3, None, false).no_body().glows([15, 11, 5]);
+    /// Things you use.
+    CRAFTING_TABLE = "crafting_table", cube(faces("table_top", "planks", "table_side")).mined(2.5, AXE, false);
+    CHEST = "chest", cube(faces("chest_top", "planks", "chest_side").front(0, "chest_front")).mined(2.0, AXE, false).variant(0);
+    CHEST_W = "chest_w", cube(faces("chest_top", "planks", "chest_side").front(1, "chest_front")).mined(2.0, AXE, false).variant(1);
+    CHEST_S = "chest_s", cube(faces("chest_top", "planks", "chest_side").front(2, "chest_front")).mined(2.0, AXE, false).variant(2);
+    CHEST_N = "chest_n", cube(faces("chest_top", "planks", "chest_side").front(3, "chest_front")).mined(2.0, AXE, false).variant(3);
+    FURNACE = "furnace", cube(faces("furnace_top", "furnace_top", "furnace_side").front(0, "furnace_front")).mined(3.0, PICK, true).variant(0);
+    FURNACE_W = "furnace_w", cube(faces("furnace_top", "furnace_top", "furnace_side").front(1, "furnace_front")).mined(3.0, PICK, true).variant(1);
+    FURNACE_S = "furnace_s", cube(faces("furnace_top", "furnace_top", "furnace_side").front(2, "furnace_front")).mined(3.0, PICK, true).variant(2);
+    FURNACE_N = "furnace_n", cube(faces("furnace_top", "furnace_top", "furnace_side").front(3, "furnace_front")).mined(3.0, PICK, true).variant(3);
+    FURNACE_LIT = "furnace_lit", cube(faces("furnace_top", "furnace_top", "furnace_side").front(0, "furnace_lit")).mined(3.0, PICK, true).variant(4).glows([13, 8, 3]);
+    FURNACE_LIT_W = "furnace_lit_w", cube(faces("furnace_top", "furnace_top", "furnace_side").front(1, "furnace_lit")).mined(3.0, PICK, true).variant(5).glows([13, 8, 3]);
+    FURNACE_LIT_S = "furnace_lit_s", cube(faces("furnace_top", "furnace_top", "furnace_side").front(2, "furnace_lit")).mined(3.0, PICK, true).variant(6).glows([13, 8, 3]);
+    FURNACE_LIT_N = "furnace_lit_n", cube(faces("furnace_top", "furnace_top", "furnace_side").front(3, "furnace_lit")).mined(3.0, PICK, true).variant(7).glows([13, 8, 3]);
+    BELLOWS = "bellows", bellows_of("bellows", &BELLOWS_BOXES[0]).mined(1.5, AXE, false).variant(0);
+    BELLOWS_W = "bellows_w", bellows_of("bellows", &BELLOWS_BOXES[1]).mined(1.5, AXE, false).variant(1);
+    BELLOWS_S = "bellows_s", bellows_of("bellows", &BELLOWS_BOXES[2]).mined(1.5, AXE, false).variant(2);
+    BELLOWS_N = "bellows_n", bellows_of("bellows", &BELLOWS_BOXES[3]).mined(1.5, AXE, false).variant(3);
+    BELLOWS_DOWN = "bellows_down", bellows_of("bellows_down", &BELLOWS_BOXES[4]).mined(1.5, AXE, false).variant(4);
+    BELLOWS_DOWN_W = "bellows_down_w", bellows_of("bellows_down", &BELLOWS_BOXES[5]).mined(1.5, AXE, false).variant(5);
+    BELLOWS_DOWN_S = "bellows_down_s", bellows_of("bellows_down", &BELLOWS_BOXES[6]).mined(1.5, AXE, false).variant(6);
+    BELLOWS_DOWN_N = "bellows_down_n", bellows_of("bellows_down", &BELLOWS_BOXES[7]).mined(1.5, AXE, false).variant(7);
+    WATER_WHEEL = "water_wheel", shaped("water_wheel", &WHEEL_BOXES).no_body().mined(1.0, AXE, false);
+    /// Water. Rivers run eight ways, from +x round towards +z.
+    WATER = "water", intangible(RenderLayer::Translucent, 1, all("water"));
+    WATERFALL = "waterfall", intangible(RenderLayer::Translucent, 0, all("waterfall"));
+    RIVER = "river", intangible(RenderLayer::Translucent, 1, all("water"));
+    RIVER_1 = "river_1", intangible(RenderLayer::Translucent, 1, all("water")).variant(1);
+    RIVER_2 = "river_2", intangible(RenderLayer::Translucent, 1, all("water")).variant(2);
+    RIVER_3 = "river_3", intangible(RenderLayer::Translucent, 1, all("water")).variant(3);
+    RIVER_4 = "river_4", intangible(RenderLayer::Translucent, 1, all("water")).variant(4);
+    RIVER_5 = "river_5", intangible(RenderLayer::Translucent, 1, all("water")).variant(5);
+    RIVER_6 = "river_6", intangible(RenderLayer::Translucent, 1, all("water")).variant(6);
+    RIVER_7 = "river_7", intangible(RenderLayer::Translucent, 1, all("water")).variant(7);
+    /// Flowing water, one to seven eighths deep.
+    FLOW_1 = "flow_1", intangible(RenderLayer::Translucent, 0, all("water"));
+    FLOW_2 = "flow_2", intangible(RenderLayer::Translucent, 0, all("water"));
+    FLOW_3 = "flow_3", intangible(RenderLayer::Translucent, 0, all("water"));
+    FLOW_4 = "flow_4", intangible(RenderLayer::Translucent, 0, all("water"));
+    FLOW_5 = "flow_5", intangible(RenderLayer::Translucent, 0, all("water"));
+    FLOW_6 = "flow_6", intangible(RenderLayer::Translucent, 0, all("water"));
+    FLOW_7 = "flow_7", intangible(RenderLayer::Translucent, 0, all("water"));
+}
 
-// Shapes of small blocks, in sixteenths.
-const CABLE_BOXES: &[SubBox] = &[([7, 0, 7], [9, 16, 9])];
-const SLAB_BOXES: &[SubBox] = &[([0, 0, 0], [16, 8, 16])];
+// Shapes of small blocks, in sixteenths. Those with a side are drawn facing
+// +X and turned to the others.
+
+/// Turns a box made for side 0 (+X) to another side.
+const fn turned(b: SubBox, side: u8) -> SubBox {
+    let ([x0, y0, z0], [x1, y1, z1]) = b;
+    match side {
+        0 => b,
+        1 => ([16 - x1, y0, 16 - z1], [16 - x0, y1, 16 - z0]),
+        2 => ([16 - z1, y0, x0], [16 - z0, y1, x1]),
+        _ => ([z0, y0, 16 - x1], [z1, y1, 16 - x0]),
+    }
+}
+
+const fn turn_all<const N: usize>(b: [SubBox; N], side: u8) -> [SubBox; N] {
+    let mut out = b;
+    let mut i = 0;
+    while i < N {
+        out[i] = turned(b[i], side);
+        i += 1;
+    }
+    out
+}
+
+const fn four<const N: usize>(b: [SubBox; N]) -> [[SubBox; N]; 4] {
+    [b, turn_all(b, 1), turn_all(b, 2), turn_all(b, 3)]
+}
+
+static SLAB_BOXES: [SubBox; 1] = [([0, 0, 0], [16, 8, 16])];
+/// Rising towards their side.
+static STAIR_BOXES: [[SubBox; 2]; 4] = four([([0, 0, 0], [16, 8, 16]), ([8, 8, 0], [16, 16, 16])]);
+/// A leaf along each side of the block.
+static DOOR_BOXES: [[SubBox; 1]; 4] = four([([13, 0, 0], [16, 16, 16])]);
+static POST_BOXES: [SubBox; 1] = [([6, 0, 6], [10, 16, 10])];
+const GATE_SHUT: [SubBox; 6] = [
+    ([6, 3, 0], [10, 15, 2]),
+    ([6, 3, 14], [10, 15, 16]),
+    ([7, 5, 2], [9, 7, 14]),
+    ([7, 11, 2], [9, 13, 14]),
+    ([7, 7, 5], [9, 11, 7]),
+    ([7, 7, 9], [9, 11, 11]),
+];
+const GATE_SWUNG: [SubBox; 6] = [
+    ([6, 3, 0], [10, 15, 2]),
+    ([6, 3, 14], [10, 15, 16]),
+    ([10, 5, 0], [16, 7, 2]),
+    ([10, 11, 0], [16, 13, 2]),
+    ([10, 5, 14], [16, 7, 16]),
+    ([10, 11, 14], [16, 13, 16]),
+];
+/// Across x and z shut, then open. The first stops you walking along x.
+static GATE_BOXES: [[SubBox; 6]; 4] = [GATE_SHUT, turn_all(GATE_SHUT, 2), GATE_SWUNG, turn_all(GATE_SWUNG, 2)];
+static GATES: [&[SubBox]; 4] = [&GATE_BOXES[0], &GATE_BOXES[1], &GATE_BOXES[2], &GATE_BOXES[3]];
+/// Hung on the wall at their side.
+static LADDER_BOXES: [[SubBox; 6]; 4] = four([
+    ([14, 0, 2], [16, 16, 4]),
+    ([14, 0, 12], [16, 16, 14]),
+    ([14, 1, 4], [15, 3, 12]),
+    ([14, 5, 4], [15, 7, 12]),
+    ([14, 9, 4], [15, 11, 12]),
+    ([14, 13, 4], [15, 15, 12]),
+]);
+const DECK: [SubBox; 6] = [
+    ([0, 14, 1], [3, 16, 15]),
+    ([4, 14, 1], [7, 16, 15]),
+    ([8, 14, 1], [11, 16, 15]),
+    ([12, 14, 1], [15, 16, 15]),
+    ([0, 13, 2], [16, 14, 3]),
+    ([0, 13, 13], [16, 14, 14]),
+];
+static DECK_BOXES: [[SubBox; 6]; 2] = [DECK, turn_all(DECK, 2)];
+static ROPE_BOXES: [SubBox; 1] = [([7, 0, 7], [9, 16, 9])];
 /// A glass box with a cap and a loop, standing or hanging.
-const LANTERN_BOXES: &[SubBox] = &[([5, 0, 5], [11, 8, 11]), ([6, 8, 6], [10, 10, 10]), ([7, 10, 7], [9, 16, 9])];
-const SHAFT_BOXES: &[SubBox] = &[([6, 0, 6], [10, 16, 10]), ([0, 6, 6], [16, 10, 10]), ([6, 6, 0], [10, 10, 16])];
-const GEAR_BOXES: &[SubBox] = &[([2, 6, 2], [14, 10, 14]), ([0, 7, 6], [16, 9, 10]), ([6, 7, 0], [10, 9, 16]), ([6, 0, 6], [10, 16, 10])];
-const CRANK_BOXES: &[SubBox] = &[([6, 0, 6], [10, 9, 10]), ([6, 9, 6], [15, 11, 10]), ([12, 11, 6], [15, 16, 9])];
-const WHEEL_BOXES: &[SubBox] = &[
+static LANTERN_BOXES: [SubBox; 3] = [([5, 0, 5], [11, 8, 11]), ([6, 8, 6], [10, 10, 10]), ([7, 10, 7], [9, 16, 9])];
+/// A board, a leather bag, a lid with a handle, and a nozzle to its side.
+const fn bellows(top: u8) -> [SubBox; 5] {
+    [
+        ([1, 0, 1], [14, 2, 15]),
+        ([2, 2, 2], [13, top, 14]),
+        ([1, top, 1], [14, top + 2, 15]),
+        ([0, top, 6], [3, top + 3, 10]),
+        ([14, 1, 6], [16, 4, 10]),
+    ]
+}
+const UP: [[SubBox; 5]; 4] = four(bellows(11));
+const DOWN: [[SubBox; 5]; 4] = four(bellows(5));
+static BELLOWS_BOXES: [[SubBox; 5]; 8] = [UP[0], UP[1], UP[2], UP[3], DOWN[0], DOWN[1], DOWN[2], DOWN[3]];
+static WHEEL_BOXES: [SubBox; 8] = [
     ([5, 5, 5], [11, 11, 11]),
     ([7, 0, 0], [9, 16, 3]),
     ([7, 0, 13], [9, 16, 16]),
@@ -536,9 +690,6 @@ const WHEEL_BOXES: &[SubBox] = &[
     ([4, 7, 0], [12, 9, 5]),
     ([4, 7, 11], [12, 9, 16]),
 ];
-const WIRE_BOXES: &[SubBox] = &[([7, 7, 0], [9, 9, 16]), ([0, 7, 7], [16, 9, 9]), ([7, 0, 7], [9, 16, 9])];
-const SWITCH_BOXES: &[SubBox] = &[([4, 0, 4], [12, 4, 12]), ([7, 4, 7], [9, 12, 9])];
-const FLOAT_BOXES: &[SubBox] = &[([3, 2, 3], [13, 9, 13]), ([7, 9, 7], [9, 16, 9])];
 
 impl BlockId {
     /// Number of registered blocks; valid ids are `0..COUNT`.
@@ -573,46 +724,226 @@ impl BlockId {
         self.def().opacity
     }
 
-    /// Direction to the block this one rests on, if it needs support.
-    pub fn support(self) -> Option<IVec3> {
-        match self.def().shape {
-            Shape::Cube | Shape::Model(_) => None,
-            Shape::Torch | Shape::Cross | Shape::Pad => Some(IVec3::NEG_Y),
-            Shape::WallTorch(d) => Some(FACE_DIRS[d as usize]),
-        }
+    // --- families ----------------------------------------------------------
+
+    /// The block whose item places this one (wall torches come from torches).
+    #[inline(always)]
+    pub fn family(self) -> BlockId {
+        BlockId(self.0 - self.def().variant as u16)
     }
 
-    /// The block an item places when used on a face with outward `normal`
-    /// (torches turn into wall torches on walls). `None` if it can't go there.
-    pub fn placed_variant(self, normal: IVec3) -> Option<BlockId> {
-        if self != blocks::TORCH {
-            return Some(self);
-        }
-        match normal {
-            IVec3 { x: 0, y: 1, z: 0 } => Some(blocks::TORCH),
-            IVec3 { x: -1, y: 0, z: 0 } => Some(blocks::WALL_TORCH_PX),
-            IVec3 { x: 1, y: 0, z: 0 } => Some(blocks::WALL_TORCH_NX),
-            IVec3 { x: 0, y: 0, z: -1 } => Some(blocks::WALL_TORCH_PZ),
-            IVec3 { x: 0, y: 0, z: 1 } => Some(blocks::WALL_TORCH_NZ),
+    /// Another of this block's family.
+    pub fn with_variant(self, variant: u8) -> BlockId {
+        BlockId(self.family().0 + variant as u16)
+    }
+
+    pub fn is_stairs(self) -> bool {
+        (blocks::PLANK_STAIRS.0..=blocks::THATCH_STAIRS_N.0).contains(&self.0)
+    }
+
+    pub fn is_slab(self) -> bool {
+        (blocks::PLANK_SLAB.0..=blocks::THATCH_SLAB.0).contains(&self.0)
+    }
+
+    pub fn is_door(self) -> bool {
+        self.family() == blocks::DOOR
+    }
+
+    pub fn is_chest(self) -> bool {
+        self.family() == blocks::CHEST
+    }
+
+    pub fn is_furnace(self) -> bool {
+        self.family() == blocks::FURNACE
+    }
+
+    pub fn is_bellows(self) -> bool {
+        self.family() == blocks::BELLOWS
+    }
+
+    pub fn is_bridge(self) -> bool {
+        self.family() == blocks::ROPE_BRIDGE
+    }
+
+    /// How ripe a crop is (0..=3), if this is one.
+    pub fn crop_stage(self) -> Option<u8> {
+        matches!(self.family(), blocks::WHEAT | blocks::CARROTS | blocks::POTATOES).then(|| self.def().variant)
+    }
+
+    pub fn is_sapling(self) -> bool {
+        (blocks::SAPLING.0..=blocks::FRUIT_SAPLING.0).contains(&self.0)
+    }
+
+    pub fn is_tilled(self) -> bool {
+        matches!(self, blocks::TILLED_SOIL | blocks::WET_SOIL)
+    }
+
+    /// Any kind of tree trunk.
+    pub fn is_log(self) -> bool {
+        matches!(self, blocks::LOG | blocks::PALE_LOG | blocks::HARDWOOD_LOG)
+    }
+
+    /// Any kind of leaves.
+    pub fn is_leaves(self) -> bool {
+        (blocks::LEAVES.0..=blocks::BLOSSOM_LEAVES.0).contains(&self.0)
+    }
+
+    /// Ground that plants take root in.
+    pub fn is_soil(self) -> bool {
+        matches!(self, blocks::GRASS | blocks::DIRT | blocks::CLAY) || self.is_tilled()
+    }
+
+    /// Holds you as you go up and down it.
+    pub fn climbable(self) -> bool {
+        self == blocks::ROPE || self.family() == blocks::LADDER
+    }
+
+    /// Does something when used.
+    pub fn usable(self) -> bool {
+        self.is_door() || self.family() == blocks::GATE || self.is_bellows()
+    }
+
+    /// What a door or gate becomes when used.
+    pub fn toggled(self) -> Option<BlockId> {
+        let v = self.def().variant;
+        match self.family() {
+            blocks::DOOR => Some(self.with_variant(v ^ 4)),
+            blocks::GATE => Some(self.with_variant(v ^ 2)),
             _ => None,
         }
     }
 
-    /// The block whose item places this one (wall torches come from torches).
-    pub fn family(self) -> BlockId {
-        match self {
-            blocks::SWITCH_ON => blocks::SWITCH_OFF,
-            blocks::VALVE_OPEN => blocks::VALVE_SHUT,
-            blocks::ELECTRIC_LAMP_LIT => blocks::ELECTRIC_LAMP,
-            _ if matches!(self.def().shape, Shape::WallTorch(_)) => blocks::TORCH,
-            _ => self,
+    /// The other half of a door: where, and what it is.
+    pub fn other_half(self) -> Option<(IVec3, BlockId)> {
+        self.is_door().then(|| {
+            let v = self.def().variant;
+            (if v < 8 { IVec3::Y } else { IVec3::NEG_Y }, self.with_variant(v ^ 8))
+        })
+    }
+
+    /// The whole block two of these slabs make.
+    pub fn doubled(self) -> Option<BlockId> {
+        use blocks::*;
+        const WHOLE: [BlockId; 8] = [PLANKS, PALE_PLANKS, HARDWOOD_PLANKS, COBBLESTONE, STONE_BRICKS, BRICKS, OLD_BRICK, THATCH];
+        self.is_slab().then(|| WHOLE[(self.0 - PLANK_SLAB.0) as usize])
+    }
+
+    // --- shape -------------------------------------------------------------
+
+    /// Its boxes depend on what's beside it.
+    pub fn joins(self) -> bool {
+        matches!(self.def().shape, Shape::Fence | Shape::Bridge(_))
+    }
+
+    /// The boxes it is drawn as, given its neighbours (by offset).
+    pub fn boxes_at(self, near: impl Fn(IVec3) -> BlockId) -> Boxes {
+        match self.def().shape {
+            Shape::Fence => fence(near, false),
+            Shape::Bridge(axis) => bridge(axis, near, false),
+            s => Boxes::of(s.boxes()),
         }
     }
+
+    /// The boxes that stop you, given its neighbours (by offset).
+    pub fn body_at(self, near: impl Fn(IVec3) -> BlockId) -> Boxes {
+        let d = self.def();
+        if !d.solid {
+            return Boxes::EMPTY;
+        }
+        match d.shape {
+            Shape::Cube => Boxes::of(&[FULL]),
+            Shape::Fence => fence(near, true),
+            Shape::Bridge(axis) => bridge(axis, near, true),
+            _ if self.family() == blocks::GATE => match d.variant {
+                0 => Boxes::of(&[([6, 0, 0], [10, FENCE_TOP, 16])]),
+                1 => Boxes::of(&[([0, 0, 6], [16, FENCE_TOP, 10])]),
+                _ => Boxes::EMPTY,
+            },
+            s => Boxes::of(s.boxes()),
+        }
+    }
+
+    /// Whether something in this block can stop you above it.
+    #[inline(always)]
+    pub fn stands_tall(self) -> bool {
+        matches!(self.def().shape, Shape::Fence | Shape::Bridge(_)) || self.family() == blocks::GATE
+    }
+
+    /// Fills its cell: things stand on it and hang from it.
+    pub fn is_full(self) -> bool {
+        self.def().solid && self.def().shape == Shape::Cube
+    }
+
+    // --- placing -------------------------------------------------------------
+
+    /// Direction to the block this one rests on, if it needs support.
+    pub fn support(self) -> Option<IVec3> {
+        match self.def().shape {
+            Shape::Torch | Shape::Cross | Shape::Pad => Some(IVec3::NEG_Y),
+            Shape::WallTorch(d) => Some(FACE_DIRS[d as usize]),
+            _ if self.family() == blocks::LADDER => Some(side_dir(self.def().variant)),
+            _ if self.is_door() && self.def().variant < 8 => Some(IVec3::NEG_Y),
+            _ => None,
+        }
+    }
+
+    /// The block an item places when used on a face with outward `normal` by
+    /// someone facing `look` (a side). `None` if it can't go there.
+    pub fn placed_variant(self, normal: IVec3, look: u8) -> Option<BlockId> {
+        // The side the block was put against, if it was one.
+        let wall = (0..4u8).find(|s| side_dir(*s) == -normal);
+        match self {
+            blocks::TORCH if normal == IVec3::Y => Some(self),
+            blocks::TORCH => wall.map(|s| self.with_variant(s + 1)),
+            blocks::LADDER => wall.map(|s| self.with_variant(s)),
+            // Fronts turn to whoever puts them down; stairs climb away.
+            blocks::CHEST | blocks::FURNACE | blocks::DOOR => Some(self.with_variant(opposite(look))),
+            blocks::BELLOWS => Some(self.with_variant(look)),
+            blocks::GATE | blocks::ROPE_BRIDGE => Some(self.with_variant(look / 2)),
+            _ if self.is_stairs() => Some(self.with_variant(look)),
+            _ => Some(self),
+        }
+    }
+
+    /// Whether this block can stay given what's next to it; `at` looks up
+    /// neighbouring blocks by offset.
+    pub fn is_supported(self, at: impl Fn(IVec3) -> BlockId) -> bool {
+        let Some(d) = self.support() else { return true };
+        let b = at(d);
+        match self {
+            blocks::LILY_PAD => b == blocks::WATER || b.is_river(),
+            blocks::REEDS => b == self || b.is_soil() || b == blocks::SAND,
+            _ if self.crop_stage().is_some() => b.is_tilled(),
+            _ if self.def().shape == Shape::Cross => b.is_soil(),
+            _ => b.is_opaque(),
+        }
+    }
+
+    // --- water ---------------------------------------------------------------
 
     /// Still or moving water stored as a block (rivers, lakes, falls).
     #[inline(always)]
     pub fn is_water(self) -> bool {
-        matches!(self, blocks::WATER | blocks::RIVER | blocks::WATERFALL) || self.flow_depth().is_some()
+        (blocks::WATER.0..=blocks::FLOW_7.0).contains(&self.0)
+    }
+
+    #[inline(always)]
+    pub fn is_river(self) -> bool {
+        (blocks::RIVER.0..=blocks::RIVER_7.0).contains(&self.0)
+    }
+
+    /// River water running closest to the way of (x, z).
+    pub fn river_towards(x: f64, z: f64) -> BlockId {
+        let eighth = (z.atan2(x) / std::f64::consts::FRAC_PI_4).round() as i32;
+        BlockId(blocks::RIVER.0 + eighth.rem_euclid(8) as u16)
+    }
+
+    /// The way a river's water runs: (x, z), of length one.
+    pub fn river_course(self) -> Option<(f64, f64)> {
+        self.is_river().then(|| {
+            let (s, c) = ((self.0 - blocks::RIVER.0) as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+            (c, s)
+        })
     }
 
     /// Depth of flowing water in eighths of a block, 1..=7.
@@ -636,97 +967,13 @@ impl BlockId {
         }
     }
 
-    /// Height of the part you can stand on: half for slabs.
-    #[inline(always)]
-    pub fn solid_height(self) -> f64 {
-        let d = self.def();
-        match d.shape {
-            _ if !d.solid => 0.0,
-            Shape::Model(b) => b[0].1[1] as f64 / 16.0,
-            _ => 1.0,
-        }
-    }
-
-    pub fn is_slab(self) -> bool {
-        (blocks::THATCH_SLAB.0..=blocks::COBBLESTONE_SLAB.0).contains(&self.0)
-    }
-
-    /// Any kind of leaves.
-    pub fn is_leaves(self) -> bool {
-        matches!(self, blocks::LEAVES | blocks::FRUIT_LEAVES | blocks::BLOSSOM_LEAVES)
-    }
-
-    /// Ground that plants take root in.
-    pub fn is_soil(self) -> bool {
-        matches!(self, blocks::GRASS | blocks::DIRT | blocks::MUD | blocks::CLAY)
-    }
-
-    /// Keeps the sea out. Leaves and thatch let it straight through.
+    /// Keeps water out. Leaves and thatch let it straight through.
     #[inline(always)]
     pub fn holds_water(self) -> bool {
-        let d = self.def();
-        d.solid && d.shape == Shape::Cube && !self.is_leaves() && self != blocks::THATCH
+        self.is_full() && !self.is_leaves() && self != blocks::THATCH
     }
 
-    /// Part of a shaft, wire or pipe network, or something they drive.
-    pub fn is_machine(self) -> bool {
-        self.turns() || self.conducts() || self.pipes() || matches!(self, blocks::SWITCH_OFF | blocks::VALVE_SHUT | blocks::FLOAT | blocks::WINCH | blocks::LIFT_CONTROL)
-    }
-
-    /// Passes rotation to the parts it touches.
-    pub fn turns(self) -> bool {
-        matches!(
-            self,
-            blocks::SHAFT | blocks::GEAR | blocks::CRANK | blocks::WATER_WHEEL | blocks::BLADES | blocks::MOTOR_GENERATOR
-        )
-    }
-
-    /// Passes electricity to the parts it touches.
-    pub fn conducts(self) -> bool {
-        matches!(
-            self,
-            blocks::WIRE
-                | blocks::SWITCH_ON
-                | blocks::ELECTRIC_LAMP
-                | blocks::ELECTRIC_LAMP_LIT
-                | blocks::MOTOR_GENERATOR
-                | blocks::DRAIN_CONTROL
-        )
-    }
-
-    /// Carries water inside it.
-    pub fn pipes(self) -> bool {
-        matches!(self, blocks::PIPE | blocks::BLADES | blocks::VALVE_OPEN)
-    }
-
-    /// Does something when used.
-    pub fn usable(self) -> bool {
-        matches!(
-            self,
-            blocks::CRANK
-                | blocks::SWITCH_OFF
-                | blocks::SWITCH_ON
-                | blocks::VALVE_SHUT
-                | blocks::VALVE_OPEN
-                | blocks::LIFT_CONTROL
-                | blocks::DRAIN_CONTROL
-        )
-    }
-
-    /// Whether this block can stay given what's next to it; `at` looks up
-    /// neighbouring blocks by offset.
-    pub fn is_supported(self, at: impl Fn(IVec3) -> BlockId) -> bool {
-        let Some(d) = self.support() else { return true };
-        let b = at(d);
-        match self {
-            blocks::LILY_PAD => matches!(b, blocks::WATER | blocks::RIVER),
-            blocks::KELP => b == self || b.is_opaque(),
-            blocks::REEDS => b == self || b.is_soil() || b == blocks::SAND,
-            blocks::SEA_GRASS | blocks::ROSE_CORAL | blocks::GOLD_CORAL => b.is_opaque(),
-            _ if self.def().shape == Shape::Cross => b.is_soil(),
-            _ => b.is_opaque(),
-        }
-    }
+    // --- the table -------------------------------------------------------------
 
     pub fn by_name(name: &str) -> Option<BlockId> {
         BLOCKS.iter().position(|b| b.name == name).map(|i| BlockId(i as u16))
@@ -735,6 +982,46 @@ impl BlockId {
     pub fn all() -> impl Iterator<Item = BlockId> {
         (0..BLOCKS.len() as u16).map(BlockId)
     }
+}
+
+/// A fence joins others, gates, and anything solid.
+fn fence(near: impl Fn(IVec3) -> BlockId, body: bool) -> Boxes {
+    let mut out = Boxes::EMPTY;
+    let top = if body { FENCE_TOP } else { 16 };
+    out.push(([6, 0, 6], [10, top, 10]));
+    for side in 0..4u8 {
+        let n = near(side_dir(side));
+        if !(n == blocks::FENCE || n.family() == blocks::GATE || n.is_opaque()) {
+            continue;
+        }
+        if body {
+            out.push(turned(([10, 0, 7], [16, FENCE_TOP, 9]), side));
+        } else {
+            out.push(turned(([10, 6, 7], [16, 9, 9]), side));
+            out.push(turned(([10, 12, 7], [16, 15, 9]), side));
+        }
+    }
+    out
+}
+
+/// A handrail runs along each side that has nothing to step onto.
+fn bridge(axis: u8, near: impl Fn(IVec3) -> BlockId, body: bool) -> Boxes {
+    let mut out = if body { Boxes::of(&[([0, 13, 0], [16, 16, 16])]) } else { Boxes::of(&DECK_BOXES[axis as usize]) };
+    // The sides across the way it runs.
+    for side in if axis == 0 { [2u8, 3] } else { [0, 1] } {
+        let n = near(side_dir(side));
+        if n.is_full() || n.is_bridge() || n.is_stairs() {
+            continue;
+        }
+        if body {
+            out.push(turned(([15, 16, 0], [16, RAIL_TOP, 16]), side));
+        } else {
+            out.push(turned(([15, 14, 7], [16, 30, 9]), side));
+            out.push(turned(([15, 27, 0], [16, 29, 16]), side));
+            out.push(turned(([15, 21, 0], [16, 22, 16]), side));
+        }
+    }
+    out
 }
 
 /// Registry names in id order, stored in world saves for id remapping.
@@ -749,42 +1036,94 @@ pub fn build_remap(saved_names: &[String]) -> Vec<BlockId> {
 
 #[cfg(test)]
 mod tests {
+    use super::blocks::*;
     use super::*;
 
     #[test]
-    fn ids_match_table() {
+    fn names_are_unique_and_families_line_up() {
         for id in BlockId::all() {
             assert_eq!(BlockId::by_name(id.def().name), Some(id));
+            let f = id.family();
+            assert_eq!(f.def().variant, 0, "{}", id.def().name);
+            assert_eq!(f.def().hardness, id.def().hardness, "{}", id.def().name);
         }
-        assert_eq!(blocks::DEEPSTONE.def().name, "deepstone");
-        assert_eq!(blocks::LAMP.def().emission, [15, 14, 11]);
-        assert_eq!(blocks::WALL_TORCH_NZ.def().name, "wall_torch_nz");
-        assert_eq!(blocks::VERDANT_CRYSTAL.def().name, "verdant_crystal");
-        assert_eq!(blocks::CRAFTING_TABLE.def().name, "crafting_table");
-        assert_eq!(blocks::WATER.def().layer, RenderLayer::Translucent);
-        assert!(!blocks::WATER.def().selectable && blocks::GLASS.def().cull_same);
+        assert_eq!(WALL_TORCH_NZ.family(), TORCH);
+        assert_eq!((DOOR.def().variant, DOOR_UPPER_OPEN_N.def().variant), (0, 15));
+        assert_eq!((THATCH_STAIRS_N.family(), FURNACE_LIT_N.family(), BELLOWS_DOWN_N.family()), (THATCH_STAIRS, FURNACE, BELLOWS));
+        assert_eq!((POTATOES_3.crop_stage(), POTATOES.crop_stage(), STONE.crop_stage()), (Some(3), Some(0), None));
+        for b in BlockId::all().filter(|b| b.is_slab()) {
+            assert_eq!(b.doubled().unwrap().def().textures.side, b.def().textures.side);
+        }
     }
 
     #[test]
-    fn torches_turn_into_wall_torches_facing_their_support() {
-        use blocks::*;
-        assert_eq!(TORCH.placed_variant(IVec3::Y), Some(TORCH));
-        assert_eq!(TORCH.placed_variant(IVec3::NEG_Y), None);
+    fn torches_and_ladders_hang_on_the_wall_they_are_put_against() {
+        assert_eq!(TORCH.placed_variant(IVec3::Y, 0), Some(TORCH));
+        assert_eq!(TORCH.placed_variant(IVec3::NEG_Y, 0), None);
         for (n, w) in [(IVec3::NEG_X, WALL_TORCH_PX), (IVec3::X, WALL_TORCH_NX), (IVec3::NEG_Z, WALL_TORCH_PZ), (IVec3::Z, WALL_TORCH_NZ)] {
-            assert_eq!(TORCH.placed_variant(n), Some(w));
-            // Placed on the face with normal n, so the wall is behind: -n.
-            assert_eq!(w.support(), Some(-n), "{}", w.def().name);
-            assert_eq!(w.family(), TORCH);
-            // The stick touches the wall it hangs on.
-            let (lo, hi) = w.def().shape.boxes()[0];
-            let d = -n;
-            let touches = (0..3).any(|a| (d[a] > 0 && hi[a] == 16) || (d[a] < 0 && lo[a] == 0));
-            assert!(touches, "{}", w.def().name);
+            assert_eq!(TORCH.placed_variant(n, 0), Some(w));
+            for b in [w, LADDER.placed_variant(n, 0).unwrap()] {
+                // Placed on the face with normal n, so the wall is behind: -n.
+                assert_eq!(b.support(), Some(-n), "{}", b.def().name);
+                let (lo, hi) = b.def().shape.boxes()[0];
+                let d = -n;
+                let touches = (0..3).any(|a| (d[a] > 0 && hi[a] == 16) || (d[a] < 0 && lo[a] == 0));
+                assert!(touches, "{}", b.def().name);
+            }
         }
-        assert_eq!(STONE.placed_variant(IVec3::NEG_Y), Some(STONE));
+        assert_eq!(LADDER.placed_variant(IVec3::Y, 0), None);
         assert!(TORCH.is_supported(|d| if d == IVec3::NEG_Y { STONE } else { AIR }));
         assert!(!TORCH.is_supported(|d| if d == IVec3::NEG_Y { GLASS } else { STONE }));
         assert!(STONE.is_supported(|_| AIR));
+    }
+
+    #[test]
+    fn facing_blocks_face_the_right_way() {
+        // Yaw 0 looks north, along -Z.
+        assert_eq!(side_dir(side_from_yaw(0.0)), IVec3::NEG_Z);
+        assert_eq!(side_dir(side_from_yaw(std::f32::consts::FRAC_PI_2)), IVec3::NEG_X);
+        let look = side_from_yaw(0.0);
+        // A furnace shows its mouth to the one who put it down.
+        let f = FURNACE.placed_variant(IVec3::Y, look).unwrap();
+        assert_eq!(f.def().textures.for_face(4), "furnace_front");
+        assert_eq!(f.def().textures.for_face(5), "furnace_side");
+        // Stairs rise away from them.
+        let s = PLANK_STAIRS.placed_variant(IVec3::Y, look).unwrap();
+        assert_eq!(s.def().shape.boxes()[1], ([0, 8, 0], [16, 16, 8]));
+        // A bridge runs the way they look.
+        assert_eq!(ROPE_BRIDGE.placed_variant(IVec3::NEG_Z, look), Some(ROPE_BRIDGE_Z));
+    }
+
+    #[test]
+    fn doors_open_and_know_their_other_half() {
+        let shut = DOOR.with_variant(2);
+        let open = shut.toggled().unwrap();
+        assert_ne!(shut.def().shape, open.def().shape);
+        assert_eq!(open.toggled(), Some(shut));
+        let (d, top) = shut.other_half().unwrap();
+        assert_eq!((d, top.def().shape), (IVec3::Y, shut.def().shape));
+        assert_eq!(top.other_half(), Some((IVec3::NEG_Y, shut)));
+    }
+
+    #[test]
+    fn fences_and_bridges_shape_themselves_to_their_neighbours() {
+        let alone = FENCE.boxes_at(|_| AIR);
+        let joined = FENCE.boxes_at(|d| if d.x != 0 { FENCE } else { AIR });
+        assert_eq!((alone.len(), joined.len()), (1, 5));
+        assert!(FENCE.body_at(|_| AIR)[0].1[1] > 16, "too high to jump");
+        // Handrails on the two open sides, none where another deck lies.
+        let one = ROPE_BRIDGE.body_at(|_| AIR);
+        let wide = ROPE_BRIDGE.body_at(|d| if d.z > 0 { ROPE_BRIDGE } else { AIR });
+        assert_eq!((one.len(), wide.len()), (3, 2));
+        assert!(GATE.with_variant(2).body_at(|_| AIR).is_empty());
+    }
+
+    #[test]
+    fn rivers_remember_which_way_they_run() {
+        for (x, z) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.7, -0.7)] {
+            let (a, b) = BlockId::river_towards(x, z).river_course().unwrap();
+            assert!(a * x + b * z > 0.95, "{x} {z}: {a} {b}");
+        }
     }
 
     #[test]

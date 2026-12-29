@@ -8,8 +8,9 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::BlockId;
 use crate::block::{Drops, ToolKind};
+use crate::inventory::ItemStack;
+use crate::{BlockId, blocks};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -44,70 +45,69 @@ pub struct ItemDef {
     pub max_stack: u8,
     /// Sprite texture for non-block items (block items draw their faces).
     pub texture: &'static str,
+    /// The block this puts down ("" for none).
+    pub places: &'static str,
 }
 
 const fn block(name: &'static str, display: &'static str) -> ItemDef {
-    ItemDef { name, display, kind: ItemKind::Block, max_stack: 64, texture: "" }
+    ItemDef { name, display, kind: ItemKind::Block, max_stack: 64, texture: "", places: name }
 }
 
 const fn material(name: &'static str, display: &'static str) -> ItemDef {
-    ItemDef { name, display, kind: ItemKind::Material, max_stack: 64, texture: name }
+    ItemDef { name, display, kind: ItemKind::Material, max_stack: 64, texture: name, places: "" }
 }
 
 const fn food(name: &'static str, display: &'static str, restores: u8) -> ItemDef {
-    ItemDef { name, display, kind: ItemKind::Food(restores), max_stack: 64, texture: name }
+    ItemDef { kind: ItemKind::Food(restores), ..material(name, display) }
 }
 
 const fn tool(name: &'static str, display: &'static str, kind: ToolKind, tier: u8) -> ItemDef {
     let (speed, durability) = match tier {
         1 => (2.0, 60),
-        _ => (4.0, 132),
+        2 => (4.0, 140),
+        3 => (6.0, 400),
+        _ => (9.0, 1500),
     };
-    ItemDef { name, display, kind: ItemKind::Tool(ToolSpec { kind, speed, tier, durability }), max_stack: 1, texture: name }
+    ItemDef { kind: ItemKind::Tool(ToolSpec { kind, speed, tier, durability }), max_stack: 1, ..material(name, display) }
+}
+
+/// Something put into the ground to grow into `places`.
+const fn planted(def: ItemDef, places: &'static str) -> ItemDef {
+    ItemDef { places, ..def }
 }
 
 static ITEMS: &[ItemDef] = &[
+    // Ground.
     block("grass", "Grass"),
     block("dirt", "Dirt"),
-    block("stone", "Stone"),
-    block("cobblestone", "Cobblestone"),
-    block("deepstone", "Deepstone"),
     block("sand", "Sand"),
     block("gravel", "Gravel"),
+    block("clay", "Clay"),
     block("snow", "Snow"),
-    block("log", "Log"),
-    block("planks", "Planks"),
-    block("leaves", "Leaves"),
-    block("glass", "Glass"),
-    block("bricks", "Bricks"),
-    block("lamp", "Lamp"),
-    block("crafting_table", "Crafting Table"),
+    block("stone", "Stone"),
+    block("cobblestone", "Cobblestone"),
+    block("mossy_stone", "Mossy Stone"),
+    block("deepstone", "Deepstone"),
+    block("floatstone", "Floatstone"),
+    block("dry_rock", "Dry Rock"),
+    block("cracked_earth", "Cracked Earth"),
     block("coal_ore", "Coal Ore"),
+    block("iron_ore", "Iron Ore"),
     block("azure_crystal", "Azure Crystal"),
     block("rose_crystal", "Rose Crystal"),
     block("verdant_crystal", "Verdant Crystal"),
-    ItemDef { name: "torch", display: "Torch", kind: ItemKind::Block, max_stack: 64, texture: "torch" },
-    block("floatstone", "Floating Rock"),
-    block("clay", "Clay"),
-    block("hardwood_log", "Hardwood Log"),
-    block("hardwood_planks", "Hardwood Planks"),
-    block("thatch", "Thatch"),
-    block("black_stone", "Black Stone"),
-    block("mud", "Mud"),
-    block("shell_rock", "Shell Rock"),
-    block("copper_ore", "Copper Ore"),
-    block("lodestone", "Lodestone"),
-    block("iron_ore", "Iron Ore"),
-    block("mangrove_log", "Mangrove Log"),
-    block("driftwood", "Driftwood"),
-    block("reeds", "Reeds"),
-    block("kelp", "Kelp"),
-    block("fruit_leaves", "Fruit Leaves"),
-    block("old_brick", "Old Brick"),
-    block("relic_cable", "Old Lift Cable"),
-    block("mossy_stone", "Mossy Stone"),
+    // Growing things.
+    block("log", "Log"),
     block("pale_log", "Pale Log"),
+    block("hardwood_log", "Hardwood Log"),
+    block("leaves", "Leaves"),
+    block("hardwood_leaves", "Hardwood Leaves"),
+    block("fruit_leaves", "Fruit Leaves"),
     block("blossom_leaves", "Blossom"),
+    block("sapling", "Sapling"),
+    block("pale_sapling", "Blossom Sapling"),
+    block("hardwood_sapling", "Hardwood Sapling"),
+    block("fruit_sapling", "Fruit Sapling"),
     block("tall_grass", "Tall Grass"),
     block("fern", "Fern"),
     block("poppy", "Poppy"),
@@ -115,49 +115,95 @@ static ITEMS: &[ItemDef] = &[
     block("cornflower", "Cornflower"),
     block("buttercup", "Buttercup"),
     block("lily_pad", "Lily Pad"),
-    block("sea_grass", "Sea Grass"),
-    block("rose_coral", "Rose Coral"),
-    block("gold_coral", "Gold Coral"),
-    block("thatch_slab", "Thatch Slab"),
+    block("reeds", "Reeds"),
+    // Building.
+    block("planks", "Planks"),
+    block("pale_planks", "Pale Planks"),
+    block("hardwood_planks", "Hardwood Planks"),
+    block("stone_bricks", "Stone Bricks"),
+    block("bricks", "Bricks"),
+    block("old_brick", "Old Brick"),
+    block("thatch", "Thatch"),
+    block("wool", "Wool"),
+    block("glass", "Glass"),
+    block("lamp", "Lamp"),
     block("plank_slab", "Plank Slab"),
+    block("pale_slab", "Pale Slab"),
     block("hardwood_slab", "Hardwood Slab"),
     block("cobblestone_slab", "Cobblestone Slab"),
+    block("stone_brick_slab", "Stone Brick Slab"),
+    block("brick_slab", "Brick Slab"),
     block("old_brick_slab", "Old Brick Slab"),
-    block("lantern", "Lantern"),
-    block("sealed_bricks", "Sealed Bricks"),
-    block("sealed_planks", "Sealed Planks"),
-    block("chest", "Chest"),
+    block("thatch_slab", "Thatch Slab"),
+    block("plank_stairs", "Plank Stairs"),
+    block("pale_stairs", "Pale Stairs"),
+    block("hardwood_stairs", "Hardwood Stairs"),
+    block("cobblestone_stairs", "Cobblestone Stairs"),
+    block("stone_brick_stairs", "Stone Brick Stairs"),
+    block("brick_stairs", "Brick Stairs"),
+    block("old_brick_stairs", "Old Brick Stairs"),
+    block("thatch_stairs", "Thatch Stairs"),
+    ItemDef { texture: "door", ..block("door", "Door") },
+    block("fence", "Fence"),
+    block("gate", "Gate"),
+    block("ladder", "Ladder"),
     block("rope", "Rope"),
-    block("resin_knot", "Resin Knot"),
-    block("shaft", "Shaft"),
-    block("gear", "Gear"),
-    block("crank", "Crank"),
-    block("water_wheel", "Water Wheel"),
-    block("blades", "Blades"),
-    block("motor_generator", "Motor Generator"),
-    block("wire", "Wire"),
-    block("switch", "Switch"),
-    block("pipe", "Pipe"),
-    block("valve", "Valve"),
-    block("float", "Float"),
-    block("electric_lamp", "Electric Lamp"),
-    block("lift_control", "Lift Control"),
-    block("winch", "Winch"),
-    block("drain_gate", "Drain Gate"),
-    block("drain_control", "Drain Control"),
+    block("rope_bridge", "Rope Bridge"),
+    ItemDef { texture: "torch", ..block("torch", "Torch") },
+    block("lantern", "Lantern"),
+    block("crafting_table", "Crafting Table"),
+    block("furnace", "Furnace"),
+    block("bellows", "Bellows"),
+    block("chest", "Chest"),
+    block("water_wheel", "Old Water Wheel"),
+    block("tilled_soil", "Tilled Soil"),
+    // Materials.
     material("stick", "Stick"),
-    material("copper", "Copper"),
-    material("iron", "Iron"),
-    material("resin", "Resin"),
-    food("fruit", "Fruit", 5),
-    food("shellfish", "Shellfish", 6),
     material("coal", "Coal"),
+    material("charcoal", "Charcoal"),
+    material("raw_iron", "Raw Iron"),
+    material("iron", "Iron"),
+    material("steel", "Steel"),
+    material("leather", "Leather"),
+    material("cloth", "Cloth"),
+    material("brick", "Brick"),
+    // Food, and what it grows from.
+    planted(material("wheat_seeds", "Wheat Seeds"), "wheat"),
+    material("wheat", "Wheat"),
+    planted(food("carrot", "Carrot", 3), "carrots"),
+    planted(food("potato", "Potato", 1), "potatoes"),
+    food("fruit", "Fruit", 4),
+    food("bread", "Bread", 6),
+    food("baked_potato", "Baked Potato", 6),
+    food("beef", "Raw Beef", 2),
+    food("steak", "Steak", 9),
+    food("pork", "Raw Pork", 2),
+    food("cooked_pork", "Cooked Pork", 9),
+    food("mutton", "Raw Mutton", 2),
+    food("cooked_mutton", "Cooked Mutton", 7),
+    food("chicken", "Raw Chicken", 1),
+    food("cooked_chicken", "Cooked Chicken", 6),
+    ItemDef { max_stack: 16, ..material("egg", "Egg") },
+    food("fried_egg", "Fried Egg", 4),
+    // Tools.
     tool("wooden_pickaxe", "Wooden Pickaxe", ToolKind::Pickaxe, 1),
     tool("wooden_axe", "Wooden Axe", ToolKind::Axe, 1),
     tool("wooden_shovel", "Wooden Shovel", ToolKind::Shovel, 1),
+    tool("wooden_hoe", "Wooden Hoe", ToolKind::Hoe, 1),
     tool("stone_pickaxe", "Stone Pickaxe", ToolKind::Pickaxe, 2),
     tool("stone_axe", "Stone Axe", ToolKind::Axe, 2),
     tool("stone_shovel", "Stone Shovel", ToolKind::Shovel, 2),
+    tool("stone_hoe", "Stone Hoe", ToolKind::Hoe, 2),
+    tool("iron_pickaxe", "Iron Pickaxe", ToolKind::Pickaxe, 3),
+    tool("iron_axe", "Iron Axe", ToolKind::Axe, 3),
+    tool("iron_shovel", "Iron Shovel", ToolKind::Shovel, 3),
+    tool("iron_hoe", "Iron Hoe", ToolKind::Hoe, 3),
+    tool("steel_pickaxe", "Steel Pickaxe", ToolKind::Pickaxe, 4),
+    tool("steel_axe", "Steel Axe", ToolKind::Axe, 4),
+    tool("steel_shovel", "Steel Shovel", ToolKind::Shovel, 4),
+    tool("steel_hoe", "Steel Hoe", ToolKind::Hoe, 4),
+    tool("shears", "Shears", ToolKind::Shears, 3),
+    ItemDef { max_stack: 1, ..material("glider", "Glider") },
 ];
 
 struct Tables {
@@ -172,10 +218,7 @@ fn tables() -> &'static Tables {
     T.get_or_init(|| {
         let item_block: Vec<Option<BlockId>> = ITEMS
             .iter()
-            .map(|d| match d.kind {
-                ItemKind::Block => Some(BlockId::by_name(d.name).unwrap_or_else(|| panic!("item {} has no block", d.name))),
-                _ => None,
-            })
+            .map(|d| (!d.places.is_empty()).then(|| BlockId::by_name(d.places).unwrap_or_else(|| panic!("item {} has no block", d.name))))
             .collect();
         let mut block_item = vec![None; BlockId::COUNT];
         for (i, b) in item_block.iter().enumerate() {
@@ -217,16 +260,20 @@ impl ItemId {
         tables().item_block.get(self.0 as usize).copied().flatten()
     }
 
+    /// The block to draw this item as: none for seeds, which have a sprite.
+    pub fn shown_block(self) -> Option<BlockId> {
+        self.block().filter(|_| self.def().kind == ItemKind::Block)
+    }
+
     /// The item for a block (none for air and water).
     pub fn for_block(b: BlockId) -> Option<ItemId> {
         tables().block_item.get(b.0 as usize).copied().flatten()
     }
 
-    /// Hunger restored by eating this. Kelp is a food you can also plant.
+    /// Hunger restored by eating this.
     pub fn food(self) -> Option<u8> {
         match self.def().kind {
             ItemKind::Food(n) => Some(n),
-            _ if self.block() == Some(crate::blocks::KELP) => Some(2),
             _ => None,
         }
     }
@@ -255,18 +302,67 @@ pub fn break_time(block: BlockId, tool: Option<ToolSpec>) -> Option<f32> {
 /// Whether breaking `block` with `tool` yields its drop.
 pub fn can_harvest(block: BlockId, tool: Option<ToolSpec>) -> bool {
     let d = block.def();
-    !d.needs_tool || tool.is_some_and(|t| Some(t.kind) == d.tool && t.tier > 0)
+    !d.needs_tool || tool.is_some_and(|t| Some(t.kind) == d.tool && t.tier >= d.tier)
 }
 
-/// The item dropped by breaking `block` with `tool` in survival.
+/// The item dropped by breaking `block` with `tool` in survival, leaving
+/// luck out of it.
 pub fn drop_for(block: BlockId, tool: Option<ToolSpec>) -> Option<ItemId> {
     if !can_harvest(block, tool) {
         return None;
+    }
+    // Shears bring leaves down whole.
+    if block.is_leaves() && tool.is_some_and(|t| t.kind == ToolKind::Shears) {
+        return ItemId::for_block(block);
     }
     match block.def().drops {
         Drops::Itself => ItemId::for_block(block),
         Drops::Item(name) => ItemId::by_name(name),
         Drops::Nothing => None,
+    }
+}
+
+/// Everything breaking `block` yields; `roll` gives even chances in 0..1.
+pub fn drops(block: BlockId, tool: Option<ToolSpec>, mut roll: impl FnMut() -> f32) -> Vec<ItemStack> {
+    let some = |name: &str, n: u8| ItemStack::new(ItemId::by_name(name).expect("a known item"), n);
+    let mut out: Vec<ItemStack> = drop_for(block, tool).map(|i| ItemStack::new(i, 1)).into_iter().collect();
+    match block {
+        blocks::WHEAT_3 => {
+            out[0].count += (roll() * 3.0) as u8;
+            out.push(some("wheat", 1));
+        }
+        blocks::CARROTS_3 | blocks::POTATOES_3 => out[0].count += 1 + (roll() * 3.0) as u8,
+        blocks::TALL_GRASS | blocks::FERN => match roll() {
+            r if r < 0.14 => out.push(some("wheat_seeds", 1)),
+            r if r < 0.17 => out.push(some("carrot", 1)),
+            r if r < 0.20 => out.push(some("potato", 1)),
+            _ => {}
+        },
+        _ if block.is_leaves() && tool.is_none_or(|t| t.kind != ToolKind::Shears) => {
+            let sapling = match block {
+                blocks::HARDWOOD_LEAVES => "hardwood_sapling",
+                blocks::FRUIT_LEAVES => "fruit_sapling",
+                blocks::BLOSSOM_LEAVES => "pale_sapling",
+                _ => "sapling",
+            };
+            if roll() < 0.07 {
+                out.push(some(sapling, 1));
+            }
+            if roll() < 0.05 {
+                out.push(some("stick", 1));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// How hard a blow lands on an animal, in its health.
+pub fn strike(tool: Option<ToolSpec>) -> f32 {
+    match tool {
+        Some(t) if t.kind == ToolKind::Axe => 3.0 + t.tier as f32 * 1.5,
+        Some(t) => 2.0 + t.tier as f32 * 0.5,
+        None => 2.0,
     }
 }
 
@@ -279,8 +375,7 @@ mod tests {
     fn every_block_item_resolves_and_names_are_unique() {
         for id in ItemId::all() {
             assert_eq!(ItemId::by_name(id.def().name), Some(id));
-            if id.def().kind == ItemKind::Block {
-                let b = id.block().unwrap();
+            if let Some(b) = id.block() {
                 assert_eq!(ItemId::for_block(b), Some(id));
                 assert_eq!(b.family(), b, "items place a family's base block");
             }
@@ -313,7 +408,25 @@ mod tests {
         assert_eq!(drop_for(STONE, pick), ItemId::by_name("cobblestone"));
         assert_eq!(drop_for(GRASS, None), ItemId::by_name("dirt"));
         assert_eq!(drop_for(LEAVES, None), None);
+        // Iron wants stone tools, floating rock wants iron ones.
+        assert_eq!(drop_for(IRON_ORE, pick), None);
+        assert_eq!(drop_for(IRON_ORE, stone_pick), ItemId::by_name("raw_iron"));
+        assert_eq!(drop_for(FLOATSTONE, stone_pick), None);
+        assert_eq!(drop_for(FLOATSTONE, ItemId::by_name("iron_pickaxe").unwrap().tool()), ItemId::by_name("floatstone"));
         assert!(break_time(WATER, None).is_none() && break_time(AIR, None).is_none());
         assert!(break_time(LEAVES, None).unwrap() < break_time(DIRT, None).unwrap());
+    }
+
+    #[test]
+    fn harvests_give_more_than_was_planted() {
+        let count = |b, r: f32| drops(b, None, || r).iter().map(|s| (s.item.def().name, s.count)).collect::<Vec<_>>();
+        assert_eq!(count(WHEAT_3, 0.0), [("wheat_seeds", 1), ("wheat", 1)]);
+        assert_eq!(count(WHEAT_3, 0.99), [("wheat_seeds", 3), ("wheat", 1)]);
+        assert_eq!(count(WHEAT_1, 0.99), [("wheat_seeds", 1)]);
+        assert_eq!(count(CARROTS_3, 0.0), [("carrot", 2)]);
+        assert_eq!(count(LEAVES, 0.01), [("sapling", 1), ("stick", 1)]);
+        assert!(count(LEAVES, 0.5).is_empty());
+        let shears = ItemId::by_name("shears").unwrap().tool();
+        assert_eq!(drops(FRUIT_LEAVES, shears, || 0.0)[0].item, ItemId::by_name("fruit_leaves").unwrap());
     }
 }

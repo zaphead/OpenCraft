@@ -26,7 +26,7 @@ pub(super) fn patches(x: u32, y: u32, salt: u32) -> f32 {
 }
 
 /// Short level streaks, `len` pixels or so, from 0 to 1.
-fn streaks(x: u32, y: u32, len: u32, salt: u32) -> f32 {
+pub(super) fn streaks(x: u32, y: u32, len: u32, salt: u32) -> f32 {
     let shift = (rnd(y, 0, salt) * 16.0) as u32;
     rnd(((x + shift) % 16) / len, y, salt + 1) * 0.75 + rnd(x, y, salt + 2) * 0.25
 }
@@ -58,7 +58,7 @@ pub(super) fn cells(x: u32, y: u32, n: u32, salt: u32) -> (u32, f32, f32) {
 }
 
 /// Draws a 16×16 picture: each letter names a colour, anything else is clear.
-fn picture(rows: &[&str; 16], key: &[(u8, u32)], x: u32, y: u32) -> Rgba {
+pub(super) fn picture(rows: &[&str; 16], key: &[(u8, u32)], x: u32, y: u32) -> Rgba {
     let c = rows[y as usize].as_bytes().get(x as usize).copied().unwrap_or(b' ');
     key.iter().find(|(k, _)| *k == c).map_or(CLEAR, |(_, v)| hex(*v))
 }
@@ -71,6 +71,7 @@ const STONE: [u32; 4] = [0x727476, 0x7D7F80, 0x888A8A, 0x949695];
 const DEEP: [u32; 4] = [0x3A3D44, 0x44474F, 0x4F535B, 0x5B5F67];
 const SAND: [u32; 4] = [0xCDB884, 0xD7C491, 0xE0CF9E, 0xE8D9AC];
 const MOSS: [u32; 4] = [0x46602F, 0x527038, 0x5F7F41, 0x6E8E4C];
+const DRY: [u32; 4] = [0x7F7364, 0x8D8071, 0x9A8D7D, 0xA89B8A];
 const SNOW: [u32; 4] = [0xDCE6F0, 0xE8EFF6, 0xF2F6FA, 0xFBFDFE];
 
 pub(super) fn grass_top(x: u32, y: u32) -> Rgba {
@@ -172,27 +173,36 @@ fn clay(x: u32, y: u32) -> Rgba {
     pal(&[0x957B6D, 0x9E8475, 0xA78D7D, 0xB09685], streaks(x, y, 5, 311))
 }
 
-fn mud(x: u32, y: u32) -> Rgba {
-    pal(&[0x3F372E, 0x494036, 0x53493D, 0x5D5244], patches(x, y, 341))
+/// The stony world's ground: worn flat on top, in thin beds below.
+fn dry_rock_top(x: u32, y: u32) -> Rgba {
+    pal(&DRY, patches(x, y, 351) * 0.75 + 0.2)
 }
 
-pub(super) fn black_stone(x: u32, y: u32) -> Rgba {
-    pal(&[0x2B2D33, 0x34373E, 0x3E4149, 0x494C55], streaks(x, y, 3, 331))
+fn dry_rock(x: u32, y: u32) -> Rgba {
+    let bed = [0.0, 0.12, 0.05, -0.3][(y % 4) as usize];
+    pal(&DRY, streaks(x, y, 6, 355) * 0.7 + 0.15 + bed)
 }
 
-fn shell_rock(x: u32, y: u32) -> Rgba {
-    // Packed shells, some whole.
-    let (id, mid, lit) = cells(x, y, 4, 351);
-    if mid < 0.12 {
-        return hex(0x9C8C72);
+fn cracked_earth(x: u32, y: u32) -> Rgba {
+    let (id, mid, lit) = cells(x, y, 3, 361);
+    if mid < 0.1 {
+        return hex(0x6E5B47);
     }
-    let whole = rnd(id, 0, 353) > 0.55;
-    let rib = (x + y * 2).is_multiple_of(3);
-    if whole {
-        pal(&[0xD6B6A4, 0xE6CCBC, 0xF1DED1], lit - if rib { 0.35 } else { 0.0 })
-    } else {
-        pal(&[0xB3A283, 0xC1B192, 0xCFC0A2], lit)
-    }
+    pal(&[0x937B60, 0xA1886B, 0xAD9477, 0xB89F82], rnd(id, 0, 363) * 0.3 + lit * 0.3 + patches(x, y, 364) * 0.35)
+}
+
+/// Turned over in furrows.
+fn furrows(x: u32, y: u32, tones: &[u32; 4]) -> Rgba {
+    let ridge = [0.0, 0.45, 0.6, 0.25][(y % 4) as usize];
+    pal(tones, ridge + patches(x, y, 341) * 0.4)
+}
+
+fn tilled_soil(x: u32, y: u32) -> Rgba {
+    furrows(x, y, &[0x523B28, 0x614731, 0x70543B, 0x806146])
+}
+
+fn wet_soil(x: u32, y: u32) -> Rgba {
+    furrows(x, y, &[0x2E2118, 0x39291E, 0x453326, 0x523D2E])
 }
 
 // --- wood ----------------------------------------------------------------------
@@ -218,11 +228,9 @@ fn rings(x: u32, y: u32, bark: Painter, tones: &[u32; 4]) -> Rgba {
 const OAK_BARK: [u32; 4] = [0x3F3023, 0x54412F, 0x67513B, 0x7B6349];
 const OAK: [u32; 4] = [0x8D6D45, 0x9E7D52, 0xAE8D60, 0xBC9C6F];
 const HARD_BARK: [u32; 4] = [0x33261F, 0x45342A, 0x574236, 0x695244];
+const PALE: [u32; 4] = [0xB79E74, 0xC8B088, 0xD6C09A, 0xE1CEAC];
 const HARD: [u32; 4] = [0x5C3A26, 0x6C4730, 0x7C553B, 0x8B6347];
-const MANGROVE_BARK: [u32; 4] = [0x47291F, 0x5B372A, 0x6F4636, 0x835644];
-const MANGROVE: [u32; 4] = [0x8E5241, 0xA0614D, 0xB1715B, 0xC0826B];
 const PALE_BARK: [u32; 4] = [0xA9A596, 0xC3BFAF, 0xD5D1C3, 0xE3E0D5];
-const DRIFT: [u32; 4] = [0x8A8071, 0x9C9282, 0xADA393, 0xBDB4A5];
 
 fn log_side(x: u32, y: u32) -> Rgba {
     bark(x, y, &OAK_BARK, 71)
@@ -238,14 +246,6 @@ fn hardwood_side(x: u32, y: u32) -> Rgba {
 
 fn hardwood_top(x: u32, y: u32) -> Rgba {
     rings(x, y, hardwood_side, &HARD)
-}
-
-pub(super) fn mangrove_side(x: u32, y: u32) -> Rgba {
-    bark(x, y, &MANGROVE_BARK, 391)
-}
-
-fn mangrove_top(x: u32, y: u32) -> Rgba {
-    rings(x, y, mangrove_side, &MANGROVE)
 }
 
 fn pale_side(x: u32, y: u32) -> Rgba {
@@ -264,7 +264,7 @@ fn pale_side(x: u32, y: u32) -> Rgba {
 }
 
 fn pale_top(x: u32, y: u32) -> Rgba {
-    rings(x, y, pale_side, &[0xB79E74, 0xC8B088, 0xD6C09A, 0xE1CEAC])
+    rings(x, y, pale_side, &PALE)
 }
 
 /// Four boards with a little grain and one joint each.
@@ -280,12 +280,12 @@ pub(super) fn planks(x: u32, y: u32) -> Rgba {
     boards(x, y, &OAK, 0x6A5034)
 }
 
-fn hardwood_planks(x: u32, y: u32) -> Rgba {
-    boards(x, y, &HARD, 0x422A1C)
+fn pale_planks(x: u32, y: u32) -> Rgba {
+    boards(x, y, &PALE, 0x9A835C)
 }
 
-fn driftwood(x: u32, y: u32) -> Rgba {
-    pal(&DRIFT, streaks(x, y, 6, 401))
+fn hardwood_planks(x: u32, y: u32) -> Rgba {
+    boards(x, y, &HARD, 0x422A1C)
 }
 
 fn thatch(x: u32, y: u32) -> Rgba {
@@ -299,6 +299,7 @@ fn thatch(x: u32, y: u32) -> Rgba {
 
 // --- leaves and plants ------------------------------------------------------------
 
+const HARD_LEAF: [u32; 4] = [0x25402C, 0x2F4F35, 0x3B6040, 0x4A734D];
 const LEAF: [u32; 4] = [0x34532B, 0x426736, 0x527A41, 0x658E4E];
 
 /// Leaves: speckles of light and dark with gaps.
@@ -313,6 +314,10 @@ fn leaves(x: u32, y: u32) -> Rgba {
 
 fn blossom_leaves(x: u32, y: u32) -> Rgba {
     foliage(x, y, &[0xB56F88, 0xCE8CA2, 0xE3AEBD, 0xF4D3DB], 95)
+}
+
+fn hardwood_leaves(x: u32, y: u32) -> Rgba {
+    foliage(x, y, &HARD_LEAF, 97)
 }
 
 fn fruit_leaves(x: u32, y: u32) -> Rgba {
@@ -350,11 +355,6 @@ fn tall_grass(x: u32, y: u32) -> Rgba {
         (9.5, -1.2, 11.0), (11.0, 2.4, 12.5), (12.5, 0.5, 9.0), (13.5, 1.8, 7.0), (6.2, -4.0, 8.5),
     ];
     blades(x, y, &list, &[0x466230, 0x557639, 0x678A44, 0x7C9F52, 0x95B466])
-}
-
-fn sea_grass(x: u32, y: u32) -> Rgba {
-    let list = [(2.5, 1.6, 12.0), (5.0, -1.8, 15.0), (7.5, 1.4, 13.5), (9.5, -1.0, 15.5), (12.0, 1.8, 14.0), (13.5, -1.4, 9.5)];
-    blades(x, y, &list, &[0x24523C, 0x2F6A4A, 0x3E8258, 0x559A67])
 }
 
 fn fern(x: u32, y: u32) -> Rgba {
@@ -449,47 +449,6 @@ fn reeds(x: u32, y: u32) -> Rgba {
     CLEAR
 }
 
-fn kelp(x: u32, y: u32) -> Rgba {
-    let bend = ((y as f32) * std::f32::consts::TAU / 16.0).sin() * 1.3;
-    let d = x as f32 - 7.5 - bend;
-    if d.abs() < 0.9 {
-        return hex(0x5A6B2A);
-    }
-    // Long leaves on alternate sides.
-    let k = y % 8;
-    let left = (y / 8).is_multiple_of(2);
-    let out = if left { -d } else { d };
-    let reach = [6.0, 6.8, 6.4, 5.2, 3.8, 2.4, 1.4, 0.0][k as usize];
-    let near = [3.2, 1.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][k as usize];
-    if out > near && out < reach {
-        return pal(&[0x4C6A2A, 0x5F7F33, 0x76963F, 0x8CAA4E], 1.0 - out / 8.0 + (rnd(x, y, 416) - 0.5) * 0.3);
-    }
-    CLEAR
-}
-
-/// Branches forking upwards from one foot.
-fn branching(x: u32, y: u32, tones: &[u32; 3]) -> Rgba {
-    let h = 15.5 - y as f32;
-    let mut arms: Vec<(f32, f32, f32, f32)> = vec![(7.5, 0.0, 7.5, 5.0)]; // x0, h0, x1, h1
-    arms.extend([(7.5, 4.0, 3.5, 9.0), (7.5, 4.5, 11.5, 9.5), (3.5, 8.5, 1.5, 13.0), (3.5, 8.5, 5.5, 14.0)]);
-    arms.extend([(11.5, 9.0, 9.0, 14.5), (11.5, 9.0, 13.8, 13.0), (7.5, 5.0, 7.5, 11.0)]);
-    for (x0, h0, x1, h1) in arms {
-        let t = ((h - h0) / (h1 - h0)).clamp(0.0, 1.0);
-        let (dx, dh) = (x as f32 - (x0 + (x1 - x0) * t), h - (h0 + (h1 - h0) * t));
-        if dx * dx + dh * dh < 1.3 {
-            return pal(tones, 0.15 + h / 20.0 - dx * 0.2);
-        }
-    }
-    CLEAR
-}
-
-fn rose_coral(x: u32, y: u32) -> Rgba {
-    branching(x, y, &[0x9C3F58, 0xC75F73, 0xE99299])
-}
-
-fn gold_coral(x: u32, y: u32) -> Rgba {
-    branching(15 - x, y, &[0xA8662A, 0xD18E3C, 0xEDB968])
-}
 
 fn lantern(x: u32, y: u32) -> Rgba {
     let rows = [
@@ -499,7 +458,131 @@ fn lantern(x: u32, y: u32) -> Rgba {
     picture(&rows, &[(b'i', 0x3A3733), (b'I', 0x57524B), (b'y', 0xFFD983), (b'w', 0xFFF4CF), (b'o', 0xF2A94A)], x, y)
 }
 
+/// A young tree: a thin stem and a small crown.
+fn young_tree(x: u32, y: u32, crown: &[u32; 4], stem: u32, fruit: Option<u32>) -> Rgba {
+    let (dx, dy) = (x as f32 - 7.5, (y as f32 - 5.5) * 0.95);
+    let r = (dx * dx + dy * dy).sqrt() + (rnd(x, y, 431) - 0.5) * 2.2;
+    if r < 4.8 {
+        if let Some(c) = fruit.filter(|_| matches!((x, y), (5, 4) | (9, 7) | (10, 3))) {
+            return hex(c);
+        }
+        return pal(crown, 0.75 - (dx + dy) * 0.08 + (patches(x, y, 433) - 0.5) * 0.7);
+    }
+    if (7..9).contains(&x) && y > 8 { hex(stem) } else { CLEAR }
+}
+
+fn sapling(x: u32, y: u32) -> Rgba {
+    young_tree(x, y, &LEAF, 0x67513B, None)
+}
+
+fn pale_sapling(x: u32, y: u32) -> Rgba {
+    young_tree(x, y, &[0xB56F88, 0xCE8CA2, 0xE3AEBD, 0xF4D3DB], 0xC3BFAF, None)
+}
+
+fn hardwood_sapling(x: u32, y: u32) -> Rgba {
+    young_tree(x, y, &HARD_LEAF, 0x45342A, None)
+}
+
+fn fruit_sapling(x: u32, y: u32) -> Rgba {
+    young_tree(x, y, &[0x3E5F2B, 0x4E7435, 0x608840, 0x759C4E], 0x67513B, Some(0xE0873A))
+}
+
+/// Rows of stalks, taller and more golden each stage, with ears at last.
+fn wheat(stage: usize, x: u32, y: u32) -> Rgba {
+    let tall = [4.0, 7.5, 11.5, 13.5][stage];
+    let tones: [&[u32]; 4] = [
+        &[0x557A34, 0x6B9440, 0x7FA94C],
+        &[0x5A7D36, 0x729740, 0x8DAA4C],
+        &[0x7A8A3C, 0x97A048, 0xB3B056],
+        &[0xA5883C, 0xBF9F48, 0xD6B95C],
+    ];
+    let roots = [1.5f32, 4.5, 7.5, 10.5, 13.5];
+    let h = 15.5 - y as f32;
+    if stage == 3 {
+        for (i, r) in roots.iter().enumerate() {
+            let top = tall + rnd(i as u32, 0, 441) * 2.0;
+            let d = x as f32 - r - 0.5;
+            if (top - 5.0..top).contains(&h) && d.abs() <= 1.0 && !(d.abs() > 0.9 && (h as u32).is_multiple_of(2)) {
+                return pal(&[0xB98F36, 0xD9B250, 0xEDCF74], 0.5 - d * 0.35 + (h - top + 2.5) * 0.08);
+            }
+        }
+    }
+    let list: Vec<Blade> = roots
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &r)| {
+            let k = rnd(i as u32, stage as u32, 443);
+            [(r, k * 1.6 - 0.8, tall + k * 1.5 - 0.5), (r + 1.0, 1.8 - k * 3.0, tall * 0.7)]
+        })
+        .collect();
+    blades(x, y, &list, tones[stage])
+}
+
+/// Feathery tops, and the root's shoulders showing when it's ready.
+fn carrots(stage: usize, x: u32, y: u32) -> Rgba {
+    let tall = [4.0, 6.5, 9.0, 11.0][stage];
+    for cx in [3i32, 8, 12] {
+        let d = (x as i32 - cx).unsigned_abs();
+        if stage == 3 && y > 13 && d <= 1 {
+            return hex(if y == 14 { 0xEE8A35 } else { 0xD9711F });
+        }
+        let h = 15.5 - y as f32;
+        let t = h / tall;
+        if t <= 1.0 && d as f32 <= t * 2.6 && (d == 0 || (y + d).is_multiple_of(2)) {
+            return pal(&[0x3F6B2E, 0x54853A, 0x6DA24A], t - d as f32 * 0.1);
+        }
+    }
+    CLEAR
+}
+
+/// Low bushes that flower when the crop is ready.
+fn potatoes(stage: usize, x: u32, y: u32) -> Rgba {
+    let r = [2.6f32, 3.6, 4.6, 5.2][stage];
+    for (cx, salt) in [(4.0f32, 451), (11.5, 453)] {
+        let (dx, dy) = (x as f32 - cx, y as f32 - (16.0 - r));
+        if stage == 3 && matches!((dx as i32, dy as i32), (-2, -2) | (1, -4) | (2, 0)) {
+            return hex(0xF0EBDD);
+        }
+        if (dx * dx + dy * dy).sqrt() < r + (rnd(x, y, salt) - 0.5) * 1.8 && rnd(x, y, salt + 1) > 0.12 {
+            return pal(&[0x2F5229, 0x3D6633, 0x4F7B3F, 0x649150], 0.6 - (dx + dy) * 0.07 + (rnd(x, y, salt) - 0.5) * 0.5);
+        }
+    }
+    CLEAR
+}
+
+macro_rules! stages {
+    ($($name:ident = $of:ident($stage:expr)),*) => {
+        $(fn $name(x: u32, y: u32) -> Rgba { $of($stage, x, y) })*
+    };
+}
+stages!(wheat_0 = wheat(0), wheat_1 = wheat(1), wheat_2 = wheat(2), wheat_3 = wheat(3));
+stages!(carrots_0 = carrots(0), carrots_1 = carrots(1), carrots_2 = carrots(2), carrots_3 = carrots(3));
+stages!(potatoes_0 = potatoes(0), potatoes_1 = potatoes(1), potatoes_2 = potatoes(2), potatoes_3 = potatoes(3));
+
 pub(super) const GENERATORS: &[(&str, Painter)] = &[
+    ("dry_rock_top", dry_rock_top),
+    ("dry_rock", dry_rock),
+    ("cracked_earth", cracked_earth),
+    ("tilled_soil", tilled_soil),
+    ("wet_soil", wet_soil),
+    ("pale_planks", pale_planks),
+    ("hardwood_leaves", hardwood_leaves),
+    ("sapling", sapling),
+    ("pale_sapling", pale_sapling),
+    ("hardwood_sapling", hardwood_sapling),
+    ("fruit_sapling", fruit_sapling),
+    ("wheat_0", wheat_0),
+    ("wheat_1", wheat_1),
+    ("wheat_2", wheat_2),
+    ("wheat_3", wheat_3),
+    ("carrots_0", carrots_0),
+    ("carrots_1", carrots_1),
+    ("carrots_2", carrots_2),
+    ("carrots_3", carrots_3),
+    ("potatoes_0", potatoes_0),
+    ("potatoes_1", potatoes_1),
+    ("potatoes_2", potatoes_2),
+    ("potatoes_3", potatoes_3),
     ("grass_run", grass_run),
     ("log_side", log_side),
     ("log_top", log_top),
@@ -508,21 +591,15 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("mossy_stone", mossy_stone),
     ("floatstone", floatstone),
     ("clay", clay),
-    ("mud", mud),
-    ("shell_rock", shell_rock),
     ("hardwood_side", hardwood_side),
     ("hardwood_top", hardwood_top),
     ("hardwood_planks", hardwood_planks),
-    ("mangrove_side", mangrove_side),
-    ("mangrove_top", mangrove_top),
     ("pale_side", pale_side),
     ("pale_top", pale_top),
-    ("driftwood", driftwood),
     ("thatch", thatch),
     ("blossom_leaves", blossom_leaves),
     ("fruit_leaves", fruit_leaves),
     ("tall_grass", tall_grass),
-    ("sea_grass", sea_grass),
     ("fern", fern),
     ("poppy", poppy),
     ("daisy", daisy),
@@ -530,8 +607,5 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("buttercup", buttercup),
     ("lily_pad", lily_pad),
     ("reeds", reeds),
-    ("kelp", kelp),
-    ("rose_coral", rose_coral),
-    ("gold_coral", gold_coral),
     ("lantern", lantern),
 ];

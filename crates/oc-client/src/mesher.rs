@@ -8,10 +8,10 @@
 //! Quad layout (4 × u32), block quads:
 //! * w0: origin x,y,z (6 bits each, 0..=32) | face (3) | width-1 (5) | height-1 (5) | liquid-top (1)
 //! * w1: AO per corner (4 × 2 bits) | texture layer (12) | diagonal flip (1) | fine = 0 (1) | emissive (1)
-//!   | tinted (1) | shuffled (1) | river (1)
+//!   | tinted (1) | shuffled (1) | river (1) | which way the river runs (3)
 //!
 //! Fine quads (small shapes such as torches, and plants), in sixteenths of a block:
-//! * w0: origin x,y,z (10 bits each, 0..=512)
+//! * w0: origin x,y,z (10 bits each; rails reach into the block above)
 //! * w1: width-1 (4) | height-1 (4) | texture layer (12) | flip (1) | fine = 1 (1) | face (3) | emissive (1)
 //!   | back side (1) | texture by place in the block (1) | rooted (1) | tinted (1) | spill = 0 (1)
 //!
@@ -89,7 +89,7 @@ pub struct BlockTable {
     cull_same: Vec<bool>,
     /// Texture layer per face direction.
     textures: Vec<[u16; 6]>,
-    /// `KEY_TINT | KEY_SHUFFLE | KEY_RIVER` per block, by whether it's a top face.
+    /// `KEY_TINT | KEY_SHUFFLE | KEY_RIVER` and its course per block, by whether it's a top face.
     marks: Vec<[Key; 2]>,
     /// Fine-quad flags that depend only on the block.
     fine: Vec<u32>,
@@ -122,10 +122,10 @@ impl BlockTable {
             t.cull_same.push(d.cull_same);
             let green = id.is_leaves() && id != blocks::BLOSSOM_LEAVES || id == blocks::GRASS;
             let tint = if green { KEY_TINT } else { 0 };
-            let ground = matches!(id, blocks::GRASS | blocks::DIRT | blocks::SAND | blocks::GRAVEL | blocks::SNOW | blocks::MUD | blocks::STONE);
-            let river = if id == blocks::RIVER { KEY_RIVER } else { 0 };
+            let ground = matches!(id, blocks::GRASS | blocks::DIRT | blocks::SAND | blocks::GRAVEL | blocks::SNOW | blocks::STONE | blocks::DRY_ROCK | blocks::CRACKED_EARTH);
+            let river = if id.is_river() { KEY_RIVER | (d.variant as Key) << KEY_COURSE } else { 0 };
             t.marks.push([tint | river, tint | river | if ground { KEY_SHUFFLE } else { 0 }]);
-            let whole = d.shape == Shape::Pad || id == blocks::LANTERN || id.is_slab();
+            let whole = d.whole || d.shape == Shape::Pad;
             let tinted = matches!(id, blocks::TALL_GRASS | blocks::FERN | blocks::LILY_PAD | blocks::REEDS);
             t.fine.push((whole as u32) << 27 | (tinted as u32) << 29);
             t.textures.push(std::array::from_fn(|f| texture_layer(d.textures.for_face(f))));
@@ -360,17 +360,20 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                     cross(base.x + x, base.z + z, [x, y, z], tex[0], flags | (!stacked as u32) << 28, l, out);
                     continue;
                 }
-                for &(lo, hi) in def.shape.boxes() {
+                let near = |d: glam::IVec3| vol.blocks[pidx(x + d.x, y + d.y, z + d.z)];
+                for &(lo, hi) in b.boxes_at(near).iter() {
                     for face in 0..6 {
                         let (axis, ua, va) = FACE_AXES[face];
                         let positive = face % 2 == 0;
                         let plane = if positive { hi[axis] } else { lo[axis] };
                         // Faces flush with the cell boundary against an opaque
-                        // neighbour are hidden (a wall torch's back).
-                        if plane == 0 || plane == 16 {
+                        // neighbour are hidden (a wall torch's back), as are
+                        // the ends of a rail that runs on into the next.
+                        if plane == if positive { 16 } else { 0 } {
                             let d = oc_core::FACE_DIRS[face];
-                            let toward = (positive && plane == 16) || (!positive && plane == 0);
-                            if toward && vol.opaque[pidx(x + d.x, y + d.y, z + d.z)] {
+                            let next = near(d);
+                            let runs_on = d.y == 0 && next == b && b.joins();
+                            if runs_on || vol.opaque[pidx(x + d.x, y + d.y, z + d.z)] {
                                 continue;
                             }
                         }
@@ -382,6 +385,7 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                         origin[axis] = (cell[axis] * 16) as u32 + plane as u32;
                         let w = (hi[ua] - lo[ua]) as u32;
                         let h = (hi[va] - lo[va]) as u32;
+                        debug_assert!(w <= 16 && h <= 16, "{} has too long a part", def.name);
                         let w0 = origin[0] | origin[1] << 10 | origin[2] << 20;
                         let emissive = def.emits() as u32;
                         let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | emissive << 25 | flags;
@@ -476,6 +480,7 @@ fn spill(vol: &Volume, table: &BlockTable, x: i32, y: i32, z: i32, out: &mut Mes
 // 90      tinted
 // 91      shuffled
 // 92      river
+// 93..96  its course
 // 127     present
 type Key = u128;
 const KEY_AO_SHIFT: u32 = 64;
@@ -488,6 +493,7 @@ const KEY_EMISSIVE: Key = 1 << 89;
 const KEY_TINT: Key = 1 << 90;
 const KEY_SHUFFLE: Key = 1 << 91;
 const KEY_RIVER: Key = 1 << 92;
+const KEY_COURSE: u32 = 93;
 const KEY_MARKS: u32 = 90;
 const KEY_PRESENT: Key = 1 << 127;
 const LAYER_OPAQUE: u8 = 0;
@@ -642,7 +648,7 @@ fn pack_quad(origin: [i32; 3], face: usize, w: i32, h: i32, key: Key) -> Quad {
     let tex = ((key >> KEY_TEX_SHIFT) & 0xFFF) as u32;
     let flip = ((key & KEY_FLIP) != 0) as u32;
     let emissive = ((key & KEY_EMISSIVE) != 0) as u32;
-    let marks = ((key >> KEY_MARKS) & 7) as u32;
+    let marks = ((key >> KEY_MARKS) & 63) as u32;
     let w1 = ao | tex << 8 | flip << 20 | emissive << 22 | marks << 23;
     let w2 = (key & 0xFFFF_FFFF) as u32;
     let w3 = ((key >> 32) & 0xFFFF_FFFF) as u32;
@@ -805,7 +811,7 @@ mod tests {
         use std::time::Instant;
 
         let generator = oc_worldgen::Generator::new(42);
-        let (r, y0, y1) = (6, -3, 3);
+        let (r, y0, y1) = (6, 28, 34);
         let mut blocks = FxHashMap::default();
         let t = Instant::now();
         for z in -r..=r {

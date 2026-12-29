@@ -30,6 +30,9 @@ pub struct Material {
 pub const WOOD: Material = Material { head: [[0.50, 0.35, 0.18], [0.71, 0.53, 0.31], [0.87, 0.70, 0.45]], stone: false, salt: 0 };
 pub const STONE: Material = Material { head: [[0.30, 0.31, 0.34], [0.49, 0.50, 0.53], [0.69, 0.70, 0.73]], stone: true, salt: 40 };
 
+pub const IRON: Material = Material { head: [[0.50, 0.49, 0.48], [0.73, 0.72, 0.71], [0.90, 0.89, 0.87]], stone: false, salt: 80 };
+pub const STEEL: Material = Material { head: [[0.24, 0.30, 0.38], [0.42, 0.50, 0.60], [0.64, 0.73, 0.83]], stone: false, salt: 120 };
+
 /// A tool item's textures: `icon` is the item's own texture name, `model`
 /// the upright profile's.
 pub struct ToolTexture {
@@ -40,14 +43,25 @@ pub struct ToolTexture {
     salt: u32,
 }
 
-pub const TOOL_TEXTURES: [ToolTexture; 7] = [
+pub const TOOL_TEXTURES: [ToolTexture; 18] = [
     ToolTexture { icon: "stick", model: "stick_model", tool: &STICK, material: &WOOD, salt: 1 },
     ToolTexture { icon: "wooden_pickaxe", model: "wooden_pickaxe_model", tool: &PICKAXE, material: &WOOD, salt: 2 },
     ToolTexture { icon: "wooden_axe", model: "wooden_axe_model", tool: &AXE, material: &WOOD, salt: 3 },
     ToolTexture { icon: "wooden_shovel", model: "wooden_shovel_model", tool: &SHOVEL, material: &WOOD, salt: 4 },
-    ToolTexture { icon: "stone_pickaxe", model: "stone_pickaxe_model", tool: &PICKAXE, material: &STONE, salt: 5 },
-    ToolTexture { icon: "stone_axe", model: "stone_axe_model", tool: &AXE, material: &STONE, salt: 6 },
-    ToolTexture { icon: "stone_shovel", model: "stone_shovel_model", tool: &SHOVEL, material: &STONE, salt: 7 },
+    ToolTexture { icon: "wooden_hoe", model: "wooden_hoe_model", tool: &HOE, material: &WOOD, salt: 5 },
+    ToolTexture { icon: "stone_pickaxe", model: "stone_pickaxe_model", tool: &PICKAXE, material: &STONE, salt: 6 },
+    ToolTexture { icon: "stone_axe", model: "stone_axe_model", tool: &AXE, material: &STONE, salt: 7 },
+    ToolTexture { icon: "stone_shovel", model: "stone_shovel_model", tool: &SHOVEL, material: &STONE, salt: 8 },
+    ToolTexture { icon: "stone_hoe", model: "stone_hoe_model", tool: &HOE, material: &STONE, salt: 9 },
+    ToolTexture { icon: "iron_pickaxe", model: "iron_pickaxe_model", tool: &PICKAXE, material: &IRON, salt: 10 },
+    ToolTexture { icon: "iron_axe", model: "iron_axe_model", tool: &AXE, material: &IRON, salt: 11 },
+    ToolTexture { icon: "iron_shovel", model: "iron_shovel_model", tool: &SHOVEL, material: &IRON, salt: 12 },
+    ToolTexture { icon: "iron_hoe", model: "iron_hoe_model", tool: &HOE, material: &IRON, salt: 13 },
+    ToolTexture { icon: "steel_pickaxe", model: "steel_pickaxe_model", tool: &PICKAXE, material: &STEEL, salt: 14 },
+    ToolTexture { icon: "steel_axe", model: "steel_axe_model", tool: &AXE, material: &STEEL, salt: 15 },
+    ToolTexture { icon: "steel_shovel", model: "steel_shovel_model", tool: &SHOVEL, material: &STEEL, salt: 16 },
+    ToolTexture { icon: "steel_hoe", model: "steel_hoe_model", tool: &HOE, material: &STEEL, salt: 17 },
+    ToolTexture { icon: "shears", model: "shears_model", tool: &SHEARS, material: &IRON, salt: 18 },
 ];
 
 /// The tool whose icon texture is `name`.
@@ -132,7 +146,7 @@ fn paint(grid: &[&str; 16], m: &Material, salt: u32, x: u32, y: u32, icon: bool)
         // the icon by shade.
         b'H' if icon && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| kind(grid, xi + dx, yi + dy) == b'B') => n *= 0.8,
         b'H' if m.stone && rnd(x, y, salt + 9) > 0.8 => n *= 0.8,
-        b'H' if !m.stone && !icon && x.is_multiple_of(3) => n *= 0.9,
+        b'H' if m.salt == 0 && !icon && x.is_multiple_of(3) => n *= 0.9,
         _ => {}
     }
     [(c[0] * n).min(1.0), (c[1] * n).min(1.0), (c[2] * n).min(1.0), 1.0]
@@ -295,6 +309,67 @@ pub const SHOVEL: Tool = Tool {
         ".......c........",
     ],
 };
+
+/// A flat blade set across the handle.
+pub const HOE: Tool = Tool {
+    icon: [
+        "................",
+        "......HHHHHH....",
+        ".....EHHHHHHH...",
+        ".....EE....bbH..",
+        "..........bbbH..",
+        "..........hh....",
+        ".........hh.....",
+        "........hh......",
+        ".......hh.......",
+        "......hh........",
+        ".....hh.........",
+        "....hh..........",
+        "...hh...........",
+        "..cc............",
+        ".cc.............",
+        "................",
+    ],
+    model: [
+        ".......h........",
+        ".EHHHHHbb.......",
+        ".EHHHHHbb.......",
+        ".EHH...h........",
+        ".E.....h........",
+        ".......h........",
+        ".......h........",
+        ".......h........",
+        ".......h........",
+        ".......h........",
+        ".......h........",
+        ".......h........",
+        ".......h........",
+        ".......h........",
+        ".......c........",
+        ".......c........",
+    ],
+};
+
+/// Two blades on one springy bow.
+const SHEAR_BLADES: [&str; 16] = [
+    "....E.....E.....",
+    "....EH...HE.....",
+    "....EHH.HHE.....",
+    "....EHH.HHE.....",
+    "....EHH.HHE.....",
+    "....EHHHHHE.....",
+    ".....HHHHH......",
+    ".....HH.HH......",
+    "......H.H.......",
+    ".....HH.HH......",
+    ".....H...H......",
+    "....HH...HH.....",
+    "....H.....H.....",
+    "....HH...HH.....",
+    ".....HH.HH......",
+    "......HHH.......",
+];
+pub const SHEARS: Tool = Tool { icon: SHEAR_BLADES, model: SHEAR_BLADES };
 
 #[cfg(test)]
 mod tests {

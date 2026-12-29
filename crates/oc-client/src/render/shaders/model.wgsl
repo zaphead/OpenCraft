@@ -114,7 +114,7 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
     if g.shadow.x > 0.5 {
         sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
     }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0, sea_light(in.rel));
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
     return vec4<f32>(finish(apply_fog(c.rgb * l, in.rel)), 1.0);
 }
 
@@ -139,18 +139,24 @@ struct BoxIn {
     @location(3) ay: vec4<f32>,
     @location(4) az: vec4<f32>,
     // x: mode | flags << 8; y: skin texel origin u | v << 8, or block layers
-    // top | bottom << 10 | side << 20; z: skin dims w | h << 8 | d << 16;
-    // w: first skin layer.
+    // top | bottom << 10 | side << 20; z: skin dims w | h << 8 | d << 16, or
+    // a part's size; w: first skin layer, or a part's lowest corner.
     @location(5) tex: vec4<u32>,
 };
 
 const BOX_SKIN: u32 = 0u;
 const BOX_BLOCK: u32 = 1u;
+const BOX_PART: u32 = 2u;
 const BOX_ITEM: u32 = 3u;
 const FLAG_VIEWMODEL: u32 = 1u;
 const FLAG_EMISSIVE: u32 = 2u;
 // Skin textures are 64x64, stored as 4x4 tiles of 16x16 array layers.
 const SKIN_TILES: u32 = 4u;
+
+// Three lengths of 0..63.
+fn sixes(v: u32) -> vec3<f32> {
+    return vec3<f32>(f32(v & 63u), f32((v >> 6u) & 63u), f32((v >> 12u) & 63u));
+}
 
 struct BoxOut {
     @builtin(position) clip: vec4<f32>,
@@ -241,6 +247,20 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
         layer = b.tex.y;
     } else {
         out.st = st;
+        if mode == BOX_PART {
+            // Each face shows the part of the texture it covers, as in the
+            // world (see `face_uv` in world.wgsl).
+            let p = (l * 0.5 + 0.5) * sixes(b.tex.z) + sixes(b.tex.w);
+            switch face {
+                case 0u: { out.st = vec2<f32>(-p.z, -p.y); }
+                case 1u: { out.st = vec2<f32>(p.z, -p.y); }
+                case 2u: { out.st = vec2<f32>(p.x, p.z); }
+                case 3u: { out.st = vec2<f32>(p.x, -p.z); }
+                case 4u: { out.st = vec2<f32>(p.x, -p.y); }
+                default: { out.st = vec2<f32>(-p.x, -p.y); }
+            }
+            out.st /= 16.0;
+        }
         if face == 2u {
             layer = b.tex.y & 1023u;
         } else if face == 3u {
@@ -281,7 +301,7 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let sky = in.light.x;
     let sun_vis = select(sun_from_sky(sky), in.sun, g.shadow.x > 0.5);
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0, sea_light(in.rel));
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
     var col = c.rgb * l;
     if (in.info.y & FLAG_EMISSIVE) != 0u {
         if max(c.r, max(c.g, c.b)) > 0.75 {

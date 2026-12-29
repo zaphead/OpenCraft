@@ -1,14 +1,34 @@
 //! Health, food and air above the hotbar, the red flash of being hurt, and
 //! what you see when you die.
 
+use std::time::Instant;
+
 use oc_protocol::Vitals;
 
 use crate::gui;
 use crate::render::ui::UiBatch;
-use crate::shore::Shore;
 
 const HURT_SECS: f32 = 0.45;
 const DEATH_SECS: f32 = 6.0;
+
+/// How you're doing, and what just happened to you.
+#[derive(Default)]
+pub struct Condition {
+    pub vitals: Vitals,
+    /// When health last dropped, and by how much.
+    pub hurt: Option<(Instant, f32)>,
+    pub died: Option<(Instant, String)>,
+}
+
+impl Condition {
+    pub fn set_vitals(&mut self, v: Vitals) {
+        let lost = self.vitals.health - v.health;
+        if lost > 0.4 {
+            self.hurt = Some((Instant::now(), lost));
+        }
+        self.vitals = v;
+    }
+}
 
 /// 7×7 pixel marks: a heart, an apple and a bubble.
 const HEART: [u8; 7] = [0b0110110, 0b1111111, 0b1111111, 0b1111111, 0b0111110, 0b0011100, 0b0001000];
@@ -53,8 +73,8 @@ pub fn bars(ui: &mut UiBatch, v: &Vitals, x: f32, bottom: f32, width: f32, s: f3
     }
 }
 
-pub fn overlays(ui: &mut UiBatch, shore: &Shore, s: f32, w: f32, h: f32) {
-    if let Some((at, lost)) = shore.hurt {
+pub fn overlays(ui: &mut UiBatch, you: &Condition, s: f32, w: f32, h: f32) {
+    if let Some((at, lost)) = you.hurt {
         let t = at.elapsed().as_secs_f32() / HURT_SECS;
         if t < 1.0 {
             let a = ((1.0 - t) * (50.0 + lost * 14.0).min(150.0)) as u8;
@@ -63,19 +83,19 @@ pub fn overlays(ui: &mut UiBatch, shore: &Shore, s: f32, w: f32, h: f32) {
             ui.gradient(0.0, h - edge, w, edge, [170, 10, 10, 0], [170, 10, 10, a]);
         }
     }
-    if let Some((at, reason)) = &shore.died {
+    if let Some((at, reason)) = &you.died {
         let t = at.elapsed().as_secs_f32();
         if t < DEATH_SECS {
-            // Dark at once, then the meadow comes back.
+            // Dark at once, then home comes back.
             let k = if t < 2.0 { 1.0 } else { (1.0 - (t - 2.0) / (DEATH_SECS - 2.0)).max(0.0) };
             let a = |v: f32| (v * k) as u8;
             ui.rect(0.0, 0.0, w, h, [8, 6, 12, a(235.0)]);
             let tw = UiBatch::text_width(reason, s * 2.0);
             ui.label((w - tw) / 2.0, h * 0.38, s * 2.0, [255, 232, 220, a(255.0)], reason);
-            let sub = if reason.contains("drain") {
-                "You wake in the meadow. What you carried is gone."
+            let sub = if reason.contains("stony world") {
+                "You wake at home. What you carried is gone."
             } else {
-                "You wake in the meadow. What you carried is where you fell."
+                "You wake at home. What you carried is where you fell."
             };
             let sw = UiBatch::text_width(sub, s);
             let m = gui::MUTED;

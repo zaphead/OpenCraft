@@ -43,7 +43,7 @@ pub enum Held {
 impl Held {
     pub fn of(stack: Option<&ItemStack>, art: &ItemArt) -> Self {
         let Some(stack) = stack else { return Held::Empty };
-        match stack.item.block() {
+        match stack.item.shown_block() {
             Some(b) if b.def().shape == Shape::Cube => Held::Block(art.faces(b)),
             _ if art.model(stack.item).is_some() => Held::Model(stack.item),
             _ => Held::Empty,
@@ -60,6 +60,7 @@ pub struct Animator {
     amount: f32,
     sneak: f32,
     air: f32,
+    glide: f32,
     /// Swing progress 0..1; 1 when idle.
     swing: f32,
     equip: f32,
@@ -80,6 +81,8 @@ pub struct Pose {
     pub sneak: f32,
     /// Airborne or flying, 0..1.
     pub air: f32,
+    /// Hanging from a glider, 0..1.
+    pub glide: f32,
     pub swing: f32,
     pub equip: f32,
     pub time: f32,
@@ -115,6 +118,7 @@ impl Animator {
         let target = if grounded { (speed / WALK_SPEED).min(1.35) } else { 0.0 };
         self.amount = approach(self.amount, target, 12.0, dt);
         self.air = approach(self.air, if grounded { 0.0 } else { 1.0 }, 8.0, dt);
+        self.glide = approach(self.glide, if state.gliding { 1.0 } else { 0.0 }, 9.0, dt);
         self.sneak = approach(self.sneak, if state.sneaking { 1.0 } else { 0.0 }, 14.0, dt);
 
         let diff = wrap_angle(look_yaw - self.body_yaw);
@@ -154,6 +158,7 @@ impl Animator {
             amount: self.amount,
             sneak: self.sneak,
             air: self.air,
+            glide: self.glide,
             swing: self.swing,
             equip: self.equip,
             time: self.time,
@@ -253,22 +258,63 @@ fn rig(pose: &Pose, feet_rel: Vec3, holding: bool) -> Rig {
     let walk = pose.phase.sin() * 0.85 * pose.amount * (1.0 - pose.air);
     let lean = pose.sneak * 0.45;
     let swing = swing_curve(pose.swing);
+    // Under a glider the body leans into the wind, arms up on the bar.
+    let g = pose.glide;
     let root = Affine3A::from_rotation_translation(ry(pose.body_yaw), feet_rel - Vec3::Y * (pose.sneak * 1.6 * PX));
     // The torso twists toward the swinging arm.
-    let torso = joint(root, Vec3::new(0.0, 11.0, 0.0), ry(-swing * 0.25) * rx(-lean));
-    let head = joint(torso, Vec3::new(0.0, 10.0, 0.0), ry(pose.head_yaw + swing * 0.25) * rx(pose.head_pitch + lean));
+    let torso = joint(root, Vec3::new(0.0, 11.0, 0.0), ry(-swing * 0.25) * rx(-lean - g * 0.35));
+    let head = joint(torso, Vec3::new(0.0, 10.0, 0.0), ry(pose.head_yaw + swing * 0.25) * rx(pose.head_pitch + lean + g * 0.35));
 
     let sway = (pose.time * 1.3).sin() * 0.03;
     let air_spread = pose.air * 0.18;
     let hold = if holding { 0.35 } else { 0.0 };
     let reach = pose.sneak * 0.25;
-    let arm_r = joint(torso, Vec3::new(6.05, 9.0, 0.0), rx(-walk * 0.8 + hold + reach + swing * 1.5) * rz(0.05 + sway + air_spread - swing * 0.3));
-    let arm_l = joint(torso, Vec3::new(-6.05, 9.0, 0.0), rx(walk * 0.8 + reach) * rz(-0.05 - sway - air_spread));
+    let arm_r = joint(torso, Vec3::new(6.05, 9.0, 0.0), rx((-walk * 0.8 + hold + reach) * (1.0 - g) + g * GLIDE_REACH + swing * 1.5) * rz((0.05 + sway + air_spread) * (1.0 - g) - swing * 0.3));
+    let arm_l = joint(torso, Vec3::new(-6.05, 9.0, 0.0), rx((walk * 0.8 + reach) * (1.0 - g) + g * GLIDE_REACH) * rz((-0.05 - sway - air_spread) * (1.0 - g)));
     // Flying: legs trail a little, swaying.
     let dangle = pose.air * (0.12 + (pose.time * 2.0).sin() * 0.05);
-    let leg_r = joint(root, Vec3::new(2.0, 11.0, 0.0), rx(walk - dangle - pose.sneak * 0.15) * rz(pose.air * 0.04));
-    let leg_l = joint(root, Vec3::new(-2.0, 11.0, 0.0), rx(-walk - dangle * 0.6 - pose.sneak * 0.15) * rz(-pose.air * 0.04));
+    let leg_r = joint(root, Vec3::new(2.0, 11.0, 0.0), rx(walk - dangle - g * 0.55 - pose.sneak * 0.15) * rz(pose.air * 0.04));
+    let leg_l = joint(root, Vec3::new(-2.0, 11.0, 0.0), rx(-walk - dangle * 0.6 - g * 0.7 - pose.sneak * 0.15) * rz(-pose.air * 0.04));
     Rig { torso, head, arm_r, arm_l, leg_r, leg_l }
+}
+
+/// How far round the arms go to hold a glider's bar.
+const GLIDE_REACH: f32 = 2.95;
+
+/// The open glider: two swept wings of cloth on a wooden frame, over the
+/// shoulders. `open`: 0 folded to 1 spread. Seen from under it in first
+/// person too, along the top of the view, by setting it further `ahead`.
+#[allow(clippy::too_many_arguments)]
+pub fn push_glider(out: &mut ModelBatch, art: &ItemArt, yaw: f32, feet_rel: Vec3, ahead: f32, light: u32, open: f32, time: f32) {
+    if open < 0.05 {
+        return;
+    }
+    let root = Affine3A::from_rotation_translation(ry(yaw) * rx(-0.12), feet_rel + Vec3::Y * 2.42) * Affine3A::from_translation(Vec3::NEG_Z * ahead);
+    let [cloth, wood] = [art.extra("sail") as u32, art.faces(oc_core::blocks::PLANKS)[2] as u32];
+    let mut bar = |frame: Affine3A, center: Vec3, half: Vec3, layer: u32| {
+        let axes = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].map(|a| frame.transform_vector3(a));
+        // Pixels as big as the world's.
+        let px = (half * 32.0).max(Vec3::ONE).round();
+        let size = px.x as u32 | (px.y as u32) << 6 | (px.z as u32) << 12;
+        let tex = [crate::render::BOX_PART, layer | layer << 10 | layer << 20, size, 0];
+        out.boxes.push(BoxInstance::new(frame.transform_point3(center), axes, light, tex));
+    };
+    for side in [-1.0f32, 1.0] {
+        // Strips from the keel outwards, each set further back and narrower.
+        let beat = (time * 5.0 + side).sin() * 0.015;
+        let wing = root * Affine3A::from_rotation_z(side * (0.16 + beat));
+        for i in 0..4 {
+            let k = i as f32;
+            let center = Vec3::new(side * (0.2 + k * 0.4) * open, 0.0, -0.18 + k * 0.17);
+            bar(wing, center, Vec3::new(0.2 * open, 0.018, 0.62 - k * 0.115), cloth);
+            bar(wing, center + Vec3::new(0.0, -0.03, -0.60 + k * 0.115), Vec3::new(0.21 * open, 0.03, 0.03), wood);
+        }
+    }
+    bar(root, Vec3::new(0.0, 0.0, -0.1), Vec3::new(0.035, 0.035, 0.78), wood);
+    for x in [-0.32, 0.32] {
+        bar(root, Vec3::new(x, -0.24, -0.28), Vec3::new(0.022, 0.24, 0.022), wood);
+    }
+    bar(root, Vec3::new(0.0, -0.47, -0.28), Vec3::new(0.42, 0.028, 0.028), wood);
 }
 
 fn size(p: &Part) -> Vec3 {
@@ -308,6 +354,7 @@ pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec
                 Hold::Handle => grip_frame(fist, tool_rot(TOOL_TILT), m, TOOL_SIZE),
                 // Held up beside the fist, face out.
                 Hold::Flat => grip_frame(fist * Affine3A::from_translation(Vec3::new(0.0, -1.5, -2.0) * PX), ry(FRAC_PI_2), m, FLAT_SIZE),
+                Hold::Block => joint(r.arm_r, Vec3::new(0.0, -9.5, -2.5), ry(0.6)) * Affine3A::from_scale(Vec3::splat(0.22)),
             };
             if m.hold == Hold::Handle {
                 hand = frame.transform_point3(m.tip);
@@ -358,7 +405,7 @@ pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec
             return arm.transform_point3(FIST * PX);
         }
         // Anything held is drawn on its own, without the arm.
-        Held::Block(_) => hand * Affine3A::from_rotation_translation(ry(0.75) * rx(0.12), Vec3::new(0.40, -0.36, -0.80)) * Affine3A::from_scale(Vec3::splat(0.22)),
+        Held::Block(_) => hand * view_block(),
         Held::Model(item) => {
             let Some(m) = art.model(item) else { return hand.transform_point3(VIEW_GRIP) };
             let frame = match m.hold {
@@ -370,6 +417,7 @@ pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec
                 }
                 // Held up in the corner, face to the eye.
                 Hold::Flat => grip_frame(hand * Affine3A::from_translation(VIEW_GRIP + Vec3::new(-0.06, 0.12, 0.0)), ry(-0.5), m, VIEW_FLAT_SIZE),
+                Hold::Block => hand * view_block(),
             };
             push_held(out, held, art, frame, light, BOX_VIEWMODEL);
             return frame.transform_point3(if m.hold == Hold::Handle { m.tip } else { Vec3::ZERO });
@@ -377,6 +425,11 @@ pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec
     };
     push_held(out, held, art, frame, light, BOX_VIEWMODEL);
     frame.translation.into()
+}
+
+/// Where a held block sits in view.
+fn view_block() -> Affine3A {
+    Affine3A::from_rotation_translation(ry(0.75) * rx(0.12), Vec3::new(0.40, -0.36, -0.80)) * Affine3A::from_scale(Vec3::splat(0.22))
 }
 
 /// The field of view the first-person hand is framed for (the default).
@@ -433,7 +486,7 @@ mod tests {
 
     #[test]
     fn hand_keeps_its_place_on_screen_at_any_field_of_view() {
-        let model = ItemModel { voxels: vec![ItemVoxel { center: Vec3::ZERO, half: Vec3::splat(0.03), rect: 0 }].into(), tip: Vec3::Y * 0.4, ..Default::default() };
+        let model = ItemModel { voxels: vec![ItemVoxel { center: Vec3::ZERO, half: Vec3::splat(0.03), tex: [0; 2] }].into(), tip: Vec3::Y * 0.4, ..Default::default() };
         let art = ItemArt { models: vec![model], ..Default::default() };
         let pose = Pose { equip: 1.0, swing: 1.0, ..standing() };
         let place = |fov: f32| {

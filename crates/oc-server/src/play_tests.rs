@@ -1,0 +1,548 @@
+//! The islands, played through a server ticked by hand.
+
+use std::time::Duration;
+
+use glam::{DVec3, IVec3};
+use oc_core::entity::Animal;
+use oc_core::inventory::{Button, FURNACE_FUEL, FURNACE_IN, FURNACE_OUT};
+use oc_core::physics::{InputCmd, buttons};
+use oc_core::world::BlockAccess;
+use oc_core::{BlockId, GameMode, InvAction, ItemId, ItemStack, SlotRef, ViewDistance, Window, blocks::*};
+use oc_protocol::{ClientEndpoint, ClientMsg, Connection, Goal, PROTOCOL_VERSION, ServerMsg, Weather, local_pair};
+
+use crate::{Server, ServerConfig};
+
+struct Game {
+    s: Server,
+    c: ClientEndpoint,
+    seq: u32,
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn server(dir: &std::path::Path) -> Server {
+    let config = ServerConfig {
+        world_dir: dir.to_path_buf(),
+        seed: Some(7),
+        worker_threads: 2,
+        autosave_interval: Duration::from_secs(3600),
+        game_mode: GameMode::Survival,
+    };
+    crate::open(config, crossbeam_channel::unbounded().1).unwrap()
+}
+
+fn item(name: &str) -> ItemId {
+    ItemId::by_name(name).unwrap()
+}
+
+impl Game {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let s = server(dir.path());
+        Self::join(s, Some(dir))
+    }
+
+    fn join(mut s: Server, dir: Option<tempfile::TempDir>) -> Self {
+        let (c, end) = local_pair();
+        s.handshaking.push((end, std::time::Instant::now()));
+        c.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "t".into(), view: ViewDistance { horizontal: 2, vertical: 2 } });
+        let mut g = Self { s, c, seq: 0, _dir: dir };
+        g.tick(1);
+        assert_eq!(g.s.clients.len(), 1);
+        g
+    }
+
+    fn tick(&mut self, n: usize) -> Vec<ServerMsg> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            self.s.tick_once();
+            while let Ok(Some(m)) = self.c.try_recv() {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// Moves the player and waits for the land around them.
+    fn go(&mut self, p: DVec3) {
+        self.s.teleport(0, p);
+        let near = self.s.clients[0].chunk_center();
+        for _ in 0..3000 {
+            self.s.tick_once();
+            let all = (-1..=1).all(|x| (-1..=1).all(|y| (-1..=1).all(|z| self.s.world.is_ready(near.offset(IVec3::new(x, y, z))))));
+            if all {
+                self.tick(1);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("land around {p} never loaded");
+    }
+
+    fn mode(&mut self, m: GameMode) {
+        self.s.set_mode(0, m);
+    }
+
+    /// Places blocks the way a player's own would count.
+    fn build(&mut self, cells: impl IntoIterator<Item = (IVec3, BlockId)>) {
+        let list: Vec<_> = cells.into_iter().collect();
+        self.s.set_blocks(&list);
+        for (p, b) in list {
+            if crate::works::needs_support(b) {
+                self.s.sim.built.insert(p);
+            }
+        }
+    }
+
+    fn block(&self, p: IVec3) -> BlockId {
+        self.s.world.block(p).unwrap()
+    }
+
+    /// A stone floor in the air over where you wake, with nothing on it, and
+    /// the player standing at its middle. Returns the cell over the middle.
+    fn floor(&mut self) -> IVec3 {
+        let c = self.s.clients[0].state.pos.floor().as_ivec3() + IVec3::Y * 14;
+        self.go(c.as_dvec3() + DVec3::new(0.5, 0.0, 0.5));
+        let cells = (-9..=9).flat_map(|z| (-9..=9).flat_map(move |x| (-2..12).map(move |y| (c + IVec3::new(x, y, z), if y < 0 { STONE } else { AIR }))));
+        self.s.set_blocks(&cells.collect::<Vec<_>>());
+        self.tick(4);
+        c
+    }
+
+    fn hold(&mut self, name: &str, n: u8) {
+        let me = &mut self.s.clients[0];
+        me.inv.slots[0] = Some(ItemStack::new(item(name), n));
+        me.inv.selected = 0;
+        me.inv_dirty = true;
+    }
+
+    fn count(&self, name: &str) -> u32 {
+        self.s.clients[0].inv.count(item(name))
+    }
+
+    fn place(&mut self, hit: IVec3, normal: IVec3, look: u8) {
+        self.seq += 1;
+        self.s.handle_place(0, self.seq, hit, normal, look);
+    }
+
+    fn act(&mut self, a: InvAction) {
+        self.seq += 1;
+        self.s.handle_inventory(0, self.seq, a);
+    }
+
+    /// Holds these inputs for a while, as a player would.
+    fn press(&mut self, ticks: usize, forward: i8, pitch: f32, buttons: u8) {
+        for _ in 0..ticks {
+            for _ in 0..3 {
+                self.seq += 1;
+                self.c.send(ClientMsg::Input(InputCmd { seq: self.seq, forward, pitch, buttons, ..Default::default() }));
+            }
+            self.tick(1);
+        }
+    }
+
+    /// Lets world time run on without living through it.
+    fn skip(&mut self, secs: u64) {
+        for _ in 0..secs / 5 {
+            self.s.meta.time_ticks += 95;
+            self.s.sim.sky.clear(0);
+            self.tick(5);
+        }
+    }
+
+    fn lying(&self, name: &str) -> u32 {
+        self.s.items.map.values().filter(|e| e.stack.item == item(name)).map(|e| e.stack.count as u32).sum()
+    }
+}
+
+#[test]
+fn buildings_fall_when_their_support_goes_and_dirt_slides() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let base = g.floor() - IVec3::Y + IVec3::new(2, 0, 0);
+    let post: Vec<_> = (1..=3).map(|y| (base + IVec3::Y * y, PLANKS)).collect();
+    let arm: Vec<_> = (1..=4).map(|x| (base + IVec3::new(x, 3, 0), PLANKS)).collect();
+    g.build(post);
+    g.build(arm.clone());
+    g.tick(60);
+    assert!(arm.iter().all(|(p, _)| g.block(*p) == PLANKS));
+    // One block too far goes, and only that one.
+    g.build([(base + IVec3::new(5, 3, 0), PLANKS)]);
+    g.tick(60);
+    assert_eq!(g.block(base + IVec3::new(5, 3, 0)), AIR);
+    assert_eq!(g.block(arm[3].0), PLANKS);
+    g.build([(base + IVec3::Y, AIR)]);
+    let msgs = g.tick(60);
+    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Creak(_))));
+    assert!(arm.iter().all(|(p, _)| g.block(*p) == AIR), "nothing holds the arm up");
+
+    // Dirt stands three high; the fourth slides. Sand won't stand two.
+    let side = base + IVec3::new(-7, 0, -5);
+    g.s.set_blocks(&(1..=4).map(|y| (side + IVec3::Y * y, DIRT)).collect::<Vec<_>>());
+    g.tick(5);
+    assert_eq!((g.block(side + IVec3::Y * 3), g.block(side + IVec3::Y * 4)), (DIRT, AIR));
+    let side = base + IVec3::new(-7, 0, 5);
+    g.s.set_blocks(&[(side + IVec3::Y, SAND), (side + IVec3::Y * 2, SAND)]);
+    g.tick(5);
+    assert_eq!((g.block(side + IVec3::Y), g.block(side + IVec3::Y * 2)), (SAND, AIR));
+}
+
+#[test]
+fn a_falling_block_is_never_lost() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let base = g.floor() + IVec3::new(5, -1, 0);
+    let clear: Vec<_> = (-2..=2).flat_map(|z| (-2..=2).flat_map(move |x| (0..12).map(move |y| (base + IVec3::new(x, y, z), if y == 0 { STONE } else { AIR })))).collect();
+    let sand = |g: &Game| clear.iter().filter(|(p, _)| g.block(*p) == SAND).count();
+    g.s.set_blocks(&[(base + IVec3::Y * 9, SAND)]);
+    let msgs = g.tick(3);
+    let fall = msgs.iter().find_map(|m| if let ServerMsg::Falling(f) = m { f.first().copied() } else { None }).expect("it falls");
+    assert_eq!((fall.from, fall.to, fall.block), (base + IVec3::Y * 9, base + IVec3::Y, SAND));
+    assert_eq!(sand(&g), 0, "in the air");
+    // Something was built in its way meanwhile: it comes to rest on top, or
+    // slides off.
+    g.s.set_blocks(&[(fall.to, STONE)]);
+    g.tick(fall.ticks as usize + 30);
+    assert_eq!((g.block(fall.to), sand(&g)), (STONE, 1));
+    // Saved in mid-air, it's on the ground in the save.
+    g.s.set_blocks(&clear);
+    g.s.set_blocks(&[(base + IVec3::Y * 9, SAND)]);
+    g.tick(2);
+    assert_eq!(sand(&g), 0);
+    g.s.save(true);
+    assert_eq!(sand(&g), 1);
+    assert!(g.s.sim.airborne.is_empty());
+}
+
+#[test]
+fn water_runs_thinner_as_it_goes_falls_over_edges_and_dries_up() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    // A stone trough with a source of water at one end.
+    let base = g.floor() + IVec3::new(-6, 3, 0);
+    let mut cells = Vec::new();
+    for z in -1..=1 {
+        for x in -1..=12 {
+            cells.push((base + IVec3::new(x, 0, z), STONE));
+            cells.push((base + IVec3::new(x, 1, z), if z != 0 || x == -1 { STONE } else { AIR }));
+        }
+    }
+    g.s.set_blocks(&cells);
+    let src = base + IVec3::Y;
+    g.s.set_blocks(&[(src, WATER)]);
+    g.tick(60);
+    for x in 1..=7 {
+        assert_eq!(g.block(src + IVec3::X * x).flow_depth(), Some(8 - x as u8), "{x} from the source");
+    }
+    assert_eq!(g.block(src + IVec3::X * 8), AIR);
+    // A gap in the floor lets it through, and starves what's past it.
+    g.s.set_blocks(&[(src + IVec3::new(3, -1, 0), AIR)]);
+    g.tick(80);
+    assert_eq!(g.block(src + IVec3::new(3, -1, 0)), WATERFALL);
+    assert_eq!(g.block(src + IVec3::new(3, -3, 0)), WATERFALL);
+    assert_eq!(g.block(src + IVec3::X * 4), AIR);
+    // With the source gone it all dries up.
+    g.s.set_blocks(&[(src, STONE)]);
+    g.tick(300);
+    assert!((1..=7).all(|x| !g.block(src + IVec3::X * x).is_water()));
+    assert_eq!(g.block(src + IVec3::new(3, -1, 0)), AIR);
+}
+
+#[test]
+fn disturbed_rivers_settle_where_they_were() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let me = g.s.clients[0].state.pos.floor().as_ivec3();
+    g.go(me.as_dvec3() + DVec3::new(0.5, 0.0, 0.5));
+    let around = |r: i32, h: i32| (-r..=r).flat_map(move |z| (-h..=h).flat_map(move |y| (-r..=r).map(move |x| me + IVec3::new(x, y, z))));
+    let river: Vec<IVec3> = around(20, 5).filter(|p| g.s.world.block(*p).is_some_and(|b| b.is_river())).collect();
+    assert!(river.len() > 50);
+    let count = |g: &Game| around(24, 5).filter(|p| g.s.world.block(*p).is_some_and(|b| b.is_water())).count() as i32;
+    let before = count(&g);
+    for p in river.iter().step_by(7) {
+        g.s.set_blocks(&[(*p, STONE)]);
+        g.s.set_blocks(&[(*p, AIR)]);
+    }
+    g.tick(400);
+    let after = count(&g);
+    assert!((after - before).abs() < before / 8, "{before} cells of water became {after}");
+}
+
+#[test]
+fn a_fall_on_the_islands_leaves_a_bag() {
+    let mut g = Game::new();
+    let c = g.floor();
+    g.hold("cobblestone", 40);
+    g.go(c.as_dvec3() + DVec3::new(3.5, 0.0, 0.5));
+    g.s.clients[0].fall_from = c.y as f64 + 60.0;
+    g.press(5, 0, 0.0, 0);
+    let spawn = DVec3::from_array(g.s.meta.spawn);
+    assert!(g.s.clients[0].state.pos.distance(spawn) < 3.0, "woke at {}", g.s.clients[0].state.pos);
+    assert!(g.s.clients[0].inv.slots.iter().all(Option::is_none));
+    // The bag waits; walking over it gives everything back.
+    let bag = g.s.bags.values().next().expect("a bag").pos;
+    g.go(bag);
+    g.tick(5);
+    assert_eq!(g.count("cobblestone"), 40);
+    assert!(g.s.bags.is_empty());
+}
+
+#[test]
+fn falling_to_the_stony_world_loses_everything_and_a_glider_saves_you() {
+    let mut g = Game::new();
+    let below = {
+        let p = g.s.clients[0].state.pos;
+        let y = g.s.world.generator().islands().stony_height(p.x as i32, p.z as i32) as f64;
+        DVec3::new(p.x, y + 12.0, p.z)
+    };
+    g.hold("cobblestone", 40);
+    g.go(below);
+    g.s.clients[0].fall_from = 980.0;
+    g.press(60, 0, 0.0, 0);
+    let me = &g.s.clients[0];
+    assert!(me.state.pos.y > 900.0, "still down at {}", me.state.pos);
+    assert_eq!((g.count("cobblestone"), g.s.bags.len()), (0, 0));
+
+    // Falling past the islands, with a glider in the pack.
+    g.go(DVec3::new(me_at(&g).x, 850.0, me_at(&g).z));
+    g.hold("glider", 1);
+    g.tick(2);
+    assert!(g.s.clients[0].state.can_glide);
+    g.press(20, 0, 0.0, 0);
+    let falling = g.s.clients[0].state.vel.y;
+    g.press(40, 1, 0.0, buttons::JUMP);
+    let s = g.s.clients[0].state;
+    assert!(falling < -10.0 && s.gliding && s.vel.y > -4.0, "{falling} then {}", s.vel.y);
+    assert!((me_at(&g).y - g.s.clients[0].fall_from).abs() < 0.5, "the fall is over");
+}
+
+fn me_at(g: &Game) -> DVec3 {
+    g.s.clients[0].state.pos
+}
+
+#[test]
+fn drowning_hunger_and_eating() {
+    let mut g = Game::new();
+    let c = g.floor();
+    let tank: Vec<_> = (-1..=1).flat_map(|z| (-1..=1).flat_map(move |x| (0..4).map(move |y| (c + IVec3::new(x, y, z), if x == 0 && z == 0 { WATER } else { GLASS })))).collect();
+    g.s.set_blocks(&tank);
+    g.tick(20 * 24);
+    assert!(g.s.clients[0].vitals.air <= 0.0 && g.s.clients[0].vitals.health < 20.0);
+    g.hold("fruit", 2);
+    g.s.clients[0].vitals.food = 5.0;
+    g.act(InvAction::Eat);
+    assert!(g.s.clients[0].vitals.food > 8.5);
+    assert_eq!(g.count("fruit"), 1);
+}
+
+#[test]
+fn doors_bridges_and_chests_are_placed_used_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Game::join(server(dir.path()), None);
+    let c = g.floor();
+    let ground = |x: i32, z: i32| c + IVec3::new(x, -1, z);
+    // A door: both halves go up, swing, and come down as one.
+    g.hold("door", 1);
+    g.place(ground(2, 0), IVec3::Y, 0);
+    let (low, high) = (ground(2, 1).with_z(c.z) + IVec3::Y, ground(2, 0) + IVec3::Y * 2);
+    assert!(g.block(low).is_door() && g.block(high).is_door() && g.count("door") == 0);
+    let shut = g.block(low);
+    g.s.handle_use(0, 90, high);
+    assert_eq!(Some(g.block(low)), shut.toggled());
+    assert_eq!(Some(g.block(high)), g.block(low).other_half().map(|(_, b)| b));
+    g.mode(GameMode::Creative);
+    g.s.handle_break(0, 91, high);
+    assert_eq!((g.block(low), g.block(high)), (AIR, AIR));
+
+    // A bridge out from the edge of the floor, one piece at a time, all from
+    // the same spot. It holds, however far out it hangs.
+    g.go(ground(8, 0).as_dvec3() + DVec3::new(0.5, 1.0, 0.5));
+    g.hold("rope_bridge", 64);
+    for i in 0..6 {
+        g.place(if i == 0 { ground(9, 0) } else { ground(10, 0) }, IVec3::Y, 0);
+    }
+    g.tick(60);
+    assert!((10..16).all(|x| g.block(ground(x, 0)).is_bridge()));
+
+    // A chest keeps what's put in it.
+    g.hold("chest", 1);
+    g.place(ground(7, 2), IVec3::Y, 0);
+    let chest = ground(7, 2) + IVec3::Y;
+    assert!(g.block(chest).is_chest());
+    g.mode(GameMode::Survival);
+    g.hold("iron", 9);
+    g.tick(1);
+    g.act(InvAction::Open(Window::Chest(chest)));
+    g.act(InvAction::Click { slot: SlotRef::Inv(0), button: Button::Left, shift: true });
+    g.act(InvAction::Close);
+    assert_eq!(g.count("iron"), 0);
+    let built = g.s.sim.built.len();
+    g.s.shutdown();
+    drop(g);
+
+    let mut g = Game::join(server(dir.path()), None);
+    assert_eq!(g.s.sim.built.len(), built);
+    g.go(chest.as_dvec3() + DVec3::new(1.5, 0.0, 0.5));
+    assert_eq!(g.s.clients[0].goal, Goal::Glider, "iron was had once");
+    g.act(InvAction::Open(Window::Chest(chest)));
+    assert_eq!(g.s.clients[0].inv.chest.iter().flatten().map(|s| s.count).sum::<u8>(), 9);
+}
+
+#[test]
+fn fields_are_tilled_watered_sown_and_reaped() {
+    let mut g = Game::new();
+    let c = g.floor();
+    let soil = c + IVec3::new(2, -1, 0);
+    let far = c + IVec3::new(-3, -1, 0);
+    g.s.set_blocks(&[(soil, GRASS), (far, DIRT), (soil + IVec3::X, WATER)]);
+    g.hold("stone_hoe", 1);
+    g.s.handle_use(0, 1, soil);
+    g.s.handle_use(0, 2, far);
+    assert!(g.block(soil).is_tilled() && g.block(far).is_tilled());
+    g.tick(30);
+    assert_eq!((g.block(soil), g.block(far)), (WET_SOIL, TILLED_SOIL));
+    g.hold("wheat_seeds", 3);
+    g.place(soil, IVec3::Y, 0);
+    g.place(far, IVec3::Y, 0);
+    assert_eq!((g.block(soil + IVec3::Y), g.count("wheat_seeds")), (WHEAT, 1));
+    g.skip(460);
+    assert!(g.block(far + IVec3::Y).crop_stage() < Some(3), "water helps");
+    assert_eq!(g.block(soil + IVec3::Y), WHEAT_3);
+    g.s.handle_break(0, 50, soil + IVec3::Y); // Plants go at a touch.
+    assert_eq!(g.block(soil + IVec3::Y), AIR);
+    assert!(g.lying("wheat") == 1 && g.lying("wheat_seeds") >= 1);
+}
+
+#[test]
+fn saplings_become_trees_and_felled_trees_lose_their_leaves() {
+    let mut g = Game::new();
+    let c = g.floor();
+    let root = c + IVec3::new(5, -1, 0);
+    g.s.set_blocks(&[(root, DIRT)]);
+    g.go(c.as_dvec3() + DVec3::new(2.5, 0.0, 0.5));
+    g.hold("sapling", 1);
+    g.place(root, IVec3::Y, 0);
+    assert_eq!(g.block(root + IVec3::Y), SAPLING);
+    g.skip(500);
+    let near = |g: &Game, f: fn(BlockId) -> bool| {
+        (-6..=6).flat_map(|z| (-6..=6).flat_map(move |x| (0..18).map(move |y| root + IVec3::new(x, y, z)))).filter(|p| f(g.block(*p))).collect::<Vec<_>>()
+    };
+    let logs = near(&g, BlockId::is_log);
+    assert!(logs.len() >= 4 && near(&g, BlockId::is_leaves).len() > 20, "{} logs, {:?}, {:?}", logs.len(), g.block(root + IVec3::Y), g.s.sim.growing.get(&(root + IVec3::Y)));
+    // Leaves somebody put there stay.
+    let kept = c + IVec3::new(0, 6, 4);
+    g.build([(kept - IVec3::Y, STONE), (kept, LEAVES)]);
+    g.s.set_blocks(&logs.iter().map(|p| (*p, AIR)).collect::<Vec<_>>());
+    g.skip(80);
+    let left: Vec<IVec3> = near(&g, BlockId::is_leaves).into_iter().filter(|p| *p != kept).collect();
+    assert!(left.is_empty(), "{} leaves hang in the air", left.len());
+}
+
+#[test]
+fn furnaces_smelt_and_bellows_make_steel() {
+    let mut g = Game::new();
+    let c = g.floor();
+    let (fire, bellows) = (c + IVec3::new(2, 0, 0), c + IVec3::new(2, 0, 1));
+    g.build([(fire, FURNACE), (bellows, BELLOWS)]);
+    g.hold("coal", 4);
+    g.act(InvAction::Open(Window::Furnace(fire)));
+    g.act(InvAction::Click { slot: SlotRef::Inv(0), button: Button::Left, shift: true });
+    g.hold("raw_iron", 2);
+    g.act(InvAction::Click { slot: SlotRef::Inv(0), button: Button::Left, shift: true });
+    let msgs = g.tick(20 * 17);
+    assert!(g.block(fire).def().emission[0] > 0, "it glows");
+    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Furnace(s) if s.done > 0.5 && s.fire > 0.5)));
+    let slot = |g: &Game, i: usize| g.s.clients[0].inv.chest[i].map(|s| (s.item.def().name, s.count));
+    assert_eq!((slot(&g, FURNACE_IN), slot(&g, FURNACE_OUT)), (None, Some(("iron", 2))));
+    assert_eq!(slot(&g, FURNACE_FUEL), Some(("coal", 3)));
+
+    // The iron goes back in, and with steady pumping comes out steel.
+    g.act(InvAction::Click { slot: SlotRef::Chest(FURNACE_OUT as u8), button: Button::Left, shift: true });
+    let at = g.s.clients[0].inv.slots.iter().position(|s| s.is_some_and(|s| s.item == item("iron"))).unwrap();
+    g.act(InvAction::Click { slot: SlotRef::Inv(at as u8), button: Button::Left, shift: true });
+    g.tick(20 * 5);
+    assert_eq!(g.s.sim.furnaces[&fire].progress, 0.0, "not hot enough");
+    for i in 0..14 {
+        g.s.handle_use(0, 200 + i, bellows);
+        g.tick(2);
+        assert!(g.block(bellows).def().variant >= 4, "squeezed");
+        g.tick(18);
+        assert!(g.block(bellows).def().variant < 4, "and full again");
+    }
+    assert_eq!(slot(&g, FURNACE_OUT), Some(("steel", 1)));
+    // Breaking it gives back what's inside.
+    g.act(InvAction::Close);
+    g.mode(GameMode::Creative);
+    g.s.handle_break(0, 300, fire);
+    assert_eq!((g.lying("steel"), g.lying("iron")), (1, 1));
+}
+
+#[test]
+fn herds_live_on_the_grass_and_can_be_fed_shorn_and_eaten() {
+    let mut g = Game::new();
+    // Something lives on the home island.
+    let spawn = me_at(&g);
+    g.s.clients[0].view = ViewDistance { horizontal: 6, vertical: 2 };
+    g.s.clients[0].view_dirty = true;
+    for _ in 0..4000 {
+        g.s.tick_once();
+        if !g.s.animals.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!g.s.animals.is_empty(), "no animals near {spawn}");
+    g.s.animals.clear();
+    g.s.sim.settled.extend((-9..9).flat_map(|z| (-9..9).map(move |x| (x, z))));
+
+    let c = g.floor();
+    // A pen, so nobody wanders off.
+    let ring = (-3..=3).flat_map(|z| (-3..=3).map(move |x| (x, z))).filter(|(x, z): &(i32, i32)| x.abs() == 3 || z.abs() == 3);
+    g.build(ring.map(|(x, z)| (c + IVec3::new(x, 0, z), FENCE)));
+    let at = |x: f64| c.as_dvec3() + DVec3::new(x, 0.1, 1.5);
+    let (a, b) = (g.s.add_animal(Animal::Sheep, at(-0.5), false), g.s.add_animal(Animal::Sheep, at(1.5), false));
+    g.tick(20 * 30);
+    for id in [a, b] {
+        let p = g.s.animals[&id].body.pos - c.as_dvec3();
+        assert!(p.x.abs() < 4.0 && p.z.abs() < 4.0 && p.y.abs() < 0.1, "got out: {p}");
+    }
+    g.hold("shears", 1);
+    g.s.tend_animal(0, a);
+    g.s.tend_animal(0, a);
+    assert!((1..=3).contains(&g.lying("wool")), "shorn once");
+    g.hold("wheat", 5);
+    g.s.tend_animal(0, a);
+    g.s.tend_animal(0, b);
+    assert_eq!(g.count("wheat"), 3);
+    g.tick(20 * 12);
+    assert_eq!(g.s.animals.len(), 3, "a lamb");
+    let young = g.s.animals.values().filter(|b| b.young > 0).count();
+    assert_eq!(young, 1);
+    g.hold("iron_axe", 1);
+    for _ in 0..3 {
+        g.s.strike_animal(0, b);
+        g.s.teleport(0, g.s.animals.get(&b).map_or(me_at(&g), |b| b.body.pos + DVec3::X));
+        g.tick(10);
+    }
+    assert!(!g.s.animals.contains_key(&b));
+    assert!(g.count("mutton") + g.lying("mutton") >= 1);
+}
+
+#[test]
+fn weather_comes_and_goes_and_the_miller_left_a_chest() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let t = g.s.meta.time_ticks;
+    g.s.sim.sky.force(t, Weather { rain: 1.0, wind: 1.0 });
+    let msgs = g.tick(3);
+    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Weather(w) if w.rain > 0.9 && w.wind > 0.9)));
+    assert!(g.s.clients[0].state.wind > 230);
+    g.s.meta.time_ticks += 6 * 60 * 20;
+    g.tick(3);
+    assert_eq!(g.s.sim.sky.now, Weather::default());
+
+    let chest = g.s.world.generator().islands().mill_chest();
+    g.go(chest.as_dvec3() + DVec3::new(0.5, 1.5, 0.5));
+    assert!(g.block(chest).is_chest());
+    g.act(InvAction::Open(Window::Chest(chest)));
+    assert!(g.s.clients[0].inv.chest.iter().flatten().any(|s| s.item == item("iron")));
+}

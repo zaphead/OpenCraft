@@ -1,9 +1,8 @@
 //! Health, hunger and breath; dying, and what's left behind.
 
 use glam::{DVec3, IVec3};
-use oc_core::sea::DRAIN_THROAT;
 use oc_core::world::BlockAccess;
-use oc_core::{ChunkPos, GameMode, Inventory, ItemStack};
+use oc_core::{ChunkPos, GameMode, Inventory, ItemStack, UPPER_LAYER_Y};
 use oc_protocol::{ChatKind, EntityId, EntityKind, ServerMsg, Vitals};
 
 use crate::{Server, TICK_RATE};
@@ -41,12 +40,17 @@ impl Server {
     pub(crate) fn track_fall(&mut self, ci: usize, before: &oc_core::physics::PlayerState) {
         let c = &mut self.clients[ci];
         let s = c.state;
-        if s.mode != GameMode::Survival || s.flying {
+        // A glider breaks a fall, as a rope or ladder does.
+        if s.mode != GameMode::Survival || s.flying || s.gliding {
             c.fall_from = s.pos.y;
             return;
         }
         let fell = c.fall_from - s.pos.y;
-        if s.in_water && !before.in_water && fell > SAFE_FALL {
+        let below = s.pos.y < UPPER_LAYER_Y as f64 && c.fall_from >= UPPER_LAYER_Y as f64;
+        if below && (s.on_ground || s.in_water) {
+            // Nothing is ever got back from down there.
+            self.kill(ci, "fell to the stony world", false);
+        } else if s.in_water && !before.in_water && fell > SAFE_FALL {
             // Shallow water only softens it.
             let cell = s.pos.floor().as_ivec3();
             let mut depth = 0.0;
@@ -90,7 +94,7 @@ impl Server {
     }
 
     /// Ends a life: the pack stays where it happened (unless it's lost), and
-    /// its owner wakes in the meadow with nothing.
+    /// its owner wakes where the world begins, with nothing.
     pub(crate) fn kill(&mut self, ci: usize, how: &str, leave_bag: bool) {
         let mut items: Vec<ItemStack> = self.clients[ci].inv.close();
         let c = &mut self.clients[ci];
@@ -147,15 +151,7 @@ impl Server {
                 c.vitals_dirty = true;
             }
             let starving = v.food <= 0.0 && v.health > 4.0;
-            let s = &self.world.sea.state;
-            let drained = s.enabled
-                && s.pull > 0.0
-                && feet.y < s.level
-                && (feet - s.drain).with_y(0.0).length() < DRAIN_THROAT
-                && feet.y < oc_core::UPPER_LAYER_Y as f64;
-            if drained {
-                self.kill(ci, "was swallowed by the drain", false);
-            } else if feet.y < -400.0 {
+            if feet.y < -400.0 {
                 self.kill(ci, "fell out of the world", false);
             } else if self.tick.is_multiple_of(TICK_RATE as u64) {
                 if drowning {

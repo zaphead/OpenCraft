@@ -3,7 +3,6 @@
 //! itself and returns what the app should do.
 
 use oc_core::GameMode;
-use oc_server::WorldKind;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -26,12 +25,12 @@ pub struct WorldInfo {
     pub seed: u64,
     pub last_played: SystemTime,
     pub size_bytes: u64,
-    /// Made when the two places were laid out differently: new land won't
-    /// meet what was saved.
-    pub outdated: bool,
+    /// Made by another version of the game: it can't be opened.
+    pub foreign: bool,
 }
 
-/// Worlds in `dir`, most recently played first. Unreadable folders are skipped.
+/// Worlds in `dir`, most recently played first. Folders that aren't worlds are
+/// skipped.
 pub fn list_worlds(dir: &Path) -> Vec<WorldInfo> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<WorldInfo> = entries
@@ -43,13 +42,19 @@ pub fn list_worlds(dir: &Path) -> Vec<WorldInfo> {
             if name.starts_with('.') {
                 return None;
             }
-            let meta = oc_server::storage::read_level_meta(&dir).ok()?;
-            let last_played = std::fs::metadata(dir.join("level.json")).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            Some(WorldInfo { name, size_bytes: dir_size(&dir), dir, seed: meta.seed, last_played, outdated: meta.outdated() })
+            let last_played = std::fs::metadata(dir.join("level.json")).ok()?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let meta = oc_server::storage::read_level_meta(&dir).ok();
+            let (seed, foreign) = (meta.as_ref().map_or(0, |m| m.seed), meta.is_none());
+            Some(WorldInfo { name, size_bytes: dir_size(&dir), dir, seed, last_played, foreign })
         })
         .collect();
     out.sort_by(|a, b| b.last_played.cmp(&a.last_played).then_with(|| a.name.cmp(&b.name)));
     out
+}
+
+/// The world to carry on with.
+pub fn last_played(dir: &Path) -> Option<WorldInfo> {
+    list_worlds(dir).into_iter().find(|w| !w.foreign)
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -155,7 +160,6 @@ pub struct CreateWorldScreen {
     name: TextEdit,
     seed: TextEdit,
     mode: GameMode,
-    kind: WorldKind,
     error: Option<String>,
     focused: bool,
 }
@@ -167,7 +171,6 @@ impl CreateWorldScreen {
             name: TextEdit::new(&name, 32),
             seed: TextEdit::new("", 32),
             mode: GameMode::Survival,
-            kind: WorldKind::TwoPlaces,
             error: None,
             focused: false,
         }
@@ -201,7 +204,7 @@ pub enum Screen {
 
 impl Screen {
     pub fn title(paths: &Paths) -> Self {
-        Screen::Title(list_worlds(&paths.worlds()).into_iter().next())
+        Screen::Title(last_played(&paths.worlds()))
     }
     /// Re-reads anything on disk when the screen comes back to the top.
     pub fn refresh(&mut self, paths: &Paths) {
@@ -236,10 +239,9 @@ impl Screen {
 pub struct PlayRequest {
     pub name: String,
     pub dir: PathBuf,
-    /// Seed, mode and kind apply only when the world is created.
+    /// Seed and mode apply only when the world is created.
     pub seed: Option<u64>,
     pub mode: GameMode,
-    pub kind: WorldKind,
 }
 
 pub enum MenuAction {
@@ -303,7 +305,7 @@ fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAc
     if let Some(last) = last {
         let label = format!("Continue: {}", last.name);
         if g.button("continue", column(g, y, row), &label) {
-            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival, kind: WorldKind::TwoPlaces });
+            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival });
         }
         row += 1;
     }
@@ -355,8 +357,8 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
             let name = g.fit(&world.name, 1.0, r.w - 8.0 * s);
             g.label(r.x + 4.0 * s, r.y + 5.0 * s, &name, gui::TEXT, 1.0);
             let when = relative_time(world.last_played);
-            let (detail, color) = if world.outdated {
-                (format!("Older map  -  {when}"), gui::WARN)
+            let (detail, color) = if world.foreign {
+                ("From an older version: won't open".to_string(), gui::WARN)
             } else {
                 (format!("{when}  -  {}  -  seed {}", human_bytes(world.size_bytes), world.seed), gui::MUTED)
             };
@@ -366,8 +368,8 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
                 let double = w.last_click.is_some_and(|(j, t)| j == i && t.elapsed().as_millis() < 400);
                 w.selected = Some(i);
                 w.last_click = Some((i, Instant::now()));
-                if double {
-                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival, kind: WorldKind::TwoPlaces });
+                if double && !world.foreign {
+                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
                 }
             }
         }
@@ -377,9 +379,9 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
     let wide = Rect::new(g.w / 2.0 - 160.0 * s, y, 320.0 * s, BUTTON_H * s);
     let (l, r) = wide.split_h(GAP * s);
     let chosen = w.selected.and_then(|i| w.worlds.get(i)).cloned();
-    if g.button_ex("play", l, "Play Selected World", chosen.is_some())
+    if g.button_ex("play", l, "Play Selected World", chosen.as_ref().is_some_and(|w| !w.foreign))
         && let Some(world) = &chosen {
-            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival, kind: WorldKind::TwoPlaces });
+            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
         }
     if g.button("create", r, "Create New World") {
         action = MenuAction::Push(Screen::CreateWorld(CreateWorldScreen::new(ctx.paths)));
@@ -448,18 +450,8 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
     y += (BUTTON_H + 2.0) * s;
     let blurb = match c.mode {
         GameMode::Creative => "Unlimited blocks, instant breaking, flight",
-        _ => "Gather, craft and build; blocks take time to mine",
+        _ => "Gather, craft, eat and build",
     };
-    g.label(x, y, blurb, [110, 116, 128, 255], 1.0);
-    y += 14.0 * s;
-    let (kind_label, blurb) = match c.kind {
-        WorldKind::TwoPlaces => ("World: Meadow and Sea", "A quiet meadow, and a drowned world far below"),
-        WorldKind::Classic => ("World: Classic", "Endless hills, caves and lakes"),
-    };
-    if g.button("world-kind", Rect::new(x, y, W * s, BUTTON_H * s), kind_label) {
-        c.kind = if c.kind == WorldKind::Classic { WorldKind::TwoPlaces } else { WorldKind::Classic };
-    }
-    y += (BUTTON_H + 2.0) * s;
     g.label(x, y, blurb, [110, 116, 128, 255], 1.0);
     y += 14.0 * s;
     if let Some(e) = &c.error {
@@ -481,7 +473,6 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
                     name,
                     seed: parse_seed(&c.seed.text),
                     mode: c.mode,
-                    kind: c.kind,
                 });
             }
             Err(e) => c.error = Some(e),

@@ -10,7 +10,8 @@ use glam::{DVec3, IVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::BlockId;
-use crate::world::BlockAccess;
+use crate::block::{Shape, side_dir};
+use crate::world::{BlockAccess, current};
 
 pub const TICK_HZ: u32 = 60;
 pub const DT: f64 = 1.0 / TICK_HZ as f64;
@@ -39,9 +40,12 @@ const FULL_STEP: f64 = 1.05;
 pub const SPECTATOR_SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0];
 pub const SPECTATOR_DEFAULT_LEVEL: u8 = 3;
 const LEDGE_STEP: f64 = 0.6;
-/// Furthest a moving deck can push someone up in one step.
-const RIDE_STEP: f64 = 0.7;
 const CLIMB_SPEED: f64 = 3.0;
+/// Gliding level: speed forward, and down.
+const GLIDE_SPEED: f64 = 10.0;
+const GLIDE_SINK: f64 = 1.5;
+/// Below this the air is too thin to carry a glider, and it only falls.
+pub const GLIDE_FLOOR: f64 = 620.0;
 const EPS: f64 = 1e-7;
 
 pub mod buttons {
@@ -122,6 +126,13 @@ pub struct PlayerState {
     pub in_water: bool,
     /// Carrying more than anyone could swim with.
     pub heavy: bool,
+    /// Has a glider, and has it open.
+    pub can_glide: bool,
+    pub gliding: bool,
+    /// Jump was held last tick, so holding it doesn't count again.
+    pub jump_held: bool,
+    /// How hard the wind blows, in 255ths of a full storm.
+    pub wind: u8,
     pub mode: GameMode,
 }
 
@@ -138,12 +149,13 @@ impl PlayerState {
         self.pos + DVec3::Y * self.eye_height()
     }
 
-    /// Like [`Self::approx_eq`] for someone on a moving deck or in the sea,
-    /// whose height each side works out at slightly different moments.
+    /// Like [`Self::approx_eq`] for someone in water or on the wind, which
+    /// each side hears of at slightly different moments.
     pub fn close_enough(&self, other: &PlayerState) -> bool {
         self.pos.distance_squared(other.pos) < 0.04
             && self.vel.distance_squared(other.vel) < 4.0
             && self.flying == other.flying
+            && self.gliding == other.gliding
             && self.mode == other.mode
     }
 
@@ -152,6 +164,7 @@ impl PlayerState {
         self.pos.distance_squared(other.pos) < 1e-8
             && self.vel.distance_squared(other.vel) < 1e-6
             && self.flying == other.flying
+            && self.gliding == other.gliding
             && self.on_ground == other.on_ground
             && self.mode == other.mode
     }
@@ -201,11 +214,42 @@ impl Aabb {
     }
 }
 
-/// Unloaded space is treated as solid so nothing falls out of the world while
-/// chunks stream in.
+/// Calls `f` with every solid box in or reaching into a block range, until
+/// it returns true. Unloaded space is treated as solid so nothing falls out
+/// of the world while chunks stream in.
 #[inline]
-fn solid_height(world: &impl BlockAccess, p: IVec3) -> f64 {
-    world.block(p).map_or(1.0, |b| b.solid_height())
+fn any_body(world: &impl BlockAccess, (lo, hi): (IVec3, IVec3), mut f: impl FnMut(Aabb) -> bool) -> bool {
+    // Fences and handrails reach up from as much as two blocks below.
+    for y in lo.y - 2..=hi.y {
+        for z in lo.z..=hi.z {
+            for x in lo.x..=hi.x {
+                let p = IVec3::new(x, y, z);
+                let Some(b) = world.block(p) else {
+                    if y >= lo.y && f(Aabb::block(p)) {
+                        return true;
+                    }
+                    continue;
+                };
+                if !b.def().solid || y < lo.y && !b.stands_tall() {
+                    continue;
+                }
+                if b.def().shape == Shape::Cube {
+                    if f(Aabb::block(p)) {
+                        return true;
+                    }
+                    continue;
+                }
+                let near = |d: IVec3| world.block(p + d).unwrap_or(crate::blocks::AIR);
+                for (l, h) in b.body_at(near).iter() {
+                    let at = |c: &[u8; 3]| p.as_dvec3() + DVec3::new(c[0] as f64, c[1] as f64, c[2] as f64) / 16.0;
+                    if f(Aabb { min: at(l), max: at(h) }) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether the box overlaps any solid (or unloaded) block.
@@ -214,32 +258,19 @@ pub fn any_solid(world: &impl BlockAccess, aabb: &Aabb) -> bool {
 }
 
 fn any_collision(world: &impl BlockAccess, aabb: &Aabb) -> bool {
-    if world.structures().values().any(|s| s.solids(aabb).any(|b| b.intersects(aabb))) {
-        return true;
-    }
-    let (lo, hi) = aabb.block_range();
-    for y in lo.y..=hi.y {
-        for z in lo.z..=hi.z {
-            for x in lo.x..=hi.x {
-                let top = solid_height(world, IVec3::new(x, y, z));
-                if top > 0.0 && aabb.min.y < y as f64 + top - EPS {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let inner = Aabb { min: aabb.min + DVec3::splat(EPS), max: aabb.max - DVec3::splat(EPS) };
+    any_body(world, aabb.block_range(), |b| b.intersects(&inner))
 }
 
-/// A block of this kind the box is in, the lowest first.
-fn touched(world: &impl BlockAccess, aabb: &Aabb, id: BlockId) -> Option<IVec3> {
+/// A rope or ladder the box is in, the lowest first.
+fn touched(world: &impl BlockAccess, aabb: &Aabb) -> Option<(IVec3, BlockId)> {
     let (lo, hi) = aabb.block_range();
     for y in lo.y..=hi.y {
         for z in lo.z..=hi.z {
             for x in lo.x..=hi.x {
                 let p = IVec3::new(x, y, z);
-                if world.block(p) == Some(id) {
-                    return Some(p);
+                if let Some(b) = world.block(p).filter(|b| b.climbable()) {
+                    return Some((p, b));
                 }
             }
         }
@@ -274,56 +305,21 @@ fn clip_axis(world: &impl BlockAccess, aabb: &Aabb, axis: usize, d: f64) -> f64 
     } else {
         swept.min[axis] += d;
     }
-    let (lo, hi) = swept.block_range();
+    // Only what the box would meet on its way: not what it slides along.
+    let near = Aabb { min: swept.min + DVec3::splat(EPS), max: swept.max - DVec3::splat(EPS) };
     let mut d = d;
-    for y in lo.y..=hi.y {
-        for z in lo.z..=hi.z {
-            for x in lo.x..=hi.x {
-                let p = IVec3::new(x, y, z);
-                let height = solid_height(world, p);
-                // Slabs only fill the lower part of their cell.
-                if height <= 0.0 || axis != 1 && aabb.min.y >= y as f64 + height - EPS {
-                    continue;
-                }
-                let bmin = p[axis] as f64;
-                let bmax = bmin + if axis == 1 { height } else { 1.0 };
-                if d > 0.0 && aabb.max[axis] <= bmin + EPS {
-                    d = d.min(bmin - aabb.max[axis]);
-                } else if d < 0.0 && aabb.min[axis] >= bmax - EPS {
-                    d = d.max(bmax - aabb.min[axis]);
-                }
-            }
-        }
-    }
-    for s in world.structures().values() {
-        for b in s.solids(&swept).filter(|b| b.intersects(&swept)) {
+    any_body(world, swept.block_range(), |b| {
+        let across = (0..3).all(|a| a == axis || near.min[a] < b.max[a] && near.max[a] > b.min[a]);
+        if across {
             if d > 0.0 && aabb.max[axis] <= b.min[axis] + EPS {
                 d = d.min(b.min[axis] - aabb.max[axis]);
             } else if d < 0.0 && aabb.min[axis] >= b.max[axis] - EPS {
                 d = d.max(b.max[axis] - aabb.min[axis]);
             }
         }
-    }
+        false
+    });
     d
-}
-
-/// Lifts someone standing on (or caught by) a rising platform onto its deck.
-fn ride(s: &mut PlayerState, world: &impl BlockAccess) {
-    let aabb = s.aabb();
-    let mut deck = None;
-    for st in world.structures().values() {
-        for b in st.solids(&aabb).filter(|b| b.intersects(&aabb)) {
-            let up = b.max.y - s.pos.y;
-            if up > 0.0 && up <= RIDE_STEP {
-                deck = Some(deck.unwrap_or(f64::MIN).max(b.max.y));
-            }
-        }
-    }
-    if let Some(y) = deck {
-        s.pos.y = y;
-        s.vel.y = s.vel.y.max(0.0);
-        s.on_ground = true;
-    }
 }
 
 /// Spectator movement: creative-style flight with no collision at all.
@@ -403,6 +399,32 @@ fn smoothing(rate: f64) -> f64 {
     1.0 - (-rate * DT).exp()
 }
 
+/// Gliding: always forward, sinking slowly. Looking down trades height for
+/// speed; looking up only slows. The wind tugs at the wing.
+fn glide(s: &mut PlayerState, input: &InputCmd, forward: DVec3) {
+    let look = (input.pitch as f64).sin();
+    let dive = (-look).clamp(0.0, 1.0);
+    let flare = look.clamp(0.0, 0.6);
+    let mut speed = GLIDE_SPEED + 14.0 * dive - 6.0 * flare;
+    let mut sink = GLIDE_SINK + 16.0 * dive * dive + 1.2 * flare;
+    let wind = s.wind as f64 / 255.0;
+    let mut push = DVec3::ZERO;
+    if wind > 0.0 {
+        // Gusts that belong to places, so both sides feel the same ones.
+        let p = s.pos * DVec3::new(0.11, 0.17, 0.13);
+        push = DVec3::new((p.x + p.y).sin(), 0.0, (p.z - p.y).cos()) * 5.0 * wind;
+        sink += (1.5 + 3.0 * (p.x * 1.7 + p.z * 1.3).sin()) * wind;
+    }
+    let thin = ((GLIDE_FLOOR - s.pos.y) / 40.0).clamp(0.0, 1.0);
+    sink += (TERMINAL_VELOCITY - sink) * thin;
+    speed *= 1.0 - 0.8 * thin;
+    let k = smoothing(1.8);
+    s.vel.x = approach(s.vel.x, forward.x * speed + push.x, k);
+    s.vel.z = approach(s.vel.z, forward.z * speed + push.z, k);
+    // The wing catches a fall quickly, but takes its time to dive.
+    s.vel.y = approach(s.vel.y, -sink, smoothing(if s.vel.y < -sink { 4.5 } else { 2.2 }));
+}
+
 /// Advances the player by one fixed tick.
 pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
     if s.mode == GameMode::Spectator {
@@ -416,9 +438,6 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         if s.flying {
             s.vel.y = 0.0;
         }
-    }
-    if !world.structures().is_empty() {
-        ride(s, world);
     }
     let jump = input.has(buttons::JUMP);
     let sneak = input.has(buttons::SNEAK);
@@ -434,7 +453,16 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         wish = wish.normalize();
     }
 
-    let rope = touched(world, &s.aabb(), crate::blocks::ROPE);
+    let rope = touched(world, &s.aabb());
+    // Walking into a ladder climbs it.
+    let up_ladder = rope.is_some_and(|(_, b)| b != crate::blocks::ROPE && wish.dot(side_dir(b.def().variant).as_dvec3()) > 0.3);
+    let tapped = jump && !s.jump_held;
+    s.jump_held = jump;
+    if s.gliding {
+        s.gliding = s.can_glide && !tapped && !sneak && !s.on_ground && !s.in_water && !s.flying && rope.is_none();
+    } else if tapped && s.can_glide && !s.on_ground && !s.in_water && !s.flying && rope.is_none() {
+        s.gliding = true;
+    }
     if s.flying {
         let speed = if sprint { FLY_SPRINT_SPEED } else { FLY_SPEED };
         let k = smoothing(10.0);
@@ -442,12 +470,14 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         s.vel.z = approach(s.vel.z, wish.z * speed, k);
         let vertical = (jump as i32 - sneak as i32) as f64 * FLY_VERTICAL_SPEED * if sprint { 2.0 } else { 1.0 };
         s.vel.y = approach(s.vel.y, vertical, k);
-    } else if let (Some(at), true) = (rope, jump) {
+    } else if s.gliding {
+        glide(s, input, forward);
+    } else if let (Some((at, b)), true) = (rope, jump || up_ladder) {
         // Climbing holds on to the rope, in water or out, whichever way you
         // push, until your feet are at the top of it.
-        let top = world.block(at + IVec3::Y) != Some(crate::blocks::ROPE);
+        let top = world.block(at + IVec3::Y) != Some(b);
         let to = (at.as_dvec3() + DVec3::splat(0.5) - s.pos) * 6.0;
-        let go = if top { wish * SNEAK_SPEED * 1.4 } else { to.clamp(DVec3::splat(-SNEAK_SPEED), DVec3::splat(SNEAK_SPEED)) };
+        let go = if top || up_ladder { wish * SNEAK_SPEED * 1.4 } else { to.clamp(DVec3::splat(-SNEAK_SPEED), DVec3::splat(SNEAK_SPEED)) };
         let k = smoothing(12.0);
         s.vel.x = approach(s.vel.x, go.x, k);
         s.vel.z = approach(s.vel.z, go.z, k);
@@ -468,11 +498,11 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
             s.vel.y = approach(s.vel.y - 9.0 * DT, -2.5, smoothing(3.0)).max(-4.0);
         }
         // Moving water carries you along.
-        let drift = world.current(s.pos + DVec3::Y * 0.4);
+        let drift = current(world, s.pos + DVec3::Y * 0.4);
         if drift != DVec3::ZERO {
             s.vel += drift * smoothing(6.0);
         }
-    } else if rope.is_some() {
+    } else if rope.is_some() && !s.on_ground {
         let k = smoothing(12.0);
         s.vel.x = approach(s.vel.x, wish.x * SNEAK_SPEED * 1.4, k);
         s.vel.z = approach(s.vel.z, wish.z * SNEAK_SPEED * 1.4, k);
@@ -705,5 +735,88 @@ mod tests {
             step(&mut b, &input, &w);
         }
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn stairs_are_walked_up_and_fences_are_not_jumped() {
+        let east = InputCmd { yaw: -std::f32::consts::FRAC_PI_2, forward: 1, ..Default::default() };
+        let mut w = world();
+        for x in 0..5 {
+            for z in -1..=1 {
+                w.overrides.insert(IVec3::new(x + 2, x, z), PLANK_STAIRS);
+                for y in 0..x {
+                    w.overrides.insert(IVec3::new(x + 2, y, z), STONE);
+                }
+            }
+        }
+        let mut s = PlayerState { pos: DVec3::new(0.5, 0.0, 0.5), on_ground: true, ..Default::default() };
+        let mut top = 0.0f64;
+        for _ in 0..180 {
+            step(&mut s, &east, &w);
+            top = top.max(s.pos.y);
+        }
+        assert!((top - 5.0).abs() < 1e-6, "climbed to {top}");
+
+        let mut w = world();
+        for z in -4..=4 {
+            w.overrides.insert(IVec3::new(2, 0, z), FENCE);
+        }
+        let mut s = PlayerState { pos: DVec3::new(0.5, 0.0, 0.5), on_ground: true, ..Default::default() };
+        run(&mut s, InputCmd { buttons: buttons::JUMP | buttons::STEP, ..east }, &w, 240);
+        assert!(s.pos.x < 2.5, "over the fence at {}", s.pos.x);
+    }
+
+    #[test]
+    fn a_rope_bridge_holds_you_and_its_rails_keep_you_on() {
+        let mut w = world();
+        for x in 0..20 {
+            w.overrides.insert(IVec3::new(x, 20, 0), ROPE_BRIDGE);
+        }
+        let mut s = PlayerState { pos: DVec3::new(5.5, 21.0, 0.5), on_ground: true, ..Default::default() };
+        // Along it, then hard against the side, jumping.
+        run(&mut s, InputCmd { yaw: -std::f32::consts::FRAC_PI_2, forward: 1, ..Default::default() }, &w, 60);
+        assert!(s.pos.x > 9.0 && s.pos.y == 21.0, "{:?}", s.pos);
+        run(&mut s, InputCmd { forward: 1, buttons: buttons::STEP, ..Default::default() }, &w, 120);
+        assert_eq!(s.pos.y, 21.0, "walked off the side");
+    }
+
+    #[test]
+    fn ladders_are_climbed_by_walking_into_them() {
+        let mut w = world();
+        for y in 0..6 {
+            w.overrides.insert(IVec3::new(2, y, 0), STONE);
+            w.overrides.insert(IVec3::new(1, y, 0), LADDER);
+        }
+        let mut s = PlayerState { pos: DVec3::new(0.5, 0.0, 0.5), on_ground: true, ..Default::default() };
+        let east = InputCmd { yaw: -std::f32::consts::FRAC_PI_2, forward: 1, ..Default::default() };
+        let mut top = 0.0f64;
+        for _ in 0..300 {
+            step(&mut s, &east, &w);
+            top = top.max(s.pos.y);
+        }
+        assert!(top >= 6.0 && s.pos.x > 2.0, "reached {top} at {:?}", s.pos);
+    }
+
+    #[test]
+    fn gliders_carry_far_and_give_out_in_thin_air() {
+        let w = world();
+        let mut s = PlayerState { pos: DVec3::new(0.5, 1000.0, 0.5), can_glide: true, ..Default::default() };
+        run(&mut s, InputCmd::default(), &w, 30);
+        let falling = s.vel.y;
+        run(&mut s, InputCmd { buttons: buttons::JUMP, ..Default::default() }, &w, 1);
+        assert!(s.gliding && falling < -10.0);
+        let from = s.pos;
+        run(&mut s, InputCmd::default(), &w, 600);
+        let d = s.pos - from;
+        assert!(-d.z > 80.0 && d.y > -25.0, "went {d}");
+        // Tapping jump again folds it away; without one nothing opens.
+        run(&mut s, InputCmd { buttons: buttons::JUMP, ..Default::default() }, &w, 1);
+        assert!(!s.gliding);
+        let mut none = PlayerState { pos: DVec3::new(0.5, 1000.0, 0.5), ..Default::default() };
+        run(&mut none, InputCmd { buttons: buttons::JUMP, ..Default::default() }, &w, 5);
+        assert!(!none.gliding);
+        let mut low = PlayerState { pos: DVec3::new(0.5, 500.0, 0.5), can_glide: true, gliding: true, ..Default::default() };
+        run(&mut low, InputCmd::default(), &w, 180);
+        assert!(low.vel.y < -60.0, "still flying at {}", low.vel.y);
     }
 }

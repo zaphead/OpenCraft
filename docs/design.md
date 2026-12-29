@@ -1,65 +1,55 @@
-# Design: two places
+# Design: floating islands
 
-This is the working design for OpenCraft. It condenses the first game spec
-(28 December 2026, not final) and records the decisions made since. Numbers
-are starting points to playtest, not promises.
+This is the working design for OpenCraft, as of 29 December 2026. It replaces
+the first spec's water world, which turned out too complicated and too strange
+for where the game is. The aim now is to get the basics right on the islands
+before any other world grows. Numbers are starting points to playtest.
 
 ## The loop
 
-Make a hostile place livable, then use it to improve home.
+1. Wake on a big, gentle island. Gather wood, make tools, dig for stone.
+2. Build a furnace. Farm, keep animals, cook, build a home.
+3. Find iron. Make a glider, or bridges, and reach other islands.
+4. Make steel with a bellows, and go further out where the ore is richer.
 
-1. Wake on the **meadow**, a safe floating island with no electricity.
-2. Jump about 1,000 blocks into the **water world**. Falling is one way.
-3. Survive a sea whose level never stays put, repair the machines there and
-   open the old drain.
-4. Bring power home up the lift. Both places then work as one.
+## The islands
 
-## The meadow
+- Home is big but not the biggest. The rest go on without end, a mix of small
+  and large, and every one has a neighbour that a bridge can reach.
+- Nothing hunts you. What can go wrong is natural: falls, collapses, the dark,
+  hunger and weather.
+- Falling off is the end of everything you carry. Three things soften that:
+  sneaking stops you at an edge, chests keep things safe at home, and a glider
+  opened in time saves you.
 
-- A floating island about 700 across: solid for the first 250 blocks from the
-  centre, then 100 blocks of cracks, gaps and loose floating pieces.
-- Hills, forest, lakes, rivers that spill over the edge. Almost no danger.
-- Hard floating rock veins hold it up. No copper or lodestone, so nothing
-  electric can be made from what grows here.
+## The stony world
 
-## The water world
-
-- Tide: 3 blocks up and down on a steady rhythm. Storm: 8 blocks, with
-  warning. Great flood: 15, only when the drain opens.
-- Three kinds of base: stilts, floating, and walled with pumps.
-- Failure is a setback. Only overloaded or flooded parts break, their blocks
-  stay nearby, and chests float.
-- Every item needed to progress can be made there.
-
-## Machines
-
-Every part is one crafting step from raw materials and works by what it
-physically does. Nothing is matched against a set shape. Power = flow x drop.
+About 1,000 blocks below: rugged, dry rock. It can be seen but not survived.
+It is a place to fill in later.
 
 ## Decisions
 
 | Question | Decision |
 | --- | --- |
-| What is power for? | Left open-ended for now; more uses come later. |
+| Which ages? | Wood, stone, iron, steel. The feel is before modern industry. |
+| Machines | On hold until there is a clear idea of what they should be. |
+| Copper and electricity | Later. No lodestone. |
+| Enemies | None. |
+| Getting about | Rope bridges and a glider. |
+| Falling to the stony world | Kills, and leaves no bag. Dying on an island leaves one. |
+| How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
+| Iron | A little at home, more further out, so there is a reason to travel. |
 | Loose ground | Dry dirt holds a face 3 high, sand and gravel slide, stone stands. |
-| One world or two? | One continuous world. The meadow sits at y 1000, the sea at y 0. |
-| The sea | A level, not blocks. Only dry pockets below it are tracked. |
 | What gets checked for support? | Only blocks players placed or disturbed. Natural ground is stable. |
-| Sunlight | Each place has its own height map, so the island doesn't black out the sea. |
-| Waterfall power | The drop a wheel can use is capped, or the main fall would beat every dam. |
-| The clock | One clock for both places. Mood comes from light and weather. |
-| The old lift cable | A unique relic. It also carries the power line up. |
-| The flooded pump room | Starts with a hand crank, so it needs no power to begin. |
-| How steep is the meadow? | At least 85% of it climbs no more than one block at a time; crags gather in a few places. |
-| Old worlds | Keep the classic generator. New worlds use the two places. When the places' layout changes, `GENERATOR_VERSION` goes up and the world list marks older ones. |
+| One world or two? | One continuous world. The islands sit around y 1000, the stone near y 0. |
+| The clock | One clock for both. Mood comes from light and weather. |
 | What does running water do? | Up to 7 blocks out from a source, thinner as it goes; it dries up when cut off. Rivers settle back where they were. |
 | How do things fall? | Visibly, taking real time, and they land as blocks. Only collapsing buildings break into items. |
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
-| How do you know what to do? | One goal line at a time, from what has been done: explore, dive, mend the pump, power the winch, open the drain. No quest log. |
-| Finding the way below | The causeway points from the tower to the drain, and lanterns mark both. |
-| Ropes | Holding jump grips them, in water too, until you reach the top. |
+| How do you know what to do? | One goal line at a time, from what you have made so far. No quest log. |
 | Texture style | Plain 16-pixel art, a few flat tones each, painted in code. Nothing copied from another game. |
+| Old worlds | No backwards compatibility while the game is taking shape. |
 
-## Not in this version
+## Later
 
-The outer meadow, wind, heat, bad air, and the Straits, Trench and Flats.
+Machines, copper, electricity, the stony world, and one day outer space.

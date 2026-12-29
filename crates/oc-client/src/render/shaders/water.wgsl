@@ -1,5 +1,5 @@
-// How water looks, for the sea and for rivers, lakes and spills alike.
-// Included by sea.wgsl and world.wgsl, which bind `block_tex`,
+// How water looks, for rivers, lakes and spills alike.
+// Included by distance.wgsl and world.wgsl, which bind `block_tex`,
 // `block_sampler` and `scene_depth`.
 
 fn wave(p: vec2<f32>, dir: vec2<f32>, len: f32, speed: f32) -> vec2<f32> {
@@ -10,7 +10,7 @@ fn wave(p: vec2<f32>, dir: vec2<f32>, len: f32, speed: f32) -> vec2<f32> {
 // Upward normal of the rippled surface at a world position. Every length
 // divides 1024, where the position wraps.
 fn ripple(p: vec2<f32>, dist: f32) -> vec3<f32> {
-    let storm = g.sea.y;
+    let storm = g.weather.x * 0.6;
     var s = wave(p, vec2<f32>(1.0, 0.0), 8.0, 1.6) * 0.45;
     s += wave(p, vec2<f32>(0.0, 1.0), 6.4, 1.3) * 0.4;
     s += wave(p + p.yx * vec2<f32>(1.0, -1.0), vec2<f32>(0.0, 1.0), 4.0, 1.9) * 0.3;
@@ -86,8 +86,8 @@ fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
     let run = slide(flow);
     let drift_uv = wp + vec2<f32>(g.fog.z * 0.05);
     let grain = mix(
-        textureSampleLevel(block_tex, block_sampler, drift_uv - run.a, u32(g.mask_min.w), 0.0).rgb,
-        textureSampleLevel(block_tex, block_sampler, drift_uv - run.b, u32(g.mask_min.w), 0.0).rgb,
+        textureSampleLevel(block_tex, block_sampler, drift_uv - run.a, u32(g.weather.z), 0.0).rgb,
+        textureSampleLevel(block_tex, block_sampler, drift_uv - run.b, u32(g.weather.z), 0.0).rgb,
         run.k,
     );
     let speck = mix(1.0, 0.75 + dot(grain, vec3<f32>(0.33)) * 0.55, near);
@@ -97,9 +97,9 @@ fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
         return vec4<f32>(finish(apply_fog(c, rel)), mix(0.45, 1.0, smoothstep(fog.x, fog.y, dist)));
     }
     let thick = water_behind(frag, dist);
-    let murk = 1.0 - exp(-thick * mix(0.13, 0.3, g.sea.y));
+    let murk = 1.0 - exp(-thick * 0.13);
     let shallow = vec3<f32>(0.10, 0.40, 0.40);
-    let deep = mix(vec3<f32>(0.012, 0.085, 0.15), vec3<f32>(0.03, 0.06, 0.075), g.sea.y);
+    let deep = vec3<f32>(0.012, 0.085, 0.15);
     var c = mix(shallow, deep, murk) * l.body * speck;
     var a = max(murk, 0.22);
     if !upright {
@@ -111,16 +111,15 @@ fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
         let glint = pow(max(dot(r, g.light_dir.xyz), 0.0), 220.0) * (1.0 - g.loaded.z) * l.sky;
         c = mix(c, sky_base(r), f) + g.light_color.rgb * glint * 1.5;
         a = max(a, f);
-        // Foam along the shore, and white caps in a storm.
+        // Foam along the shore.
         let px = floor(wp * 16.0) / 16.0;
         let drift = cell_noise(px * 1.5 + vec2<f32>(g.fog.z * 0.4, g.fog.z * 0.25));
         let depth_down = thick * abs(v.y);
         let shore = step(depth_down, 0.10 + drift * 0.28) * step(thick, 900.0);
-        let caps = step(1.02 - g.sea.y * 0.25, cell_noise(px * vec2<f32>(0.35, 0.8) + vec2<f32>(g.fog.z * 1.4, 0.0)) * 0.7 + drift * 0.3 + 0.12);
         // Streaks of white where it runs fast.
         let fast = mix(cell_noise((px - run.a) * 2.6), cell_noise((px - run.b) * 2.6), run.k);
         let white = smoothstep(1.0 - churn * 0.8, 1.05 - churn * 0.45, fast) * step(0.01, churn);
-        let foam = max(white * 0.8, max(shore * 0.55, caps * 0.6 * smoothstep(0.1, 0.4, g.sea.y))) * (1.0 - smoothstep(60.0, 200.0, dist));
+        let foam = max(white * 0.8, shore * 0.55) * (1.0 - smoothstep(60.0, 200.0, dist));
         c = mix(c, vec3<f32>(0.85, 0.92, 0.95) * l.body * 0.8, foam);
         a = max(a, foam);
     }

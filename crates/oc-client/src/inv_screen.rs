@@ -7,8 +7,9 @@
 use std::time::{Duration, Instant};
 
 use glam::IVec3;
-use oc_core::inventory::{Button, CHEST, HOTBAR, SLOTS};
+use oc_core::inventory::{Button, CHEST, FURNACE_FUEL, FURNACE_IN, FURNACE_OUT, HOTBAR, SLOTS};
 use oc_core::{GameMode, InvAction, Inventory, ItemId, ItemStack, SlotRef};
+use oc_protocol::FurnaceState;
 use winit::keyboard::KeyCode;
 
 use crate::fx::ItemArt;
@@ -30,6 +31,8 @@ pub enum ScreenKind {
     Table(IVec3),
     /// A chest's 27 slots.
     Chest(IVec3),
+    /// A furnace: what goes in, its fuel, and what comes out.
+    Furnace(IVec3),
     /// The creative item palette.
     Creative,
 }
@@ -55,6 +58,8 @@ struct Layout {
     targets: Vec<(Target, Rect)>,
     /// Where to draw the crafting arrow, if any.
     arrow: Option<(f32, f32)>,
+    /// The flame between a furnace's fuel and what's cooking.
+    flame: Option<(f32, f32)>,
     /// Second caption above the inventory rows.
     inv_label: Option<(f32, f32)>,
     /// Total palette rows (for the scrollbar).
@@ -96,6 +101,7 @@ impl InvScreen {
         let slot_rect = |x: f32, y: f32| Rect::new(px + u(x), py + u(y), u(SLOT), u(SLOT));
         let mut targets = Vec::new();
         let mut arrow = None;
+        let mut flame = None;
         let mut inv_label = None;
         let mut palette_rows = 0;
         let mut scrollbar = None;
@@ -143,6 +149,16 @@ impl InvScreen {
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), "Chest")
             }
+            ScreenKind::Furnace(_) => {
+                for (i, x, y) in [(FURNACE_IN, 57.0, 15.0), (FURNACE_FUEL, 57.0, 51.0), (FURNACE_OUT, 117.0, 33.0)] {
+                    targets.push((Target::Slot(SlotRef::Chest(i as u8)), slot_rect(x, y)));
+                }
+                arrow = Some((px + u(87.0), py + u(38.0)));
+                flame = Some((px + u(61.0), py + u(34.0)));
+                inv_label = Some((px + u(8.0), py + u(73.0)));
+                inventory_rows(&mut targets, 84.0);
+                (px + u(8.0), py + u(6.0), "Furnace")
+            }
             ScreenKind::Creative => {
                 let items = palette_items();
                 palette_rows = items.len().div_ceil(9);
@@ -162,7 +178,7 @@ impl InvScreen {
             }
         };
         // Creative players can flip between the palette and their inventory.
-        if mode == GameMode::Creative && !matches!(self.kind, ScreenKind::Table(_) | ScreenKind::Chest(_)) {
+        if mode == GameMode::Creative && !matches!(self.kind, ScreenKind::Table(_) | ScreenKind::Chest(_) | ScreenKind::Furnace(_)) {
             let tab_w = u(80.0);
             let tabs = [(ScreenKind::Creative, 0.0), (ScreenKind::Inventory, 1.0)];
             for (kind, i) in tabs {
@@ -170,7 +186,12 @@ impl InvScreen {
                 targets.push((Target::Tab(kind), r));
             }
         }
-        Layout { panel, title, targets, arrow, inv_label, palette_rows, scrollbar }
+        Layout { panel, title, targets, arrow, flame, inv_label, palette_rows, scrollbar }
+    }
+
+    /// Slots things only come out of.
+    fn is_output(&self, slot: SlotRef) -> bool {
+        slot == SlotRef::Output || matches!(self.kind, ScreenKind::Furnace(_)) && slot == SlotRef::Chest(FURNACE_OUT as u8)
     }
 
     fn hovered(layout: &Layout, cursor: (f32, f32)) -> Option<Target> {
@@ -218,9 +239,10 @@ impl InvScreen {
         }
 
         // Dragging a stack across slots spreads it.
+        let over_output = matches!(hover, Some(Target::Slot(r)) if self.is_output(r));
         if let Some(drag) = &mut self.drag {
             if let Some(Target::Slot(r)) = hover
-                && r != SlotRef::Output
+                && !over_output
                 && !drag.slots.contains(&r)
             {
                 drag.slots.push(r);
@@ -262,7 +284,7 @@ impl InvScreen {
                         self.last_click = None;
                     } else if shift {
                         out.push(click(slot, button, true));
-                    } else if inv.cursor.is_some() && slot != SlotRef::Output {
+                    } else if inv.cursor.is_some() && !self.is_output(slot) {
                         self.drag = Some(Drag { button, start: slot, slots: vec![slot] });
                         self.last_click = Some((slot, now));
                     } else {
@@ -281,7 +303,8 @@ impl InvScreen {
         out
     }
 
-    pub fn draw(&self, ui: &mut UiBatch, inv: &Inventory, mode: GameMode, art: &ItemArt, cursor: (f32, f32), s: f32, w: f32, h: f32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, ui: &mut UiBatch, inv: &Inventory, furnace: &FurnaceState, mode: GameMode, art: &ItemArt, cursor: (f32, f32), s: f32, w: f32, h: f32) {
         let layout = self.layout(s, w, h, mode);
         ui.rect(0.0, 0.0, w, h, [4, 6, 10, 150]);
         let p = layout.panel;
@@ -302,6 +325,26 @@ impl InvScreen {
                 ui.rect(x + (10.0 + fi) * s, y + fi * s - s, s, (10.0 - 2.0 * fi) * s + s, c);
             }
         }
+        if let (Some((x, y)), Some((ax, ay))) = (layout.flame, layout.arrow) {
+            // How far along it is, under the arrow.
+            ui.rect(ax, ay + 14.0 * s, 16.0 * s, 2.0 * s, [20, 22, 30, 255]);
+            ui.rect(ax, ay + 14.0 * s, (16.0 * furnace.done.clamp(0.0, 1.0) * s).round(), 2.0 * s, gui::ACCENT);
+            // The fire burns down, and goes from orange to white when blown hot.
+            let rows = [1u8, 3, 3, 5, 7, 7, 9, 9, 9, 7];
+            let left = (furnace.fire.clamp(0.0, 1.0) * rows.len() as f32).ceil() as usize;
+            for (i, w) in rows.iter().enumerate() {
+                let lit = rows.len() - i <= left;
+                let c = match (lit, furnace.hot) {
+                    (false, _) => [34, 37, 48, 255],
+                    (true, true) => [255, 244, 214, 255],
+                    (true, false) => [248, (206 - i * 9) as u8, 74, 255],
+                };
+                ui.rect(x + (5.0 - *w as f32 / 2.0) * s, y + (4.0 + i as f32) * s, *w as f32 * s, s, c);
+            }
+            if furnace.wants_heat && !furnace.hot {
+                ui.label(x + 32.0 * s, y + 24.0 * s, s * 0.75, gui::WARN, "Hotter: pump a bellows beside it");
+            }
+        }
         let hover = Self::hovered(&layout, cursor);
         let dragging: &[SlotRef] = self.drag.as_ref().map_or(&[], |d| &d.slots);
         for (target, r) in &layout.targets {
@@ -316,7 +359,7 @@ impl InvScreen {
                     ui.label(r.x + (r.w - tw) / 2.0, r.y + 3.0 * s, s, color, label);
                     continue;
                 }
-                Target::Slot(SlotRef::Output) => {
+                Target::Slot(slot) if self.is_output(*slot) => {
                     // The output slot is a little larger and framed.
                     ui.rect(r.x - 3.0 * s, r.y - 3.0 * s, r.w + 6.0 * s, r.h + 6.0 * s, [24, 26, 34, 255]);
                 }
@@ -457,6 +500,18 @@ mod tests {
         input.key(KeyCode::KeyE, true, false);
         let out = screen.handle(&input, &st, &inv, mode, 2.0, 1280.0, 720.0);
         assert_eq!(out, vec![ScreenOut::Close]);
+    }
+
+    #[test]
+    fn nothing_is_set_down_where_the_furnace_gives() {
+        let st = Settings::default();
+        let mut screen = InvScreen::new(ScreenKind::Furnace(IVec3::ZERO));
+        let inv = Inventory { cursor: Some(ItemStack::new(ItemId::by_name("coal").unwrap(), 8)), ..Default::default() };
+        let mut input = Input::default();
+        let slot = SlotRef::Chest(FURNACE_OUT as u8);
+        press(&mut input, 0, center_of(&screen, slot, GameMode::Survival));
+        let out = screen.handle(&input, &st, &inv, GameMode::Survival, 2.0, 1280.0, 720.0);
+        assert_eq!(out, vec![ScreenOut::Inv(InvAction::Click { slot, button: Button::Left, shift: false })], "it only takes");
     }
 
     #[test]

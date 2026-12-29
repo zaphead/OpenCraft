@@ -19,7 +19,7 @@ struct VsOut {
     @location(4) @interpolate(flat) face: u32,
     @location(5) rel: vec3<f32>,
     @location(6) @interpolate(flat) emissive: u32,
-    // TINT | SHUFFLE | RIVER | SPILL
+    // TINT | SHUFFLE | RIVER | its course << 3 | SPILL
     @location(7) @interpolate(flat) flags: u32,
 };
 
@@ -30,7 +30,7 @@ const SHUFFLE: u32 = 2u;
 // Water running from the island's middle to its edge.
 const RIVER: u32 = 4u;
 // Water on its way downhill, with a sloping surface.
-const SPILL: u32 = 8u;
+const SPILL: u32 = 64u;
 
 // Faces 6 and 7 are the crossed sheets of plants.
 const FACE_U = array<vec3<f32>, 8>(
@@ -79,18 +79,14 @@ fn unpack_light(l: u32) -> vec4<f32> {
     return vec4<f32>(f32((l >> 12u) & 15u), f32((l >> 8u) & 15u), f32((l >> 4u) & 15u), f32(l & 15u)) / 15.0;
 }
 
-// Where the wind, or the swell under water, has pushed the top of a plant.
+// Where the wind has pushed the top of a plant.
 // The same for everything at one spot, so stacked stems stay joined.
 fn sway(rel: vec3<f32>) -> vec2<f32> {
     let p = plane_pos(rel);
     let t = g.fog.z;
-    if g.sea.z > 0.5 && rel.y < g.sea.x {
-        let h = rel.y + g.cam_frac.y + f32(g.cam_floor.y & 63);
-        return vec2<f32>(sin(t * 0.9 + p.x * 0.4 + h * 0.6), cos(t * 0.7 + p.y * 0.4 + h * 0.5)) * 0.16;
-    }
     // Gusts wander over the meadow as long waves.
     let gust = 0.35 + 0.65 * smoothstep(-0.2, 1.0, sin(p.x * 0.0982 + p.y * 0.0491 - t * 1.1));
-    let storm = 1.0 + g.sea.y * 2.0;
+    let storm = 1.0 + g.weather.x * 2.0;
     return vec2<f32>(0.10 + 0.07 * sin(t * 2.7 + p.x * 1.3 + p.y * 0.7), 0.05 * sin(t * 2.1 + p.y * 1.7)) * gust * storm;
 }
 
@@ -167,7 +163,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         out.uv = face_uv(face, local);
         out.ao = f32((w1 >> (k * 2u)) & 3u) / 3.0;
         out.emissive = (w1 >> 22u) & 1u;
-        out.flags = (w1 >> 23u) & 7u;
+        out.flags = (w1 >> 23u) & 63u;
     }
 
     var l: u32;
@@ -224,7 +220,7 @@ fn forward(albedo: vec3<f32>, in: VsOut, traced: bool) -> vec3<f32> {
     if traced && g.shadow.x > 0.5 {
         sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
     }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0, sea_light(in.rel));
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
     var c = albedo * (0.5 + 0.5 * in.ao) * l;
     if in.emissive == 1u {
         c += emissive_glow(albedo);
@@ -259,7 +255,7 @@ fn falling_water(in: VsOut, l: vec3<f32>) -> vec4<f32> {
     let streak = a * 0.6 + b * 0.4;
     // Streaks blur into white with distance, as the far part of a fall is drawn.
     let far = smoothstep(20.0, 90.0, length(in.rel));
-    let c = mix(mix(vec3<f32>(0.26, 0.52, 0.66), vec3<f32>(0.62, 0.78, 0.90), far), vec3<f32>(0.92, 0.97, 1.0), smoothstep(0.28, 0.66, streak)) * l;
+    let c = mix(mix(vec3<f32>(0.16, 0.36, 0.52), vec3<f32>(0.30, 0.47, 0.62), far), vec3<f32>(0.62, 0.74, 0.82), smoothstep(0.34, 0.74, streak)) * l;
     let f = smoothstep(g.fog.x, g.fog.y, length(in.rel));
     return vec4<f32>(finish(apply_fog(c, in.rel)), mix(0.66 + streak * 0.34, 1.0, max(f, far * 0.7)));
 }
@@ -269,11 +265,7 @@ fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
     let sky = light_curve(in.light.x);
     let glow = light_curve3(in.light.yzw) * g.ambient.w + hand_light(in.rel, vec3<f32>(0.0, 1.0, 0.0));
     var l = Lit(open_light() * sky + glow, sky);
-    if in.layer == u32(g.sea.w) {
-        // Falls end at the surface of the sea, on the side you see it from.
-        if g.sea.z > 0.5 && (in.rel.y < g.sea.x) == (g.sea.x < 0.0) {
-            discard;
-        }
+    if in.layer == u32(g.weather.w) {
         return falling_water(in, l.body);
     }
     let dist = length(in.rel);
@@ -286,7 +278,8 @@ fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
     var churn = 0.0;
     var up = vec3<f32>(0.0, 1.0, 0.0);
     if (in.flags & RIVER) != 0u {
-        flow = normalize(in.rel.xz - g.far_origin.xz + vec2<f32>(0.001)) * 0.9;
+        let course = f32((in.flags >> 3u) & 7u) * 0.7853982;
+        flow = vec2<f32>(cos(course), sin(course)) * 0.9;
         churn = 0.12;
     }
     if (in.flags & SPILL) != 0u {

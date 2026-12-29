@@ -90,7 +90,6 @@ impl Layouts {
                     entry(5, all, tex(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D3)),
                     entry(6, all, tex(wgpu::TextureSampleType::Sint, wgpu::TextureViewDimension::D2)),
                     entry(7, all, buffer(ro)),
-                    entry(8, all, tex(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2)),
                 ],
             ),
             page: layout("quad page", &[entry(0, wgpu::ShaderStages::VERTEX, buffer(ro))]),
@@ -143,8 +142,6 @@ pub struct Pipelines {
     pub boxes: wgpu::RenderPipeline,
     pub crack: wgpu::RenderPipeline,
     pub lines: wgpu::RenderPipeline,
-    pub sea: wgpu::RenderPipeline,
-    pub sheets: wgpu::RenderPipeline,
     pub far: wgpu::RenderPipeline,
     pub falls: wgpu::RenderPipeline,
     pub rain: wgpu::RenderPipeline,
@@ -372,23 +369,21 @@ impl Pipelines {
             &targets(scene_format, Some(multiply)),
         );
 
-        let sea_module = wgsl(device, "sea", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/sea.wgsl")));
+        let distance_module = wgsl(device, "distance", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/distance.wgsl")));
         let water_layout = b.layout("water", &[&layouts.globals, &layouts.scene_depth]);
         let water = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
             let blend = targets(scene_format, Some(wgpu::BlendState::ALPHA_BLENDING));
-            b.render(label, &water_layout, &sea_module, vs, fs, buffers, tri(None), depth_state(false, greater), &blend)
+            b.render(label, &water_layout, &distance_module, vs, fs, buffers, tri(None), depth_state(false, greater), &blend)
         };
-        let sea = water("sea", "vs_sea", "fs_sea", &[]);
-        let sheets = water("water sheets", "vs_sheet", "fs_sheet", &[Some(super::sea::SHEET_LAYOUT)]);
-        let falls = water("falls", "vs_fall", "fs_fall", &[Some(super::sea::FALL_LAYOUT)]);
+        let falls = water("falls", "vs_fall", "fs_fall", &[Some(super::distance::FALL_LAYOUT)]);
         let rain = water("rain", "vs_rain", "fs_rain", &[]);
         let far = b.render(
-            "far island",
+            "far land",
             &globals_only,
-            &sea_module,
+            &distance_module,
             "vs_far",
             "fs_far",
-            &[Some(super::sea::FAR_LAYOUT)],
+            &[Some(super::distance::FAR_LAYOUT)],
             tri(None),
             depth_state(true, greater),
             &targets(scene_format, None),
@@ -455,7 +450,7 @@ impl Pipelines {
             )
         });
 
-        Self { sky, opaque, cutout, translucent, model, boxes, crack, lines, sea, sheets, far, falls, rain, ui, deferred, post, shafts }
+        Self { sky, opaque, cutout, translucent, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
     }
 }
 
@@ -593,7 +588,7 @@ impl Targets {
         }
 
         Self {
-            depth_bg: super::sea::depth_bind_group(device, layouts, &depth.view),
+            depth_bg: super::distance::depth_bind_group(device, layouts, &depth.view),
             depth,
             hdr,
             gbuffer,

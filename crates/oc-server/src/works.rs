@@ -9,14 +9,13 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use glam::{DVec3, IVec3};
-use oc_core::structure::{Kind, Structure};
 use oc_core::world::BlockAccess;
-use oc_core::{BlockId, ChunkPos, FACE_DIRS, ItemStack, blocks, item, physics};
+use oc_core::{BlockId, ChunkPos, FACE_DIRS, ItemStack, blocks, physics};
 use oc_protocol::{Fall, ServerMsg};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::sim::Airborne;
-use crate::{Server, TICK_RATE};
+use crate::{SIDES, Server, TICK_RATE};
 
 /// Cost of the longest reach, divisible by every material's.
 const FULL: u32 = 27_720;
@@ -24,11 +23,11 @@ const FULL: u32 = 27_720;
 const MAX_WORK: usize = 6_000;
 /// Time between the creak and the fall.
 const CREAK_TICKS: u64 = TICK_RATE as u64 * 3 / 2;
-const SIDES: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
 
 /// Whether a placed block has to be held up. Loose ground just falls.
 pub(crate) fn needs_support(b: BlockId) -> bool {
-    (b.def().solid || b.is_machine() || b == blocks::ROPE) && b.material().loose.is_none() && b.def().hardness >= 0.0
+    let fixed = b.support().is_some() || b.is_door();
+    (b.def().solid || b == blocks::ROPE) && !fixed && b.material().loose.is_none() && b.def().hardness >= 0.0
 }
 
 /// Finds which of the connected `cells` can't stand. `ground` says whether
@@ -109,7 +108,7 @@ fn unsupported(cells: &FxHashMap<IVec3, BlockId>, ground: impl Fn(IVec3) -> bool
 impl Server {
     /// The placed blocks connected to `start`.
     fn building(&self, start: IVec3) -> FxHashMap<IVec3, BlockId> {
-        let built = &self.sim.as_ref().unwrap().built;
+        let built = &self.sim.built;
         let mut cells = FxHashMap::default();
         let mut queue = vec![start];
         while let Some(p) = queue.pop() {
@@ -124,7 +123,7 @@ impl Server {
     }
 
     fn check(&self, cells: &FxHashMap<IVec3, BlockId>) -> Vec<IVec3> {
-        let built = &self.sim.as_ref().unwrap().built;
+        let built = &self.sim.built;
         let whole = cells.len() < MAX_WORK;
         unsupported(cells, |p| {
             // Past the edge of what's loaded, or of a huge building, trust it.
@@ -136,22 +135,18 @@ impl Server {
     }
 
     pub(crate) fn tick_support(&mut self) {
-        let sim = self.sim.as_mut().unwrap();
+        let sim = &mut self.sim;
         let seeds = std::mem::take(&mut sim.support);
         let mut done: FxHashSet<IVec3> = FxHashSet::default();
         let mut creaking = Vec::new();
         for s in seeds {
-            if done.contains(&s) || !self.sim.as_ref().unwrap().built.contains(&s) {
+            if done.contains(&s) || !self.sim.built.contains(&s) {
                 continue;
             }
             let cells = self.building(s);
             let bad: FxHashSet<IVec3> = self.check(&cells).into_iter().collect();
             done.extend(cells.keys().copied());
-            let afloat = !bad.is_empty() && self.launch(&cells, &bad);
-            if afloat {
-                continue;
-            }
-            let sim = self.sim.as_mut().unwrap();
+            let sim = &mut self.sim;
             for p in cells.keys() {
                 if bad.contains(p) {
                     if let std::collections::hash_map::Entry::Vacant(e) = sim.failing.entry(*p) {
@@ -168,20 +163,16 @@ impl Server {
             self.broadcast(ServerMsg::Creak(creaking));
         }
         let tick = self.tick;
-        let sim = self.sim.as_mut().unwrap();
+        let sim = &mut self.sim;
         let due: Vec<IVec3> = sim.failing.iter().filter(|(_, t)| **t <= tick).map(|(p, _)| *p).collect();
         for p in &due {
             sim.failing.remove(p);
         }
-        // Things may have been propped up, or the water may have dropped.
+        // Things may have been propped up meanwhile.
         let mut falling = Vec::new();
         let mut checked: FxHashSet<IVec3> = FxHashSet::default();
         for p in due {
-            if self.overpressed(p) {
-                falling.push(p);
-                continue;
-            }
-            if !checked.insert(p) || !self.sim.as_ref().unwrap().built.contains(&p) {
+            if !checked.insert(p) || !self.sim.built.contains(&p) {
                 continue;
             }
             let cells = self.building(p);
@@ -194,30 +185,6 @@ impl Server {
         }
     }
 
-    /// If the part of a building that lost its hold lies in the water and
-    /// floats, it becomes a raft.
-    fn launch(&mut self, cells: &FxHashMap<IVec3, BlockId>, bad: &FxHashSet<IVec3>) -> bool {
-        let wet = bad.iter().any(|p| {
-            let s = self.world.sea.surface(*p);
-            s.is_finite() && s >= p.y as f64 - 0.5 && FACE_DIRS.iter().any(|d| self.is_open(*p + *d))
-        });
-        if !wet || bad.len() > oc_core::structure::MAX_BLOCKS {
-            return false;
-        }
-        let origin = bad.iter().fold(IVec3::MAX, |a, b| a.min(*b));
-        let mut raft = Structure::new(Kind::Raft, origin.as_dvec3());
-        for p in bad {
-            raft.blocks.insert(*p - origin, cells[p]);
-        }
-        if raft.draft().is_none() || raft.blocks.values().any(|b| *b == blocks::CHEST || b.is_machine()) {
-            return false;
-        }
-        let gone: Vec<(IVec3, BlockId)> = bad.iter().map(|p| (*p, blocks::AIR)).collect();
-        self.set_blocks(&gone);
-        self.add_structure(raft);
-        true
-    }
-
     /// Brings blocks down: they fall and break into their items, and chests
     /// float away whole.
     pub(crate) fn collapse(&mut self, cells: &[IVec3]) {
@@ -225,7 +192,7 @@ impl Server {
         for p in cells {
             if let Some(b) = self.world.block(*p)
                 && !b.is_air()
-                && self.sim.as_ref().unwrap().built.contains(p)
+                && self.sim.built.contains(p)
             {
                 all.push((*p, b));
             }
@@ -236,11 +203,12 @@ impl Server {
         all.sort_unstable_by_key(|(p, _)| p.y);
         let mut falls = Vec::new();
         for (p, b) in all {
-            if b == blocks::CHEST {
+            if b.is_chest() {
                 self.break_effect(p, b);
-                let items = self.chests.remove(&p).unwrap_or_default().into_iter().flatten().collect();
+                let items = self.take_chest(p);
                 self.add_bag(p.as_dvec3() + DVec3::new(0.5, 0.1, 0.5), items, true);
             } else {
+                self.spill_furnace(p);
                 let to = self.landing(p).unwrap_or(p);
                 falls.push(self.let_fall(p, to, b, true));
             }
@@ -252,7 +220,7 @@ impl Server {
     /// Whether something can fall through a cell; `None` past what's loaded.
     fn clear(&self, q: IVec3) -> Option<bool> {
         let free = !self.world.block(q)?.def().solid;
-        Some(free && !self.sim.as_ref().unwrap().airborne.contains_key(&q))
+        Some(free && !self.sim.airborne.contains_key(&q))
     }
 
     /// Where a block let go at `q` comes to rest.
@@ -270,18 +238,18 @@ impl Server {
         let h = (from.y - to.y).max(0) as f64;
         let aside = if (from.x, from.z) == (to.x, to.z) { 0.0 } else { 0.15 };
         // Water slows it down to a steady sinking.
-        let deep = (self.world.sea.surface(to).min(from.y as f64) - to.y as f64).clamp(0.0, h);
+        let deep = (0..from.y - to.y).take_while(|y| self.world.block(to + IVec3::Y * *y).is_some_and(|b| b.is_water())).count() as f64;
         let secs = aside + (2.0 * (h - deep) / 22.0).sqrt() + deep / 7.0;
         let ticks = ((secs * TICK_RATE as f64).round() as u16).max(2);
         let lands = self.tick + ticks as u64;
-        self.sim.as_mut().unwrap().airborne.insert(to, Airborne { block, lands, shatters });
+        self.sim.airborne.insert(to, Airborne { block, lands, shatters });
         Fall { from, to, block, ticks }
     }
 
     /// Blocks reach the ground.
     fn tick_airborne(&mut self) {
         let tick = self.tick;
-        let sim = self.sim.as_ref().unwrap();
+        let sim = &mut self.sim;
         let mut due: Vec<(IVec3, Airborne)> = sim.airborne.iter().filter(|(_, a)| a.lands <= tick).map(|(p, a)| (*p, *a)).collect();
         due.sort_unstable_by_key(|(p, _)| (p.y, p.x, p.z));
         self.land(due);
@@ -289,15 +257,14 @@ impl Server {
 
     /// Everything in the air comes down at once, before a save.
     pub(crate) fn land_all(&mut self) {
-        let Some(sim) = &self.sim else { return };
-        let mut all: Vec<(IVec3, Airborne)> = sim.airborne.iter().map(|(p, a)| (*p, *a)).collect();
+        let mut all: Vec<(IVec3, Airborne)> = self.sim.airborne.iter().map(|(p, a)| (*p, *a)).collect();
         all.sort_unstable_by_key(|(p, _)| (p.y, p.x, p.z));
         self.land(all);
     }
 
     fn land(&mut self, list: Vec<(IVec3, Airborne)>) {
         for (p, a) in list {
-            self.sim.as_mut().unwrap().airborne.remove(&p);
+            self.sim.airborne.remove(&p);
             // Somebody may have built there, or dug the ground away.
             let mut at = p;
             while self.clear(at) == Some(false) && at.y < p.y + 64 {
@@ -306,7 +273,7 @@ impl Server {
             if at == p {
                 at = self.landing(p).unwrap_or(p);
             }
-            let item = item::drop_for(a.block, None).or_else(|| oc_core::ItemId::for_block(a.block.family()));
+            let item = oc_core::ItemId::for_block(a.block);
             let struck = (0..self.clients.len())
                 .find(|&ci| !self.clients[ci].state.is_spectator() && physics::block_intersects_player(&self.clients[ci].state, at));
             if let Some(ci) = struck {
@@ -319,10 +286,8 @@ impl Server {
                 }
                 continue;
             }
-            if let Some(old) = self.world.block(at)
-                && let Some(i) = item::drop_for(old, None)
-            {
-                self.drop_block_item(at + IVec3::Y, ItemStack::new(i, 1));
+            if let Some(old) = self.world.block(at) {
+                self.drop_from(at, old, None);
             }
             self.set_blocks(&[(at, a.block)]);
         }
@@ -367,18 +332,21 @@ impl Server {
 
     /// Lets undermined and overly steep ground slide.
     pub(crate) fn tick_ground(&mut self) {
-        self.tick_flow();
         self.tick_airborne();
         let mut seen: FxHashSet<IVec3> = FxHashSet::default();
         let mut falls = Vec::new();
-        for _ in 0..600 {
-            let Some(p) = self.sim.as_mut().unwrap().loose.pop_front() else { break };
+        // Looking is cheap; it's the falling that has to be spread out.
+        for _ in 0..20_000 {
+            if falls.len() >= 400 {
+                break;
+            }
+            let Some(p) = self.sim.loose.pop_front() else { break };
             if !seen.insert(p) {
                 continue;
             }
             let Some(to) = self.slides_to(p) else { continue };
             let b = self.world.block(p).unwrap();
-            let b = if b == blocks::GRASS { blocks::DIRT } else { b };
+            let b = if b == blocks::GRASS || b.is_tilled() { blocks::DIRT } else { b };
             self.set_blocks(&[(p, blocks::AIR)]);
             falls.push(self.let_fall(p, to, b, false));
             self.pop_unsupported(p, true);
@@ -443,8 +411,8 @@ mod tests {
     #[test]
     fn floating_blocks_and_undercut_walls_fail() {
         assert_eq!(unsupported(&build([(9, 5, 9, PLANKS)]), |p| p.y < 0).len(), 1);
-        // A wire can hang off a wall but can't hold one up.
-        let c = build([(0, 5, 0, WIRE), (1, 5, 0, STONE)]);
+        // A rope can hang off a wall but can't hold one up.
+        let c = build([(0, 5, 0, ROPE), (1, 5, 0, STONE)]);
         assert_eq!(unsupported(&c, |p| p.x < 0), vec![IVec3::new(1, 5, 0)]);
     }
 }

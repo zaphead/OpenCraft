@@ -16,6 +16,11 @@ pub const MAIN: usize = 27;
 pub const SLOTS: usize = HOTBAR + MAIN;
 pub const GRID: usize = 9;
 pub const CHEST: usize = 27;
+/// Slots of a furnace: what goes in, what burns, and what comes out.
+pub const FURNACE: usize = 3;
+pub const FURNACE_IN: usize = 0;
+pub const FURNACE_FUEL: usize = 1;
+pub const FURNACE_OUT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStack {
@@ -62,12 +67,14 @@ pub enum Window {
     /// A chest at a position. Its contents are lent to the inventory of
     /// whoever has it open.
     Chest(IVec3),
+    /// A furnace at a position, lent the same way.
+    Furnace(IVec3),
 }
 
 impl Window {
     pub fn grid_width(&self) -> usize {
         match self {
-            Window::None | Window::Chest(_) => 0,
+            Window::None | Window::Chest(_) | Window::Furnace(_) => 0,
             Window::Inventory => 2,
             Window::CraftingTable(_) => 3,
         }
@@ -83,7 +90,7 @@ pub enum SlotRef {
     Grid(u8),
     /// Crafting output.
     Output,
-    /// Slot of the open chest.
+    /// Slot of the open chest or furnace.
     Chest(u8),
 }
 
@@ -132,8 +139,7 @@ pub struct Inventory {
     /// The open window's crafting grid (2×2 uses the first four cells).
     pub grid: Vec<Slot>,
     pub window: Window,
-    /// Contents of the open chest (empty when none is).
-    #[serde(default)]
+    /// Contents of the open chest or furnace (empty when none is).
     pub chest: Vec<Slot>,
 }
 
@@ -217,6 +223,19 @@ impl Inventory {
             SlotRef::Grid(i) => self.window != Window::None && (i as usize) < self.grid_len(),
             SlotRef::Output => self.window.grid_width() > 0,
             SlotRef::Chest(i) => (i as usize) < self.chest.len(),
+        }
+    }
+
+    /// Whether `stack` may be put into a slot. Anything can be taken out.
+    fn accepts(&self, r: SlotRef, stack: &ItemStack) -> bool {
+        match (self.window, r) {
+            (_, SlotRef::Output) => false,
+            (Window::Furnace(_), SlotRef::Chest(i)) => match i as usize {
+                FURNACE_IN => recipe::smelt(stack.item).is_some(),
+                FURNACE_FUEL => recipe::fuel(stack.item).is_some(),
+                _ => false,
+            },
+            _ => true,
         }
     }
 
@@ -364,6 +383,9 @@ impl Inventory {
                     } else {
                         let a = self.slot(slot);
                         let b = self.slot(h);
+                        if b.is_some_and(|b| !self.accepts(slot, &b)) {
+                            return dropped;
+                        }
                         *self.slot_mut(slot).unwrap() = b;
                         *self.slot_mut(h).unwrap() = a;
                     }
@@ -486,6 +508,26 @@ impl Inventory {
             return;
         }
         let cursor = self.cursor;
+        if let Some(c) = cursor
+            && !self.accepts(slot, &c)
+        {
+            // Only take from it, onto what's already in hand.
+            let mut hand = c;
+            if let Some(cell) = self.slot_mut(slot)
+                && let Some(s) = cell
+                && hand.stacks_with(s)
+                && hand.room() > 0
+            {
+                let n = hand.room().min(s.count);
+                hand.count += n;
+                s.count -= n;
+                if s.count == 0 {
+                    *cell = None;
+                }
+                self.cursor = Some(hand);
+            }
+            return;
+        }
         let Some(current) = self.slot_mut(slot).map(|c| *c) else { return };
         let (cell, cursor) = match (button, cursor, current) {
             (_, None, None) => return,
@@ -541,7 +583,14 @@ impl Inventory {
             SlotRef::Inv(i) => {
                 let i = i as usize;
                 let Some(s) = self.slots[i].take() else { return };
-                if !self.chest.is_empty() {
+                if let Window::Furnace(_) = self.window {
+                    // To be smelted if it can be, or else to burn.
+                    let to = [FURNACE_IN, FURNACE_FUEL].into_iter().find(|c| self.accepts(SlotRef::Chest(*c as u8), &s));
+                    if let Some(c) = to.filter(|c| *c < self.chest.len()) {
+                        self.slots[i] = Self::insert_slots(&mut self.chest[c..=c], s);
+                        return;
+                    }
+                } else if !self.chest.is_empty() {
                     self.slots[i] = Self::insert_slots(&mut self.chest, s);
                     return;
                 }
@@ -588,7 +637,7 @@ impl Inventory {
         let Some(c) = self.cursor else { return };
         let mut targets: Vec<SlotRef> = Vec::new();
         for &r in slots {
-            if r == SlotRef::Output || !self.valid(r) || targets.contains(&r) {
+            if !self.accepts(r, &c) || !self.valid(r) || targets.contains(&r) {
                 continue;
             }
             match self.slot(r) {
@@ -760,5 +809,30 @@ mod tests {
         inv.apply(&InvAction::Swap { slot: SlotRef::Grid(8), hotbar: 0 }, GameMode::Survival);
         assert_eq!(inv.slots[0], Some(stack("dirt", 1)));
         assert_eq!(inv.cursor, None);
+    }
+
+    #[test]
+    fn furnace_slots_only_take_what_belongs_in_them() {
+        let mut inv = Inventory { chest: vec![None; FURNACE], window: Window::Furnace(IVec3::ZERO), ..Default::default() };
+        inv.slots[0] = Some(stack("raw_iron", 5));
+        inv.slots[1] = Some(stack("coal", 9));
+        inv.slots[2] = Some(stack("dirt", 3));
+        for i in 0..3 {
+            inv.apply(&InvAction::Click { slot: SlotRef::Inv(i), button: Button::Left, shift: true }, GameMode::Survival);
+        }
+        assert_eq!((inv.chest[FURNACE_IN], inv.chest[FURNACE_FUEL]), (Some(stack("raw_iron", 5)), Some(stack("coal", 9))));
+        assert_eq!(inv.count(item("dirt")), 3, "dirt stays with you");
+        inv.cursor = Some(stack("dirt", 1));
+        for i in 0..3 {
+            click(&mut inv, SlotRef::Chest(i), Button::Left);
+        }
+        assert_eq!(inv.cursor, Some(stack("dirt", 1)));
+        // What came out can be gathered onto more of the same, not put back.
+        inv.chest[FURNACE_OUT] = Some(stack("iron", 4));
+        inv.cursor = Some(stack("iron", 2));
+        click(&mut inv, SlotRef::Chest(FURNACE_OUT as u8), Button::Left);
+        assert_eq!((inv.cursor, inv.chest[FURNACE_OUT]), (Some(stack("iron", 6)), None));
+        click(&mut inv, SlotRef::Chest(FURNACE_OUT as u8), Button::Left);
+        assert_eq!(inv.cursor, Some(stack("iron", 6)));
     }
 }

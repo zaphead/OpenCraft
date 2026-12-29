@@ -1,38 +1,38 @@
-//! Blocks that move: those falling from one place to another, and machine
-//! parts that turn.
+//! Blocks that move: those falling from one place to another, and the old
+//! mill's wheel.
 
 use std::f32::consts::TAU;
 use std::time::Instant;
 
 use glam::{DVec3, IVec3, Vec3};
 use oc_core::world::{BlockAccess, VoxelWorld};
-use oc_core::{BlockId, ChunkPos, FACE_DIRS, blocks};
+use oc_core::block::RenderLayer;
+use oc_core::{BlockId, ChunkPos, blocks};
 use oc_protocol::Fall;
 use rustc_hash::FxHashMap;
 
-use crate::fx::{ItemArt, light_at};
-use crate::render::{BOX_BLOCK, BoxInstance, ModelBatch, ModelInstance};
-use crate::shore::push_block;
+use crate::fx::{ItemArt, light_at, part_tex};
+use crate::render::{BOX_BLOCK, BOX_PART, BoxInstance, ModelBatch, ModelInstance};
 
-/// Turning parts further off than this aren't drawn.
+/// Wheels further off than this aren't drawn.
 const RANGE: f64 = 140.0;
+/// How fast they turn, in turns a second.
+const SPEED: f32 = 0.07;
 /// How long a landed block waits for the world to catch up.
 const LINGER: f32 = 0.3;
 
 #[derive(Default)]
 pub struct Moving {
     falls: Vec<(Fall, Instant)>,
-    /// Turning parts of each loaded chunk, found while meshing.
-    parts: FxHashMap<ChunkPos, Vec<(IVec3, BlockId)>>,
-    /// Revolutions per second, as the server says.
-    speeds: FxHashMap<IVec3, f32>,
-    /// How far round each part is, in turns.
-    phases: FxHashMap<IVec3, f32>,
+    /// The wheels of each loaded chunk, found while meshing.
+    wheels: FxHashMap<ChunkPos, Vec<IVec3>>,
+    /// How far round they are, in turns.
+    phase: f32,
 }
 
 /// Parts drawn here instead of in the chunk's mesh.
 pub fn turns_visibly(b: BlockId) -> bool {
-    matches!(b, blocks::SHAFT | blocks::GEAR | blocks::CRANK | blocks::WATER_WHEEL)
+    b == blocks::WATER_WHEEL
 }
 
 /// How far down a block is after `t` (0..=1) of its fall.
@@ -46,20 +46,16 @@ impl Moving {
         self.falls.extend(falls.into_iter().map(|f| (f, now)));
     }
 
-    pub fn set_parts(&mut self, pos: ChunkPos, list: Vec<(IVec3, BlockId)>) {
+    pub fn set_wheels(&mut self, pos: ChunkPos, list: Vec<IVec3>) {
         if list.is_empty() {
-            self.parts.remove(&pos);
+            self.wheels.remove(&pos);
         } else {
-            self.parts.insert(pos, list);
+            self.wheels.insert(pos, list);
         }
     }
 
     pub fn forget(&mut self, pos: ChunkPos) {
-        self.parts.remove(&pos);
-    }
-
-    pub fn set_speeds(&mut self, list: Vec<(IVec3, f32)>) {
-        self.speeds = list.into_iter().collect();
+        self.wheels.remove(&pos);
     }
 
     pub fn update(&mut self, dt: f32, world: &VoxelWorld) {
@@ -67,10 +63,7 @@ impl Moving {
             let over = at.elapsed().as_secs_f32() - secs(f);
             over < 0.0 || over < LINGER && world.block(f.to).is_some_and(|b| !b.def().solid)
         });
-        for (p, v) in &self.speeds {
-            let a = self.phases.entry(*p).or_default();
-            *a = (*a + v * dt).fract();
-        }
+        self.phase = (self.phase + SPEED * dt).fract();
     }
 
     pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3) {
@@ -79,24 +72,17 @@ impl Moving {
             let (from, to) = (f.from.as_dvec3(), f.to.as_dvec3());
             // Over the edge first, then down.
             let aside = (t * 4.0).min(1.0);
-            let sinking = world.sea.surface(f.from) > from.y;
+            let sinking = world.block(f.from).is_some_and(|b| b.is_water());
             let y = from.y + (to.y - from.y) * drop_curve(t, sinking);
             let p = DVec3::new(from.x + (to.x - from.x) * aside, y, from.z + (to.z - from.z) * aside);
             let light = light_at(world, p + DVec3::new(0.5, 1.1, 0.5)).max(light_at(world, p + DVec3::splat(0.5)));
             push_block(out, art, f.block, (p - eye).as_vec3(), light);
         }
-        for (p, b) in self.parts.values().flatten() {
+        for p in self.wheels.values().flatten() {
             let mid = p.as_dvec3() + 0.5;
-            if mid.distance_squared(eye) > RANGE * RANGE {
-                continue;
-            }
-            let turn = self.phases.get(p).copied().unwrap_or(0.0) * TAU;
-            let d = Draw { at: (mid - eye).as_vec3(), light: light_at(world, mid) };
-            match *b {
-                blocks::WATER_WHEEL => d.wheel(out, art, wheel_size(world, *p), wheel_axis(world, *p), turn),
-                blocks::GEAR => d.gear(out, art, main_axis(world, *p), turn),
-                blocks::CRANK => d.crank(out, art, turn),
-                _ => d.shaft(out, art, |i| turning(world, *p + FACE_DIRS[i]), turn),
+            if mid.distance_squared(eye) < RANGE * RANGE {
+                let d = Draw { at: (mid - eye).as_vec3(), light: light_at(world, mid) };
+                d.wheel(out, art, wheel_size(world, *p), wheel_axis(world, *p), self.phase * TAU);
             }
         }
     }
@@ -106,20 +92,10 @@ fn secs(f: &Fall) -> f32 {
     f.ticks as f32 / 20.0
 }
 
-fn turning(world: &VoxelWorld, p: IVec3) -> bool {
-    world.block(p).is_some_and(|b| b.turns())
-}
-
-/// The way a part's axle runs: towards what it's joined to.
-fn main_axis(world: &VoxelWorld, p: IVec3) -> Vec3 {
-    let joined = |d: usize| turning(world, p + FACE_DIRS[d]) as u8 + turning(world, p + FACE_DIRS[d + 1]) as u8;
-    let best = [0usize, 2, 4].into_iter().max_by_key(|d| (joined(*d), *d == 2)).unwrap();
-    FACE_DIRS[best].as_vec3()
-}
-
 /// Wheels always stand upright.
 fn wheel_axis(world: &VoxelWorld, p: IVec3) -> Vec3 {
-    let along = |d: IVec3| turning(world, p + d) || turning(world, p - d);
+    let axle = |p: IVec3| world.block(p).is_some_and(|b| b.is_log());
+    let along = |d: IVec3| axle(p + d) || axle(p - d);
     if along(IVec3::X) && !along(IVec3::Z) { Vec3::X } else { Vec3::Z }
 }
 
@@ -157,7 +133,7 @@ impl Draw {
 
     fn wheel(&self, out: &mut ModelBatch, art: &ItemArt, r: f32, axis: Vec3, turn: f32) {
         let wood = texture(art, blocks::WATER_WHEEL);
-        let dark = texture(art, blocks::GEAR);
+        let dark = texture(art, blocks::HARDWOOD_PLANKS);
         let across = axis.cross(Vec3::Y);
         let n = if r > 2.0 { 12 } else { 8 };
         let k = (r / 2.4).max(0.3);
@@ -177,63 +153,21 @@ impl Draw {
             self.bar(out, wood, dir * r * 0.88, dir * r * 0.12, axis * 0.42, 0.045);
         }
     }
+}
 
-    fn gear(&self, out: &mut ModelBatch, art: &ItemArt, axis: Vec3, turn: f32) {
-        let wood = texture(art, blocks::GEAR);
-        let shaft = texture(art, blocks::SHAFT);
-        let u = if axis.y.abs() > 0.5 { Vec3::X } else { Vec3::Y };
-        let v = axis.cross(u);
-        self.bar(out, shaft, Vec3::ZERO, axis * 0.5, u * 0.125, 0.125);
-        for i in 0..8 {
-            let a = turn + i as f32 * TAU / 8.0;
-            let dir = u * a.cos() + v * a.sin();
-            let tan = u * -a.sin() + v * a.cos();
-            if i < 2 {
-                self.bar(out, wood, Vec3::ZERO, dir * 0.36, tan * 0.36, 0.11 + i as f32 * 0.005);
-            }
-            self.bar(out, wood, dir * 0.42, dir * 0.08, tan * 0.06, 0.1);
-        }
+/// One block of something that moves, as boxes; `at` is its lower corner,
+/// relative to the camera.
+pub fn push_block(out: &mut ModelBatch, art: &ItemArt, block: BlockId, at: Vec3, light: u32) {
+    if block.def().layer == RenderLayer::Invisible {
+        return;
     }
-
-    fn crank(&self, out: &mut ModelBatch, art: &ItemArt, turn: f32) {
-        let shaft = texture(art, blocks::SHAFT);
-        let wood = texture(art, blocks::GEAR);
-        let (dir, tan) = (Vec3::new(turn.cos(), 0.0, turn.sin()), Vec3::new(-turn.sin(), 0.0, turn.cos()));
-        self.bar(out, shaft, Vec3::Y * -0.15, Vec3::Y * 0.35, dir * 0.1, 0.1);
-        self.bar(out, wood, Vec3::Y * 0.2 + dir * 0.2, dir * 0.3, tan * 0.08, 0.06);
-        self.bar(out, shaft, Vec3::Y * 0.36 + dir * 0.42, Vec3::Y * 0.14, dir * 0.06, 0.06);
-    }
-
-    /// An axle reaching towards each part it's joined to; standing alone it
-    /// runs through the block upright.
-    fn shaft(&self, out: &mut ModelBatch, art: &ItemArt, joined: impl Fn(usize) -> bool, turn: f32) {
-        let tex = texture(art, blocks::SHAFT);
-        let ends: Vec<usize> = (0..6).filter(|i| joined(*i)).collect();
-        let mut run = |from: Vec3, to: Vec3| {
-            let axis = (to - from).normalize();
-            let u = if axis.y.abs() > 0.5 { Vec3::X } else { Vec3::Y };
-            let v = axis.cross(u);
-            let side = u * turn.cos() + v * turn.sin();
-            self.bar(out, tex, (from + to) * 0.5, (to - from) * 0.5, side * 0.125, 0.125);
-        };
-        match ends[..] {
-            [] => run(Vec3::Y * -0.5, Vec3::Y * 0.5),
-            [d] => {
-                let v = FACE_DIRS[d].as_vec3() * 0.5;
-                run(-v, v);
-            }
-            _ => {
-                for a in [0usize, 2, 4] {
-                    let v = FACE_DIRS[a].as_vec3() * 0.5;
-                    match (joined(a), joined(a + 1)) {
-                        (true, true) => run(-v, v),
-                        (true, false) => run(Vec3::ZERO, v),
-                        (false, true) => run(-v, Vec3::ZERO),
-                        _ => {}
-                    }
-                }
-            }
-        }
+    let layers = texture(art, block);
+    for &(lo, hi) in block.boxes_at(|_| blocks::AIR).iter() {
+        let v = |c: &[u8; 3]| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 16.0;
+        let half = (v(&hi) - v(&lo)) * 0.5;
+        let [size, low] = part_tex((lo, hi));
+        let axes = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z];
+        out.boxes.push(BoxInstance::new(at + v(&lo) + half, axes, light, [BOX_PART, layers, size, low]));
     }
 }
 
@@ -268,9 +202,6 @@ mod tests {
         let d = Draw { at: Vec3::ZERO, light: 0 };
         let art = ItemArt::default();
         d.wheel(&mut out, &art, 2.4, Vec3::X, 0.3);
-        d.gear(&mut out, &art, Vec3::Y, 1.0);
-        d.crank(&mut out, &art, 2.0);
-        d.shaft(&mut out, &art, |i| i < 3, 0.4);
         for b in &out.boxes {
             let [u, v, w] = b.axes.map(|a| Vec3::new(a[0], a[1], a[2]));
             assert!(u.cross(v).dot(w) > 0.0);

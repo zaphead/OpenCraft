@@ -12,6 +12,7 @@ path = "src/main.rs"
 oc-core.workspace = true
 oc-protocol.workspace = true
 oc-server.workspace = true
+oc-worldgen.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
@@ -32,7 +33,6 @@ serde_json.workspace = true
 arboard = { version = "3", default-features = false }
 
 [dev-dependencies]
-oc-worldgen.workspace = true
 tempfile = "3"
 
 [lints]

@@ -47,6 +47,7 @@ pub struct AppOptions {
     pub open_screen: Option<String>,
     pub hold_attack: bool,
     pub hold_forward: bool,
+    pub glide: bool,
     pub drop: u32,
     pub camera: Option<crate::camera::CameraMode>,
     pub look: Option<(f32, f32)>,
@@ -224,7 +225,6 @@ impl App {
             worker_threads: self.opts.gen_threads,
             autosave_interval: Duration::from_secs(30),
             game_mode: req.mode,
-            kind: req.kind,
         })?;
         let workers = Workers::new(self.opts.client_threads, gfx.table.clone());
         let mut game = Game::new(server.connect(), Arc::clone(&server.stats), &self.settings, workers, Arc::clone(&gfx.art));
@@ -398,6 +398,11 @@ impl App {
         // Game first, with controls only when nothing is in front of it.
         // Automated captures never grab the mouse but still play.
         let controls = self.menus.is_empty() && (self.grabbed || self.capture.is_some());
+        if self.opts.glide
+            && let (Some(sess), crate::settings::Binding::Key(k)) = (&self.session, self.settings.binding(crate::settings::Action::Jump))
+        {
+            self.input.key(k, sess.game.falling(), false);
+        }
         if let Some(sess) = &mut self.session
             && sess.game.is_idle()
         {
@@ -518,7 +523,6 @@ impl App {
                     ui: &self.ui,
                     world: None,
                     held_light: None,
-                    sea: None,
                     far: None,
                     loaded: glam::Vec3::ZERO,
                 };
