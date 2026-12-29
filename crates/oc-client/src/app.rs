@@ -41,6 +41,8 @@ pub struct AppOptions {
     /// Automated capture: write this file, then exit.
     pub screenshot: Option<PathBuf>,
     pub screenshot_delay: f32,
+    /// Draw into an image this size, with the window hidden.
+    pub offscreen: Option<(u32, u32)>,
     /// Screens to open on top at startup (for captures and quick access).
     pub open_menu: Option<String>,
     pub open_console: Option<String>,
@@ -166,12 +168,18 @@ impl App {
             // The click that focuses the window must not press a button.
             attrs = attrs.with_accepts_first_mouse(false);
         }
+        if self.opts.offscreen.is_some() {
+            attrs = attrs.with_visible(false);
+        }
         if self.settings.fullscreen && self.capture.is_none() {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
         let texture_set = textures::generate();
-        let renderer = pollster::block_on(Renderer::new(Arc::clone(&window), self.settings.vsync, &texture_set, self.settings.lighting))?;
+        let mut renderer = pollster::block_on(Renderer::new(Arc::clone(&window), self.settings.vsync, &texture_set, self.settings.lighting))?;
+        if let Some((w, h)) = self.opts.offscreen {
+            renderer.go_offscreen(w, h);
+        }
         let table = BlockTable::new(|name| texture_set.layer(name));
         let art = Arc::new(ItemArt::new(&texture_set));
         let gpu = GpuInfo { present_mode: format!("{:?}", renderer.present_mode()), adapter: renderer.adapter_summary() };
@@ -633,7 +641,9 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if let Some(g) = &mut self.gfx {
+                if self.opts.offscreen.is_none()
+                    && let Some(g) = &mut self.gfx
+                {
                     g.renderer.resize(size.width, size.height);
                     self.pacing.refresh = refresh_period(&g.window);
                 }
@@ -717,6 +727,18 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(g) = &self.gfx else { return };
+        if self.opts.offscreen.is_some() {
+            // Hidden windows are never asked to redraw.
+            el.set_control_flow(ControlFlow::Poll);
+            if let Err(e) = self.frame() {
+                self.error = Some(e);
+                self.exit_requested = true;
+            }
+            if self.exit_requested {
+                el.exit();
+            }
+            return;
+        }
         // Hidden behind other windows: tick slowly instead of rendering
         // frames nobody sees.
         let period = if self.occluded && self.capture.is_none() {

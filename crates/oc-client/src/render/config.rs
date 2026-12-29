@@ -1,51 +1,43 @@
-//! Lighting quality: presets from Potato (the cheap forward renderer) to
-//! Ultra, plus individual toggles for each heavy technique.
+//! Lighting quality. Sun, moon and torch shadows are part of the game, so
+//! every setting draws them; what can be turned off is only there to look
+//! nice.
 
 use serde::{Deserialize, Serialize};
 
+// The aliases are what settings files called presets before there were two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Preset {
-    Potato,
-    Low,
-    Medium,
-    High,
-    Ultra,
+    #[serde(alias = "Potato", alias = "Low", alias = "Medium")]
+    Fast,
+    #[serde(alias = "High", alias = "Ultra")]
+    Fancy,
     Custom,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 5] = [Preset::Potato, Preset::Low, Preset::Medium, Preset::High, Preset::Ultra];
+    pub const ALL: [Preset; 2] = [Preset::Fast, Preset::Fancy];
 
-    /// The next preset when cycling; Custom continues from Potato.
+    /// The other preset; Custom continues from Fast.
     pub fn next(self) -> Self {
         match self {
-            Preset::Potato => Preset::Low,
-            Preset::Low => Preset::Medium,
-            Preset::Medium => Preset::High,
-            Preset::High => Preset::Ultra,
-            Preset::Ultra | Preset::Custom => Preset::Potato,
+            Preset::Fast => Preset::Fancy,
+            Preset::Fancy | Preset::Custom => Preset::Fast,
         }
     }
 
     /// One line on what the preset does, for the settings page.
     pub fn blurb(self) -> &'static str {
         match self {
-            Preset::Potato => "Classic flood-fill light only. Fastest.",
-            Preset::Low => "Adds HDR, glow and eye adaptation.",
-            Preset::Medium => "Adds ray-traced sun and moon shadows.",
-            Preset::High => "Adds torch shadows and light shafts.",
-            Preset::Ultra => "Full-resolution tracing, finer light shafts.",
+            Preset::Fast => "Real shadows from the sun, moon and every flame.",
+            Preset::Fancy => "Adds light rays through the trees, glow and distant grass.",
             Preset::Custom => "Your own mix of the options below.",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Preset::Potato => "Potato",
-            Preset::Low => "Low",
-            Preset::Medium => "Medium",
-            Preset::High => "High",
-            Preset::Ultra => "Ultra",
+            Preset::Fast => "Fast",
+            Preset::Fancy => "Fancy",
             Preset::Custom => "Custom",
         }
     }
@@ -80,18 +72,12 @@ impl Shafts {
 #[serde(default)]
 pub struct LightingConfig {
     pub preset: Preset,
-    /// Render in high dynamic range, then tonemap.
-    pub hdr: bool,
-    /// Bright light bleeds a soft glow (needs HDR).
+    /// Bright light bleeds a soft glow.
     pub bloom: bool,
-    /// Eyes adjust to the dark and to bright daylight (needs HDR).
+    /// Eyes adjust to the dark and to bright daylight.
     pub auto_exposure: bool,
-    /// Ray-traced sun and moon shadows.
-    pub sun_shadows: bool,
-    /// Ray-traced shadows from torches and other lights near you.
-    pub torch_shadows: bool,
-    /// A light-emitting block in your hand lights its surroundings.
-    pub held_light: bool,
+    /// Grass and flowers are drawn twice as far off.
+    pub far_plants: bool,
     pub shafts: Shafts,
     /// Trace lighting for every pixel instead of every fourth.
     pub full_res: bool,
@@ -99,36 +85,21 @@ pub struct LightingConfig {
 
 impl Default for LightingConfig {
     fn default() -> Self {
-        Self::preset(Preset::High)
+        Self::preset(Preset::Fancy)
     }
 }
 
 impl LightingConfig {
     pub fn preset(p: Preset) -> Self {
-        let base = Self {
+        let fancy = p == Preset::Fancy;
+        Self {
             preset: p,
-            hdr: false,
-            bloom: false,
-            auto_exposure: false,
-            sun_shadows: false,
-            torch_shadows: false,
-            held_light: true,
-            shafts: Shafts::Off,
+            bloom: fancy,
+            auto_exposure: true,
+            far_plants: fancy,
+            shafts: if fancy { Shafts::Low } else { Shafts::Off },
             full_res: false,
-        };
-        match p {
-            Preset::Potato | Preset::Custom => base,
-            Preset::Low => Self { hdr: true, bloom: true, auto_exposure: true, ..base },
-            Preset::Medium => Self { sun_shadows: true, ..Self::preset(Preset::Low) },
-            Preset::High => Self { torch_shadows: true, shafts: Shafts::Low, ..Self::preset(Preset::Medium) },
-            Preset::Ultra => Self { shafts: Shafts::High, full_res: true, ..Self::preset(Preset::High) },
         }
-        .with_preset(p)
-    }
-
-    fn with_preset(mut self, p: Preset) -> Self {
-        self.preset = p;
-        self
     }
 
     /// The matching preset, or Custom.
@@ -140,43 +111,10 @@ impl LightingConfig {
         self
     }
 
-    /// Settings as rendered: techniques that need HDR turn it on.
-    pub fn effective(mut self) -> Self {
-        if self.traces() || self.bloom || self.auto_exposure {
-            self.hdr = true;
-        }
-        if !self.hdr {
-            self.bloom = false;
-            self.auto_exposure = false;
-        }
-        self
-    }
-
-    /// Keeps options consistent after `changed_hdr` flipped HDR or another
-    /// option changed: turning HDR off turns off everything that needs it,
-    /// and turning one of those on turns HDR on. Then re-detects the preset.
-    pub fn resolve(mut self, changed_hdr: bool) -> Self {
-        if changed_hdr && !self.hdr {
-            self.bloom = false;
-            self.auto_exposure = false;
-            self.sun_shadows = false;
-            self.torch_shadows = false;
-            self.shafts = Shafts::Off;
-            self.full_res = false;
-        } else if self.traces() || self.bloom || self.auto_exposure {
-            self.hdr = true;
-        }
-        self.detect_preset()
-    }
-
-    /// Lighting is resolved in a separate pass over a G-buffer.
-    pub fn deferred(&self) -> bool {
-        self.sun_shadows || self.torch_shadows
-    }
-
-    /// Something ray-traces against the voxel grid.
-    pub fn traces(&self) -> bool {
-        self.deferred() || self.shafts != Shafts::Off
+    /// As read from a settings file, where a preset's name counts for more
+    /// than the options it stood for when the file was written.
+    pub fn loaded(self) -> Self {
+        if self.preset == Preset::Custom { self.detect_preset() } else { Self::preset(self.preset) }
     }
 }
 
@@ -185,38 +123,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_keeps_dependencies_consistent() {
-        // HDR off takes everything that needs it with it: that's Potato.
-        let off = LightingConfig { hdr: false, ..LightingConfig::preset(Preset::Ultra) }.resolve(true);
-        assert_eq!(off.preset, Preset::Potato);
-        // Turning on a traced option turns HDR back on.
-        let on = LightingConfig { sun_shadows: true, ..LightingConfig::preset(Preset::Potato) }.resolve(false);
-        assert!(on.hdr);
-        assert_eq!(on.preset, Preset::Custom);
-        // Cycling reaches every preset and comes back round.
-        let mut p = Preset::Custom;
-        for _ in 0..5 {
-            p = p.next();
-        }
-        assert_eq!(p, Preset::Ultra);
-        assert_eq!(p.next(), Preset::Potato);
-    }
-
-    #[test]
     fn presets_round_trip_and_custom_is_detected() {
         for p in Preset::ALL {
             assert_eq!(LightingConfig::preset(p).detect_preset().preset, p);
         }
-        let mut c = LightingConfig::preset(Preset::Medium);
-        c.torch_shadows = true;
+        let c = LightingConfig { full_res: true, ..LightingConfig::preset(Preset::Fancy) };
         assert_eq!(c.detect_preset().preset, Preset::Custom);
+        assert_eq!(Preset::Custom.next(), Preset::Fast);
+        assert_eq!(Preset::Fast.next().next(), Preset::Fast);
     }
 
     #[test]
-    fn heavy_techniques_imply_hdr() {
-        let c = LightingConfig { hdr: false, ..LightingConfig::preset(Preset::Medium) }.effective();
-        assert!(c.hdr && c.deferred());
-        let p = LightingConfig::preset(Preset::Potato).effective();
-        assert!(!p.hdr && !p.traces() && p.held_light);
+    fn older_settings_files_still_load() {
+        let old = |name: &str, bloom: bool| {
+            let text = format!(
+                r#"{{"preset":"{name}","hdr":true,"bloom":{bloom},"auto_exposure":false,"sun_shadows":false,"torch_shadows":false,"held_light":true,"shafts":"Off","full_res":false}}"#
+            );
+            serde_json::from_str::<LightingConfig>(&text).unwrap().loaded()
+        };
+        assert_eq!(old("Potato", false), LightingConfig::preset(Preset::Fast));
+        assert_eq!(old("Ultra", true), LightingConfig::preset(Preset::Fancy));
+        let custom = old("Custom", true);
+        assert!(custom.preset == Preset::Custom && custom.bloom && !custom.auto_exposure);
     }
 }

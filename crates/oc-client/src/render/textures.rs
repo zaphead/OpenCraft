@@ -96,18 +96,74 @@ fn bricks(x: u32, y: u32) -> Rgba {
     pal(&[0x7A3E32, 0x8B4A3C, 0x9B5747, 0xAA6554, 0xB87563], 0.25 + rnd(off / 8, row, 142) * 0.45 + lift)
 }
 
-/// A stick standing in columns 7..9, rows 6..16, with a flame in rows 6..9.
-/// Torch geometry maps its faces onto exactly this region.
+/// A flame's four drawings, from dark orange edges to a pale heart.
+const FLAMES: [[&[u8; 8]; 8]; 4] = [
+    [b"...r....", b"...rr...", b"..rro...", b"..royr..", b".roywor.", b".roywwr.", b"..oywo..", b"...oo..."],
+    [b"....r...", b"...r....", b"...orr..", b"..roor..", b"..oywor.", b".roywwo.", b".roywor.", b"..ooo..."],
+    [b".....r..", b"..r.....", b"..rrr...", b".rroor..", b".royyor.", b".rowwyo.", b"..owwo..", b"...oo..."],
+    [b"...r....", b"....r...", b"..r.rr..", b"..rror..", b".rowyor.", b".rowwyr.", b"..oywo..", b"...oo..."],
+];
+
+fn flame_px(frame: usize, x: u32, y: u32) -> Rgba {
+    match FLAMES[frame][y as usize][x as usize] {
+        b'r' => [0.93, 0.40, 0.09, 1.0],
+        b'o' => [0.98, 0.58, 0.16, 1.0],
+        b'y' => [1.0, 0.80, 0.33, 1.0],
+        b'w' => [1.0, 0.95, 0.70, 1.0],
+        _ => [0.0; 4],
+    }
+}
+
+fn flame<const F: usize>(x: u32, y: u32) -> Rgba {
+    flame_px(F, x / 2, y / 2)
+}
+
+/// A torch's wood and head, `up` rows from its foot: a knotty stick, then a
+/// scorched rag bound with twine.
+fn torch_wood(x: u32, up: u32) -> Rgba {
+    let r = rnd(x, up, 141);
+    match up {
+        0..7 => shade([0.40, 0.28, 0.17], if r > 0.8 { 0.62 } else { 0.82 + r * 0.3 }),
+        // Twine, then cloth, blacker towards the fire.
+        7 => shade([0.55, 0.44, 0.29], 0.75 + r * 0.3),
+        8 => shade([0.30, 0.22, 0.17], 0.7 + r * 0.5),
+        _ if r > 0.72 => [0.95, 0.45, 0.12, 1.0],
+        _ => shade([0.17, 0.13, 0.11], 0.7 + r * 0.6),
+    }
+}
+
+fn torch_side(x: u32, y: u32) -> Rgba {
+    torch_wood(x, 15 - y)
+}
+
+/// The same for wall torches, whose foot is two pixels up.
+fn wall_torch_side(x: u32, y: u32) -> Rgba {
+    torch_wood(x, 13u32.saturating_sub(y))
+}
+
+fn torch_top(x: u32, y: u32) -> Rgba {
+    if rnd(x, y, 143) > 0.55 { [0.97, 0.52, 0.14, 1.0] } else { [0.16, 0.12, 0.10, 1.0] }
+}
+
+/// The row a torch's head starts on in its drawing, under the flame.
+pub const TORCH_HEAD: u32 = 6;
+
+/// The torch as an item, alight. Its 3D model is extruded from the wood.
 fn torch(x: u32, y: u32) -> Rgba {
-    if !(7..9).contains(&x) || y < 6 {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
-    match y {
-        6 => [1.0, 0.97, 0.78, 1.0],
-        7 => if x == 7 { [1.0, 0.86, 0.38, 1.0] } else { [1.0, 0.93, 0.6, 1.0] },
-        8 => [0.98, 0.62, 0.18, 1.0],
-        _ => shade([0.42, 0.29, 0.16], if x == 7 { 0.85 } else { 1.0 } * (0.9 + rnd(x, y, 141) * 0.15)),
-    }
+    let half = match y {
+        0..TORCH_HEAD => return if (4..12).contains(&x) { flame_px(0, x - 4, y + 1) } else { [0.0; 4] },
+        TORCH_HEAD..9 => 2,
+        _ => 1,
+    };
+    if (8 - half..8 + half).contains(&x) { torch_wood(x, 15 - y) } else { [0.0; 4] }
+}
+
+fn smoke(x: u32, y: u32) -> Rgba {
+    shade([0.34, 0.32, 0.31], 0.75 + rnd(x, y, 144) * 0.5)
+}
+
+fn spark(x: u32, y: u32) -> Rgba {
+    if rnd(x / 4, y / 4, 145) > 0.5 { [1.0, 0.78, 0.30, 1.0] } else { [1.0, 0.52, 0.14, 1.0] }
 }
 
 /// Crystal: large slanted facets of slightly different brightness, split by
@@ -248,7 +304,8 @@ fn missing(x: u32, y: u32) -> Rgba {
 
 /// Textures whose alpha is a hard mask (rendered with alpha test).
 fn is_cutout(name: &str) -> bool {
-    matches!(name, "glass" | "torch" | "lantern")
+    matches!(name, "glass" | "lantern" | "torch")
+        || name.starts_with("flame_")
         || oc_core::BlockId::all().any(|b| (b.def().shape.is_flat() || b.is_leaves()) && b.def().textures.side == name)
         || super::tool_art::TOOL_TEXTURES.iter().any(|t| t.model == name)
         || oc_core::ItemId::all().any(|i| i.def().kind != oc_core::item::ItemKind::Block && i.def().texture == name)
@@ -280,6 +337,16 @@ pub fn generate() -> TextureSet {
         ("table_top", table_top),
         ("table_side", table_side),
         ("torch", torch),
+        // A flame's frames follow each other: see `flame_frame` in common.wgsl.
+        ("flame_0", flame::<0>),
+        ("flame_1", flame::<1>),
+        ("flame_2", flame::<2>),
+        ("flame_3", flame::<3>),
+        ("torch_side", torch_side),
+        ("wall_torch_side", wall_torch_side),
+        ("torch_top", torch_top),
+        ("smoke", smoke),
+        ("spark", spark),
         ("coal_ore", coal_ore),
         ("azure_crystal", azure_crystal),
         ("rose_crystal", rose_crystal),

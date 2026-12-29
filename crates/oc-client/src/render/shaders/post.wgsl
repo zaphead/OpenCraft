@@ -89,8 +89,8 @@ fn fs_up(in: VsOut) -> @location(0) vec4<f32> {
 fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureLoad(src_tex, vec2<i32>(in.clip.xy), 0).rgb;
     if g.post.y > 0.0 {
-        // The bloom chain sums six levels.
-        let b = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb / 6.0;
+        // The bloom chain sums five levels.
+        let b = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb / 5.0;
         c = mix(c, b, g.post.y);
     }
     var o = tonemap(night_vision(c) * exposure[0]);
@@ -108,14 +108,16 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
 var<workgroup> partial_sum: array<f32, 256>;
 var<workgroup> partial_w: array<f32, 256>;
 
+// Reads the scene at 64×48 points spread over it.
 @compute @workgroup_size(16, 16, 1)
 fn cs_exposure(@builtin(local_invocation_index) li: u32, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let size = textureDimensions(lum_tex);
+    let size = vec2<u32>(64u, 48u);
+    let scale = vec2<f32>(textureDimensions(lum_tex)) / vec2<f32>(size);
     var s = 0.0;
     var w = 0.0;
     for (var y = lid.y; y < size.y; y += 16u) {
         for (var x = lid.x; x < size.x; x += 16u) {
-            let c = textureLoad(lum_tex, vec2<u32>(x, y), 0).rgb;
+            let c = textureLoad(lum_tex, vec2<u32>((vec2<f32>(f32(x), f32(y)) + 0.5) * scale), 0).rgb;
             let uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(size) - 0.5;
             // Centre-weighted: what you look at matters most.
             let cw = 1.0 - smoothstep(0.1, 0.75, length(uv * vec2<f32>(1.0, 1.4)));
@@ -137,7 +139,9 @@ fn cs_exposure(@builtin(local_invocation_index) li: u32, @builtin(local_invocati
     if li == 0u {
         let avg = exp2(partial_sum[0] / max(partial_w[0], 1e-4));
         // Under storm clouds things stay gloomy.
-        let key = 0.16 * (1.0 - 0.55 * g.loaded.z);
+        // So do dusk and the night.
+        let late = mix(0.72, 1.0, smoothstep(0.2, 0.8, g.sun.w));
+        let key = 0.16 * (1.0 - 0.55 * g.loaded.z) * late;
         let target_e = clamp(key / max(avg, 1e-4), g.post.z, g.post.w);
         let current = exposure_rw[0];
         var e = target_e;

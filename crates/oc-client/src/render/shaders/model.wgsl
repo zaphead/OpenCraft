@@ -31,6 +31,8 @@ struct VsOut {
     @location(2) light: vec4<f32>,
     @location(3) normal: vec3<f32>,
     @location(4) rel: vec3<f32>,
+    // Light from torches and lanterns, per corner like the sun on boxes.
+    @location(5) torch: vec3<f32>,
 };
 
 // Per face: normal, u axis, v axis (u x v = normal, so textures read
@@ -99,6 +101,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.light = vec4<f32>(f32((l >> 12u) & 15u), f32((l >> 8u) & 15u), f32((l >> 4u) & 15u), f32(l & 15u)) / 15.0;
     out.normal = normal;
     out.rel = rel;
+    if inst.kind == 0u {
+        out.torch = direct_light(rel, rel + g.cam_frac.xyz + normal * 0.02, normal, false);
+    } else {
+        // A sprite is lit from its middle, evenly and from every side.
+        out.torch = direct_light(inst.center, inst.center + g.cam_frac.xyz, vec3<f32>(0.0), false) * 2.0;
+    }
     return out;
 }
 
@@ -110,12 +118,9 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
     }
     let n = normalize(in.normal);
     let sky = in.light.x;
-    var sun_vis = sun_from_sky(sky);
-    if g.shadow.x > 0.5 {
-        sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
-    }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
-    return vec4<f32>(finish(apply_fog(c.rgb * l, in.rel)), 1.0);
+    let sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, in.torch, flood_share(length(in.rel)));
+    return vec4<f32>(apply_fog(c.rgb * l, in.rel), 1.0);
 }
 
 // Multiplied over the framebuffer: white leaves it alone, cracks darken.
@@ -172,6 +177,8 @@ struct BoxOut {
     // Traced sun visibility, per corner: the body is small, so a few
     // hundred rays a frame stand in for one per pixel.
     @location(6) sun: f32,
+    // Light from torches and lanterns, the same way.
+    @location(7) torch: vec3<f32>,
 };
 
 @vertex
@@ -196,20 +203,17 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
     out.rel = rel;
     let lt = b.light;
     out.light = vec4<f32>(f32((lt >> 12u) & 15u), f32((lt >> 8u) & 15u), f32((lt >> 4u) & 15u), f32(lt & 15u)) / 15.0;
-    out.sun = 0.0;
-    if g.shadow.x > 0.5 {
-        let viewmodel = (flags & FLAG_VIEWMODEL) != 0u;
-        // The first-person arm takes the sun at the eyes: its corners can
-        // sit inside a wall the arm is drawn over.
-        let p = select(rel, vec3<f32>(0.0), viewmodel) + g.cam_frac.xyz;
-        var sun = trace_sun(p, out.normal) * sky_gate(out.light.x);
-        // Off the face, then along the light: the ray starts outside this
-        // box and only moves away from it, so it never shadows itself.
-        if sun > 0.0 && !viewmodel && occluded(p + out.normal * 0.02 + g.light_dir.xyz * 0.02, g.light_dir.xyz, 1e6) {
-            sun = 0.0;
-        }
-        out.sun = sun;
+    let viewmodel = (flags & FLAG_VIEWMODEL) != 0u;
+    // The first-person arm takes its light at the eyes: its corners can sit
+    // inside a wall the arm is drawn over.
+    let p = select(rel, vec3<f32>(0.0), viewmodel) + g.cam_frac.xyz;
+    out.sun = trace_sun(p, out.normal) * sky_gate(out.light.x);
+    // Off the face, then along the light: the ray starts outside this box
+    // and only moves away from it, so it never shadows itself.
+    if out.sun > 0.0 && !viewmodel && occluded(p + out.normal * 0.02 + g.light_dir.xyz * 0.02, g.light_dir.xyz, 1e6) {
+        out.sun = 0.0;
     }
+    out.torch = direct_light(rel, p + out.normal * 0.02, out.normal, !viewmodel);
 
     // Viewed from outside a face: s runs left to right, t top to bottom.
     let st = vec2<f32>(corner.x, 1.0 - corner.y);
@@ -244,7 +248,9 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
         let ex = select(0.01, 0.5, face < 2u);
         let ey = select(0.01, 0.5, face == 2u || face == 3u);
         out.face_rect = vec4<f32>(x0 + ex, y0 + ey, x1 - ex, y1 - ey);
-        layer = b.tex.y;
+        // A flame (the only whole drawing that glows) has four drawings.
+        let flame = (flags & FLAG_EMISSIVE) != 0u && r == (16u << 10u | 16u << 15u);
+        layer = b.tex.y + select(0u, flame_frame(0.37), flame);
     } else {
         out.st = st;
         if mode == BOX_PART {
@@ -300,17 +306,16 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
     }
     let n = normalize(in.normal);
     let sky = in.light.x;
-    let sun_vis = select(sun_from_sky(sky), in.sun, g.shadow.x > 0.5);
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
+    let l = surface_light(n, sky, in.light.yzw, in.sun, in.torch, flood_share(length(in.rel)));
     var col = c.rgb * l;
     if (in.info.y & FLAG_EMISSIVE) != 0u {
         if max(c.r, max(c.g, c.b)) > 0.75 {
             // A torch's flame shines on its own...
-            col += emissive_glow(c.rgb);
+            col += c.rgb * max(glow_strength(c.rgb), FLAME_GLOW) * GLOW;
         } else {
             // ...and lights the stick it sits on.
             col = c.rgb * max(l, vec3<f32>(0.5, 0.4, 0.28));
         }
     }
-    return vec4<f32>(finish(apply_fog(col, in.rel)), 1.0);
+    return vec4<f32>(apply_fog(col, in.rel), 1.0);
 }

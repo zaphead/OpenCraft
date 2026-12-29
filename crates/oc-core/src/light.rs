@@ -4,7 +4,8 @@
 //! * Every voxel stores sky light and red, green and blue block light, each
 //!   0..=15 (see [`Light`]).
 //! * Sky light *sources* are voxels above their column's heightmap top; they
-//!   are fixed at 15. Block light sources are emissive blocks, per channel.
+//!   are fixed at 15. Voxels below its bottom (under a floating island) face
+//!   the open sky below and are fixed at [`UNDER_LIGHT`]. Block light sources are emissive blocks, per channel.
 //! * Each channel spreads independently to the six neighbours, losing
 //!   `1 + opacity(neighbour)`, so overlapping coloured lights mix.
 //!
@@ -25,13 +26,17 @@ use glam::IVec3;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::storage::{Light, pack_light};
-use crate::world::VoxelWorld;
+use crate::world::{Heights, VoxelWorld};
 use crate::{
     BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, FACE_DIRS, LightStorage,
     column_index, local_index, local_xyz, split_block,
 };
 
 pub const MAX_LIGHT: u8 = 15;
+
+/// Sky light of the air under an island, which the sky below reaches but the
+/// sun never does.
+pub const UNDER_LIGHT: u8 = 11;
 
 /// Chunks whose mesh must be rebuilt because blocks or light changed.
 #[derive(Default, Debug)]
@@ -83,13 +88,20 @@ impl Channel {
     }
 }
 
+/// Top and bottom of a column that sees no sky.
+const NO_SKY: (i32, i32) = (i32::MAX, i32::MIN);
+
 /// Level a voxel holds regardless of its surroundings.
 #[inline(always)]
-fn fixed_level(ch: Channel, block: BlockId, wy: i32, top: i32) -> u8 {
+fn fixed_level(ch: Channel, block: BlockId, wy: i32, (top, bottom): (i32, i32)) -> u8 {
     match ch {
         Channel::Sky => {
-            if wy > top && block.opacity() == 0 {
+            if block.opacity() > 0 {
+                0
+            } else if wy > top {
                 MAX_LIGHT
+            } else if wy < bottom {
+                UNDER_LIGHT
             } else {
                 0
             }
@@ -104,10 +116,12 @@ fn fixed_level(ch: Channel, block: BlockId, wy: i32, top: i32) -> u8 {
 
 /// Lights a chunk using only its own blocks and its column heightmap.
 /// Cross-border light is added later by [`integrate_chunk`].
-pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &[i32; CHUNK_AREA]) -> LightStorage {
+pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &Heights) -> LightStorage {
     let base = pos.origin().y;
     let top_y = base + CHUNK_MASK;
-    let (min_top, max_top) = heights.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+    let range = |h: &[i32; CHUNK_AREA]| h.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+    let (min_top, max_top) = range(&heights.top);
+    let (min_bottom, max_bottom) = range(&heights.bottom);
     let has_emitters = blocks.palette().iter().any(|b| b.def().emits());
 
     if let Some(u) = blocks.uniform() {
@@ -118,7 +132,12 @@ pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &[i32; CH
             return LightStorage::Uniform(LightStorage::FULL_SKY);
         }
         if !u.def().emits() && top_y <= min_top {
-            return LightStorage::Uniform(0);
+            if base >= max_bottom {
+                return LightStorage::Uniform(0);
+            }
+            if u.opacity() == 0 && top_y < min_bottom {
+                return LightStorage::Uniform(pack_light(UNDER_LIGHT, [0; 3]));
+            }
         }
     }
 
@@ -129,10 +148,38 @@ pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &[i32; CH
     let mut sky = vec![0u8; CHUNK_VOLUME];
     let mut queue: VecDeque<u16> = VecDeque::new();
 
+    if base < max_bottom {
+        for z in 0..CHUNK_SIZE {
+            for x in 0..CHUNK_SIZE {
+                let end = heights.bottom[column_index(x, z)].saturating_sub(base).min(CHUNK_SIZE);
+                if end <= 0 {
+                    continue;
+                }
+                // Seeds: voxels beside a column that hangs lower, plus the
+                // highest one (light creeps up into it).
+                let mut seed_lo = end - 1;
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (nx, nz) = (x + dx, z + dz);
+                    if (0..CHUNK_SIZE).contains(&nx) && (0..CHUNK_SIZE).contains(&nz) {
+                        seed_lo = seed_lo.min(heights.bottom[column_index(nx, nz)].saturating_sub(base));
+                    }
+                }
+                for ly in 0..end {
+                    let i = local_index(x, ly, z);
+                    if opacity[i] == 0 {
+                        sky[i] = UNDER_LIGHT;
+                        if ly >= seed_lo {
+                            queue.push_back(i as u16);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if top_y > min_top {
         for z in 0..CHUNK_SIZE {
             for x in 0..CHUNK_SIZE {
-                let top = heights[column_index(x, z)];
+                let top = heights.top[column_index(x, z)];
                 let first = (top + 1 - base).max(0);
                 if first > CHUNK_MASK {
                     continue;
@@ -149,7 +196,7 @@ pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &[i32; CH
                 for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let (nx, nz) = (x + dx, z + dz);
                     if (0..CHUNK_SIZE).contains(&nx) && (0..CHUNK_SIZE).contains(&nz) {
-                        seed_hi = seed_hi.max(heights[column_index(nx, nz)] - base);
+                        seed_hi = seed_hi.max(heights.top[column_index(nx, nz)] - base);
                     }
                 }
                 for ly in first..=seed_hi.min(CHUNK_MASK) {
@@ -160,8 +207,8 @@ pub fn compute_internal(pos: ChunkPos, blocks: &BlockStorage, heights: &[i32; CH
                 }
             }
         }
-        flood_local(&mut sky, &opacity, &mut queue);
     }
+    flood_local(&mut sky, &opacity, &mut queue);
 
     let mut out: Box<[Light]> = sky.iter().map(|&s| pack_light(s, [0; 3])).collect();
     if has_emitters {
@@ -362,8 +409,8 @@ impl Propagator {
                 continue;
             }
             let (x, y, z) = local_xyz(i);
-            let top = heights.map_or(i32::MAX, |h| h[column_index(x, z)]);
-            let fixed = fixed_level(ch, blocks.get(i), base_y + y, top);
+            let span = heights.map_or(NO_SKY, |h| h.span(column_index(x, z)));
+            let fixed = fixed_level(ch, blocks.get(i), base_y + y, span);
             if cur < e.val && cur > fixed {
                 light.set(i, ch.put(v, fixed));
                 touched.touch(i);
@@ -489,13 +536,13 @@ pub fn integrate_chunk(world: &mut VoxelWorld, pos: ChunkPos, changes: &mut Ligh
 /// The heightmap must already reflect the change.
 pub fn relight_block(world: &mut VoxelWorld, p: IVec3, _old: BlockId, new: BlockId, changes: &mut LightChanges) {
     let (cpos, i) = split_block(p);
-    let top = world.column_top(p.x, p.y, p.z).unwrap_or(i32::MAX);
+    let span = world.column_span(p.x, p.y, p.z).unwrap_or(NO_SKY);
     for ch in Channel::ALL {
         let mut prop = Propagator::new(ch);
         let Some(chunk) = world.chunks.get_mut(&cpos) else { return };
         let v = chunk.light.get(i);
         let old_l = ch.get(v);
-        let fixed = fixed_level(ch, new, p.y, top);
+        let fixed = fixed_level(ch, new, p.y, span);
         if old_l != fixed {
             Arc::make_mut(&mut chunk.light).set(i, ch.put(v, fixed));
             chunk.version += 1;
@@ -519,15 +566,15 @@ pub fn relight_block(world: &mut VoxelWorld, p: IVec3, _old: BlockId, new: Block
     }
 }
 
-/// Re-lights a column after its heightmap top moved from `old_top` to
-/// `new_top`. Only loaded chunks are touched.
+/// Re-lights a column after its heightmap (top, bottom) moved from `old` to
+/// `new`. Only loaded chunks are touched.
 pub fn on_height_changed(
     world: &mut VoxelWorld,
     col: ColumnPos,
     x: i32,
     z: i32,
-    old_top: i32,
-    new_top: i32,
+    old: (i32, i32),
+    new: (i32, i32),
     changes: &mut LightChanges,
 ) {
     let Some(c) = world.columns.get(&col) else { return };
@@ -535,47 +582,41 @@ pub fn on_height_changed(
     if lo_chunk > hi_chunk {
         return;
     }
+    let (lo_y, hi_y) = (lo_chunk * CHUNK_SIZE, hi_chunk * CHUNK_SIZE + CHUNK_MASK);
     let (lx, lz) = (x & CHUNK_MASK, z & CHUNK_MASK);
     let mut prop = Propagator::new(Channel::Sky);
-    let covering = new_top > old_top;
-    // Voxels whose exposure flips: (min, max] in world y.
-    let (y0, y1) = if covering { (old_top, new_top) } else { (new_top, old_top) };
-    let cy0 = ((y0 as i64 + 1) >> 5).max(lo_chunk as i64) as i32;
-    let cy1 = ((y1 as i64) >> 5).min(hi_chunk as i64) as i32;
-    let mut darkened: Vec<(ChunkPos, usize)> = Vec::new();
-    for cy in cy0..=cy1 {
-        let cpos = col.chunk(cy);
-        let Some(chunk) = world.chunks.get_mut(&cpos) else { continue };
-        let base = cy * CHUNK_SIZE;
-        let ly0 = (y0 + 1 - base).max(0);
-        let ly1 = (y1 - base).min(CHUNK_MASK);
-        if ly0 > ly1 {
-            continue;
-        }
-        let light = Arc::make_mut(&mut chunk.light);
-        chunk.version += 1;
-        changes.chunks.insert(cpos);
-        for ly in ly0..=ly1 {
-            let i = local_index(lx, ly, lz);
-            let v = light.get(i);
-            if covering {
-                if Channel::Sky.get(v) > 0 {
-                    light.set(i, Channel::Sky.put(v, 0));
-                    darkened.push((cpos, i));
+    // Voxels whose view of the sky may flip: between the two tops, and
+    // between the two bottoms.
+    let above = (old.0.min(new.0).max(lo_y - 1) + 1, old.0.max(new.0).min(hi_y));
+    let below = (old.1.min(new.1).max(lo_y), old.1.max(new.1).clamp(lo_y, hi_y + 1) - 1);
+    for (y0, y1) in [above, below] {
+        for y in y0..=y1 {
+            let (cpos, i) = split_block(IVec3::new(col.0.x * CHUNK_SIZE + lx, y, col.0.y * CHUNK_SIZE + lz));
+            let Some(chunk) = world.chunks.get_mut(&cpos) else { continue };
+            let block = chunk.blocks.get(i);
+            let (was, fixed) = (fixed_level(Channel::Sky, block, y, old), fixed_level(Channel::Sky, block, y, new));
+            let v = chunk.light.get(i);
+            let cur = Channel::Sky.get(v);
+            if fixed == was || cur == fixed {
+                continue;
+            }
+            if fixed > was && cur > fixed {
+                // Lit better from the side already.
+                continue;
+            }
+            Arc::make_mut(&mut chunk.light).set(i, Channel::Sky.put(v, fixed));
+            chunk.version += 1;
+            changes.mark_local(cpos, i);
+            if fixed < cur {
+                for d in 0..6 {
+                    let (inside, n) = neighbor(i, d);
+                    let np = if inside { cpos } else { cpos.offset(FACE_DIRS[d]) };
+                    prop.push_remove(np, n, cur);
                 }
-            } else if chunk.blocks.get(i).opacity() == 0 {
-                light.set(i, Channel::Sky.put(v, MAX_LIGHT));
+            }
+            if fixed > 0 {
                 prop.push_add(cpos, i, SOURCE);
             }
-        }
-    }
-    // Every darkened voxel previously held full sky light.
-    for (cpos, i) in darkened {
-        changes.mark_local(cpos, i);
-        for d in 0..6 {
-            let (inside, n) = neighbor(i, d);
-            let np = if inside { cpos } else { cpos.offset(FACE_DIRS[d]) };
-            prop.push_remove(np, n, MAX_LIGHT);
         }
     }
     prop.run(world, changes);
@@ -593,7 +634,7 @@ mod tests {
         let mut changes = LightChanges::default();
         for cz in -r..=r {
             for cx in -r..=r {
-                let heights = Box::new([floor_y; CHUNK_AREA]);
+                let heights = Heights::flat(floor_y);
                 world.set_column(ColumnPos::new(cx, cz), heights, &mut changes);
             }
         }
@@ -654,7 +695,7 @@ mod tests {
         assert_eq!(blk(&world, lamp + IVec3::new(14, 0, 0)), 1);
         assert_eq!(blk(&world, lamp + IVec3::new(15, 0, 0)), 0);
         // Green and blue fall off from their own (lower) emission.
-        assert_eq!(rgb(&world, lamp + IVec3::new(3, 0, 0)), [12, 11, 8]);
+        assert_eq!(rgb(&world, lamp + IVec3::new(3, 0, 0)), [12, 11, 9]);
         world.set_block(lamp, AIR, &mut ch);
         for d in [IVec3::ZERO, IVec3::X, IVec3::new(3, 0, 0), IVec3::new(-2, 2, 1)] {
             assert_eq!(rgb(&world, lamp + d), [0, 0, 0], "residual light at {:?}", lamp + d);
@@ -755,5 +796,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An island 48 blocks wide with a hollow in it, floating in the upper
+    /// layer: the middle of its underside is far from any edge.
+    fn floating_island() -> (VoxelWorld, LightChanges) {
+        const Y: i32 = 1024;
+        let land = |x: i32, z: i32| (-24..24).contains(&x) && (-24..24).contains(&z);
+        let (mut world, mut changes) = (VoxelWorld::new(), LightChanges::default());
+        for cz in -2..=1 {
+            for cx in -2..=1 {
+                let mut heights = Heights::flat(511);
+                for z in 0..CHUNK_SIZE {
+                    for x in 0..CHUNK_SIZE {
+                        let i = column_index(x, z);
+                        heights.bottom[i] = i32::MAX;
+                        if land(cx * CHUNK_SIZE + x, cz * CHUNK_SIZE + z) {
+                            heights.top[i] = Y + 9;
+                            heights.bottom[i] = Y;
+                        }
+                    }
+                }
+                world.set_column(ChunkPos::new(cx, Y >> 5, cz).column(), heights.clone(), &mut changes);
+                for cy in [(Y >> 5) - 1, Y >> 5] {
+                    let pos = ChunkPos::new(cx, cy, cz);
+                    let mut blocks = BlockStorage::Uniform(AIR);
+                    if cy == Y >> 5 {
+                        for (z, x, y) in (0..32).flat_map(|z| (0..32).flat_map(move |x| (0..10).map(move |y| (z, x, y)))) {
+                            let (wx, wz) = (cx * CHUNK_SIZE + x, cz * CHUNK_SIZE + z);
+                            let hollow = (3..6).contains(&y) && wx.abs() < 4 && wz.abs() < 4;
+                            if land(wx, wz) && !hollow {
+                                blocks.set(local_index(x, y, z), STONE);
+                            }
+                        }
+                    }
+                    let light = compute_internal(pos, &blocks, &heights);
+                    world.insert_chunk(pos, Arc::new(blocks), Arc::new(light), &mut changes);
+                }
+            }
+        }
+        (world, changes)
+    }
+
+    #[test]
+    fn the_underside_of_an_island_is_lit_but_its_caves_are_dark() {
+        let (mut world, mut ch) = floating_island();
+        let (under, hollow) = (IVec3::new(0, 1023, 0), IVec3::new(0, 1028, 0));
+        assert_eq!(sky(&world, under), UNDER_LIGHT);
+        assert_eq!(sky(&world, IVec3::new(0, 1000, 0)), UNDER_LIGHT);
+        // Brighter towards the rim, where the sun's side of the sky reaches in.
+        assert_eq!(sky(&world, IVec3::new(23, 1023, 0)), 14);
+        assert_eq!(sky(&world, hollow), 0);
+        // A shaft up into the hollow lets that light in, a plug shuts it out.
+        for y in 1024..1027 {
+            world.set_block(IVec3::new(0, y, 0), AIR, &mut ch);
+        }
+        assert_eq!(world.column_span(0, 1024, 0), Some((1033, 1030)));
+        assert_eq!(sky(&world, hollow), UNDER_LIGHT);
+        assert_eq!(sky(&world, hollow + IVec3::X * 2), UNDER_LIGHT - 2);
+        world.set_block(IVec3::new(0, 1024, 0), STONE, &mut ch);
+        assert_eq!(world.column_span(0, 1024, 0), Some((1033, 1024)));
+        assert_eq!(sky(&world, hollow), 0);
+        assert_eq!(sky(&world, hollow + IVec3::X * 2), 0);
+        assert_eq!(sky(&world, under), UNDER_LIGHT);
+    }
+
+    #[test]
+    fn a_room_hung_under_an_island_is_dark_until_it_is_opened() {
+        let (mut world, mut ch) = floating_island();
+        let shell = |f: &mut dyn FnMut(IVec3)| {
+            for (x, y, z) in (-2..=2i32).flat_map(|x| (-4..0).flat_map(move |y| (-2..=2i32).map(move |z| (x, y, z)))) {
+                if x.abs() == 2 || z.abs() == 2 || y == -4 {
+                    f(IVec3::new(x, 1024 + y, z));
+                }
+            }
+        };
+        shell(&mut |p| {
+            world.set_block(p, STONE, &mut ch);
+        });
+        let inside = IVec3::new(0, 1022, 0);
+        assert_eq!(sky(&world, inside), 0);
+        assert_eq!(sky(&world, IVec3::new(0, 1019, 0)), UNDER_LIGHT);
+        // Edits end up exactly where lighting the chunks afresh does.
+        for z in -1..=0 {
+            for x in -1..=0 {
+                let pos = ChunkPos::new(x, 31, z);
+                let fresh = compute_internal(pos, &world.chunks[&pos].blocks, &world.columns[&pos.column()].heights);
+                for i in 0..CHUNK_VOLUME {
+                    let (lx, _, lz) = local_xyz(i);
+                    // Away from the chunks' borders, which only neighbours light.
+                    if (3..29).contains(&lx) && (3..29).contains(&lz) {
+                        assert_eq!(fresh.get(i), world.chunks[&pos].light.get(i));
+                    }
+                }
+            }
+        }
+        shell(&mut |p| {
+            world.set_block(p, AIR, &mut ch);
+        });
+        assert_eq!(sky(&world, inside), UNDER_LIGHT);
+        assert_eq!(world.column_span(0, 1022, 0), Some((1033, 1024)));
     }
 }

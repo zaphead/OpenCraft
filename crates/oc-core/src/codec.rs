@@ -2,10 +2,11 @@
 //! the on-disk region format. All decoders treat input as untrusted.
 
 use crate::storage::PalettedStorage;
+use crate::world::Heights;
 use crate::{BlockId, BlockStorage, CHUNK_AREA, CHUNK_VOLUME};
 
 const BLOCKS_FORMAT: u8 = 1;
-const HEIGHTS_FORMAT: u8 = 1;
+const HEIGHTS_FORMAT: u8 = 2;
 const KIND_UNIFORM: u8 = 0;
 const KIND_PALETTED: u8 = 1;
 /// Upper bound on a decompressed block payload (16-bit palette worst case).
@@ -158,30 +159,29 @@ pub fn decode_blocks(data: &[u8], remap: Option<&[BlockId]>) -> Result<BlockStor
     Ok(storage)
 }
 
-/// Encodes a column heightmap (`CHUNK_AREA` heights).
-pub fn encode_heights(heights: &[i32]) -> Vec<u8> {
-    assert_eq!(heights.len(), CHUNK_AREA);
-    let mut raw = Vec::with_capacity(1 + CHUNK_AREA * 4);
+/// Encodes a column's heightmap.
+pub fn encode_heights(heights: &Heights) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(1 + CHUNK_AREA * 8);
     raw.push(HEIGHTS_FORMAT);
     // Delta-encode so flat terrain compresses to almost nothing.
     let mut prev = 0i32;
-    for &h in heights {
+    for &h in heights.top.iter().chain(heights.bottom.iter()) {
         raw.extend_from_slice(&h.wrapping_sub(prev).to_le_bytes());
         prev = h;
     }
     compress(&raw)
 }
 
-pub fn decode_heights(data: &[u8]) -> Result<Box<[i32; CHUNK_AREA]>, CodecError> {
-    let raw = decompress(data, 1 + CHUNK_AREA * 4)?;
+pub fn decode_heights(data: &[u8]) -> Result<Heights, CodecError> {
+    let raw = decompress(data, 1 + CHUNK_AREA * 8)?;
     let mut r = Reader::new(&raw);
     let version = r.u8()?;
     if version != HEIGHTS_FORMAT {
         return Err(CodecError::Version(version));
     }
-    let mut out = Box::new([0i32; CHUNK_AREA]);
+    let mut out = Heights::flat(0);
     let mut prev = 0i32;
-    for h in out.iter_mut() {
+    for h in out.top.iter_mut().chain(out.bottom.iter_mut()) {
         prev = prev.wrapping_add(r.i32()?);
         *h = prev;
     }
@@ -241,8 +241,11 @@ mod tests {
 
     #[test]
     fn heights_roundtrip() {
-        let h: Vec<i32> = (0..CHUNK_AREA as i32).map(|i| (i * 37) % 200 - 100).collect();
-        let d = decode_heights(&encode_heights(&h)).unwrap();
-        assert_eq!(&d[..], &h[..]);
+        let mut h = Heights::flat(0);
+        for i in 0..CHUNK_AREA {
+            h.top[i] = (i as i32 * 37) % 200 - 100;
+            h.bottom[i] = [i32::MIN, i32::MAX, h.top[i] - 9][i % 3];
+        }
+        assert_eq!(decode_heights(&encode_heights(&h)).unwrap(), h);
     }
 }

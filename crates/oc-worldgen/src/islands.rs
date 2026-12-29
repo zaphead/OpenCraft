@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use glam::{DVec2, DVec3, IVec2, IVec3};
 use oc_core::blocks::*;
-use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, local_index};
+use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, local_index, CHUNK_AREA, column_index};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -784,6 +784,25 @@ impl Islands {
         c.high + 8 + TREE_MAX_EXTRA + if tall { 20 } else { 0 }
     }
 
+    /// The underside of each cell of a column: see `Heights::bottom`.
+    pub fn undersides(&self, col: ColumnPos) -> Box<[i32; CHUNK_AREA]> {
+        if col.1 == 0 {
+            return Box::new([i32::MIN; CHUNK_AREA]);
+        }
+        let mut out = Box::new([i32::MAX; CHUNK_AREA]);
+        let c = self.column(col.0);
+        if !c.isles.is_empty() {
+            for z in 0..CHUNK_SIZE {
+                for x in 0..CHUNK_SIZE {
+                    if let Some(g) = c.at(x, z) {
+                        out[column_index(x, z)] = g.bottom;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn generate(&self, pos: ChunkPos, caves: &Caves) -> BlockStorage {
         let o = pos.origin();
         let col = self.column(IVec2::new(pos.0.x, pos.0.z));
@@ -1307,6 +1326,31 @@ mod tests {
                 assert!(above.palette().iter().all(|b| b.opacity() == 0), "blocks above {max} in {col:?}");
             }
         }
+    }
+
+    #[test]
+    fn undersides_match_the_blocks() {
+        let g = Generator::new(3);
+        let (mut cells, mut solid) = (0, 0);
+        for (cx, cz) in [(0, 0), (-2, 3), (5, -1), (3, 3)] {
+            let col = ChunkPos::new(cx, ISLAND_Y >> 5, cz).column();
+            let undersides = g.islands().undersides(col);
+            let look = look(&g);
+            for i in (0..CHUNK_AREA).step_by(7) {
+                let bottom = undersides[i];
+                if bottom == i32::MAX {
+                    continue;
+                }
+                let at = |y| IVec3::new(cx * CHUNK_SIZE + i as i32 % CHUNK_SIZE, y, cz * CHUNK_SIZE + i as i32 / CHUNK_SIZE);
+                cells += 1;
+                solid += (look.at(at(bottom)).opacity() > 0) as i32;
+                for y in bottom - 40..bottom {
+                    assert_eq!(look.at(at(y)).opacity(), 0, "something hangs below the underside at {}", at(y));
+                }
+            }
+        }
+        assert!(cells > 300 && solid * 100 >= cells * 97, "{solid} of {cells} undersides are solid");
+        assert!(g.islands().undersides(ChunkPos::new(0, 1, 0).column()).iter().all(|&b| b == i32::MIN));
     }
 
     #[test]

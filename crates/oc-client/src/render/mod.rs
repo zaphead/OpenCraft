@@ -6,15 +6,12 @@
 //! * Per-chunk frustum culling plus per-face-direction backface culling; all
 //!   opaque draws of a page go out in one `multi_draw_indexed_indirect`.
 //!
-//! Lighting runs one of three paths, picked by [`LightingConfig`]:
-//! * Forward LDR (Potato): one pass straight to the screen, flood-fill light
-//!   only, tonemapped in the fragment shader.
-//! * Forward HDR (Low): the same into a float target, then bloom, automatic
-//!   exposure and a tonemap pass.
-//! * Deferred (Medium and up): terrain writes a G-buffer, a compute pass
-//!   ray-traces sun and torch shadows against a voxel copy of the world
-//!   ([`voxels`]), a composite pass lights every pixel once, then models,
-//!   water and light shafts go on top before the HDR post chain.
+//! Lighting: terrain writes a G-buffer, a compute pass ray-traces shadows
+//! from the sun, moon and every torch against a voxel copy of the world
+//! ([`voxels`]), and a composite pass lights every pixel once. Models and
+//! water go on top, tracing their own shadows, then light shafts if they're
+//! on, and the HDR post chain (glow, automatic exposure, tonemap).
+//! [`LightingConfig`] picks the extras.
 
 pub mod arena;
 pub mod config;
@@ -35,7 +32,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
+use glam::{DVec3, Mat4, Vec3, Vec4};
 use oc_core::world::VoxelWorld;
 use oc_core::{CHUNK_SIZE, ChunkPos};
 use rustc_hash::FxHashMap;
@@ -45,8 +42,8 @@ use winit::window::Window;
 use crate::far::FarLand;
 use crate::mesher::{GROUP_COUNT, GROUP_CUTOUT, GROUP_PLANTS, GROUP_TRANSLUCENT, MeshData};
 use arena::{Alloc, QUAD_BYTES, QuadArena};
-pub use config::{LightingConfig, Preset, Shafts};
-use gpu::{GBUFFER_FORMATS, Layouts, Pipelines, Targets};
+pub use config::{LightingConfig, Shafts};
+use gpu::{Layouts, Pipelines, Targets};
 use lights::{Emitters, PointLight};
 use distance::DistanceRenderer;
 use timer::GpuTimer;
@@ -59,8 +56,11 @@ const MAX_QUADS_PER_DRAW: u32 = 1 << 17;
 const NEAR_PLANE: f32 = 0.05;
 /// Traced point lights fade into flood light by this distance from the eye.
 const POINT_LIGHT_RADIUS: f32 = 40.0;
-/// Share of flood-filled block light kept near traced lights (bounce light).
-const FLOOD_KEPT: f32 = 0.35;
+/// Brightness of torches and other lights at the source, where full daylight
+/// is about 1.
+const BLOCK_LIGHT: f32 = 0.75;
+/// Most lights traced at once.
+const MAX_POINT_LIGHTS: usize = 256;
 /// Chunks uploaded to the voxel grid per frame.
 const VOXEL_BUDGET: usize = 24;
 
@@ -81,9 +81,6 @@ struct Globals {
     light_dir: [f32; 4],
     light_color: [f32; 4],
     ambient: [f32; 4],
-    hand: [f32; 4],
-    hand_color: [f32; 4],
-    shadow: [f32; 4],
     post: [f32; 4],
     extra: [f32; 4],
     cam_frac: [f32; 4],
@@ -533,6 +530,8 @@ pub struct Renderer {
     multi_draw: bool,
     screenshot: Option<PathBuf>,
     can_capture: bool,
+    /// Draws into an image nobody sees, one frame at a time.
+    offscreen: bool,
     frame_index: u32,
     last_frame: Instant,
 }
@@ -678,7 +677,6 @@ impl Renderer {
             ..Default::default()
         });
 
-        let lighting = lighting.effective();
         let layouts = Layouts::new(&device);
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
@@ -694,7 +692,7 @@ impl Renderer {
         let offsets = GrowBuffer::new(&device, "chunk offsets", wgpu::BufferUsages::STORAGE, 64 * 1024);
         let indirect = GrowBuffer::new(&device, "indirect draws", wgpu::BufferUsages::INDIRECT, 256 * 1024);
         let point_buf = GrowBuffer::new(&device, "point lights", wgpu::BufferUsages::STORAGE, 64 * std::mem::size_of::<PointLight>() as u64);
-        let voxels = VoxelGrid::new(&device, lighting.traces());
+        let voxels = VoxelGrid::new(&device);
         let ui_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui"),
             layout: &layouts.ui,
@@ -767,6 +765,7 @@ impl Renderer {
             multi_draw,
             screenshot: None,
             can_capture,
+            offscreen: false,
             frame_index: 0,
             last_frame: Instant::now(),
         })
@@ -794,6 +793,17 @@ impl Renderer {
         self.rebuild_targets();
     }
 
+    /// Draws into an image of this size from now on, never to the window, and
+    /// keeps every frame's GPU times.
+    pub fn go_offscreen(&mut self, width: u32, height: u32) {
+        (self.config.width, self.config.height) = (width, height);
+        (self.offscreen, self.can_capture) = (true, true);
+        if let Some(t) = &mut self.timer {
+            t.history = Some(Vec::new());
+        }
+        self.rebuild_targets();
+    }
+
     pub fn set_vsync(&mut self, vsync: bool) {
         let mode = if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
         if self.config.present_mode != mode {
@@ -804,20 +814,14 @@ impl Renderer {
 
     /// Switches lighting quality; rebuilds only what changed.
     pub fn set_lighting(&mut self, cfg: LightingConfig) {
-        let cfg = cfg.effective();
         if cfg == self.lighting {
             return;
         }
-        let old = self.lighting;
         self.lighting = cfg;
-        if cfg.traces() != old.traces() {
-            self.voxels = VoxelGrid::new(&self.device, cfg.traces());
-            self.rebuild_globals_bg();
-        }
         self.pipelines = Pipelines::new(&self.device, self.config.format, &self.layouts, &self.lighting);
         self.rebuild_targets();
         self.exposure_reset = true;
-        tracing::info!(preset = cfg.preset.label(), deferred = cfg.deferred(), hdr = cfg.hdr, "lighting changed");
+        tracing::info!(preset = cfg.preset.label(), "lighting changed");
     }
 
     fn rebuild_targets(&mut self) {
@@ -851,10 +855,8 @@ impl Renderer {
             self.arena.free(m.alloc);
         }
         self.emitters.clear();
-        if self.voxels.active {
-            self.voxels = VoxelGrid::new(&self.device, true);
-            self.rebuild_globals_bg();
-        }
+        self.voxels = VoxelGrid::new(&self.device);
+        self.rebuild_globals_bg();
     }
 
     /// A requested screenshot has not been written yet.
@@ -918,20 +920,22 @@ impl Renderer {
                 stats.gpu_passes = i + 1;
             }
         }
-        let surface_tex = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+        let shown = if self.offscreen { None } else { Some(self.surface.get_current_texture()) };
+        let surface_tex = match shown {
+            None => None,
+            Some(wgpu::CurrentSurfaceTexture::Success(t)) => Some(t),
+            Some(wgpu::CurrentSurfaceTexture::Suboptimal(t)) => {
                 self.surface.configure(&self.device, &self.config);
                 Some(t)
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            Some(wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
                 self.surface.configure(&self.device, &self.config);
                 return Ok(stats);
             }
             // Nothing to show it on, but a screenshot can still be taken.
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded if self.screenshot.is_some() => None,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(stats),
-            wgpu::CurrentSurfaceTexture::Validation => anyhow::bail!("surface validation error"),
+            Some(wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded) if self.screenshot.is_some() => None,
+            Some(wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded) => return Ok(stats),
+            Some(wgpu::CurrentSurfaceTexture::Validation) => anyhow::bail!("surface validation error"),
         };
         let output = match &surface_tex {
             Some(t) => t.texture.clone(),
@@ -967,19 +971,13 @@ impl Renderer {
             self.voxels.update(&self.queue, world, cam_floor, VOXEL_BUDGET);
             stats.voxel_pending = self.voxels.pending as u32;
         }
-        let traced_points = cfg.deferred() && cfg.torch_shadows;
-        self.point_lights.clear();
-        if traced_points {
-            let max = if cfg.full_res { 256 } else { 160 };
-            self.emitters.gather(cam.pos, cam_floor, POINT_LIGHT_RADIUS + 15.0, max, &mut self.point_lights);
-        }
-        let held = frame.held_light.filter(|_| cfg.held_light);
-        let hand_rel = held.map_or(Vec3::ZERO, |h| (h.pos - cam.pos).as_vec3());
-        let held = held.map(|h| h.emission);
-        if let Some(e) = held
-            && traced_points
-        {
-            self.point_lights.insert(0, lights::held_light(hand_rel + cam_frac, e));
+        let secs = frame.sky.time;
+        let sure = self.emitters.gather(cam.pos, cam_floor, POINT_LIGHT_RADIUS + lights::MAX_REACH, MAX_POINT_LIGHTS, secs, &mut self.point_lights);
+        // Among too many lights to trace, flood light takes over sooner.
+        let point_reach = sure.clamp(8.0, POINT_LIGHT_RADIUS);
+        if let Some(h) = &frame.held_light {
+            let at = (h.pos - cam.pos).as_vec3() + cam_frac;
+            self.point_lights.insert(0, lights::held_light(at, h.emission, secs));
         }
         stats.point_lights = self.point_lights.len() as u32;
         let point_count = self.point_lights.len() as i32;
@@ -992,22 +990,15 @@ impl Renderer {
         let sky = &frame.sky;
         let env = light_environment(sky);
         let brightness = sky.brightness.clamp(0.0, 1.0);
-        let fixed_exposure = (2.4 + (1.0 - 2.4) * smoothstep(0.1, 0.9, sky.daylight)) * (1.0 + brightness * 0.6);
-        let held_level = held.map_or(0.0, |e| e.iter().copied().max().unwrap_or(0) as f32);
-        let held_color = held.map_or([0.0; 4], |e| [e[0] as f32, e[1] as f32, e[2] as f32, 0.0]);
-        // Only traced lighting tests rays against the body.
-        let casters: &[Caster] = if cfg.deferred() { &frame.models.casters } else { &[] };
-        let (occ, occ_sphere, occ_count) = occluder_rows(casters, cam_frac);
-        let grid_min = if self.voxels.active { self.voxels.min_block - cam_floor } else { IVec3::splat(1 << 28) };
+        let fixed_exposure = (2.4 + (0.78 - 2.4) * smoothstep(0.1, 0.9, sky.daylight)) * (1.0 + brightness * 0.6);
+        let (occ, occ_sphere, occ_count) = occluder_rows(&frame.models.casters, cam_frac);
+        let grid_min = self.voxels.min_block - cam_floor;
         let shaft_steps = match cfg.shafts {
             Shafts::Off => 0.0,
             Shafts::Low => 8.0,
             Shafts::High => 16.0,
         };
-        // Without height data to tell what's covered, rain only falls when
-        // the camera is out in it.
-        let in_open = self.voxels.active || frame.world.and_then(|w| w.light(cam_floor)).is_none_or(|l| oc_core::light_sky(l) >= 14);
-        let rain = if in_open && !sky.underwater { sky.rain } else { 0.0 };
+        let rain = if sky.underwater { 0.0 } else { sky.rain };
         self.distance.update(&self.device, frame.far, rain);
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -1022,20 +1013,12 @@ impl Renderer {
                 1.0 / self.config.width as f32,
                 1.0 / self.config.height as f32,
             ],
-            params: [brightness, if cfg.hdr { 1.0 } else { 0.0 }, if cfg.hdr { 2.5 } else { 1.0 }, fixed_exposure],
+            params: [brightness, point_reach, 0.0, 0.0],
             cam_right: right.extend(0.0).to_array(),
             cam_up: up.extend(0.0).to_array(),
             light_dir: env.dir.extend(0.0).to_array(),
             light_color: env.color.extend(0.0).to_array(),
-            ambient: env.ambient.extend(1.0).to_array(),
-            hand: hand_rel.extend(held_level).to_array(),
-            hand_color: held_color,
-            shadow: [
-                if cfg.deferred() && cfg.sun_shadows { 1.0 } else { 0.0 },
-                if traced_points { 1.0 } else { 0.0 },
-                FLOOD_KEPT,
-                POINT_LIGHT_RADIUS,
-            ],
+            ambient: env.ambient.extend(BLOCK_LIGHT).to_array(),
             post: [dt, if cfg.bloom { 0.05 } else { 0.0 }, 0.45, 2.5 + brightness * 4.0],
             extra: [if cfg.full_res { 1.0 } else { 2.0 }, shaft_steps, 0.008, occ_count as f32],
             cam_frac: cam_frac.extend(0.0).to_array(),
@@ -1054,7 +1037,7 @@ impl Renderer {
             far_origin: frame.far.map_or(Vec3::ZERO, |f| (f.origin - cam.pos).as_vec3()).extend(0.0).to_array(),
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
-        if cfg.hdr && (!cfg.auto_exposure || self.exposure_reset) {
+        if !cfg.auto_exposure || self.exposure_reset {
             let e = if cfg.auto_exposure { 0.0 } else { fixed_exposure };
             self.queue.write_buffer(&self.exposure, 0, bytemuck::cast_slice(&[e, 0.0, 0.0, 0.0]));
             self.exposure_reset = false;
@@ -1078,7 +1061,7 @@ impl Renderer {
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         // How far off grass and flowers are drawn.
-        let plants = if cfg.sun_shadows { 180.0 } else { 90.0 };
+        let plants = if cfg.far_plants { 180.0 } else { 90.0 };
         for &(_, pos) in &visible {
             let mesh = &self.meshes[&pos];
             let rel = (pos.origin().as_dvec3() - cam.pos).as_vec3();
@@ -1178,95 +1161,37 @@ impl Renderer {
             tm.begin_frame();
         }
         let mut reserve = |name: &'static str| timer.as_deref_mut().and_then(|tm| tm.reserve(name));
-        let q_scene = reserve(if cfg.deferred() { "g-buffer" } else { "scene" });
-        let q_light = cfg.deferred().then(|| reserve("light pass")).flatten();
-        let q_composite = cfg.deferred().then(|| reserve("composite")).flatten();
-        let q_over = cfg.deferred().then(|| reserve("models+water")).flatten();
+        let q_scene = reserve("g-buffer");
+        let q_light = reserve("light pass");
+        let q_soften = reserve("soften");
+        let q_composite = reserve("composite");
+        let q_over = reserve("models");
         let wet = self.distance.misty() || !terrain.draws.translucent.is_empty();
         let q_water = wet.then(|| reserve("water")).flatten();
         let q_shafts = p.shafts.is_some().then(|| reserve("light shafts")).flatten();
         let q_bloom = (cfg.bloom || cfg.auto_exposure).then(|| reserve("bloom+exposure")).flatten();
-        let q_tonemap = cfg.hdr.then(|| reserve("tonemap")).flatten();
+        let q_tonemap = reserve("tonemap");
         let q_ui = reserve("ui");
         let timer = self.timer.as_ref();
         let rts = |q: Option<u32>, begin: bool, end: bool| timer.and_then(|tm| tm.render_ts(q, begin, end));
         let cts = |q: Option<u32>| timer.and_then(|tm| tm.compute_ts(q, true, true));
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        let scene_view = t.hdr.as_ref().map_or(&view, |h| &h.view);
-        let keep_depth = cfg.deferred() || p.shafts.is_some() || wet;
+        let scene_view = &t.hdr.view;
+        let keep_depth = p.shafts.is_some() || wet;
         let depth_store = if keep_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
 
-        if let (Some(d), Some(g), Some(lbg), Some(cbg)) = (&p.deferred, &t.gbuffer, &t.light_pass_bg, &t.composite_bg) {
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("g-buffer"),
-                    color_attachments: &[
-                        color(&g[0].view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
-                        color(&g[1].view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
-                        color(&g[2].view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
-                    ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &t.depth.view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: rts(q_scene, true, true),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                terrain.draw(&mut pass, &d.g_opaque, &d.g_cutout, &mut stats);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light pass"), timestamp_writes: cts(q_light) });
-                pass.set_pipeline(&d.light_pass);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, lbg, &[]);
-                let tt = t.traced.as_ref().expect("traced target");
-                pass.dispatch_workgroups(tt.texture.width().div_ceil(8), tt.texture.height().div_ceil(8), 1);
-            }
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("composite"),
-                    color_attachments: &[color(scene_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: rts(q_composite, true, true),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, cbg, &[]);
-                pass.set_pipeline(&d.composite);
-                pass.draw(0..3, 0..1);
-            }
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("models and water"),
-                    color_attachments: &[color(scene_view, wgpu::LoadOp::Load)],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &t.depth.view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: depth_store }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: rts(q_over, true, true),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                overlays.draw_models(&mut pass, p, &mut stats);
-                self.distance.draw_far(&mut pass, p);
-                if !wet {
-                    overlays.draw_lines(&mut pass, p);
-                }
-            }
-        } else {
+        let (d, g) = (&p.deferred, &t.gbuffer);
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene"),
-                color_attachments: &[color(scene_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
+                label: Some("g-buffer"),
+                color_attachments: &[
+                    color(&g[0].view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                    color(&g[1].view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth.view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: depth_store }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: rts(q_scene, true, true),
@@ -1274,9 +1199,51 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_pipeline(&p.sky);
+            terrain.draw(&mut pass, &d.g_opaque, &d.g_cutout, &mut stats);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light pass"), timestamp_writes: cts(q_light) });
+            pass.set_pipeline(&d.light_pass);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &t.light_pass_bg, &[]);
+            let tt = &t.traced;
+            let groups = (tt.texture.width().div_ceil(8), tt.texture.height().div_ceil(8));
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+            drop(pass);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("soften"), timestamp_writes: cts(q_soften) });
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_pipeline(&d.soften);
+            pass.set_bind_group(1, &t.soften_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("composite"),
+                color_attachments: &[color(scene_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
+                depth_stencil_attachment: None,
+                timestamp_writes: rts(q_composite, true, true),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, &t.composite_bg, &[]);
+            pass.set_pipeline(&d.composite);
             pass.draw(0..3, 0..1);
-            terrain.draw(&mut pass, &p.opaque, &p.cutout, &mut stats);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("models and water"),
+                color_attachments: &[color(scene_view, wgpu::LoadOp::Load)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth.view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: depth_store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: rts(q_over, true, true),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_bg, &[]);
             overlays.draw_models(&mut pass, p, &mut stats);
             self.distance.draw_far(&mut pass, p);
             if !wet {
@@ -1324,55 +1291,54 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
 
-        if let (Some(post), Some(bloom), Some(tbg)) = (&p.post, &t.bloom, &t.tonemap_bg) {
-            let run_chain = cfg.bloom || cfg.auto_exposure;
-            if run_chain {
-                let levels = bloom.levels.len();
-                let mut first_pass = true;
-                let down_to = if cfg.bloom { levels } else { gpu::EXPOSURE_LEVEL + 1 };
-                for i in 0..down_to {
-                    let (pipeline, src) = if i == 0 { (&post.down_first, &bloom.read_scene) } else { (&post.down, &bloom.read[i - 1]) };
+        let (post, bloom) = (&p.post, &t.bloom);
+        let run_chain = cfg.bloom || cfg.auto_exposure;
+        if run_chain {
+            let levels = bloom.levels.len();
+            let mut first_pass = true;
+            let down_to = if cfg.bloom { levels } else { 0 };
+            for i in 0..down_to {
+                let (pipeline, src) = if i == 0 { (&post.down_first, &bloom.read_scene) } else { (&post.down, &bloom.read[i - 1]) };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bloom down"),
+                    color_attachments: &[color(&bloom.levels[i].view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: rts(q_bloom, first_pass, false),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                first_pass = false;
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, src, &[]);
+                pass.set_pipeline(pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            if cfg.auto_exposure {
+                let ts = if cfg.bloom { None } else { timer.and_then(|tm| tm.compute_ts(q_bloom, true, true)) };
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("exposure"), timestamp_writes: ts });
+                pass.set_pipeline(&post.exposure);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &t.exposure_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            if cfg.bloom {
+                for i in (0..levels - 1).rev() {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("bloom down"),
-                        color_attachments: &[color(&bloom.levels[i].view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
+                        label: Some("bloom up"),
+                        color_attachments: &[color(&bloom.levels[i].view, wgpu::LoadOp::Load)],
                         depth_stencil_attachment: None,
-                        timestamp_writes: rts(q_bloom, first_pass, false),
+                        timestamp_writes: rts(q_bloom, false, i == 0),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    first_pass = false;
                     pass.set_bind_group(0, &self.globals_bg, &[]);
-                    pass.set_bind_group(1, src, &[]);
-                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(1, &bloom.read[i + 1], &[]);
+                    pass.set_pipeline(&post.up);
                     pass.draw(0..3, 0..1);
                 }
-                if cfg.auto_exposure
-                    && let Some(ebg) = &t.exposure_bg
-                {
-                    let ts = if cfg.bloom { None } else { timer.and_then(|tm| tm.compute_ts(q_bloom, false, true)) };
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("exposure"), timestamp_writes: ts });
-                    pass.set_pipeline(&post.exposure);
-                    pass.set_bind_group(0, &self.globals_bg, &[]);
-                    pass.set_bind_group(1, ebg, &[]);
-                    pass.dispatch_workgroups(1, 1, 1);
-                }
-                if cfg.bloom {
-                    for i in (0..levels - 1).rev() {
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("bloom up"),
-                            color_attachments: &[color(&bloom.levels[i].view, wgpu::LoadOp::Load)],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: rts(q_bloom, false, i == 0),
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-                        pass.set_bind_group(0, &self.globals_bg, &[]);
-                        pass.set_bind_group(1, &bloom.read[i + 1], &[]);
-                        pass.set_pipeline(&post.up);
-                        pass.draw(0..3, 0..1);
-                    }
-                }
             }
+        }
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tonemap"),
                 color_attachments: &[color(&view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
@@ -1382,7 +1348,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
-            pass.set_bind_group(1, tbg, &[]);
+            pass.set_bind_group(1, &t.tonemap_bg, &[]);
             pass.set_pipeline(&post.tonemap);
             pass.draw(0..3, 0..1);
         }
@@ -1436,8 +1402,8 @@ impl Renderer {
                 tracing::error!("screenshot failed: {e:#}");
             } else {
                 let gpu = self.timer.as_ref().map(|t| {
-                    let total: f32 = t.smoothed.iter().map(|p| p.1).sum();
-                    let list: Vec<String> = t.smoothed.iter().map(|(n, ms)| format!("{n} {ms:.2}")).collect();
+                    let (total, passes) = t.typical(200).unwrap_or_else(|| (t.smoothed.iter().map(|p| p.1).sum(), t.smoothed.clone()));
+                    let list: Vec<String> = passes.iter().map(|(n, ms)| format!("{n} {ms:.2}")).collect();
                     format!("{total:.2} ms: {}", list.join(", "))
                 });
                 tracing::info!(path = %path.display(), preset = self.lighting.preset.label(), gpu = gpu.unwrap_or_default(), "screenshot saved");
@@ -1446,7 +1412,8 @@ impl Renderer {
         if let Some(t) = surface_tex {
             self.queue.present(t);
         }
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        let wait = if self.offscreen { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll };
+        let _ = self.device.poll(wait);
         Ok(stats)
     }
 
@@ -1508,19 +1475,19 @@ fn light_environment(sky: &SkyParams) -> LightEnv {
     let sun_k = smoothstep(0.0, 0.12, s);
     let moon_k = smoothstep(0.0, 0.12, -s);
     let warm = smoothstep(0.0, 0.5, s);
-    let sun = Vec3::new(1.0, 0.42, 0.16).lerp(Vec3::new(1.0, 0.93, 0.82), warm) * 1.05 * sun_k;
+    let sun = Vec3::new(1.0, 0.52, 0.27).lerp(Vec3::new(1.0, 0.94, 0.85), warm) * 0.92 * sun_k;
     // Full moon: enough to find your way; a new moon gives none at all.
-    let moon = Vec3::new(0.06, 0.07, 0.1) * moon_k * sky.moonlight;
+    let moon = Vec3::new(0.043, 0.049, 0.062) * moon_k * sky.moonlight;
     let (dir, color) = if s >= 0.0 { (sky.sun_dir, sun) } else { (-sky.sun_dir, moon) };
-    let gold = Vec3::ONE.lerp(Vec3::new(1.10, 0.94, 0.70), if s >= 0.0 { sky.golden } else { 0.0 });
+    let gold = Vec3::ONE.lerp(Vec3::new(1.05, 0.96, 0.82), if s >= 0.0 { sky.golden } else { 0.0 });
     let color = color * gold * (1.0 - sky.overcast * 0.9);
     // Ambient follows the sky's colour, part-desaturated. At night that's
     // the moonlit sky, down to faint starlight under a new moon.
     let sky_avg = sky.zenith * 0.6 + sky.horizon * 0.4;
     let lum = sky_avg.dot(Vec3::new(0.2126, 0.7152, 0.0722));
     let day = smoothstep(0.12, 1.0, sky.daylight);
-    let night_glow = Vec3::new(0.008, 0.0095, 0.014) * sky.moonlight + Vec3::new(0.0005, 0.0006, 0.0009);
-    let ambient = Vec3::splat(lum).lerp(sky_avg, 0.6) * 0.95 + night_glow * (1.0 - day);
+    let night_glow = Vec3::new(0.021, 0.0235, 0.029) * sky.moonlight + Vec3::new(0.0009, 0.001, 0.0013);
+    let ambient = Vec3::splat(lum).lerp(sky_avg, 0.4) * 1.12 + night_glow * (1.0 - day);
     LightEnv { dir, color, ambient }
 }
 
@@ -1552,11 +1519,11 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&voxels.bricks_view) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&voxels.heights_view) },
             wgpu::BindGroupEntry { binding: 7, resource: points.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&voxels.masks_view) },
+            wgpu::BindGroupEntry { binding: 9, resource: voxels.shapes_buf.as_entire_binding() },
         ],
     })
 }
-
-const _: () = assert!(GBUFFER_FORMATS.len() == 3);
 
 fn push_draws(
     out: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>,

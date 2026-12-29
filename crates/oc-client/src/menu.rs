@@ -627,10 +627,10 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
     action
 }
 
-/// Lighting quality: a preset, then each heavy technique on its own. Hovering
+/// Lighting quality: a preset, then each extra on its own. Hovering
 /// an option says what it does and roughly what it costs.
 fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
-    use crate::render::{LightingConfig, Preset, Shafts};
+    use crate::render::{LightingConfig, Shafts};
 
     let s = g.s;
     heading(g, "Lighting", 16.0 * s);
@@ -650,39 +650,29 @@ fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
         cfg = LightingConfig::preset(cfg.preset.next());
     }
     if g.hovered(wide) {
-        hint = Some("Click to cycle presets. Changing any option below makes it Custom.");
+        hint = Some("Click to switch. Changing any option below makes it Custom.");
     }
     y += row_h;
     g.label_centered(g.w / 2.0, y + 2.0 * s, cfg.preset.blurb(), gui::MUTED, 1.0);
     y += 16.0 * s;
 
     // (label, help, value) for each toggle, two per row.
-    let mut hdr_changed = false;
     let mut changed = false;
-    {
-        let items: [(&str, &str, &mut bool); 7] = [
-            ("HDR", "Bright and dark beyond what the screen shows, then tonemapped. Cheap.", &mut cfg.hdr),
-            ("Glow", "Bright lights bleed a soft bloom. Cheap.", &mut cfg.bloom),
-            ("Eye Adaptation", "Exposure follows the scene: caves open up, daylight dazzles. Cheap.", &mut cfg.auto_exposure),
-            ("Light in Hand", "Holding a torch or crystal lights the area around you. Cheap.", &mut cfg.held_light),
-            ("Sun Shadows", "Ray-traced sun and moon shadows, leaves dapple. Moderate.", &mut cfg.sun_shadows),
-            ("Torch Shadows", "Torches and crystals near you cast ray-traced shadows. Moderate.", &mut cfg.torch_shadows),
-            ("Full-Res Tracing", "Trace light for every pixel, not one in four. Expensive.", &mut cfg.full_res),
-        ];
-        for (i, (label, help, value)) in items.into_iter().enumerate() {
-            let r = cell(if i % 2 == 0 { x0 } else { x1 }, y + (i / 2) as f32 * row_h);
-            if g.toggle(&format!("light-{i}"), r, label, value) {
-                changed = true;
-                hdr_changed |= i == 0;
-            }
-            if g.hovered(r) {
-                hint = Some(help);
-            }
+    let items: [(&str, &str, &mut bool); 4] = [
+        ("Glow", "Bright lights bleed a soft bloom. Cheap.", &mut cfg.bloom),
+        ("Eye Adaptation", "Exposure follows the scene: caves open up, daylight dazzles. Cheap.", &mut cfg.auto_exposure),
+        ("Distant Grass", "Grass and flowers show twice as far off. Moderate.", &mut cfg.far_plants),
+        ("Sharper Shadows", "Trace light for every pixel, not one in four. Expensive.", &mut cfg.full_res),
+    ];
+    for (i, (label, help, value)) in items.into_iter().enumerate() {
+        let r = cell(if i % 2 == 0 { x0 } else { x1 }, y + (i / 2) as f32 * row_h);
+        changed |= g.toggle(&format!("light-{i}"), r, label, value);
+        if g.hovered(r) {
+            hint = Some(help);
         }
     }
-    // Light shafts fill the last cell of the toggle grid.
-    let r = cell(x1, y + 3.0 * row_h);
-    if g.button("shafts", r, &format!("Light Shafts: {}", cfg.shafts.label())) {
+    let r = Rect::new(x0, y + 2.0 * row_h, col_w * 2.0 + gap, BUTTON_H * s);
+    if g.button("shafts", r, &format!("Light Rays: {}", cfg.shafts.label())) {
         cfg.shafts = cfg.shafts.next();
         changed = true;
     }
@@ -693,16 +683,12 @@ fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
             Shafts::High => "Sunbeams and haze, 16 samples per ray. Expensive.",
         });
     }
-    y += 4.0 * row_h + 4.0 * s;
+    y += 3.0 * row_h + 4.0 * s;
     if changed {
-        cfg = cfg.resolve(hdr_changed);
+        cfg = cfg.detect_preset();
     }
 
-    let note = hint.unwrap_or(if cfg.preset == Preset::Potato {
-        "Potato uses the classic renderer: smooth block light, no tracing."
-    } else {
-        "Hover an option to see what it does. F3 shows each pass's GPU time."
-    });
+    let note = hint.unwrap_or("Hover an option to see what it does. F3 shows each pass's GPU time.");
     g.label_centered(g.w / 2.0, y, note, gui::TEXT, 1.0);
     y += 18.0 * s;
 

@@ -43,12 +43,14 @@ fn fs_far(in: FarOut) -> @location(0) vec4<f32> {
         discard;
     }
     let n = normalize(in.normal);
-    let l = g.ambient.rgb * ambient_shade(n) + g.light_color.rgb * max(dot(n, g.light_dir.xyz), 0.0);
+    // Undersides see only the sky below (`UNDER_LIGHT` where loaded).
+    let open = mix(light_curve(11.0 / 15.0), 1.0, smoothstep(-0.4, 0.1, n.y));
+    let l = g.ambient.rgb * open * ambient_shade(n) + g.light_color.rgb * max(dot(n, g.light_dir.xyz), 0.0);
     if g.fog.w > 0.5 {
-        return vec4<f32>(finish(fog_color(in.rel)), 1.0);
+        return vec4<f32>(fog_color(in.rel), 1.0);
     }
     let f = smoothstep(g.fog.x, g.fog.y, length(in.rel));
-    return vec4<f32>(finish(mix(in.color * l, fog_color(in.rel), f)), 1.0);
+    return vec4<f32>(mix(in.color * l, fog_color(in.rel), f), 1.0);
 }
 
 struct FallOut {
@@ -84,7 +86,7 @@ fn fs_fall(in: FallOut) -> @location(0) vec4<f32> {
     let streak = cell_noise(p) * 0.6 + cell_noise(p * vec2<f32>(3.0, 2.3)) * 0.4;
     let c = mix(vec3<f32>(0.26, 0.42, 0.57), vec3<f32>(0.62, 0.74, 0.82), streak) * open_light();
     let f = smoothstep(g.fog.x, g.fog.y, length(in.rel));
-    return vec4<f32>(finish(mix(c, fog_color(in.rel), f)), (0.45 + streak * 0.4) * (1.0 - smoothstep(0.3, 1.0, in.st.y / FALL_LENGTH)));
+    return vec4<f32>(mix(c, fog_color(in.rel), f), (0.45 + streak * 0.4) * (1.0 - smoothstep(0.3, 1.0, in.st.y / FALL_LENGTH)));
 }
 
 // --- rain ------------------------------------------------------------------------
@@ -124,5 +126,5 @@ fn vs_rain(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
 
 @fragment
 fn fs_rain(in: RainOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(finish((g.ambient.rgb * 1.6 + vec3<f32>(0.002))), in.alpha);
+    return vec4<f32>((g.ambient.rgb * 1.6 + vec3<f32>(0.002)), in.alpha);
 }

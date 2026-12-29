@@ -119,9 +119,11 @@ pub enum Drops {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Shape {
     Cube,
-    /// A stick standing on the block below.
+    /// A stick with a wrapped head, standing on the block below. Its flame
+    /// is drawn on top of these boxes.
     Torch,
-    /// A stick against the block in direction `FACE_DIRS[d]` (horizontal).
+    /// The same with its foot against the block in direction `FACE_DIRS[d]`
+    /// (horizontal). Its boxes stand upright: see [`TORCH_LEAN`].
     WallTorch(u8),
     /// Any set of small boxes.
     Model(&'static [SubBox]),
@@ -134,6 +136,14 @@ pub enum Shape {
     /// Slats on ropes along x (0) or z (1), with a handrail on open sides.
     Bridge(u8),
 }
+
+/// How far a wall torch leans out from its wall for each step up from its
+/// foot, which touches the wall: about 22 degrees.
+pub const TORCH_LEAN: f32 = 0.4;
+/// Height of a wall torch's foot, and how far its upright boxes stand off
+/// the wall, in sixteenths.
+const TORCH_FOOT: f32 = 2.0;
+const TORCH_GAP: f32 = 1.0;
 
 /// A box in block-local sixteenths: (min, max). Fences and handrails reach
 /// above the block they stand in.
@@ -192,11 +202,11 @@ impl Shape {
     pub fn boxes(self) -> &'static [SubBox] {
         match self {
             Shape::Cube => &[FULL],
-            Shape::Torch => &[([7, 0, 7], [9, 10, 9])],
-            Shape::WallTorch(0) => &[([14, 3, 7], [16, 13, 9])],
-            Shape::WallTorch(1) => &[([0, 3, 7], [2, 13, 9])],
-            Shape::WallTorch(4) => &[([7, 3, 14], [9, 13, 16])],
-            Shape::WallTorch(_) => &[([7, 3, 0], [9, 13, 2])],
+            Shape::Torch => &[([7, 0, 7], [9, 7, 9]), ([6, 7, 6], [10, 10, 10])],
+            Shape::WallTorch(0) => &[([13, 2, 7], [15, 9, 9]), ([12, 9, 6], [16, 12, 10])],
+            Shape::WallTorch(1) => &[([1, 2, 7], [3, 9, 9]), ([0, 9, 6], [4, 12, 10])],
+            Shape::WallTorch(4) => &[([7, 2, 13], [9, 9, 15]), ([6, 9, 12], [10, 12, 16])],
+            Shape::WallTorch(_) => &[([7, 2, 1], [9, 9, 3]), ([6, 9, 0], [10, 12, 4])],
             Shape::Model(b) => b,
             Shape::Cross => &[([2, 0, 2], [14, 13, 14])],
             Shape::Pad => &[([1, 0, 1], [15, 1, 15])],
@@ -217,15 +227,30 @@ impl Shape {
 
     /// Box used for targeting and the selection outline, in block units.
     pub fn bounds(self) -> (Vec3, Vec3) {
+        if let Shape::WallTorch(d) = self {
+            // From the wall to where the head ends up.
+            let out = -FACE_DIRS[d as usize].as_vec3();
+            let middle = Vec3::new(0.5, 7.0 / 16.0, 0.5) - out * 5.0 / 16.0;
+            let half = out.abs() * 3.0 / 16.0 + (Vec3::ONE - out.abs()) * Vec3::new(2.0, 5.0, 2.0) / 16.0;
+            return (middle - half, middle + half);
+        }
         bounds_of(self.boxes())
     }
 
     /// Where a light-emitting shape's light appears to come from, in block units.
     pub fn light_origin(self) -> Vec3 {
         match self {
+            // The middle of the flame.
             Shape::Torch | Shape::WallTorch(_) => {
-                let (lo, hi) = self.boxes()[0];
-                Vec3::new((lo[0] + hi[0]) as f32 / 32.0, hi[1] as f32 / 16.0 + 0.05, (lo[2] + hi[2]) as f32 / 32.0)
+                let (lo, hi) = self.boxes()[1];
+                let foot = Vec3::new((lo[0] + hi[0]) as f32, hi[1] as f32 * 2.0, (lo[2] + hi[2]) as f32) / 32.0;
+                let lean = match self {
+                    Shape::WallTorch(d) => {
+                        FACE_DIRS[d as usize].as_vec3() * (TORCH_GAP - TORCH_LEAN * (hi[1] as f32 - TORCH_FOOT)) / 16.0
+                    }
+                    _ => Vec3::ZERO,
+                };
+                foot + lean + Vec3::Y * 3.0 / 16.0
             }
             _ => Vec3::splat(0.5),
         }
@@ -308,8 +333,8 @@ const fn intangible(layer: RenderLayer, opacity: u8, textures: FaceTextures) -> 
 }
 
 /// A small light-emitting stick: no collision, breaks instantly.
-const fn torch(shape: Shape) -> BlockDef {
-    BlockDef { layer: RenderLayer::Cutout, solid: false, opacity: 0, shape, ..cube(all("torch")) }.mined(0.0, None, false).glows([14, 11, 6])
+const fn torch(shape: Shape, side: &'static str) -> BlockDef {
+    BlockDef { layer: RenderLayer::Cutout, solid: false, opacity: 0, shape, ..cube(faces("torch_top", "torch_side", side)) }.mined(0.0, None, false).glows([14, 9, 4])
 }
 
 /// Something growing: no collision, gone at a touch.
@@ -469,7 +494,7 @@ registry! {
     THATCH = "thatch", cube(all("thatch")).mined(0.4, None, false);
     WOOL = "wool", cube(all("wool")).mined(0.6, None, false);
     GLASS = "glass", glass();
-    LAMP = "lamp", cube(all("lamp")).mined(0.3, None, false).glows([15, 14, 11]);
+    LAMP = "lamp", cube(all("lamp")).mined(0.3, None, false).glows([15, 14, 12]);
     /// Half blocks and stairs, in the same order.
     PLANK_SLAB = "plank_slab", shaped("planks", &SLAB_BOXES).mined(1.2, AXE, false);
     PALE_SLAB = "pale_slab", shaped("pale_planks", &SLAB_BOXES).mined(1.2, AXE, false);
@@ -542,13 +567,13 @@ registry! {
     ROPE_BRIDGE_Z = "rope_bridge_z", shaped("planks", &DECK_BOXES[1]).joined(Shape::Bridge(1)).mined(0.5, AXE, false).variant(1);
     /// Climbable; hangs from a block or more rope.
     ROPE = "rope", shaped("rope", &ROPE_BOXES).no_body().stick().mined(0.2, None, false);
-    TORCH = "torch", torch(Shape::Torch);
+    TORCH = "torch", torch(Shape::Torch, "torch_side");
     /// Wall torches, by the side of their wall.
-    WALL_TORCH_PX = "wall_torch_px", torch(Shape::WallTorch(0)).variant(1);
-    WALL_TORCH_NX = "wall_torch_nx", torch(Shape::WallTorch(1)).variant(2);
-    WALL_TORCH_PZ = "wall_torch_pz", torch(Shape::WallTorch(4)).variant(3);
-    WALL_TORCH_NZ = "wall_torch_nz", torch(Shape::WallTorch(5)).variant(4);
-    LANTERN = "lantern", shaped("lantern", &LANTERN_BOXES).mined(0.3, None, false).no_body().glows([15, 11, 5]);
+    WALL_TORCH_PX = "wall_torch_px", torch(Shape::WallTorch(0), "wall_torch_side").variant(1);
+    WALL_TORCH_NX = "wall_torch_nx", torch(Shape::WallTorch(1), "wall_torch_side").variant(2);
+    WALL_TORCH_PZ = "wall_torch_pz", torch(Shape::WallTorch(4), "wall_torch_side").variant(3);
+    WALL_TORCH_NZ = "wall_torch_nz", torch(Shape::WallTorch(5), "wall_torch_side").variant(4);
+    LANTERN = "lantern", shaped("lantern", &LANTERN_BOXES).mined(0.3, None, false).no_body().glows([15, 13, 10]);
     /// Things you use.
     CRAFTING_TABLE = "crafting_table", cube(faces("table_top", "planks", "table_side")).mined(2.5, AXE, false);
     CHEST = "chest", cube(faces("chest_top", "planks", "chest_side").front(0, "chest_front")).mined(2.0, AXE, false).variant(0);
@@ -559,10 +584,10 @@ registry! {
     FURNACE_W = "furnace_w", cube(faces("furnace_top", "furnace_top", "furnace_side").front(1, "furnace_front")).mined(3.0, PICK, true).variant(1);
     FURNACE_S = "furnace_s", cube(faces("furnace_top", "furnace_top", "furnace_side").front(2, "furnace_front")).mined(3.0, PICK, true).variant(2);
     FURNACE_N = "furnace_n", cube(faces("furnace_top", "furnace_top", "furnace_side").front(3, "furnace_front")).mined(3.0, PICK, true).variant(3);
-    FURNACE_LIT = "furnace_lit", cube(faces("furnace_top", "furnace_top", "furnace_side").front(0, "furnace_lit")).mined(3.0, PICK, true).variant(4).glows([13, 8, 3]);
-    FURNACE_LIT_W = "furnace_lit_w", cube(faces("furnace_top", "furnace_top", "furnace_side").front(1, "furnace_lit")).mined(3.0, PICK, true).variant(5).glows([13, 8, 3]);
-    FURNACE_LIT_S = "furnace_lit_s", cube(faces("furnace_top", "furnace_top", "furnace_side").front(2, "furnace_lit")).mined(3.0, PICK, true).variant(6).glows([13, 8, 3]);
-    FURNACE_LIT_N = "furnace_lit_n", cube(faces("furnace_top", "furnace_top", "furnace_side").front(3, "furnace_lit")).mined(3.0, PICK, true).variant(7).glows([13, 8, 3]);
+    FURNACE_LIT = "furnace_lit", cube(faces("furnace_top", "furnace_top", "furnace_side").front(0, "furnace_lit")).mined(3.0, PICK, true).variant(4).glows([13, 7, 2]);
+    FURNACE_LIT_W = "furnace_lit_w", cube(faces("furnace_top", "furnace_top", "furnace_side").front(1, "furnace_lit")).mined(3.0, PICK, true).variant(5).glows([13, 7, 2]);
+    FURNACE_LIT_S = "furnace_lit_s", cube(faces("furnace_top", "furnace_top", "furnace_side").front(2, "furnace_lit")).mined(3.0, PICK, true).variant(6).glows([13, 7, 2]);
+    FURNACE_LIT_N = "furnace_lit_n", cube(faces("furnace_top", "furnace_top", "furnace_side").front(3, "furnace_lit")).mined(3.0, PICK, true).variant(7).glows([13, 7, 2]);
     BELLOWS = "bellows", bellows_of("bellows", &BELLOWS_BOXES[0]).mined(1.5, AXE, false).variant(0);
     BELLOWS_W = "bellows_w", bellows_of("bellows", &BELLOWS_BOXES[1]).mined(1.5, AXE, false).variant(1);
     BELLOWS_S = "bellows_s", bellows_of("bellows", &BELLOWS_BOXES[2]).mined(1.5, AXE, false).variant(2);
@@ -1065,9 +1090,9 @@ mod tests {
             for b in [w, LADDER.placed_variant(n, 0).unwrap()] {
                 // Placed on the face with normal n, so the wall is behind: -n.
                 assert_eq!(b.support(), Some(-n), "{}", b.def().name);
-                let (lo, hi) = b.def().shape.boxes()[0];
+                let (lo, hi) = b.def().shape.bounds();
                 let d = -n;
-                let touches = (0..3).any(|a| (d[a] > 0 && hi[a] == 16) || (d[a] < 0 && lo[a] == 0));
+                let touches = (0..3).any(|a| (d[a] > 0 && hi[a] == 1.0) || (d[a] < 0 && lo[a] == 0.0));
                 assert!(touches, "{}", b.def().name);
             }
         }

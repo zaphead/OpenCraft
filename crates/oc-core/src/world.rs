@@ -58,10 +58,34 @@ pub struct ChunkData {
     pub version: u64,
 }
 
-/// Per-column sky heightmap: the y of the highest block with non-zero light
-/// opacity in each (x, z) cell. Everything above it receives full sky light.
+/// Where a column of the world sees the sky, for each (x, z) cell.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Heights {
+    /// The y of the highest block that stops light. Everything above it is in
+    /// full sky light.
+    pub top: Box<[i32; CHUNK_AREA]>,
+    /// The y nothing below which stops light: an island's underside. The air
+    /// under it is lit by the open sky below. `i32::MIN` where the ground
+    /// goes all the way down, `i32::MAX` where there is nothing at all.
+    pub bottom: Box<[i32; CHUNK_AREA]>,
+}
+
+impl Heights {
+    /// The same top everywhere, over ground without an underside.
+    pub fn flat(top: i32) -> Self {
+        Self { top: Box::new([top; CHUNK_AREA]), bottom: Box::new([i32::MIN; CHUNK_AREA]) }
+    }
+
+    /// Top and bottom of one cell.
+    #[inline]
+    pub fn span(&self, cell: usize) -> (i32, i32) {
+        (self.top[cell], self.bottom[cell])
+    }
+}
+
+/// A loaded column.
 pub struct ColumnData {
-    pub heights: Box<[i32; CHUNK_AREA]>,
+    pub heights: Heights,
     pub version: u64,
     /// Number of loaded chunks in this column.
     pub chunks: u32,
@@ -97,8 +121,14 @@ impl VoxelWorld {
 
     /// Heightmap top of the column cell above or below `y` in its layer.
     pub fn column_top(&self, x: i32, y: i32, z: i32) -> Option<i32> {
+        self.column_span(x, y, z).map(|s| s.0)
+    }
+
+    /// Heightmap top and bottom of the column cell above or below `y` in its
+    /// layer.
+    pub fn column_span(&self, x: i32, y: i32, z: i32) -> Option<(i32, i32)> {
         let col = ColumnPos::from_block(x, y, z);
-        self.columns.get(&col).map(|c| c.heights[column_index(x & CHUNK_MASK, z & CHUNK_MASK)])
+        self.columns.get(&col).map(|c| c.heights.span(column_index(x & CHUNK_MASK, z & CHUNK_MASK)))
     }
 
     pub fn has_chunk(&self, pos: ChunkPos) -> bool {
@@ -107,16 +137,16 @@ impl VoxelWorld {
 
     /// Installs or replaces a column heightmap. Existing chunks in the column
     /// are re-lit where exposure changed.
-    pub fn set_column(&mut self, col: ColumnPos, heights: Box<[i32; CHUNK_AREA]>, changes: &mut LightChanges) {
+    pub fn set_column(&mut self, col: ColumnPos, heights: Heights, changes: &mut LightChanges) {
         if let Some(existing) = self.columns.get(&col) {
             let old = existing.heights.clone();
             for z in 0..CHUNK_SIZE {
                 for x in 0..CHUNK_SIZE {
                     let i = column_index(x, z);
-                    if old[i] != heights[i] {
+                    if old.span(i) != heights.span(i) {
                         let wx = col.0.x * CHUNK_SIZE + x;
                         let wz = col.0.y * CHUNK_SIZE + z;
-                        self.set_column_top(col, wx, wz, heights[i], changes);
+                        self.set_column_span(col, wx, wz, heights.span(i), changes);
                     }
                 }
             }
@@ -182,16 +212,20 @@ impl VoxelWorld {
 
         // Heightmap maintenance (client-side estimate; the server's value wins
         // when it arrives).
-        if let Some(top) = self.column_top(p.x, p.y, p.z) {
-            let mut new_top = top;
-            if block.opacity() > 0 && p.y > top {
-                new_top = p.y;
-            } else if p.y == top && block.opacity() == 0 {
-                new_top = self.scan_down_for_top(p.x, p.y - 1, p.z);
+        if let Some((top, bottom)) = self.column_span(p.x, p.y, p.z) {
+            let (mut new_top, mut new_bottom) = (top, bottom);
+            if block.opacity() > 0 {
+                new_top = top.max(p.y);
+                new_bottom = bottom.min(p.y);
+            } else {
+                if p.y == top {
+                    new_top = self.scan_down_for_top(p.x, p.y - 1, p.z);
+                }
+                if p.y == bottom {
+                    new_bottom = self.scan_up_for_bottom(p, new_top);
+                }
             }
-            if new_top != top {
-                self.set_column_top(cpos.column(), p.x, p.z, new_top, changes);
-            }
+            self.set_column_span(cpos.column(), p.x, p.z, (new_top, new_bottom), changes);
         }
 
         light::relight_block(self, p, old, block, changes);
@@ -223,17 +257,29 @@ impl VoxelWorld {
         }
     }
 
+    /// Finds the lowest light-blocking block above `p`, up to `top`, using
+    /// only loaded chunks: what isn't loaded counts as blocking.
+    fn scan_up_for_bottom(&self, p: IVec3, top: i32) -> i32 {
+        (p.y + 1..=top)
+            .find(|&y| {
+                let (c, i) = split_block(IVec3::new(p.x, y, p.z));
+                self.chunks.get(&c).is_none_or(|ch| ch.blocks.get(i).opacity() > 0)
+            })
+            .unwrap_or(i32::MAX)
+    }
+
     /// Sets one heightmap cell and re-lights the affected voxels.
-    pub fn set_column_top(&mut self, col: ColumnPos, x: i32, z: i32, new_top: i32, changes: &mut LightChanges) {
+    pub fn set_column_span(&mut self, col: ColumnPos, x: i32, z: i32, new: (i32, i32), changes: &mut LightChanges) {
         let Some(c) = self.columns.get_mut(&col) else { return };
         let idx = column_index(x & CHUNK_MASK, z & CHUNK_MASK);
-        let old_top = c.heights[idx];
-        if old_top == new_top {
+        let old = c.heights.span(idx);
+        if old == new {
             return;
         }
-        c.heights[idx] = new_top;
+        c.heights.top[idx] = new.0;
+        c.heights.bottom[idx] = new.1;
         c.version += 1;
-        light::on_height_changed(self, col, x, z, old_top, new_top, changes);
+        light::on_height_changed(self, col, x, z, old, new, changes);
     }
 
     /// Chunk positions currently loaded in a column.
@@ -243,7 +289,7 @@ impl VoxelWorld {
 
     pub fn heap_bytes(&self) -> usize {
         self.chunks.values().map(|c| c.blocks.heap_bytes() + c.light.heap_bytes()).sum::<usize>()
-            + self.columns.len() * CHUNK_AREA * 4
+            + self.columns.len() * CHUNK_AREA * 8
     }
 }
 

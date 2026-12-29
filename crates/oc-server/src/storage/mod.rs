@@ -24,7 +24,8 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender};
 use glam::IVec3;
-use oc_core::{BlockId, BlockStorage, CHUNK_AREA, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
+use oc_core::world::Heights;
+use oc_core::{BlockId, BlockStorage, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
 use oc_protocol::Goal;
 use parking_lot::Mutex;
 use region::RegionFile;
@@ -325,7 +326,7 @@ impl WorldStorage {
         decode_logged(pos, &bytes, self.shared.remap.as_deref())
     }
 
-    pub fn load_column(&self, pos: ColumnPos) -> Option<Box<[i32; CHUNK_AREA]>> {
+    pub fn load_column(&self, pos: ColumnPos) -> Option<Heights> {
         if let Some(b) = self.shared.pending_columns.lock().get(&pos).cloned() {
             return codec::decode_heights(&b).ok();
         }
@@ -354,7 +355,7 @@ impl WorldStorage {
         self.send(IoCmd::Chunk(pos, encoded));
     }
 
-    pub fn save_column(&self, pos: ColumnPos, heights: &[i32]) {
+    pub fn save_column(&self, pos: ColumnPos, heights: &Heights) {
         let encoded: Arc<[u8]> = codec::encode_heights(heights).into();
         self.shared.pending_columns.lock().insert(pos, Arc::clone(&encoded));
         self.send(IoCmd::Column(pos, encoded));
@@ -516,7 +517,8 @@ mod tests {
         let col = ColumnPos::new(-40, 7);
         let mut blocks = BlockStorage::Uniform(STONE);
         blocks.set(5, LAMP);
-        let heights: Vec<i32> = (0..CHUNK_AREA as i32).collect();
+        let mut heights = Heights::flat(3);
+        heights.bottom[7] = -40;
         {
             let (s, _) = WorldStorage::open(dir.path(), meta).unwrap();
             s.save_chunk(pos, codec::encode_blocks(&blocks).into());
@@ -530,7 +532,7 @@ mod tests {
         let loaded = s.load_chunk(pos).unwrap();
         assert_eq!(loaded.get(5), LAMP);
         assert_eq!(loaded.get(6), STONE);
-        assert_eq!(&s.load_column(col).unwrap()[..], &heights[..]);
+        assert_eq!(s.load_column(col).unwrap(), heights);
         assert!(s.load_chunk(ChunkPos::new(0, 0, 0)).is_none());
     }
 

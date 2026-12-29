@@ -4,17 +4,18 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{DVec3, IVec3, Vec3};
+use glam::{DVec3, IVec3, Quat, Vec3};
 use glam::Affine3A;
 use oc_core::block::{Boxes, Shape, SubBox};
 use oc_core::world::{BlockAccess, VoxelWorld};
-use oc_core::{BlockId, ItemId, ItemStack, blocks};
+use oc_core::{BlockId, CHUNK_SIZE, ChunkPos, ItemId, ItemStack, blocks};
 use oc_protocol::EntityId;
 use rustc_hash::FxHashMap;
 
 use crate::render::textures::{CRACK_NAMES, CRACK_STAGES, TextureSet};
+use crate::mesher::{Emitter, unpack_emitter};
 use crate::render::ui::UiBatch;
-use crate::render::textures::TEX_SIZE;
+use crate::render::textures::{TEX_SIZE, TORCH_HEAD};
 use crate::render::tool_art;
 use std::f32::consts::FRAC_PI_4;
 use crate::render::{BOX_EMISSIVE, BOX_ITEM, BOX_PART, BoxInstance, MODEL_BILLBOARD, MODEL_CUBE, ModelBatch, ModelInstance};
@@ -61,11 +62,22 @@ pub struct ItemModel {
     pub hold: Hold,
     /// Where the hand closes, in item space: near the handle's end.
     pub grip: Vec3,
-    /// The top of the drawing (a torch's flame).
+    /// The top of the drawing (a torch's head).
     pub tip: Vec3,
+    /// A torch's flame burns on its tip: the first layer of its drawings.
+    pub flame: Option<u16>,
 }
 
+/// Half the size of a held flame's sheets, as in the world (`flame` in
+/// mesher.rs), in item space.
+const FLAME_HALF: Vec3 = Vec3::new(4.24 / 16.0, 4.0 / 16.0, 0.002);
+
 impl ItemModel {
+    /// Where its light comes from.
+    pub fn glow(&self) -> Vec3 {
+        self.tip + if self.flame.is_some() { Vec3::Y * 3.0 / 16.0 } else { Vec3::ZERO }
+    }
+
     /// Adds the model's boxes, placed by `frame` (item space to
     /// camera-relative), with box `flags` (e.g. [`crate::render::BOX_VIEWMODEL`]).
     pub fn push(&self, out: &mut Vec<BoxInstance>, frame: Affine3A, light: u32, flags: u32) {
@@ -82,6 +94,14 @@ impl ItemModel {
                 None => [BOX_ITEM | flags, self.layer as u32, v.tex[0], 0],
             };
             out.push(BoxInstance::new(center, axes, light, tex));
+        }
+        if let Some(layer) = self.flame {
+            // Two crossed sheets.
+            for turn in [FRAC_PI_4, -FRAC_PI_4] {
+                let sheet = frame * Affine3A::from_rotation_translation(Quat::from_rotation_y(turn), self.glow());
+                let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| sheet.transform_vector3(a * FLAME_HALF));
+                out.push(BoxInstance::new(sheet.translation.into(), axes, light, [BOX_ITEM | flags, layer as u32, 16 << 10 | 16 << 15, 0]));
+            }
         }
     }
 }
@@ -156,7 +176,12 @@ fn part_model(b: BlockId, [top, bottom, side]: [u16; 3]) -> ItemModel {
     });
     let faces = Some(ModelInstance::pack_layers(top, bottom, side));
     let emissive = b.def().emits();
-    ItemModel { layer: side, faces, voxels: voxels.collect(), emissive, hold: Hold::Block, grip: Vec3::ZERO, tip: Vec3::ZERO }
+    ItemModel { layer: side, faces, voxels: voxels.collect(), emissive, hold: Hold::Block, grip: Vec3::ZERO, tip: Vec3::ZERO, flame: None }
+}
+
+/// A torch's stick is two pixels thick, its wrapped head four.
+fn torch_depth() -> [f32; 256] {
+    std::array::from_fn(|i| if (6..9).contains(&(i / 16)) { 4.0 } else { 2.0 })
 }
 
 /// A sprite's grip (three pixels up from its lowest row, the centre of
@@ -174,9 +199,9 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
     (centre(grip_row), centre(top))
 }
 
-/// Hides and cloth, for animals and the glider.
-const EXTRA_NAMES: [&str; 11] =
-    ["sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool"];
+/// Hides and cloth, for animals and the glider; and what torches give off.
+const EXTRA_NAMES: [&str; 13] =
+    ["smoke", "spark", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool"];
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.
 #[derive(Clone, Default)]
@@ -212,7 +237,7 @@ impl ItemArt {
                 // upright profiles, thicker at the head; materials are flat.
                 let sprite = i.def().texture;
                 let (layer, depth, emissive, hold) = match i.shown_block() {
-                    Some(b) if matches!(b.def().shape, Shape::Torch) => (t.layer("torch"), [2.0; 256], true, Hold::Handle),
+                    Some(b) if matches!(b.def().shape, Shape::Torch) => (t.layer("torch"), torch_depth(), true, Hold::Handle),
                     Some(_) if !sprite.is_empty() => (t.layer(sprite), [1.0; 256], false, Hold::Flat),
                     Some(b) if b.def().shape.is_flat() => (t.layer(b.def().textures.side), [1.0; 256], false, Hold::Flat),
                     Some(b) if b.def().shape == Shape::Cube => return ItemModel::default(),
@@ -222,9 +247,14 @@ impl ItemArt {
                         None => (t.layer(sprite), [1.0; 256], false, Hold::Flat),
                     },
                 };
-                let Some(px) = t.mips.first().and_then(|m| m.get(layer as usize)) else { return ItemModel::default() };
-                let (grip, tip) = anchors(px);
-                ItemModel { layer, faces: None, voxels: extrude(px, &depth).into(), emissive, hold, grip, tip }
+                let Some(mut px) = t.mips.first().and_then(|m| m.get(layer as usize)).cloned() else { return ItemModel::default() };
+                if emissive {
+                    // Only the wood is solid; the flame is drawn on its own.
+                    px[..(TORCH_HEAD * TEX_SIZE * 4) as usize].fill(0);
+                }
+                let flame = emissive.then(|| t.layer("flame_0"));
+                let (grip, tip) = anchors(&px);
+                ItemModel { layer, faces: None, voxels: extrude(&px, &depth).into(), emissive, hold, grip, tip, flame }
             })
             .collect();
         let extra = EXTRA_NAMES.into_iter().map(|n| (n, t.layer(n))).collect();
@@ -497,6 +527,17 @@ struct Particle {
     size: f32,
     layer: u16,
     uv: [f32; 4],
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Bits of a block, falling.
+    Chip,
+    /// Thrown up by a flame, glowing until it's gone.
+    Spark,
+    /// Rises and spreads.
+    Smoke,
 }
 
 const MAX_PARTICLES: usize = 4096;
@@ -563,6 +604,7 @@ impl Particles {
                         size: 0.045 + self.rand() * 0.04,
                         layer,
                         uv,
+                        kind: Kind::Chip,
                     };
                     self.push(p);
                 }
@@ -588,6 +630,7 @@ impl Particles {
                 size: 0.03 + self.rand() * 0.03,
                 layer,
                 uv,
+                kind: Kind::Chip,
             };
             self.push(p);
         }
@@ -597,8 +640,13 @@ impl Particles {
         let solid = |p: DVec3| world.block(p.floor().as_ivec3()).is_some_and(|b| b.def().solid);
         for p in &mut self.list {
             p.age += dt;
-            p.vel.y -= GRAVITY * dt;
-            p.vel *= 0.98f32.powf(dt * 60.0);
+            let (fall, drag) = match p.kind {
+                Kind::Chip => (GRAVITY, 0.98f32),
+                Kind::Spark => (1.6, 0.97),
+                Kind::Smoke => (-0.25, 0.975),
+            };
+            p.vel.y -= fall * dt;
+            p.vel *= drag.powf(dt * 60.0);
             // Axis-separated collision against solid blocks.
             for axis in 0..3 {
                 let mut next = p.pos;
@@ -621,16 +669,103 @@ impl Particles {
     pub fn draw(&self, out: &mut ModelBatch, world: &VoxelWorld, eye: DVec3) {
         for p in &self.list {
             // Shrink away at the end of life rather than pop.
-            let fade = ((p.life - p.age) / 0.2).clamp(0.0, 1.0);
+            let fade = match p.kind {
+                Kind::Chip => ((p.life - p.age) / 0.2).clamp(0.0, 1.0),
+                Kind::Spark => (1.0 - p.age / p.life).sqrt(),
+                // Swells as it thins out.
+                Kind::Smoke => (p.age * 6.0).min(1.0) * (0.6 + p.age / p.life) * ((p.life - p.age) / 0.5).clamp(0.0, 1.0),
+            };
+            let light = if p.kind == Kind::Spark { oc_core::pack_light(15, [15; 3]) as u32 } else { light_at(world, p.pos) };
             out.sprites.push(ModelInstance {
                 center: (p.pos - eye).as_vec3().to_array(),
                 size: p.size * fade,
                 rot: 0.0,
                 kind: MODEL_BILLBOARD,
                 layers: ModelInstance::pack_layers(p.layer, p.layer, p.layer),
-                light: light_at(world, p.pos),
+                light,
                 uv_rect: p.uv,
             });
+        }
+    }
+
+    /// What a flame at `pos` gives off in `dt` seconds: smoke, and now and
+    /// then a spark.
+    fn burn(&mut self, pos: DVec3, dt: f32, art: &ItemArt) {
+        if self.rand() < dt * 2.4 {
+            let drift = Vec3::new(self.rand() - 0.5, 0.0, self.rand() - 0.5);
+            let p = Particle {
+                pos: pos + (drift * 0.12).as_dvec3() + DVec3::Y * 0.2,
+                vel: drift * 0.22 + Vec3::Y * (0.35 + self.rand() * 0.25),
+                age: 0.0,
+                life: 1.1 + self.rand() * 0.9,
+                size: 0.025 + self.rand() * 0.025,
+                layer: art.extra("smoke"),
+                uv: self.patch(),
+                kind: Kind::Smoke,
+            };
+            self.push(p);
+        }
+        if self.rand() < dt * 0.9 {
+            let fling = Vec3::new(self.rand() - 0.5, 0.0, self.rand() - 0.5);
+            let p = Particle {
+                pos: pos + (fling * 0.15).as_dvec3(),
+                vel: fling * 1.1 + Vec3::Y * (0.7 + self.rand() * 0.7),
+                age: 0.0,
+                life: 0.45 + self.rand() * 0.6,
+                size: 0.010 + self.rand() * 0.006,
+                layer: art.extra("spark"),
+                uv: self.patch(),
+                kind: Kind::Spark,
+            };
+            self.push(p);
+        }
+    }
+}
+
+/// How far off torches still smoke.
+const BURN_RANGE: f64 = 24.0;
+
+/// Where torches burn, chunk by chunk.
+#[derive(Default)]
+pub struct Flames {
+    chunks: FxHashMap<ChunkPos, Vec<DVec3>>,
+    /// The torch in the player's hand, when it's seen from outside.
+    pub held: Option<DVec3>,
+}
+
+impl Flames {
+    /// Takes note of the torches among a chunk's lights.
+    pub fn set(&mut self, chunk: ChunkPos, lights: &[Emitter]) {
+        let list: Vec<DVec3> = lights
+            .iter()
+            .map(|&e| unpack_emitter(e))
+            .filter(|(_, b)| b.family() == blocks::TORCH)
+            .map(|(p, b)| (chunk.origin() + p).as_dvec3() + b.def().shape.light_origin().as_dvec3())
+            .collect();
+        if list.is_empty() {
+            self.chunks.remove(&chunk);
+        } else {
+            self.chunks.insert(chunk, list);
+        }
+    }
+
+    pub fn forget(&mut self, chunk: ChunkPos) {
+        self.chunks.remove(&chunk);
+    }
+
+    pub fn burn(&self, dt: f32, eye: DVec3, particles: &mut Particles, art: &ItemArt) {
+        let reach = BURN_RANGE + CHUNK_SIZE as f64;
+        for (c, list) in &self.chunks {
+            let middle = c.origin().as_dvec3() + DVec3::splat(CHUNK_SIZE as f64 * 0.5);
+            if (middle - eye).abs().max_element() > reach {
+                continue;
+            }
+            for &p in list.iter().filter(|p| p.distance_squared(eye) < BURN_RANGE * BURN_RANGE) {
+                particles.burn(p, dt, art);
+            }
+        }
+        if let Some(p) = self.held {
+            particles.burn(p, dt, art);
         }
     }
 }
@@ -694,6 +829,32 @@ mod tests {
             ps.update(1.0 / 60.0, &Floor);
         }
         assert_eq!(ps.len(), 0, "particles expire");
+    }
+
+    #[test]
+    fn torches_smoke_and_spark_only_nearby() {
+        use crate::mesher::pack_emitter;
+        let mut f = Flames::default();
+        let c = ChunkPos::new(0, 0, 0);
+        f.set(c, &[pack_emitter(3, 3, 3, WALL_TORCH_PX), pack_emitter(9, 3, 3, LAMP)]);
+        let burn = |f: &Flames, eye: DVec3| {
+            let mut ps = Particles::default();
+            let (mut smoke, mut sparks, mut most) = (0, 0, 0);
+            for _ in 0..1200 {
+                f.burn(1.0 / 60.0, eye, &mut ps, &ItemArt::default());
+                let new = |k| ps.list.iter().filter(|p| p.kind == k && p.age == 0.0).count();
+                (smoke, sparks) = (smoke + new(Kind::Smoke), sparks + new(Kind::Spark));
+                most = most.max(ps.len());
+                ps.update(1.0 / 60.0, &Floor);
+                assert!(ps.list.iter().all(|p| p.pos.distance(DVec3::new(3.7, 4.0, 3.5)) < 2.0), "the lamp doesn't burn");
+            }
+            (smoke, sparks, most)
+        };
+        let (smoke, sparks, most) = burn(&f, DVec3::ZERO);
+        assert!((25..80).contains(&smoke) && (6..40).contains(&sparks) && most < 16, "{smoke} {sparks} {most}");
+        assert_eq!(burn(&f, DVec3::X * 60.0), (0, 0, 0));
+        f.forget(c);
+        assert_eq!(burn(&f, DVec3::ZERO), (0, 0, 0));
     }
 
     #[test]

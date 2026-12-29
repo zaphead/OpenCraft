@@ -357,7 +357,7 @@ pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec
                 Hold::Block => joint(r.arm_r, Vec3::new(0.0, -9.5, -2.5), ry(0.6)) * Affine3A::from_scale(Vec3::splat(0.22)),
             };
             if m.hold == Hold::Handle {
-                hand = frame.transform_point3(m.tip);
+                hand = frame.transform_point3(m.glow());
             }
             frame
         }),
@@ -420,7 +420,7 @@ pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec
                 Hold::Block => hand * view_block(),
             };
             push_held(out, held, art, frame, light, BOX_VIEWMODEL);
-            return frame.transform_point3(if m.hold == Hold::Handle { m.tip } else { Vec3::ZERO });
+            return frame.transform_point3(if m.hold == Hold::Handle { m.glow() } else { Vec3::ZERO });
         }
     };
     push_held(out, held, art, frame, light, BOX_VIEWMODEL);

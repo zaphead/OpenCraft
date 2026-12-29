@@ -1,8 +1,10 @@
-// Light shafts: at quarter resolution, march each view ray through the air
+// Light shafts: at a sixth of the resolution, march each view ray through the air
 // and gather sun (or moon) light scattered toward the eye wherever the air
 // is lit, tracing toward the light through the voxel grid.
 // The result is added over the scene, so shadowed air stays dark and the
 // contrast draws the shafts.
+
+const SCALE: u32 = 6u;
 
 @group(1) @binding(0) var depth_tex: texture_depth_2d;
 @group(1) @binding(1) var out_tex: texture_storage_2d<rgba16float, write>;
@@ -20,7 +22,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let full_size = textureDimensions(depth_tex);
-    let full = min(gid.xy * 4u + vec2<u32>(2u), full_size - vec2<u32>(1u));
+    let full = min(gid.xy * SCALE + vec2<u32>(SCALE / 2u), full_size - vec2<u32>(1u));
     let depth = textureLoad(depth_tex, full, 0);
     let px = vec2<f32>(full) + 0.5;
     let dir = view_dir(px);
@@ -72,7 +74,7 @@ fn vs_apply(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn fs_apply(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = frag.xy * g.screen.zw;
     // A small blur on top of bilinear filtering hides the march noise.
-    let ts = 4.0 * g.screen.zw;
+    let ts = f32(SCALE) * g.screen.zw;
     var c = textureSampleLevel(shafts_tex, linear_sampler, uv, 0.0).rgb * 0.4;
     c += textureSampleLevel(shafts_tex, linear_sampler, uv + vec2<f32>(ts.x, ts.y) * 0.75, 0.0).rgb * 0.15;
     c += textureSampleLevel(shafts_tex, linear_sampler, uv + vec2<f32>(-ts.x, ts.y) * 0.75, 0.0).rgb * 0.15;

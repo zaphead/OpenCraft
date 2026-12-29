@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
-use oc_core::{BlockStorage, CHUNK_AREA, ChunkPos, LightStorage, codec, light};
+use oc_core::world::Heights;
+use oc_core::{BlockStorage, ChunkPos, LightStorage, codec, light};
 
 use crate::mesher::{self, BlockTable, MeshData, MeshInput};
 
@@ -53,7 +54,7 @@ impl Workers {
     }
 
     /// Decodes a chunk payload and lights it in isolation.
-    pub fn prepare(&self, id: u64, pos: ChunkPos, data: Arc<[u8]>, heights: Box<[i32; CHUNK_AREA]>, heights_version: u64) {
+    pub fn prepare(&self, id: u64, pos: ChunkPos, data: Arc<[u8]>, heights: Heights, heights_version: u64) {
         let tx = self.tx.clone();
         self.pool.spawn(move || {
             let r = match codec::decode_blocks(&data, None) {

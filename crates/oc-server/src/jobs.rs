@@ -4,9 +4,11 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 use oc_core::{BlockStorage, CHUNK_AREA, CHUNK_SIZE, ChunkPos, ColumnPos, codec, column_index, local_index};
+use oc_core::world::Heights;
 use oc_worldgen::Generator;
 
 use crate::storage::WorldStorage;
@@ -24,7 +26,7 @@ pub struct LoadedChunk {
 
 pub enum JobResult {
     Chunk(LoadedChunk),
-    Column { pos: ColumnPos, heights: Box<[i32; CHUNK_AREA]>, from_disk: bool, chunks: Vec<LoadedChunk> },
+    Column { pos: ColumnPos, heights: Heights, from_disk: bool, chunks: Vec<LoadedChunk> },
     ChunkFailed(ChunkPos),
     ColumnFailed(ColumnPos),
 }
@@ -36,6 +38,8 @@ pub struct Jobs {
     generator: Arc<Generator>,
     storage: Arc<WorldStorage>,
     in_flight: usize,
+    /// Set when the world closes: queued work is skipped.
+    closing: Arc<AtomicBool>,
     /// A result received by `wait` and not yet handed out.
     stash: Option<JobResult>,
 }
@@ -99,6 +103,7 @@ fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) ->
             *h = floor;
         }
     }
+    let heights = Heights { top: heights, bottom: generator.islands().undersides(col) };
     JobResult::Column { pos: col, heights, from_disk: false, chunks }
 }
 
@@ -110,7 +115,7 @@ impl Jobs {
             .build()
             .expect("building chunk worker pool");
         let (tx, rx) = crossbeam_channel::unbounded();
-        Self { pool, tx, rx, generator, storage, in_flight: 0, stash: None }
+        Self { pool, tx, rx, generator, storage, in_flight: 0, closing: Arc::default(), stash: None }
     }
 
     pub fn in_flight(&self) -> usize {
@@ -120,8 +125,15 @@ impl Jobs {
     pub fn load_chunk(&mut self, pos: ChunkPos) {
         self.in_flight += 1;
         let (g, s, tx) = (Arc::clone(&self.generator), Arc::clone(&self.storage), self.tx.clone());
+        let closing = Arc::clone(&self.closing);
         self.pool.spawn(move || {
+            if closing.load(Ordering::Relaxed) {
+                drop(s);
+                let _ = tx.send(JobResult::ChunkFailed(pos));
+                return;
+            }
             let r = std::panic::catch_unwind(AssertUnwindSafe(|| load_or_generate(&g, &s, pos)));
+            drop(s);
             let _ = tx.send(match r {
                 Ok(c) => JobResult::Chunk(c),
                 Err(_) => JobResult::ChunkFailed(pos),
@@ -132,8 +144,15 @@ impl Jobs {
     pub fn init_column(&mut self, col: ColumnPos) {
         self.in_flight += 1;
         let (g, s, tx) = (Arc::clone(&self.generator), Arc::clone(&self.storage), self.tx.clone());
+        let closing = Arc::clone(&self.closing);
         self.pool.spawn(move || {
+            if closing.load(Ordering::Relaxed) {
+                drop(s);
+                let _ = tx.send(JobResult::ColumnFailed(col));
+                return;
+            }
             let r = std::panic::catch_unwind(AssertUnwindSafe(|| init_column(&g, &s, col)));
+            drop(s);
             let _ = tx.send(r.unwrap_or(JobResult::ColumnFailed(col)));
         });
     }
@@ -153,5 +172,18 @@ impl Jobs {
             self.in_flight -= 1;
         }
         r
+    }
+}
+
+/// Waits for running work to let go of the world's files, so that it can be
+/// opened again right away.
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        while self.in_flight > 0 {
+            if self.try_recv().is_none() && !self.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)) {
+                break;
+            }
+        }
     }
 }

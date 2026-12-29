@@ -13,9 +13,11 @@
 //! Fine quads (small shapes such as torches, and plants), in sixteenths of a block:
 //! * w0: origin x,y,z (10 bits each; rails reach into the block above)
 //! * w1: width-1 (4) | height-1 (4) | texture layer (12) | flip (1) | fine = 1 (1) | face (3) | emissive (1)
-//!   | back side (1) | texture by place in the block (1) | rooted (1) | tinted (1) | spill = 0 (1)
+//!   | back side (1) | texture by place in the block (1) | rooted (1) | tinted (1) | spill = 0 (1) | leaning (1)
+//! * w0's top two bits: which way it leans (-x, +x, -z, +z)
 //!
-//! Faces 6 and 7 are the two crossed sheets of a plant.
+//! Faces 6 and 7 are the two crossed sheets of a plant, or when emissive of a
+//! torch's flame.
 //!
 //! Spill quads (running water, whose corners differ in height):
 //! * w0: cell x,y,z (5 bits each) | height of corners 0..=3 in sixteenths (4 bits each; 15 is a whole block)
@@ -93,6 +95,8 @@ pub struct BlockTable {
     marks: Vec<[Key; 2]>,
     /// Fine-quad flags that depend only on the block.
     fine: Vec<u32>,
+    /// The first of a flame's frames.
+    flame: u16,
     /// The side of grass that runs on down a slope.
     grass_run: u16,
 }
@@ -106,6 +110,7 @@ impl BlockTable {
             textures: Vec::new(),
             marks: Vec::new(),
             fine: Vec::new(),
+            flame: texture_layer("flame_0"),
             grass_run: texture_layer("grass_run"),
         };
         for id in BlockId::all() {
@@ -125,7 +130,7 @@ impl BlockTable {
             let ground = matches!(id, blocks::GRASS | blocks::DIRT | blocks::SAND | blocks::GRAVEL | blocks::SNOW | blocks::STONE | blocks::DRY_ROCK | blocks::CRACKED_EARTH);
             let river = if id.is_river() { KEY_RIVER | (d.variant as Key) << KEY_COURSE } else { 0 };
             t.marks.push([tint | river, tint | river | if ground { KEY_SHUFFLE } else { 0 }]);
-            let whole = d.whole || d.shape == Shape::Pad;
+            let whole = d.whole || matches!(d.shape, Shape::Pad | Shape::Torch | Shape::WallTorch(_));
             let tinted = matches!(id, blocks::TALL_GRASS | blocks::FERN | blocks::LILY_PAD | blocks::REEDS);
             t.fine.push((whole as u32) << 27 | (tinted as u32) << 29);
             t.textures.push(std::array::from_fn(|f| texture_layer(d.textures.for_face(f))));
@@ -361,15 +366,23 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                     continue;
                 }
                 let near = |d: glam::IVec3| vol.blocks[pidx(x + d.x, y + d.y, z + d.z)];
+                let (lean0, lean1) = match def.shape {
+                    Shape::WallTorch(d) => ((d as u32 % 4 + d as u32 / 4 * 2) << 30, 1 << 31),
+                    _ => (0, 0),
+                };
+                if let Shape::Torch | Shape::WallTorch(_) = def.shape {
+                    flame([x, y, z], def.shape.boxes()[1], table.flame, (lean0, lean1), l, out);
+                }
                 for &(lo, hi) in b.boxes_at(near).iter() {
                     for face in 0..6 {
                         let (axis, ua, va) = FACE_AXES[face];
                         let positive = face % 2 == 0;
                         let plane = if positive { hi[axis] } else { lo[axis] };
                         // Faces flush with the cell boundary against an opaque
-                        // neighbour are hidden (a wall torch's back), as are
+                        // neighbour are hidden (a floor torch's foot), as are
                         // the ends of a rail that runs on into the next.
-                        if plane == if positive { 16 } else { 0 } {
+                        // Leaning shapes leave the wall behind them.
+                        if lean1 == 0 && plane == if positive { 16 } else { 0 } {
                             let d = oc_core::FACE_DIRS[face];
                             let next = near(d);
                             let runs_on = d.y == 0 && next == b && b.joins();
@@ -386,9 +399,9 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                         let w = (hi[ua] - lo[ua]) as u32;
                         let h = (hi[va] - lo[va]) as u32;
                         debug_assert!(w <= 16 && h <= 16, "{} has too long a part", def.name);
-                        let w0 = origin[0] | origin[1] << 10 | origin[2] << 20;
+                        let w0 = origin[0] | origin[1] << 10 | origin[2] << 20 | lean0;
                         let emissive = def.emits() as u32;
-                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | emissive << 25 | flags;
+                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | emissive << 25 | flags | lean1;
                         let lw = l as u32 | (l as u32) << 16;
                         out.groups[GROUP_CUTOUT].push([w0, w1, lw, lw]);
                     }
@@ -412,6 +425,22 @@ fn cross(wx: i32, wz: i32, cell: [i32; 3], tex: u16, flags: u32, l: Light, out: 
             let w0 = x | y << 10 | z << 20;
             let w1 = 0xFF | (tex as u32) << 8 | 1 << 21 | face << 22 | back << 26 | flags;
             out.groups[GROUP_PLANTS].push([w0, w1, lw, lw]);
+        }
+    }
+}
+
+/// A torch's flame: two crossed sheets out of the top of its `head`.
+fn flame(cell: [i32; 3], (lo, hi): oc_core::block::SubBox, tex: u16, lean: (u32, u32), l: Light, out: &mut MeshData) {
+    const W: u32 = 6;
+    const H: u32 = 8;
+    let at = |a: usize| cell[a] as u32 * 16 + (lo[a] + hi[a]) as u32 / 2 - W / 2;
+    let (x, y, z) = (at(0), cell[1] as u32 * 16 + hi[1] as u32 - 1, at(2));
+    let lw = l as u32 | (l as u32) << 16;
+    for (face, z) in [(6u32, z), (7, z + W)] {
+        for back in 0..2u32 {
+            let w0 = x | y << 10 | z << 20 | lean.0;
+            let w1 = (W - 1) | (H - 1) << 4 | (tex as u32) << 8 | 1 << 21 | face << 22 | 1 << 25 | back << 26 | lean.1;
+            out.groups[GROUP_CUTOUT].push([w0, w1, lw, lw]);
         }
     }
 }
@@ -687,11 +716,15 @@ mod tests {
         // The stone keeps all six faces: torches don't hide neighbours.
         assert_eq!(m.groups[..6].iter().map(|g| g.len()).sum::<usize>(), 6);
         let fine: Vec<_> = m.groups[GROUP_CUTOUT].iter().filter(|q| (q[1] >> 21) & 1 == 1).collect();
-        // Floor torch: bottom hidden by the stone. Wall torch: back hidden.
-        assert_eq!(fine.len(), 10);
+        // A stick, a head and a flame of four sheets each; the floor torch's
+        // bottom is hidden by the stone.
+        assert_eq!(fine.len(), 5 + 6 + 4 + 6 + 6 + 4);
         let top = fine.iter().find(|q| (q[1] >> 22) & 7 == 2 && (q[0] >> 10) & 1023 == 6 * 16 + 10).expect("torch top");
-        assert_eq!((top[0] & 1023, (top[0] >> 20) & 1023), (5 * 16 + 7, 5 * 16 + 7));
-        assert_eq!((top[1] & 15, (top[1] >> 4) & 15), (1, 1), "2x2 sixteenths");
+        assert_eq!((top[0] & 1023, (top[0] >> 20) & 1023), (5 * 16 + 6, 5 * 16 + 6));
+        assert_eq!((top[1] & 15, (top[1] >> 4) & 15), (3, 3), "4x4 sixteenths");
+        // Only the wall torch leans, away from the wall at +x.
+        assert_eq!(fine.iter().filter(|q| q[1] >> 31 == 1).count(), 16);
+        assert!(fine.iter().all(|q| q[0] >> 30 == 0));
         let mut e: Vec<_> = m.emitters.iter().map(|&e| unpack_emitter(e)).collect();
         e.sort_by_key(|(p, _)| p.x);
         assert_eq!(e, [(glam::IVec3::new(4, 5, 5), WALL_TORCH_PX), (glam::IVec3::new(5, 6, 5), TORCH)]);
@@ -806,7 +839,7 @@ mod tests {
     #[test]
     #[ignore]
     fn pipeline_throughput() {
-        use oc_core::{CHUNK_AREA, ColumnPos, column_index, light};
+        use oc_core::{ColumnPos, column_index, light};
         use rustc_hash::FxHashMap;
         use std::time::Instant;
 
@@ -825,15 +858,18 @@ mod tests {
         let n = blocks.len();
         let gen_t = t.elapsed();
 
-        let mut heights: FxHashMap<ColumnPos, Box<[i32; CHUNK_AREA]>> = FxHashMap::default();
+        let mut heights: FxHashMap<ColumnPos, oc_core::world::Heights> = FxHashMap::default();
         for (p, b) in &blocks {
-            let h = heights.entry(p.column()).or_insert_with(|| Box::new([i32::MIN; CHUNK_AREA]));
+            let h = heights.entry(p.column()).or_insert_with(|| oc_core::world::Heights {
+                bottom: generator.islands().undersides(p.column()),
+                ..oc_core::world::Heights::flat(i32::MIN)
+            });
             for z in 0..CHUNK_SIZE {
                 for x in 0..CHUNK_SIZE {
                     for ly in (0..CHUNK_SIZE).rev() {
                         if b.get(local_index(x, ly, z)).opacity() > 0 {
                             let ci = column_index(x, z);
-                            h[ci] = h[ci].max(p.0.y * CHUNK_SIZE + ly);
+                            h.top[ci] = h.top[ci].max(p.0.y * CHUNK_SIZE + ly);
                             break;
                         }
                     }

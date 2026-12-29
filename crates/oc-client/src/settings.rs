@@ -348,7 +348,7 @@ impl Settings {
         for a in Action::ALL {
             self.bindings.entry(a).or_insert_with(|| a.default_binding());
         }
-        self.lighting = self.lighting.detect_preset();
+        self.lighting = self.lighting.loaded();
     }
 
     /// Actions sharing a binding with another action.

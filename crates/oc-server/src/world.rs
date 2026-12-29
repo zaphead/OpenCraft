@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use glam::IVec3;
 use oc_core::world::BlockAccess;
+use oc_core::world::Heights;
 use oc_core::{
-    BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, codec, column_index, local_index,
+    BlockId, BlockStorage, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, codec, column_index, local_index,
     split_block,
 };
 use oc_worldgen::Generator;
@@ -58,7 +59,7 @@ impl ServerChunk {
 }
 
 pub struct ServerColumn {
-    pub heights: Box<[i32; CHUNK_AREA]>,
+    pub heights: Heights,
     encoded: Option<Arc<[u8]>>,
     pub dirty: bool,
 }
@@ -66,7 +67,7 @@ pub struct ServerColumn {
 impl ServerColumn {
     pub fn encoded(&mut self) -> Arc<[u8]> {
         if self.encoded.is_none() {
-            self.encoded = Some(codec::encode_heights(&self.heights[..]).into());
+            self.encoded = Some(codec::encode_heights(&self.heights).into());
         }
         Arc::clone(self.encoded.as_ref().unwrap())
     }
@@ -80,8 +81,8 @@ pub enum EditError {
 /// Result of a successful edit.
 pub struct EditOutcome {
     pub old: BlockId,
-    /// Heightmap cell that changed: (column, cell index, new top).
-    pub height: Option<(ColumnPos, u16, i32)>,
+    /// Heightmap cell that changed: (column, cell index, new top, new bottom).
+    pub height: Option<(ColumnPos, u16, i32, i32)>,
 }
 
 pub struct ServerWorld {
@@ -193,7 +194,7 @@ impl ServerWorld {
                     tracing::error!(?pos, "column job panicked; using a flat heightmap");
                     self.columns.insert(
                         pos,
-                        Slot::Ready(ServerColumn { heights: Box::new([0; CHUNK_AREA]), encoded: None, dirty: false }),
+                        Slot::Ready(ServerColumn { heights: Heights::flat(0), encoded: None, dirty: false }),
                     );
                 }
             }
@@ -237,20 +238,27 @@ impl ServerWorld {
         chunk.dirty = true;
 
         let ci = column_index(p.x & CHUNK_MASK, p.z & CHUNK_MASK);
-        let top = self.columns[&col].ready().unwrap().heights[ci];
-        let mut new_top = top;
-        if b.opacity() > 0 && p.y > top {
-            new_top = p.y;
-        } else if p.y == top && b.opacity() == 0 {
-            new_top = self.scan_down(p.x, p.y - 1, p.z);
+        let (top, bottom) = self.columns[&col].ready().unwrap().heights.span(ci);
+        let (mut new_top, mut new_bottom) = (top, bottom);
+        if b.opacity() > 0 {
+            new_top = top.max(p.y);
+            new_bottom = bottom.min(p.y);
+        } else {
+            if p.y == top {
+                new_top = self.scan_down(p.x, p.y - 1, p.z);
+            }
+            if p.y == bottom {
+                new_bottom = self.scan_up(p, new_top);
+            }
         }
         let mut height = None;
-        if new_top != top {
+        if (new_top, new_bottom) != (top, bottom) {
             let column = self.columns.get_mut(&col).and_then(|s| s.ready_mut()).unwrap();
-            column.heights[ci] = new_top;
+            column.heights.top[ci] = new_top;
+            column.heights.bottom[ci] = new_bottom;
             column.encoded = None;
             column.dirty = true;
-            height = Some((col, ci as u16, new_top));
+            height = Some((col, ci as u16, new_top, new_bottom));
         }
         Ok(EditOutcome { old, height })
     }
@@ -279,6 +287,17 @@ impl ServerWorld {
         cpos.origin().y + CHUNK_SIZE - 1
     }
 
+    /// Lowest light-blocking block above `p`, up to `top`.
+    fn scan_up(&mut self, p: IVec3, top: i32) -> i32 {
+        for y in p.y + 1..=top {
+            let (cpos, i) = split_block(IVec3::new(p.x, y, p.z));
+            if self.ensure_chunk_sync(cpos).blocks.get(i).opacity() > 0 {
+                return y;
+            }
+        }
+        i32::MAX
+    }
+
     /// Unloads chunks and columns that are no longer wanted, saving edits.
     pub fn sweep(&mut self, wanted: impl Fn(ChunkPos) -> bool, column_pinned: impl Fn(ColumnPos) -> bool) -> usize {
         let victims: Vec<ChunkPos> = self
@@ -303,7 +322,7 @@ impl ServerWorld {
         for c in dead_columns {
             if let Some(Slot::Ready(col)) = self.columns.remove(&c)
                 && col.dirty {
-                    self.storage.save_column(c, &col.heights[..]);
+                    self.storage.save_column(c, &col.heights);
                 }
         }
         victims.len()
@@ -324,7 +343,7 @@ impl ServerWorld {
         for (p, s) in self.columns.iter_mut() {
             if let Slot::Ready(c) = s
                 && c.dirty {
-                    self.storage.save_column(*p, &c.heights[..]);
+                    self.storage.save_column(*p, &c.heights);
                     c.dirty = false;
                     ncol += 1;
                 }

@@ -106,6 +106,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     var out: VsOut;
     var local: vec3<f32>;
     var face: u32;
+    var flame = 0u;
     if ((w1 >> 30u) & 1u) == 1u {
         // Running water: a cell whose corners each have their own height.
         face = (w1 >> 22u) & 7u;
@@ -130,7 +131,23 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         let duv = corner_duv(face, k, ((w1 >> 26u) & 1u) == 1u);
         local = origin + (FACE_U[face] * duv.x * sw + FACE_V[face] * duv.y * sh) / 16.0;
         out.ao = 1.0;
-        if face >= 6u {
+        out.emissive = (w1 >> 25u) & 1u;
+        let burning = face >= 6u && out.emissive == 1u;
+        if (w1 >> 31u) == 1u {
+            // A wall torch leans out (`TORCH_LEAN`); its flame still
+            // stands upright.
+            let up = select(local.y, origin.y, burning) - floor(origin.y) - 2.0 / 16.0;
+            let away = up * 0.4 - 1.0 / 16.0;
+            let side = w0 >> 30u;
+            let s = select(-away, away, (side & 1u) == 1u);
+            local += select(vec3<f32>(0.0, 0.0, s), vec3<f32>(s, 0.0, 0.0), side < 2u);
+        }
+        if burning {
+            let cell = floor(origin);
+            let home = plane_pos(draw_offsets[ii].xyz + cell + vec3<f32>(0.5));
+            flame = flame_frame(hash3(vec3<f32>(floor(home), cell.y)));
+            out.uv = vec2<f32>(duv.x, 1.0 - duv.y);
+        } else if face >= 6u {
             out.uv = vec2<f32>(duv.x, 1.0 - duv.y);
             let rooted = ((w1 >> 28u) & 1u) == 1u;
             if duv.y > 0.5 || !rooted {
@@ -149,7 +166,6 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         } else {
             out.uv = vec2<f32>(u0 + duv.x * sw, 16.0 - duv.y * sh) / 16.0;
         }
-        out.emissive = (w1 >> 25u) & 1u;
         out.flags = (w1 >> 29u) & 1u;
     } else {
         face = (w0 >> 18u) & 7u;
@@ -174,7 +190,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     }
     let rel = draw_offsets[ii].xyz + local;
     out.clip = g.view_proj * vec4<f32>(rel, 1.0);
-    out.layer = (w1 >> 8u) & 4095u;
+    out.layer = ((w1 >> 8u) & 4095u) + flame;
     out.light = unpack_light(l);
     out.face = face;
     out.rel = rel;
@@ -187,13 +203,14 @@ fn block_color(in: VsOut) -> vec4<f32> {
     var uv = in.uv;
     let dx = dpdx(in.uv);
     let dy = dpdy(in.uv);
-    var side = vec2<f32>(1.0);
     if (in.flags & SHUFFLE) != 0u {
         let h = hash3(vec3<f32>(floor(in.uv) + vec2<f32>(64.0), f32(in.face) + 3.0));
-        side = vec2<f32>(select(-1.0, 1.0, h > 0.5), select(-1.0, 1.0, fract(h * 8.0) > 0.5));
-        uv *= side;
+        uv *= vec2<f32>(select(-1.0, 1.0, h > 0.5), select(-1.0, 1.0, fract(h * 8.0) > 0.5));
     }
-    return textureSampleGrad(block_tex, block_sampler, uv, in.layer, dx * side.x, dy * side.y);
+    // The level is worked out by hand: turning blocks round leaves jumps
+    // between them that would throw off the usual sampling.
+    let level = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-12)) + 4.0;
+    return textureSampleLevel(block_tex, block_sampler, uv, in.layer, level);
 }
 
 // Sunnier and lusher stretches of meadow.
@@ -203,44 +220,15 @@ fn tinted(c: vec3<f32>, in: VsOut) -> vec3<f32> {
     }
     // Leave earth, bark and fruit alone.
     let green = smoothstep(0.0, 0.25, (c.g - max(c.r, c.b)) / max(c.g, 0.01));
+    if green <= 0.0 {
+        return c;
+    }
     let p = plane_pos(in.rel);
     let broad = cell_noise(p / 32.0);
     let fine = cell_noise(p / 8.0 + vec2<f32>(17.0));
     let k = broad * 0.7 + fine * 0.3;
-    let t = mix(vec3<f32>(0.80, 0.95, 0.92), vec3<f32>(1.32, 1.10, 0.80), smoothstep(0.25, 0.75, k));
+    let t = mix(vec3<f32>(0.90, 0.97, 0.98), vec3<f32>(1.16, 1.06, 0.92), smoothstep(0.25, 0.75, k));
     return c * mix(vec3<f32>(1.0), t, green);
-}
-
-// Forward shading (Potato and Low): flood light only, sun estimated from sky
-// light, the held light untraced. `traced` lets water use real shadows.
-fn forward(albedo: vec3<f32>, in: VsOut, traced: bool) -> vec3<f32> {
-    let n = FACE_NORMAL[in.face];
-    let sky = in.light.x;
-    var sun_vis = sun_from_sky(sky);
-    if traced && g.shadow.x > 0.5 {
-        sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
-    }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
-    var c = albedo * (0.5 + 0.5 * in.ao) * l;
-    if in.emissive == 1u {
-        c += emissive_glow(albedo);
-    }
-    return finish(apply_fog(c, in.rel));
-}
-
-@fragment
-fn fs_opaque(in: VsOut) -> @location(0) vec4<f32> {
-    let c = block_color(in);
-    return vec4<f32>(forward(tinted(c.rgb, in), in, false), 1.0);
-}
-
-@fragment
-fn fs_cutout(in: VsOut) -> @location(0) vec4<f32> {
-    let c = block_color(in);
-    if c.a < 0.5 {
-        discard;
-    }
-    return vec4<f32>(forward(tinted(c.rgb, in), in, false), 1.0);
 }
 
 // Falling water: streaks racing down, whiter towards the edges of the light.
@@ -257,19 +245,20 @@ fn falling_water(in: VsOut, l: vec3<f32>) -> vec4<f32> {
     let far = smoothstep(20.0, 90.0, length(in.rel));
     let c = mix(mix(vec3<f32>(0.16, 0.36, 0.52), vec3<f32>(0.30, 0.47, 0.62), far), vec3<f32>(0.62, 0.74, 0.82), smoothstep(0.34, 0.74, streak)) * l;
     let f = smoothstep(g.fog.x, g.fog.y, length(in.rel));
-    return vec4<f32>(finish(apply_fog(c, in.rel)), mix(0.66 + streak * 0.34, 1.0, max(f, far * 0.7)));
+    return vec4<f32>(apply_fog(c, in.rel), mix(0.66 + streak * 0.34, 1.0, max(f, far * 0.7)));
 }
 
 @fragment
 fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
     let sky = light_curve(in.light.x);
-    let glow = light_curve3(in.light.yzw) * g.ambient.w + hand_light(in.rel, vec3<f32>(0.0, 1.0, 0.0));
+    let dist = length(in.rel);
+    let glow = block_light(in.light.yzw) * g.ambient.w * flood_share(dist)
+        + direct_light(in.rel, in.rel + g.cam_frac.xyz + vec3<f32>(0.0, 0.02, 0.0), vec3<f32>(0.0, 1.0, 0.0), true);
     var l = Lit(open_light() * sky + glow, sky);
     if in.layer == u32(g.weather.w) {
         return falling_water(in, l.body);
     }
-    let dist = length(in.rel);
-    if g.shadow.x > 0.5 && dist < 80.0 && sky > 0.0 {
+    if dist < 80.0 && sky > 0.0 {
         // The shade of banks and trees lies on the water too.
         let open = trace_sun(in.rel + g.cam_frac.xyz, vec3<f32>(0.0, 1.0, 0.0)) * sky_gate(in.light.x);
         l.body -= g.light_color.rgb * max(g.light_dir.y, 0.0) * 0.9 * sky * (1.0 - open);
@@ -293,20 +282,22 @@ fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
     return shade_water(in.clip.xy, in.rel, n, l, g.fog.xy, upright, flow, churn);
 }
 
-// G-buffer output (Medium and up): lighting happens later, once per pixel.
+// G-buffer output: lighting happens later, once per pixel.
 struct GBuffer {
-    // rgb: albedo with ambient occlusion applied, a: emissive
+    // rgb: albedo with ambient occlusion applied, a: see `pack_surface`
     @location(0) albedo: vec4<f32>,
-    // xyz: normal * 0.5 + 0.5
-    @location(1) normal: vec4<f32>,
     // sky, red, green, blue flood light
-    @location(2) light: vec4<f32>,
+    @location(1) light: vec4<f32>,
 };
 
 fn gbuffer(albedo: vec3<f32>, in: VsOut) -> GBuffer {
     var o: GBuffer;
-    o.albedo = vec4<f32>(albedo * (0.5 + 0.5 * in.ao), f32(in.emissive));
-    o.normal = vec4<f32>(FACE_NORMAL[in.face] * 0.5 + 0.5, 1.0);
+    var glow = 0.0;
+    if in.emissive == 1u {
+        // Only flames glow among the crossed sheets.
+        glow = max(glow_strength(albedo), select(0.0, FLAME_GLOW, in.face >= 6u));
+    }
+    o.albedo = vec4<f32>(albedo * (0.5 + 0.5 * in.ao), pack_surface(in.face, glow));
     o.light = in.light;
     return o;
 }

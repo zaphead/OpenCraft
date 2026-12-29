@@ -79,7 +79,7 @@ pub struct Args {
     /// Cap the frame rate (0 = no cap).
     #[arg(long)]
     pub max_fps: Option<u16>,
-    /// Lighting quality: potato, low, medium, high or ultra.
+    /// Lighting quality: fast or fancy.
     #[arg(long)]
     pub lighting: Option<String>,
     #[arg(long)]
@@ -95,6 +95,11 @@ pub struct Args {
     /// Seconds to wait once ready before the automatic screenshot.
     #[arg(long, default_value_t = 0.5)]
     pub screenshot_delay: f32,
+    /// Draw into a hidden image of this many pixels ("3456x2234") instead of
+    /// a window, as fast as the GPU goes, and report its median time per pass
+    /// with the screenshot.
+    #[arg(long, hide = true, value_parser = parse_size)]
+    pub offscreen: Option<(u32, u32)>,
     /// Open a menu at startup: title, worlds, create, settings, lighting,
     /// controls, pause.
     #[arg(long, hide = true)]
@@ -253,6 +258,7 @@ fn main() -> Result<()> {
         client_threads: args.client_threads(),
         screenshot: args.screenshot.clone(),
         screenshot_delay: args.screenshot_delay,
+        offscreen: args.offscreen,
         open_menu: args.open_menu.clone(),
         open_console: args.open_console.clone(),
         open_screen: args.open_screen.clone(),
@@ -267,7 +273,14 @@ fn main() -> Result<()> {
         exec_late: args.exec_late.as_deref().and_then(|s| s.split_once(':')).and_then(|(t, c)| Some((t.parse().ok()?, c.to_string()))),
     };
 
-    let event_loop = EventLoop::new()?;
+    let mut events = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    if args.offscreen.is_some() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        // Leaves whatever the person at the keyboard is doing in front.
+        events.with_activation_policy(ActivationPolicy::Prohibited).with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = events.build()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = app::App::new(opts);
     event_loop.run_app(&mut app)?;
@@ -275,6 +288,12 @@ fn main() -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
+    let num = |v: &str| v.parse::<u32>().map_err(|e| e.to_string());
+    Ok((num(w)?, num(h)?))
 }
 
 fn parse_look(s: &str) -> Result<(f32, f32), String> {

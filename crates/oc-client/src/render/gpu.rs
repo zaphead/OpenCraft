@@ -10,15 +10,35 @@ use super::ui::UiVertex;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-pub const GBUFFER_FORMATS: [wgpu::TextureFormat; 3] =
-    [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8Unorm];
-pub const BLOOM_LEVELS: usize = 6;
-/// Bloom level read for automatic exposure (1/32 of the screen).
-pub const EXPOSURE_LEVEL: usize = 4;
+pub const GBUFFER_FORMATS: [wgpu::TextureFormat; 2] = [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm];
+/// Which surface each traced pixel is on.
+const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+/// Screen pixels to a side for each one light shafts are worked out for; must
+/// match volumetric.wgsl.
+const SHAFT_SCALE: u32 = 6;
+/// Bloom starts at a quarter of the screen's size and halves from there.
+pub const BLOOM_LEVELS: usize = 5;
 
-fn wgsl(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
-    let source = format!("{}\n{}", include_str!("shaders/common.wgsl"), body);
-    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)) })
+/// Every shader, each compiled after common.wgsl.
+const SHADERS: &[(&str, &str)] = &[
+    ("world", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/world.wgsl"))),
+    ("lines", include_str!("shaders/lines.wgsl")),
+    ("ui", include_str!("shaders/ui.wgsl")),
+    ("model", include_str!("shaders/model.wgsl")),
+    ("distance", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/distance.wgsl"))),
+    ("light pass", include_str!("shaders/lighting.wgsl")),
+    ("composite", include_str!("shaders/composite.wgsl")),
+    ("post", include_str!("shaders/post.wgsl")),
+    ("light shafts", include_str!("shaders/volumetric.wgsl")),
+];
+
+fn source(body: &str) -> String {
+    format!("{}\n{body}", include_str!("shaders/common.wgsl"))
+}
+
+fn wgsl(device: &wgpu::Device, label: &str) -> wgpu::ShaderModule {
+    let (_, body) = SHADERS.iter().find(|(l, _)| *l == label).expect("a known shader");
+    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Owned(source(body))) })
 }
 
 // --- layouts -------------------------------------------------------------------
@@ -39,10 +59,10 @@ fn depth_tex() -> wgpu::BindingType {
     tex(wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2)
 }
 
-fn storage_tex() -> wgpu::BindingType {
+fn storage_tex(format: wgpu::TextureFormat) -> wgpu::BindingType {
     wgpu::BindingType::StorageTexture {
         access: wgpu::StorageTextureAccess::WriteOnly,
-        format: HDR_FORMAT,
+        format,
         view_dimension: wgpu::TextureViewDimension::D2,
     }
 }
@@ -60,6 +80,7 @@ pub struct Layouts {
     pub page: wgpu::BindGroupLayout,
     pub ui: wgpu::BindGroupLayout,
     pub light_pass: wgpu::BindGroupLayout,
+    pub soften: wgpu::BindGroupLayout,
     pub composite: wgpu::BindGroupLayout,
     pub shafts: wgpu::BindGroupLayout,
     pub shafts_apply: wgpu::BindGroupLayout,
@@ -73,6 +94,7 @@ impl Layouts {
     pub fn new(device: &wgpu::Device) -> Self {
         let all = wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE;
         let fs = wgpu::ShaderStages::FRAGMENT;
+        let surface_tex = tex(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2);
         let cs = wgpu::ShaderStages::COMPUTE;
         let layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
@@ -90,6 +112,8 @@ impl Layouts {
                     entry(5, all, tex(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D3)),
                     entry(6, all, tex(wgpu::TextureSampleType::Sint, wgpu::TextureViewDimension::D2)),
                     entry(7, all, buffer(ro)),
+                    entry(8, all, tex(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D3)),
+                    entry(9, all, buffer(ro)),
                 ],
             ),
             page: layout("quad page", &[entry(0, wgpu::ShaderStages::VERTEX, buffer(ro))]),
@@ -103,19 +127,27 @@ impl Layouts {
             ),
             light_pass: layout(
                 "light pass",
-                &[entry(0, cs, depth_tex()), entry(1, cs, float_tex(false)), entry(2, cs, float_tex(false)), entry(3, cs, storage_tex())],
+                &[
+                    entry(0, cs, depth_tex()),
+                    entry(1, cs, float_tex(false)),
+                    entry(2, cs, float_tex(false)),
+                    entry(3, cs, storage_tex(HDR_FORMAT)),
+                    entry(4, cs, storage_tex(SURFACE_FORMAT)),
+                ],
             ),
+            soften: layout("soften light", &[entry(0, cs, float_tex(true)), entry(1, cs, surface_tex), entry(2, cs, sampler()), entry(3, cs, storage_tex(HDR_FORMAT))]),
             composite: layout(
                 "composite",
                 &[
                     entry(0, fs, depth_tex()),
                     entry(1, fs, float_tex(false)),
                     entry(2, fs, float_tex(false)),
-                    entry(3, fs, float_tex(false)),
-                    entry(4, fs, float_tex(false)),
+                    entry(3, fs, float_tex(true)),
+                    entry(4, fs, surface_tex),
+                    entry(5, fs, sampler()),
                 ],
             ),
-            shafts: layout("light shafts", &[entry(0, cs, depth_tex()), entry(1, cs, storage_tex())]),
+            shafts: layout("light shafts", &[entry(0, cs, depth_tex()), entry(1, cs, storage_tex(HDR_FORMAT))]),
             shafts_apply: layout("light shafts apply", &[entry(2, fs, float_tex(true)), entry(3, fs, sampler())]),
             post_src: layout("post source", &[entry(0, fs, float_tex(true)), entry(1, fs, sampler())]),
             tonemap: layout(
@@ -134,9 +166,6 @@ impl Layouts {
 // --- pipelines -----------------------------------------------------------------
 
 pub struct Pipelines {
-    pub sky: wgpu::RenderPipeline,
-    pub opaque: wgpu::RenderPipeline,
-    pub cutout: wgpu::RenderPipeline,
     pub translucent: wgpu::RenderPipeline,
     pub model: wgpu::RenderPipeline,
     pub boxes: wgpu::RenderPipeline,
@@ -146,8 +175,8 @@ pub struct Pipelines {
     pub falls: wgpu::RenderPipeline,
     pub rain: wgpu::RenderPipeline,
     pub ui: wgpu::RenderPipeline,
-    pub deferred: Option<DeferredPipelines>,
-    pub post: Option<PostPipelines>,
+    pub deferred: DeferredPipelines,
+    pub post: PostPipelines,
     pub shafts: Option<(wgpu::ComputePipeline, wgpu::RenderPipeline)>,
 }
 
@@ -155,6 +184,7 @@ pub struct DeferredPipelines {
     pub g_opaque: wgpu::RenderPipeline,
     pub g_cutout: wgpu::RenderPipeline,
     pub light_pass: wgpu::ComputePipeline,
+    pub soften: wgpu::ComputePipeline,
     pub composite: wgpu::RenderPipeline,
 }
 
@@ -236,12 +266,10 @@ impl Builder<'_> {
 impl Pipelines {
     pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat, layouts: &Layouts, cfg: &LightingConfig) -> Self {
         let b = Builder { device };
-        let scene_format = if cfg.hdr { HDR_FORMAT } else { surface_format };
-        let world_module = wgsl(device, "world", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/world.wgsl")));
-        let sky_module = wgsl(device, "sky", include_str!("shaders/sky.wgsl"));
-        let lines_module = wgsl(device, "lines", include_str!("shaders/lines.wgsl"));
-        let ui_module = wgsl(device, "ui", include_str!("shaders/ui.wgsl"));
-        let model_module = wgsl(device, "model", include_str!("shaders/model.wgsl"));
+        let world_module = wgsl(device, "world");
+        let lines_module = wgsl(device, "lines");
+        let ui_module = wgsl(device, "ui");
+        let model_module = wgsl(device, "model");
 
         let world_layout = b.layout("world", &[&layouts.globals, &layouts.page]);
         let globals_only = b.layout("globals only", &[&layouts.globals]);
@@ -255,11 +283,6 @@ impl Pipelines {
         let greater = wgpu::CompareFunction::Greater;
         let back = Some(wgpu::Face::Back);
 
-        let world = |label: &str, fs: &str, cull, write: bool, blend| {
-            b.render(label, &world_layout, &world_module, "vs_main", fs, &[], tri(cull), depth_state(write, greater), &targets(scene_format, blend))
-        };
-        let opaque = world("opaque", "fs_opaque", back, true, None);
-        let cutout = world("cutout", "fs_cutout", back, true, None);
         let translucent = b.render(
             "translucent",
             &b.layout("world water", &[&layouts.globals, &layouts.page, &layouts.scene_depth]),
@@ -269,20 +292,9 @@ impl Pipelines {
             &[],
             tri(None),
             depth_state(false, greater),
-            &targets(scene_format, Some(wgpu::BlendState::ALPHA_BLENDING)),
+            &targets(HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING)),
         );
 
-        let sky = b.render(
-            "sky",
-            &globals_only,
-            &sky_module,
-            "vs_main",
-            "fs_main",
-            &[],
-            Default::default(),
-            depth_state(false, wgpu::CompareFunction::Always),
-            &targets(scene_format, None),
-        );
         let lines = b.render(
             "lines",
             &globals_only,
@@ -296,7 +308,7 @@ impl Pipelines {
             })],
             wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, ..Default::default() },
             depth_state(false, wgpu::CompareFunction::GreaterEqual),
-            &targets(scene_format, Some(wgpu::BlendState::ALPHA_BLENDING)),
+            &targets(HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING)),
         );
         let ui = b.render(
             "ui",
@@ -332,7 +344,7 @@ impl Pipelines {
             &instance_layout,
             tri(None),
             depth_state(true, greater),
-            &targets(scene_format, None),
+            &targets(HDR_FORMAT, None),
         );
         let box_layout = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<BoxInstance>() as u64,
@@ -351,7 +363,7 @@ impl Pipelines {
             &box_layout,
             tri(Some(wgpu::Face::Back)),
             depth_state(true, greater),
-            &targets(scene_format, None),
+            &targets(HDR_FORMAT, None),
         );
         let multiply = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add },
@@ -366,13 +378,13 @@ impl Pipelines {
             &instance_layout,
             tri(None),
             depth_state(false, wgpu::CompareFunction::GreaterEqual),
-            &targets(scene_format, Some(multiply)),
+            &targets(HDR_FORMAT, Some(multiply)),
         );
 
-        let distance_module = wgsl(device, "distance", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/distance.wgsl")));
+        let distance_module = wgsl(device, "distance");
         let water_layout = b.layout("water", &[&layouts.globals, &layouts.scene_depth]);
         let water = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
-            let blend = targets(scene_format, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let blend = targets(HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING));
             b.render(label, &water_layout, &distance_module, vs, fs, buffers, tri(None), depth_state(false, greater), &blend)
         };
         let falls = water("falls", "vs_fall", "fs_fall", &[Some(super::distance::FALL_LAYOUT)]);
@@ -386,39 +398,38 @@ impl Pipelines {
             &[Some(super::distance::FAR_LAYOUT)],
             tri(None),
             depth_state(true, greater),
-            &targets(scene_format, None),
+            &targets(HDR_FORMAT, None),
         );
 
-        let deferred = cfg.deferred().then(|| {
-            let g_targets: Vec<Option<wgpu::ColorTargetState>> = GBUFFER_FORMATS
-                .iter()
-                .map(|f| Some(wgpu::ColorTargetState { format: *f, blend: None, write_mask: wgpu::ColorWrites::ALL }))
-                .collect();
-            let g = |label: &str, fs: &str| {
-                b.render(label, &world_layout, &world_module, "vs_main", fs, &[], tri(back), depth_state(true, greater), &g_targets)
-            };
-            let light_module = wgsl(device, "light pass", include_str!("shaders/lighting.wgsl"));
-            let composite_module = wgsl(device, "composite", include_str!("shaders/composite.wgsl"));
-            DeferredPipelines {
-                g_opaque: g("gbuffer opaque", "gs_opaque"),
-                g_cutout: g("gbuffer cutout", "gs_cutout"),
-                light_pass: b.compute("light pass", &b.layout("light pass", &[&layouts.globals, &layouts.light_pass]), &light_module, "cs_main"),
-                composite: b.render(
-                    "composite",
-                    &b.layout("composite", &[&layouts.globals, &layouts.composite]),
-                    &composite_module,
-                    "vs_main",
-                    "fs_main",
-                    &[],
-                    Default::default(),
-                    None,
-                    &targets(HDR_FORMAT, None),
-                ),
-            }
-        });
+        let g_targets: Vec<Option<wgpu::ColorTargetState>> = GBUFFER_FORMATS
+            .iter()
+            .map(|f| Some(wgpu::ColorTargetState { format: *f, blend: None, write_mask: wgpu::ColorWrites::ALL }))
+            .collect();
+        let g = |label: &str, fs: &str| {
+            b.render(label, &world_layout, &world_module, "vs_main", fs, &[], tri(back), depth_state(true, greater), &g_targets)
+        };
+        let light_module = wgsl(device, "light pass");
+        let composite_module = wgsl(device, "composite");
+        let deferred = DeferredPipelines {
+            g_opaque: g("gbuffer opaque", "gs_opaque"),
+            g_cutout: g("gbuffer cutout", "gs_cutout"),
+            light_pass: b.compute("light pass", &b.layout("light pass", &[&layouts.globals, &layouts.light_pass]), &light_module, "cs_main"),
+            soften: b.compute("soften light", &b.layout("soften light", &[&layouts.globals, &layouts.soften]), &light_module, "cs_soften"),
+            composite: b.render(
+                "composite",
+                &b.layout("composite", &[&layouts.globals, &layouts.composite]),
+                &composite_module,
+                "vs_main",
+                "fs_main",
+                &[],
+                Default::default(),
+                None,
+                &targets(HDR_FORMAT, None),
+            ),
+        };
 
-        let post = cfg.hdr.then(|| {
-            let m = wgsl(device, "post", include_str!("shaders/post.wgsl"));
+        let post = {
+            let m = wgsl(device, "post");
             let src = b.layout("post", &[&layouts.globals, &layouts.post_src]);
             let pass = |label: &str, fs: &str, layout: &wgpu::PipelineLayout, format, blend| {
                 b.render(label, layout, &m, "vs_main", fs, &[], Default::default(), None, &targets(format, blend))
@@ -430,10 +441,10 @@ impl Pipelines {
                 exposure: b.compute("exposure", &b.layout("exposure", &[&layouts.globals, &layouts.exposure]), &m, "cs_exposure"),
                 tonemap: pass("tonemap", "fs_tonemap", &b.layout("tonemap", &[&layouts.globals, &layouts.tonemap]), surface_format, None),
             }
-        });
+        };
 
-        let shafts = (cfg.hdr && cfg.shafts != super::config::Shafts::Off).then(|| {
-            let m = wgsl(device, "light shafts", include_str!("shaders/volumetric.wgsl"));
+        let shafts = (cfg.shafts != super::config::Shafts::Off).then(|| {
+            let m = wgsl(device, "light shafts");
             (
                 b.compute("light shafts", &b.layout("light shafts", &[&layouts.globals, &layouts.shafts]), &m, "cs_main"),
                 b.render(
@@ -450,7 +461,7 @@ impl Pipelines {
             )
         });
 
-        Self { sky, opaque, cutout, translucent, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
+        Self { translucent, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
     }
 }
 
@@ -498,17 +509,18 @@ pub struct Bloom {
 pub struct Targets {
     pub depth: Target,
     pub depth_bg: wgpu::BindGroup,
-    pub hdr: Option<Target>,
-    pub gbuffer: Option<[Target; 3]>,
-    pub traced: Option<Target>,
+    pub hdr: Target,
+    pub gbuffer: [Target; 2],
+    pub traced: Target,
     pub shafts: Option<Target>,
-    pub bloom: Option<Bloom>,
-    pub light_pass_bg: Option<wgpu::BindGroup>,
-    pub composite_bg: Option<wgpu::BindGroup>,
+    pub bloom: Bloom,
+    pub light_pass_bg: wgpu::BindGroup,
+    pub soften_bg: wgpu::BindGroup,
+    pub composite_bg: wgpu::BindGroup,
     pub shafts_bg: Option<wgpu::BindGroup>,
     pub shafts_apply_bg: Option<wgpu::BindGroup>,
-    pub tonemap_bg: Option<wgpu::BindGroup>,
-    pub exposure_bg: Option<wgpu::BindGroup>,
+    pub tonemap_bg: wgpu::BindGroup,
+    pub exposure_bg: wgpu::BindGroup,
 }
 
 impl Targets {
@@ -524,68 +536,60 @@ impl Targets {
         use wgpu::TextureUsages as U;
         let (w, h) = (width.max(1), height.max(1));
         let depth = target(device, "depth", w, h, DEPTH_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
-        let hdr = cfg.hdr.then(|| target(device, "hdr scene", w, h, HDR_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
-        
-        let mut gbuffer = None;
-        let mut traced = None;
-        let mut light_pass_bg = None;
-        let mut composite_bg = None;
-        if cfg.deferred() {
-            let names = ["gbuffer albedo", "gbuffer normal", "gbuffer light"];
-            let g: [Target; 3] = std::array::from_fn(|i| target(device, names[i], w, h, GBUFFER_FORMATS[i], U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
-            let s = if cfg.full_res { 1 } else { 2 };
-            let t = target(device, "traced light", w.div_ceil(s), h.div_ceil(s), HDR_FORMAT, U::STORAGE_BINDING | U::TEXTURE_BINDING);
-            light_pass_bg = Some(bind_group(
-                device,
-                "light pass",
-                &layouts.light_pass,
-                &[(0, tv(&depth.view)), (1, tv(&g[1].view)), (2, tv(&g[2].view)), (3, tv(&t.view))],
-            ));
-            composite_bg = Some(bind_group(
-                device,
-                "composite",
-                &layouts.composite,
-                &[(0, tv(&depth.view)), (1, tv(&g[0].view)), (2, tv(&g[1].view)), (3, tv(&g[2].view)), (4, tv(&t.view))],
-            ));
-            gbuffer = Some(g);
-            traced = Some(t);
-        }
+        let hdr = target(device, "hdr scene", w, h, HDR_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let names = ["gbuffer albedo", "gbuffer light"];
+        let gbuffer: [Target; 2] = std::array::from_fn(|i| target(device, names[i], w, h, GBUFFER_FORMATS[i], U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let s = if cfg.full_res { 1 } else { 2 };
+        let lit = |name| target(device, name, w.div_ceil(s), h.div_ceil(s), HDR_FORMAT, U::STORAGE_BINDING | U::TEXTURE_BINDING);
+        let raw = lit("traced light");
+        let traced = lit("softened light");
+        let surface = target(device, "surfaces", w.div_ceil(s), h.div_ceil(s), SURFACE_FORMAT, U::STORAGE_BINDING | U::TEXTURE_BINDING);
+        let (albedo, light) = (&gbuffer[0].view, &gbuffer[1].view);
+        let light_pass_bg = bind_group(
+            device,
+            "light pass",
+            &layouts.light_pass,
+            &[(0, tv(&depth.view)), (1, tv(albedo)), (2, tv(light)), (3, tv(&raw.view)), (4, tv(&surface.view))],
+        );
+        let soften_bg =
+            bind_group(device, "soften light", &layouts.soften, &[(0, tv(&raw.view)), (1, tv(&surface.view)), (2, wgpu::BindingResource::Sampler(linear)), (3, tv(&traced.view))]);
+        let composite_bg = bind_group(
+            device,
+            "composite",
+            &layouts.composite,
+            &[(0, tv(&depth.view)), (1, tv(albedo)), (2, tv(light)), (3, tv(&traced.view)), (4, tv(&surface.view)), (5, wgpu::BindingResource::Sampler(linear))],
+        );
 
         let mut shafts = None;
         let mut shafts_bg = None;
         let mut shafts_apply_bg = None;
-        if cfg.hdr && cfg.shafts != super::config::Shafts::Off {
-            let t = target(device, "light shafts", w.div_ceil(4), h.div_ceil(4), HDR_FORMAT, U::STORAGE_BINDING | U::TEXTURE_BINDING);
+        if cfg.shafts != super::config::Shafts::Off {
+            let t = target(device, "light shafts", w.div_ceil(SHAFT_SCALE), h.div_ceil(SHAFT_SCALE), HDR_FORMAT, U::STORAGE_BINDING | U::TEXTURE_BINDING);
             shafts_bg = Some(bind_group(device, "light shafts", &layouts.shafts, &[(0, tv(&depth.view)), (1, tv(&t.view))]));
             shafts_apply_bg =
                 Some(bind_group(device, "light shafts apply", &layouts.shafts_apply, &[(2, tv(&t.view)), (3, wgpu::BindingResource::Sampler(linear))]));
             shafts = Some(t);
         }
 
-        let mut bloom = None;
-        let mut tonemap_bg = None;
-        let mut exposure_bg = None;
-        if let Some(scene) = &hdr {
-            let mut levels = Vec::new();
-            let (mut bw, mut bh) = (w, h);
-            for i in 0..BLOOM_LEVELS {
-                bw = (bw / 2).max(1);
-                bh = (bh / 2).max(1);
-                levels.push(target(device, &format!("bloom {i}"), bw, bh, HDR_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
-            }
-            let sampler = wgpu::BindingResource::Sampler(linear);
-            let read = levels.iter().map(|l| bind_group(device, "bloom read", &layouts.post_src, &[(0, tv(&l.view)), (1, sampler.clone())])).collect();
-            let read_scene = bind_group(device, "bloom scene", &layouts.post_src, &[(0, tv(&scene.view)), (1, sampler.clone())]);
-            tonemap_bg = Some(bind_group(
-                device,
-                "tonemap",
-                &layouts.tonemap,
-                &[(0, tv(&scene.view)), (1, sampler.clone()), (2, tv(&levels[0].view)), (3, exposure.as_entire_binding())],
-            ));
-            exposure_bg =
-                Some(bind_group(device, "exposure", &layouts.exposure, &[(4, tv(&levels[EXPOSURE_LEVEL].view)), (5, exposure.as_entire_binding())]));
-            bloom = Some(Bloom { levels, read, read_scene });
+        let mut levels = Vec::new();
+        let (mut bw, mut bh) = (w / 2, h / 2);
+        for i in 0..BLOOM_LEVELS {
+            bw = (bw / 2).max(1);
+            bh = (bh / 2).max(1);
+            levels.push(target(device, &format!("bloom {i}"), bw, bh, HDR_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         }
+        let sampler = wgpu::BindingResource::Sampler(linear);
+        let read = levels.iter().map(|l| bind_group(device, "bloom read", &layouts.post_src, &[(0, tv(&l.view)), (1, sampler.clone())])).collect();
+        let read_scene = bind_group(device, "bloom scene", &layouts.post_src, &[(0, tv(&hdr.view)), (1, sampler.clone())]);
+        let tonemap_bg = bind_group(
+            device,
+            "tonemap",
+            &layouts.tonemap,
+            &[(0, tv(&hdr.view)), (1, sampler.clone()), (2, tv(&levels[0].view)), (3, exposure.as_entire_binding())],
+        );
+        let exposure_bg =
+            bind_group(device, "exposure", &layouts.exposure, &[(4, tv(&hdr.view)), (5, exposure.as_entire_binding())]);
+        let bloom = Bloom { levels, read, read_scene };
 
         Self {
             depth_bg: super::distance::depth_bind_group(device, layouts, &depth.view),
@@ -596,11 +600,29 @@ impl Targets {
             shafts,
             bloom,
             light_pass_bg,
+            soften_bg,
             composite_bg,
             shafts_bg,
             shafts_apply_bg,
             tonemap_bg,
             exposure_bg,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::naga;
+
+    /// The game only finds out about a broken shader once it runs.
+    #[test]
+    fn every_shader_compiles() {
+        for (label, body) in SHADERS {
+            let source = source(body);
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&source)));
+            let mut v = naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::default());
+            v.validate(&module).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&source)));
         }
     }
 }

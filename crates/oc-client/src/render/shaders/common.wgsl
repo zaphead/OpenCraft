@@ -22,8 +22,8 @@ struct Globals {
     fog: vec4<f32>,
     // x: width, y: height, z: 1/width, w: 1/height
     screen: vec4<f32>,
-    // x: brightness setting 0..1, y: HDR output (0/1), z: emissive strength,
-    // w: exposure applied in the shader (forward LDR output only)
+    // x: brightness setting 0..1, y: distance from the eye where traced
+    // lights have faded into flood light
     params: vec4<f32>,
     // Camera basis for billboards.
     cam_right: vec4<f32>,
@@ -34,13 +34,6 @@ struct Globals {
     light_color: vec4<f32>,
     // rgb: sky ambient colour, w: block light intensity
     ambient: vec4<f32>,
-    // Held light: camera-relative position, w: level 0..15 (0 = none)
-    hand: vec4<f32>,
-    // rgb: held light emission 0..15 per channel
-    hand_color: vec4<f32>,
-    // x: sun shadows traced, y: point lights traced, z: flood share kept
-    // near traced lights, w: distance where traced lights fade out
-    shadow: vec4<f32>,
     // x: frame time, y: bloom strength, z/w: auto exposure range
     post: vec4<f32>,
     // x: light pass downscale (1 or 2), y: light shaft steps, z: light shaft
@@ -79,28 +72,26 @@ struct OccBox {
 
 const NEAR: f32 = 0.05;
 
-// Filmic curve (a fit of ACES) used by every output path.
+fn luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Tone curve used by every output path. Rolls off highlights like film but
+// leaves dark tones where they are, so shade keeps its detail, and eases
+// colours back a little.
 fn tonemap(x: vec3<f32>) -> vec3<f32> {
     let c = max(x, vec3<f32>(0.0));
-    return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+    let o = clamp((c * (2.0 * c + 0.25)) / (c * (1.95 * c + 0.9) + 0.25), vec3<f32>(0.0), vec3<f32>(1.0));
+    return mix(vec3<f32>(luminance(o)), o, 0.88);
 }
 
 // Seeing in the dark: eyes lose colour in dim light, so moonlit scenes turn
 // grey-blue while torchlit ones keep their colour. `c` is raw radiance,
 // before exposure.
 fn night_vision(c: vec3<f32>) -> vec3<f32> {
-    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let l = luminance(c);
     let dim = 1.0 - smoothstep(0.004, 0.05, l);
-    return mix(c, l * vec3<f32>(0.78, 0.9, 1.15), dim * 0.75);
-}
-
-// Final colour of a forward-shaded pixel: raw radiance when an HDR pass
-// follows, otherwise exposed and tonemapped right here.
-fn finish(c: vec3<f32>) -> vec3<f32> {
-    if g.params.y > 0.5 {
-        return c;
-    }
-    return tonemap(night_vision(c) * g.params.w);
+    return mix(c, l * vec3<f32>(0.88, 0.97, 1.1), dim * 0.75);
 }
 
 // ---------------------------------------------------------------------------
@@ -110,7 +101,7 @@ fn finish(c: vec3<f32>) -> vec3<f32> {
 fn fog_color(dir: vec3<f32>) -> vec3<f32> {
     if g.fog.w > 0.5 {
         // As bright as the daylight that gets down here.
-        let day = min(dot(g.ambient.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * 2.2, 1.0);
+        let day = min(luminance(g.ambient.rgb) * 2.0, 1.0);
         return vec3<f32>(0.07, 0.24, 0.42) * day * g.sky_zenith.w;
     }
     // Horizon colour warmed towards the sun at dawn/dusk.
@@ -172,21 +163,20 @@ fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     if g.fog.w > 0.5 {
         return c;
     }
-    // Sun disc and glow: far brighter than the sky so it blooms in HDR.
-    let hdr = g.params.y;
+    // Sun disc and glow: far brighter than the sky so it blooms.
     // Storm clouds hide all of it.
     let clear = max(1.0 - g.loaded.z * 1.6, 0.0);
     let s = dot(dir, g.sun.xyz);
-    c += vec3<f32>(1.0, 0.95, 0.8) * smoothstep(0.9993, 0.9996, s) * mix(1.0, 24.0, hdr) * clear;
-    c += vec3<f32>(1.0, 0.8, 0.5) * pow(max(s, 0.0), 300.0) * mix(0.4, 2.0, hdr) * clear;
+    c += vec3<f32>(1.0, 0.95, 0.8) * smoothstep(0.9993, 0.9996, s) * 24.0 * clear;
+    c += vec3<f32>(1.0, 0.8, 0.5) * pow(max(s, 0.0), 300.0) * 2.0 * clear;
     let night = (1.0 - g.sun.w) * clear;
     let phase = g.sky_horizon.w;
     let moonlight = pow((1.0 + cos(phase * 6.2832)) * 0.5, 1.7);
     // Stars: more and brighter on dark nights, each its own brightness.
     let cell = floor(dir * 180.0);
     let h = hash3(cell);
-    let star = step(0.9985 - 0.0012 * (1.0 - moonlight), h) * fract(h * 917.0) * night * smoothstep(0.0, 0.2, dir.y);
-    c += vec3<f32>(0.9, 0.93, 1.0) * star * mix(1.0, 2.0, hdr);
+    let star = step(0.9985 - 0.0012 * (1.0 - moonlight), h) * fract(h * 917.0) * smoothstep(0.72, 0.87, night) * smoothstep(0.0, 0.2, dir.y);
+    c += vec3<f32>(0.9, 0.93, 1.0) * star * 2.0;
     c += moon_disc(dir, phase) * night;
     // A faint halo around a bright moon.
     let m = max(dot(dir, -g.sun.xyz), 0.0);
@@ -196,6 +186,9 @@ fn sky_color(dir: vec3<f32>) -> vec3<f32> {
 
 fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let d = length(rel);
+    if d <= g.fog.x && g.fog.w < 0.5 {
+        return c;
+    }
     let f = smoothstep(g.fog.x, g.fog.y, d);
     if g.fog.w > 0.5 {
         // Seen through water: clear up close, then a gentle blue-green tint
@@ -213,36 +206,38 @@ fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
 // Flood-fill level (0..1) to light. Each level is noticeably dimmer than the
 // last; the brightness setting flattens the curve.
 fn light_curve(x: f32) -> f32 {
-    let moody = x / (4.0 - 3.0 * x);
+    let moody = x / (2.6 - 1.6 * x);
     let bright = 1.0 - pow(1.0 - x, 2.2);
     return mix(moody, bright, g.params.x * 0.8);
 }
 
-fn light_curve3(x: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(light_curve(x.r), light_curve(x.g), light_curve(x.b));
+// Coloured block light (0..1 per channel). Flooding takes a level off every
+// channel per block, which would turn a torch from yellow to deep red on the
+// way out: brightness comes from the strongest channel, and the hue from the
+// levels as they were at the source.
+fn block_light(x: vec3<f32>) -> vec3<f32> {
+    let m = max(x.r, max(x.g, x.b));
+    var c = x + (1.0 - m);
+    if x.r >= m {
+        // Firelight runs out of blue first, and what it had is lost: keep it
+        // amber rather than pink.
+        c.b = min(c.b, mix(c.g * 0.65, 1.0, smoothstep(0.0, 0.1, x.b)));
+    }
+    return light_curve(m) * pow(c, vec3<f32>(1.3));
 }
 
 // Directional shading of the sky's ambient light: tops brightest, sides
 // distinct, bottoms darkest. Works for any normal.
 fn ambient_shade(n: vec3<f32>) -> f32 {
     let a = abs(n);
-    return 0.80 * a.x + 0.68 * a.z + select(0.55, 1.0, n.y > 0.0) * a.y;
+    return 0.86 * a.x + 0.77 * a.z + select(0.68, 1.0, n.y > 0.0) * a.y;
 }
 
-// Share of flood-filled block light kept at camera distance `dist`: near
-// the camera traced point lights replace most of it; further away they fade
-// out and the flood fill takes over.
+// Torches, lanterns and the like light only what they can see: what they
+// can't is dark. Flood-filled light stands in for the ones too far off to
+// trace, taking over with distance from the eye.
 fn flood_share(dist: f32) -> f32 {
-    if g.shadow.y < 0.5 {
-        return 1.0;
-    }
-    return mix(g.shadow.z, 1.0, smoothstep(g.shadow.w * 0.75, g.shadow.w, dist));
-}
-
-// Sun visibility estimated from flood-filled sky light, for when shadows are
-// not traced: open sky is lit, anything covered fades out quickly.
-fn sun_from_sky(sky: f32) -> f32 {
-    return smoothstep(0.72, 1.0, sky);
+    return smoothstep(g.params.y * 0.75, g.params.y, dist);
 }
 
 // Traced sun visibility is gated by sky light so that nothing deep in a
@@ -252,13 +247,14 @@ fn sky_gate(sky: f32) -> f32 {
 }
 
 // Incoming light (to be multiplied by albedo). `blk` is RGB flood light 0..1,
-// `point` already-weighted direct light from traced point lights, `kept` the
-// share of flood light they leave (1 for anything they don't reach: forward
-// shading, models, water).
+// `point` direct light from torches and other traced lights, `kept` the
+// `flood_share` there.
 fn surface_light(n: vec3<f32>, sky: f32, blk: vec3<f32>, sun_vis: f32, point: vec3<f32>, kept: f32) -> vec3<f32> {
     var l = g.ambient.rgb * light_curve(sky) * ambient_shade(n);
     l += g.light_color.rgb * max(dot(n, g.light_dir.xyz), 0.0) * sun_vis;
-    l += light_curve3(blk) * g.ambient.w * kept * ambient_shade(n);
+    if kept > 0.0 {
+        l += block_light(blk) * g.ambient.w * kept * ambient_shade(n);
+    }
     l += point;
     // The brightness setting also lifts the darkest areas a little.
     l += vec3<f32>(0.8, 0.86, 1.0) * (g.params.x * g.params.x * 0.05);
@@ -268,9 +264,10 @@ fn surface_light(n: vec3<f32>, sky: f32, blk: vec3<f32>, sun_vis: f32, point: ve
 // Light from a point source of `emission` (0..15 per channel) at distance
 // `d`, mimicking the flood fill's falloff (one level per block).
 fn point_falloff(emission: vec3<f32>, d: f32) -> vec3<f32> {
-    let x = clamp((emission - vec3<f32>(d)) / 15.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let m = max(emission.r, max(emission.g, emission.b));
+    let x = clamp((m - d) / 15.0, 0.0, 1.0);
     // Ease out the last levels so a light's reach has no visible rim.
-    return light_curve3(x) * smoothstep(vec3<f32>(0.0), vec3<f32>(0.25), x);
+    return light_curve(x) * smoothstep(0.0, 0.25, x) * pow((emission + (15.0 - m)) / 15.0, vec3<f32>(1.3));
 }
 
 // Wrapped Lambert so light still reaches faces turned slightly away, as flood
@@ -279,35 +276,34 @@ fn wrap_lambert(n: vec3<f32>, l: vec3<f32>) -> f32 {
     return clamp(dot(n, l) * 0.65 + 0.35, 0.0, 1.0);
 }
 
-// Untraced held light, for the forward path.
-fn hand_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    if g.hand.w <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let v = g.hand.xyz - p;
-    let d = length(v);
-    return point_falloff(g.hand_color.rgb, d) * wrap_lambert(n, v / max(d, 1e-4)) * g.ambient.w;
+// How strongly an emissive surface glows: its bright pixels light up (a
+// lamp's panes, a crystal's facets) while darker frames don't.
+fn glow_strength(albedo: vec3<f32>) -> f32 {
+    return smoothstep(0.3, 0.55, luminance(albedo));
 }
 
-// Glow of an emissive surface: its bright pixels light up (a lamp's panes, a
-// crystal's facets, a torch's flame) while darker frames and sticks don't.
-fn emissive_glow(albedo: vec3<f32>) -> vec3<f32> {
-    let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return albedo * smoothstep(0.3, 0.55, lum) * g.params.z;
-}
+// The least any pixel of a flame glows, down to its dark red tips.
+const FLAME_GLOW: f32 = 0.35;
+const GLOW: f32 = 2.5;
 
 // ---------------------------------------------------------------------------
 // Voxel tracing
 //
 // A window of the world around the camera lives on the GPU as one byte per
-// block (0 empty, 1 opaque, 2 leaves) plus a 4³ brick summary (0 empty,
-// 1 partly filled, 2 completely opaque) used to skip empty space. Both are toroidal: a block's texel is its world position
-// modulo the texture size, so moving the window only uploads new chunks.
+// block (0 clear, 1 solid, more: a shape made of boxes), one bit per block
+// (anything there?) and one byte per 4³ brick: how many bricks off the
+// nearest with anything in it is, 0 where that's this one, 255 if it's solid
+// through. All are toroidal: a block's texel is its world position modulo the
+// texture size, so moving the window only uploads new chunks.
 // Beyond the window a column heightmap catches distant terrain.
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(4) var vox: texture_3d<u32>;
 @group(0) @binding(5) var vox_bricks: texture_3d<u32>;
+@group(0) @binding(8) var vox_masks: texture_3d<u32>;
+// Where each shape's boxes start | how many << 16; then the boxes, in
+// sixteenths, five bits a coordinate: least x, y, z, greatest x, y, z.
+@group(0) @binding(9) var<storage, read> shapes: array<u32>;
 @group(0) @binding(6) var heights: texture_2d<i32>;
 
 struct PointLight {
@@ -315,8 +311,10 @@ struct PointLight {
     // (rays aim at its nearest point), 0 for a small flame
     pos: vec4<f32>,
     // rgb: emission 0..15, w: reach (blocks); negative for the held light,
-    // which has no flood-filled counterpart
+    // which moves with the body and so is never shadowed by it
     color: vec4<f32>,
+    // x: brightness, 1 but for the flicker of a flame
+    glow: vec4<f32>,
 };
 @group(0) @binding(7) var<storage, read> point_lights: array<PointLight>;
 
@@ -329,10 +327,25 @@ fn in_grid(c: vec3<i32>) -> bool {
     return all(w >= vec3<i32>(0)) && all(w < GRID);
 }
 
-fn leaf_blocks(abs_c: vec3<i32>) -> bool {
-    // Stable dappling: about half of the leaf blocks stop light.
-    let h = hash3(vec3<f32>(abs_c) + vec3<f32>(0.5));
-    return h < 0.55;
+// Whether a ray meets one of the boxes of a shape before `max_t`. `o` is
+// relative to the corner of its block.
+fn hits_shape(shape: u32, o: vec3<f32>, inv_d: vec3<f32>, max_t: f32) -> bool {
+    let first = shapes[shape] & 0xffffu;
+    let end = first + (shapes[shape] >> 16u);
+    for (var i = first; i < end; i++) {
+        let b = shapes[i];
+        let lo = vec3<f32>(vec3<u32>(b, b >> 5u, b >> 10u) & vec3<u32>(31u)) / 16.0;
+        let hi = vec3<f32>(vec3<u32>(b >> 15u, b >> 20u, b >> 25u) & vec3<u32>(31u)) / 16.0;
+        let t0 = (lo - o) * inv_d;
+        let t1 = (hi - o) * inv_d;
+        let near = min(t0, t1);
+        let far = max(t0, t1);
+        let enter = max(max(near.x, near.y), max(near.z, 0.0));
+        if enter < min(min(far.x, far.y), min(far.z, max_t)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Box exit distance along the ray.
@@ -352,18 +365,19 @@ struct TraceResult {
 };
 
 // Walks the voxel window from `o` (relative to cam_floor) along unit `d` up
-// to `max_t`. Empty bricks are skipped whole.
+// to `max_t`, crossing open air in strides.
 fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> TraceResult {
     var res = TraceResult(1.0, 0.0, false);
     let safe_d = select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
     let inv_d = 1.0 / safe_d;
-    let step = vec3<i32>(sign(safe_d));
+    let ahead = safe_d > vec3<f32>(0.0);
+    let step = select(vec3<i32>(-1), vec3<i32>(1), ahead);
     let t_delta = abs(inv_d);
     // Above the highest terrain in the window and climbing: nothing left to
     // hit.
     let top = f32(g.height_min.w) + 1.0;
     var t = 0.0;
-    for (var iter = 0; iter < 96; iter++) {
+    for (var iter = 0; iter < 64; iter++) {
         if t >= max_t {
             res.t = max_t;
             return res;
@@ -379,25 +393,34 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> TraceResult {
             res.left = true;
             return res;
         }
-        let babs = (c + g.cam_floor.xyz) >> vec3<u32>(2u);
-        let bv = textureLoad(vox_bricks, babs & (BRICKS - vec3<i32>(1)), 0).r;
-        let lo = vec3<f32>(babs * 4 - g.cam_floor.xyz);
-        let t_exit = box_exit(o, inv_d, lo, lo + vec3<f32>(4.0));
-        if bv == 0u {
-            t = t_exit;
+        let brick = (c + g.cam_floor.xyz) >> vec3<u32>(2u);
+        let texel = brick & (BRICKS - vec3<i32>(1));
+        let stride = textureLoad(vox_bricks, texel, 0).r;
+        let corner = brick * 4 - g.cam_floor.xyz;
+        if stride == 255u {
+            res.vis = 0.0;
+            res.t = t;
+            return res;
+        }
+        if stride > 0u {
+            let reach = i32(stride) * 4;
+            t = box_exit(o, inv_d, vec3<f32>(corner + 4 - reach), vec3<f32>(corner + reach));
             continue;
         }
-        // Fine DDA through this brick.
-        var cell = c;
-        let next = vec3<f32>(cell) + select(vec3<f32>(0.0), vec3<f32>(1.0), step > vec3<i32>(0));
-        var t_max = (next - o) * inv_d;
-        for (var k = 0; k < 13; k++) {
-            let abs_c = cell + g.cam_floor.xyz;
-            let v = textureLoad(vox, abs_c & (GRID - vec3<i32>(1)), 0).r;
-            if v == 1u || (v == 2u && leaf_blocks(abs_c)) {
-                res.vis = 0.0;
-                res.t = t;
-                return res;
+        // Block by block through this brick.
+        let mask = textureLoad(vox_masks, texel, 0).rg;
+        var cell = c - corner;
+        var t_max = (vec3<f32>(c) + select(vec3<f32>(0.0), vec3<f32>(1.0), ahead) - o) * inv_d;
+        for (var k = 0; k < 10; k++) {
+            let bit = u32(cell.x + cell.y * 4 + (cell.z & 1) * 16);
+            if ((select(mask.x, mask.y, cell.z > 1) >> bit) & 1u) == 1u {
+                let at = cell + corner;
+                let v = textureLoad(vox, (at + g.cam_floor.xyz) & (GRID - vec3<i32>(1)), 0).r;
+                if v == 1u || hits_shape(v, o - vec3<f32>(at), inv_d, max_t) {
+                    res.vis = 0.0;
+                    res.t = t;
+                    return res;
+                }
             }
             if t_max.x < t_max.y && t_max.x < t_max.z {
                 t = t_max.x;
@@ -412,71 +435,13 @@ fn trace_grid(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> TraceResult {
                 cell.z += step.z;
                 t_max.z += t_delta.z;
             }
-            if t >= max_t || any(((cell + g.cam_floor.xyz) >> vec3<u32>(2u)) != babs) {
+            if t >= max_t || any((cell & vec3<i32>(3)) != cell) {
                 break;
             }
         }
-        t = max(t, t_exit);
     }
     res.t = t;
     return res;
-}
-
-// Visibility along a ray through the brick level only (blocky, but far
-// cheaper): partly filled bricks dim the ray, full ones stop it. For light
-// shafts, where blocky shadows are invisible.
-fn trace_bricks(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> f32 {
-    // Brick space: brick boundaries are where absolute coordinates are
-    // multiples of 4.
-    let shift = vec3<f32>(g.cam_floor.xyz & vec3<i32>(3));
-    let p = (o + shift) * 0.25;
-    let base = g.cam_floor.xyz >> vec3<u32>(2u);
-    let wmin = (g.cam_floor.xyz + g.grid_min.xyz) >> vec3<u32>(2u);
-    let safe_d = select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
-    let inv_d = 1.0 / safe_d;
-    let step = vec3<i32>(sign(safe_d));
-    let t_delta = abs(inv_d);
-    var cell = vec3<i32>(floor(p));
-    let next = vec3<f32>(cell) + select(vec3<f32>(0.0), vec3<f32>(1.0), step > vec3<i32>(0));
-    var t_max = (next - p) * inv_d;
-    let max_bt = max_t * 0.25;
-    let top = (f32(g.height_min.w) + 1.0 + shift.y) * 0.25;
-    var vis = 1.0;
-    var t = 0.0;
-    for (var i = 0; i < 40; i++) {
-        let b = cell + base;
-        let w = b - wmin;
-        if any(w < vec3<i32>(0)) || any(w >= BRICKS) || t > max_bt {
-            break;
-        }
-        let v = textureLoad(vox_bricks, b & (BRICKS - vec3<i32>(1)), 0).r;
-        if v == 2u {
-            return 0.0;
-        }
-        if v == 1u {
-            vis *= 0.55;
-            if vis < 0.05 {
-                return 0.0;
-            }
-        }
-        if d.y >= 0.0 && p.y + d.y * t > top {
-            break;
-        }
-        if t_max.x < t_max.y && t_max.x < t_max.z {
-            t = t_max.x;
-            cell.x += step.x;
-            t_max.x += t_delta.x;
-        } else if t_max.y < t_max.z {
-            t = t_max.y;
-            cell.y += step.y;
-            t_max.y += t_delta.y;
-        } else {
-            t = t_max.z;
-            cell.z += step.z;
-            t_max.z += t_delta.z;
-        }
-    }
-    return vis;
 }
 
 // Continues a ray past the voxel window over the column heightmap, with
@@ -508,10 +473,21 @@ fn trace_heights(o: vec3<f32>, d: vec3<f32>, t0: f32, max_t: f32) -> f32 {
     return 1.0;
 }
 
+// A direction or point spread over a small disc facing `d`: `s` is a point of
+// the unit disc.
+fn on_disc(d: vec3<f32>, s: vec2<f32>) -> vec3<f32> {
+    let u = normalize(cross(d, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(d.y) > 0.9)));
+    return u * s.x + cross(d, u) * s.y;
+}
+
 // Visibility of the sun (or moon) from surface point `p` (relative to
 // cam_floor) with normal `n`.
 fn trace_sun(p: vec3<f32>, n: vec3<f32>) -> f32 {
-    let d = g.light_dir.xyz;
+    return trace_sky_light(p, n, g.light_dir.xyz);
+}
+
+// The same towards `d`, some point of the sun's disc.
+fn trace_sky_light(p: vec3<f32>, n: vec3<f32>, d: vec3<f32>) -> f32 {
     if dot(n, d) <= 0.0 {
         return 0.0;
     }
@@ -556,6 +532,130 @@ fn occluded(o: vec3<f32>, d: vec3<f32>, max_t: f32) -> bool {
         }
     }
     return false;
+}
+
+// Lights add up as their cubes, so that where their shadows overlap one fades
+// into the other without two torches being twice as bright.
+fn from_cubes(sum: vec3<f32>) -> vec3<f32> {
+    return pow(sum, vec3<f32>(1.0 / 3.0));
+}
+
+// Radius of a flame in blocks, for the softness of its shadows.
+const FLAME_SPREAD: f32 = 0.11;
+
+// What a light would give a surface if nothing stood in the way, and the ray
+// that finds out.
+struct Aim {
+    light: vec3<f32>,
+    dir: vec3<f32>,
+    reach: f32,
+};
+
+// Aims at a light from `o`, just off a surface facing `n` (relative to
+// cam_floor). `spot` picks a point of the flame (0 for its middle).
+fn aim_at(l: PointLight, o: vec3<f32>, n: vec3<f32>, spot: vec2<f32>, share: f32) -> Aim {
+    var a: Aim;
+    // A glowing cube shines from its whole surface, and a merged group of
+    // flames from all of them: aim at the nearest point, so blocks beside a
+    // lamp don't shadow it.
+    let half = abs(l.pos.w);
+    let away = l.pos.xyz - o;
+    let far = abs(l.color.w) + half * 1.7321 + 1.0;
+    if dot(away, away) > far * far {
+        return a;
+    }
+    let shift = on_disc(normalize(away), spot) * FLAME_SPREAD;
+    var target_p = clamp(o + shift * 2.0, l.pos.xyz - vec3<f32>(half), l.pos.xyz + vec3<f32>(half));
+    if l.pos.w <= 0.0 {
+        target_p += shift;
+    }
+    let extra = select(0.0, 0.5, l.pos.w > 0.0);
+    let v = target_p - o;
+    let d = length(v);
+    a.dir = v / max(d, 1e-4);
+    a.reach = d - 0.03;
+    // The held light has no flood light to fade into.
+    let w = select(share, 1.0, l.color.w < 0.0);
+    a.light = min(point_falloff(l.color.rgb, d + extra) * wrap_lambert(n, a.dir) * w, vec3<f32>(1.0)) * l.glow.x;
+    return a;
+}
+
+// How much a light matters beside what's there already (as cubes): one too
+// dim isn't worth a ray. It fades out, so there's no edge where it stops.
+fn matters(light: vec3<f32>, there: vec3<f32>) -> f32 {
+    let most = max(light.r, max(light.g, light.b));
+    if most <= 0.004 {
+        return 0.0;
+    }
+    return smoothstep(0.16, 0.5, most * most * most / max(max(there.r, max(there.g, there.b)), 1e-9));
+}
+
+// Whether something stands in the way; `body` is whether bodies' boxes count.
+fn blocked(l: PointLight, a: Aim, o: vec3<f32>, body: bool) -> bool {
+    if a.reach <= 0.0 {
+        return false;
+    }
+    return trace_grid(o, a.dir, a.reach).vis <= 0.0 || (body && l.color.w >= 0.0 && occluded(o, a.dir, a.reach));
+}
+
+// The light of every torch and lantern around on a surface at `rel` facing
+// `n`, for what isn't in the G-buffer. `o` is where to look for the lights
+// from, relative to cam_floor.
+fn direct_light(rel: vec3<f32>, o: vec3<f32>, n: vec3<f32>, body: bool) -> vec3<f32> {
+    let share = 1.0 - flood_share(length(rel));
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < g.grid_min.w; i++) {
+        let l = point_lights[i];
+        let a = aim_at(l, o, n, vec2<f32>(0.0), share);
+        let m = matters(a.light, sum);
+        // Boxes shadow each other, but not their own far sides.
+        if m > 0.0 && !blocked(l, a, o, body && dot(n, l.pos.xyz - o) > 0.0) {
+            let c = a.light * m;
+            sum += c * c * c;
+        }
+    }
+    return from_cubes(sum) * g.ambient.w;
+}
+
+// ---------------------------------------------------------------------------
+// What the G-buffer holds
+// ---------------------------------------------------------------------------
+
+// Faces as in world.wgsl; plants and flames are all 6, lit like the ground.
+const SURFACE_NORMAL = array<vec3<f32>, 8>(
+    vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0),
+    vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, -1.0),
+    vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0),
+);
+
+// The albedo's alpha carries the face and how strongly the pixel glows.
+fn pack_surface(face: u32, glow: f32) -> f32 {
+    return f32(min(face, 6u) | (u32(clamp(glow, 0.0, 1.0) * 31.0 + 0.5) << 3u)) / 255.0;
+}
+
+fn surface_face(a: f32) -> u32 {
+    return u32(a * 255.0 + 0.5) & 7u;
+}
+
+fn surface_glow(a: f32) -> f32 {
+    return f32(u32(a * 255.0 + 0.5) >> 3u) / 31.0;
+}
+
+const NO_SURFACE: u32 = 0xffffffffu;
+
+// A number for the flat surface `p` (relative to cam_floor) lies on, the same
+// all over it and different on every other: its face, and how far along in
+// sixteenths. Plants have no flat of their own and go by height.
+fn surface_id(p: vec3<f32>, face: u32) -> u32 {
+    let along = select(dot(p, abs(SURFACE_NORMAL[face])) * 16.0, p.y * 2.0, face == 6u);
+    return u32(i32(floor(along + 0.5)) + 0x100000) << 3u | face;
+}
+
+// Which of its four drawings a flame shows now. `phase` tells flames apart.
+fn flame_frame(phase: f32) -> u32 {
+    let beat = floor(g.fog.z * 9.0 + phase * 7.0);
+    return u32(hash3(vec3<f32>(beat % 512.0, floor(phase * 64.0), 3.0)) * 3.999);
 }
 
 // Interleaved gradient noise, for dithering ray-march offsets.

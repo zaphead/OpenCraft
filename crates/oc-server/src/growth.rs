@@ -105,7 +105,7 @@ impl Server {
     pub(crate) fn under_sky(&self, p: IVec3) -> bool {
         let col = ColumnPos::from_block(p.x, p.y, p.z);
         let i = oc_core::column_index(p.x & 31, p.z & 31);
-        self.world.columns.get(&col).and_then(|c| c.ready()).is_some_and(|c| c.heights[i] <= p.y)
+        self.world.columns.get(&col).and_then(|c| c.ready()).is_some_and(|c| c.heights.top[i] <= p.y)
     }
 
     fn damp(&self, p: IVec3) -> bool {

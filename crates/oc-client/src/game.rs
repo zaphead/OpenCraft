@@ -36,7 +36,7 @@ use crate::mesher::MeshData;
 use crate::body::{self, Animator, Held};
 use crate::camera::{self, CameraMode, CameraRig};
 use crate::render::{Camera, FrameInput, HeldLight, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
-use crate::fx::{DroppedItems, ItemArt, Particles, push_crack};
+use crate::fx::{DroppedItems, Flames, ItemArt, Particles, push_crack};
 use crate::far::FarWatch;
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
@@ -213,6 +213,7 @@ pub struct Game {
     others_digs: FxHashMap<PlayerId, (IVec3, u8)>,
     items: DroppedItems,
     particles: Particles,
+    flames: Flames,
     models: ModelBatch,
     art: Arc<ItemArt>,
     screen: Option<InvScreen>,
@@ -299,6 +300,7 @@ impl Game {
             others_digs: FxHashMap::default(),
             items: DroppedItems::default(),
             particles: Particles::default(),
+            flames: Flames::default(),
             models: ModelBatch::default(),
             art,
             screen: None,
@@ -606,6 +608,7 @@ impl Game {
         if let Some(far) = &mut self.far {
             far.update(self.state.pos);
         }
+        self.flames.burn(dt, self.state.pos, &mut self.particles, &self.art);
         self.particles.update(dt, &self.world);
 
         for c in changes.chunks {
@@ -741,6 +744,8 @@ impl Game {
                 hand = cam.pos + vm_hand.as_dvec3();
             }
         }
+        let torch = held_stack.and_then(|s| s.item.shown_block()) == Some(oc_core::blocks::TORCH);
+        self.flames.held = (torch && view.body_visible && !spectator && !self.state.gliding).then_some(hand);
         let held_light = held_stack
             .and_then(|s| s.item.shown_block())
             .map(|b| b.def().emission)
@@ -765,7 +770,10 @@ impl Game {
             } else {
                 self.target.map(|t| {
                     let boxes = t.id.boxes_at(|d| self.world.block(t.block + d).unwrap_or(AIR));
-                    let (min, max) = oc_core::block::bounds_of(&boxes);
+                    let (min, max) = match t.id.def().shape {
+                        s @ oc_core::block::Shape::WallTorch(_) => s.bounds(),
+                        _ => oc_core::block::bounds_of(&boxes),
+                    };
                     Selection { origin: t.block.as_dvec3(), min, max }
                 })
             },
@@ -826,9 +834,9 @@ impl Game {
                     }
                 }
                 ServerMsg::HeightUpdates { pos, cells } => {
-                    for (cell, top) in cells {
+                    for (cell, top, bottom) in cells {
                         let (x, z) = ((cell as i32) & 31, (cell as i32) >> 5);
-                        self.world.set_column_top(pos, pos.0.x * 32 + x, pos.0.y * 32 + z, top, changes);
+                        self.world.set_column_span(pos, pos.0.x * 32 + x, pos.0.y * 32 + z, (top, bottom), changes);
                     }
                 }
                 ServerMsg::EditAck { seq, ok } => self.edit_ack(seq, ok, changes),
@@ -921,6 +929,7 @@ impl Game {
         }
         renderer.remove_mesh(pos);
         self.moving.forget(pos);
+        self.flames.forget(pos);
         self.dirty.remove(&pos);
         self.urgent.remove(&pos);
         let col = pos.column();
@@ -959,6 +968,7 @@ impl Game {
                     self.mesh_micros = self.mesh_micros * 0.95 + micros as f32 * 0.05;
                     if self.world.has_chunk(pos) {
                         renderer.upload_mesh(pos, &mesh);
+                        self.flames.set(pos, &mesh.emitters);
                         let base = pos.origin();
                         self.moving.set_wheels(pos, mesh.turners.iter().map(|&t| base + unpack_emitter(t).0).collect());
                     }
@@ -1772,13 +1782,13 @@ pub fn sky_params(day: f32, moon_phase: f32, view: ViewDistance, underwater: boo
     // Night is close to black: a faint grey-blue under a full moon, and
     // barely anything but stars under a new one.
     let moonlight = oc_protocol::moonlight(moon_phase as f64);
-    let night_zenith = Vec3::new(0.0002, 0.00025, 0.0004) + Vec3::new(0.0011, 0.0014, 0.0026) * moonlight;
+    let night_zenith = Vec3::new(0.0002, 0.00025, 0.0004) + Vec3::new(0.0004, 0.0005, 0.0008) * moonlight;
     let day_horizon = Vec3::new(0.52, 0.68, 0.92);
-    let night_horizon = Vec3::new(0.0004, 0.00045, 0.0006) + Vec3::new(0.002, 0.0024, 0.0036) * moonlight;
+    let night_horizon = Vec3::new(0.0004, 0.00045, 0.0006) + Vec3::new(0.0009, 0.00105, 0.0015) * moonlight;
     let dusk_horizon = Vec3::new(0.85, 0.42, 0.18);
     let t = smoothstep(0.12, 1.0, daylight);
     let zenith = night_zenith.lerp(day_zenith, t);
-    let horizon = night_horizon.lerp(day_horizon, t).lerp(dusk_horizon, dusk * 0.6);
+    let horizon = night_horizon.lerp(day_horizon, t).lerp(dusk_horizon, dusk * 0.75);
     let (fog_start, fog_end) = if underwater {
         // Clear for a few blocks, gone by about 64: you can see across a lake.
         (6.0, 64.0)

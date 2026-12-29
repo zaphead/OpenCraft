@@ -26,7 +26,7 @@ Useful flags (`--help` for all):
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
 | `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
 | `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync`, `--max-fps <n>` | override settings for this run |
-| `--lighting <potato\|low\|medium\|high\|ultra>` | lighting preset for this run |
+| `--lighting <fast\|fancy>` | lighting preset for this run |
 | `--camera <first\|shoulder\|front>` | camera to start in |
 | `--screenshot <png>` | capture once ready (world meshed, or menu drawn), then exit; logs frame-time percentiles and GPU pass times |
 | `--look <yaw,pitch>`, `--hold-forward`, `--exec-late "<seconds>:<command>"` | (testing) start facing a direction in degrees; keep walking forward; run a command that long before the screenshot |
@@ -97,45 +97,71 @@ A window that is fully covered or minimized renders at 10 fps.
 
 ### Lighting
 
-Settings → Lighting picks a preset or toggles each technique (hover an
+Both settings ray-trace shadows from the sun, the moon and every torch and
+lantern: where light falls is part of the game, so it looks the same for
+everyone. Settings → Lighting picks one, or toggles each extra (hover an
 option for what it does and costs). F3 shows the GPU time of every pass.
 
-| Preset | Adds | GPU ms* |
-|---|---|---|
-| Potato | classic forward renderer: smooth flood-fill RGB light, fixed exposure | 4.4 |
-| Low | HDR, glow (bloom), eye adaptation | 5.0 |
-| Medium | deferred lighting, ray-traced sun and moon shadows | 6.0 |
-| High | ray-traced torch and crystal shadows, light shafts | 7.6 |
-| Ultra | full-resolution tracing, finer light shafts | 13.6 |
+| Preset | What you get |
+|---|---|
+| Fast | every cast shadow, eye adaptation |
+| Fancy | adds light rays, glow, and grass drawn twice as far off |
 
-\* M1 Pro, 2560×1440, in a forest by day. High fits a 120 Hz frame; Ultra
-runs at a steady 60 under Smooth frame pacing.
+Sharper Shadows, which traces every pixel instead of one in four, is a
+separate toggle, off in both because it costs the most.
 
 How it stays fast:
 
 - **Light values** are 4 bits each of sky, red, green and blue, flood-filled
-  on the client only (the save format and protocol didn't change). Potato
-  shades from them directly; the traced presets use them as the soft fill
-  light, so caves and overhangs never go flat.
+  on the client only. The sky's share is the soft fill light outdoors and
+  under overhangs. The coloured share only stands in for lights too far off
+  to trace.
+- **Torches and lanterns are direct light only**: what the flame can't see
+  stays dark. A torch in the hand and one on a wall light things the same
+  way. Animals, items, the player and water are lit by the
+  same traced lights.
+- **Undersides**: each column knows its island's lowest block as well as its
+  highest. Air above the top is in full sky light; air below the bottom gets
+  a steady, dimmer light from the open sky underneath. So the bottom of an
+  island is softly lit by day while a sealed cave inside it stays black, and
+  digging or building updates it at once.
+- **Soft contrast**: shade gets a good share of the sky's light, the tone
+  curve leaves dark tones alone, and colours are eased back a little. A
+  light keeps its hue as it fades instead of running from yellow to red.
 - **Shadows** are ray-traced against a small voxel copy of the world around
   you rather than shadow maps: a 256×128×256 occupancy texture (1 byte per
   block, updated in place as chunks change, a few chunks per frame) plus a
   brick level of 4³ cells so rays skip empty air. Leaves let light through
-  partly, so sunlight dapples. Past the grid, sun rays march a heightmap.
+  partly, so sunlight dapples. Fences, stairs and other part blocks cast the
+  shadow of the very boxes they are drawn with, so a new shape needs nothing
+  extra. Past the grid, sun rays
+  march a heightmap.
 - **Point lights** come from emitters the mesher records per chunk. Lights
   of one kind in the same 2×2×2 cell merge into one light that shines from
   the box around them, so a wall of torches costs no more than a few. The
-  nearest 160 within 55 blocks are culled per 8×8 screen tile in a compute
+  nearest 256 within 55 blocks are culled per 8×8 screen tile in a compute
   pass, which keeps each tile's 16 brightest (a histogram by brightness, so
   the choice is stable from frame to frame). Each light traces one shadow
-  ray, and only where it would brighten the pixel. Beyond 40 blocks they
-  fade back into the flood-fill light.
-- **Light combines like the flood fill**: at each point the brightest light
-  wins rather than lights adding up, so traced and Potato lighting agree,
-  and a hundred torches don't blow out to white.
-- **Half resolution**: below Ultra the light pass traces one pixel in four
-  and a depth- and normal-aware upsample restores edges.
-- **Light shafts** march the sun's visibility at quarter resolution and are
+  ray, and only where it would noticeably brighten the pixel. From 30 to 40
+  blocks away they fade into the flood-fill light, or sooner among more
+  lights than can be traced.
+- **Soft shadows for one ray**: neighbouring pixels aim at different points
+  of the sun or flame, in a 4×4 pattern, and a second pass averages each 4×4
+  neighbourhood on the same surface. Edges soften with distance, without
+  noise.
+- **Light combines nearly like the flood fill**: at each point the brightest
+  light counts most and others add only a little, so overlapping shadows
+  fade into each other, and a hundred torches don't blow out to white.
+- **Better lights look better**: a torch is rough and orange, and its
+  brightness (never its reach) flickers gently; a lantern reaches a block further with a steady, cleaner light; a
+  lamp is close to white.
+- **Torches**: a knotty stick with a charred, twine-bound head. The flame is
+  two crossed sheets that swap between four drawings, each torch out of step
+  with the next. Wall torches lean out from their wall. Torches within 24
+  blocks give off a little smoke and the odd spark; lanterns don't.
+- **Half resolution**: without Sharper Shadows the light pass traces one pixel in four
+  and an upsample that knows which surface each pixel is on restores edges.
+- **Light shafts** march the sun's visibility at a sixth of the resolution and are
   added on top; fog thickens them. Steps keep an even spacing, so a ray that
   stops at nearby ground takes only a few. Under water they turn blue-green
   and fade with distance, and water absorbs red first, then green.
@@ -143,7 +169,9 @@ How it stays fast:
 - **Night**: the moon goes through its phases over an 8-day cycle, and
   moonlight follows it: bright-ish at full moon, none at new moon. The
   night sky is near black, with more stars on darker nights. In very dim
-  light colours fade toward a cool grey, as eyes see at night.
+  light colours fade toward a cool grey, as eyes see at night. The phase follows the
+  day (`time query`): full on days 1, 9, 17..., new on days 5, 13, 21...;
+  `time add 24000` moves on one day.
 - **Under water** the view stays clear close up and fades into blue-green
   with distance (fog from 6 to 64 blocks), with a gentle tint.
 
@@ -245,9 +273,9 @@ without a command, and sound. The mill's wheel turns but drives nothing.
   point under the crosshair, so you can't reach around corners. Walls pull
   the camera in, and it eases back out.
 - **Front** looks back at your face, for a screenshot.
-- **Shadows**: on Medium and above the body casts traced sun and torch
-  shadows, and so do the nearest animals: up to 24 oriented boxes per frame are tested analytically
-  alongside the voxel trace. In first person you still see your shadow.
+- **Shadows**: the body casts traced sun and torch shadows, and so do the
+  nearest animals: up to 24 oriented boxes per frame are tested
+  analytically alongside the voxel trace. In first person you still see your shadow.
 
 ## Layout
 

@@ -73,7 +73,8 @@ pub enum ServerMsg {
     /// unloaded the client drops the column too.
     UnloadChunk { pos: ChunkPos },
     BlockUpdates(Vec<(IVec3, BlockId)>),
-    HeightUpdates { pos: ColumnPos, cells: Vec<(u16, i32)> },
+    /// Heightmap cells that changed: index, new top, new bottom.
+    HeightUpdates { pos: ColumnPos, cells: Vec<(u16, i32, i32)> },
     /// An edit was carried out, or refused: then whatever was predicted for it
     /// must be put back.
     EditAck { seq: u32, ok: bool },
@@ -406,7 +407,7 @@ mod tests {
             ServerMsg::Chunk { pos: ChunkPos::new(1, -2, 3), data: Arc::from(vec![9u8; 100]) },
             ServerMsg::UnloadChunk { pos: ChunkPos::new(0, 0, 0) },
             ServerMsg::BlockUpdates(vec![(IVec3::new(1, 2, 3), BlockId(1))]),
-            ServerMsg::HeightUpdates { pos: ColumnPos::new(3, 4), cells: vec![(5, -100)] },
+            ServerMsg::HeightUpdates { pos: ColumnPos::new(3, 4), cells: vec![(5, -100, i32::MIN)] },
             ServerMsg::EditAck { seq: 77, ok: false },
             ServerMsg::PlayerState { ack: 3, state: PlayerState { mode: oc_core::GameMode::Creative, ..Default::default() }, teleport: true },
             ServerMsg::Chat { kind: ChatKind::Error, text: "nope".into() },

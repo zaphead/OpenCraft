@@ -20,6 +20,8 @@ pub struct PointLight {
     /// Emission 0..15 per channel, w: reach in blocks; negative for lights
     /// without a flood-filled counterpart (the held light).
     pub color: [f32; 4],
+    /// x: brightness, 1 but for the flicker of a flame.
+    pub glow: [f32; 4],
 }
 
 #[derive(Default)]
@@ -52,13 +54,17 @@ impl Emitters {
     }
 
     /// The `max` lights nearest `cam` within `radius`, relative to
-    /// `cam_floor`, nearest first.
+    /// `cam_floor`, nearest first. Returns how far from `cam` surfaces are
+    /// sure to have all of their lights.
     ///
     /// Lights of one kind that share a 2³ cell of the world merge into one
     /// light spanning them: a wall of torches costs a handful of shadow rays
     /// instead of hundreds, and since merged lights combine like the flood
     /// fill (the brightest wins, they don't add up) it looks the same.
-    pub fn gather(&mut self, cam: DVec3, cam_floor: IVec3, radius: f32, max: usize, out: &mut Vec<PointLight>) {
+    ///
+    /// Fires flicker; a lantern's glass keeps its flame steady.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather(&mut self, cam: DVec3, cam_floor: IVec3, radius: f32, max: usize, secs: f32, out: &mut Vec<PointLight>) -> f32 {
         out.clear();
         self.cells.clear();
         let reach_chunks = (radius / CHUNK_SIZE as f32).ceil() as i32 + 1;
@@ -103,22 +109,27 @@ impl Emitters {
             // -w; 0: a single flame.
             let w = if c.cube { 0.5 + spread } else { -spread };
             let em = c.emission;
+            let at = centre + cam_floor.rem_euclid(IVec3::splat(1024)).as_vec3();
+            let phase = at.dot(Vec3::new(1.7, 2.9, 2.3));
             let reach = em.iter().copied().max().unwrap_or(0) as f32;
             let d2 = (centre - cam_rel).length_squared();
-            self.found.push((
-                d2,
-                PointLight { pos: [centre.x, centre.y, centre.z, w], color: [em[0] as f32, em[1] as f32, em[2] as f32, reach] },
-            ));
+            self.found.push((d2, burning([centre.x, centre.y, centre.z, w], em, reach, secs, phase)));
         }
         let found = &mut self.found;
-        if found.len() > max {
+        let full = found.len() > max;
+        if full {
             found.select_nth_unstable_by(max, |a, b| a.0.total_cmp(&b.0));
             found.truncate(max);
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         out.extend(found.iter().map(|&(_, l)| l));
+        // Any surface nearer than this misses none of its lights.
+        if full { found.last().map_or(radius, |l| l.0.sqrt()) - MAX_REACH } else { radius - MAX_REACH }
     }
 }
+
+/// The furthest any light reaches, in blocks.
+pub const MAX_REACH: f32 = 15.0;
 
 /// Lights merged within one 2³ cell of the world.
 struct Cell {
@@ -128,20 +139,39 @@ struct Cell {
     cube: bool,
 }
 
+/// Whether this light is a naked flame, which flickers: far more red than
+/// green, and more green than blue. Lanterns, lamps and crystals are steady.
+fn burns(e: [u8; 3]) -> bool {
+    e[0] >= e[1] + 4 && e[1] > e[2]
+}
+
+/// How bright a flame is this moment, around 1. Only its brightness flickers:
+/// how far its light reaches stays put. `phase` tells flames apart. Mostly
+/// slow swells: nothing here beats quickly enough to strobe.
+fn flicker(secs: f32, phase: f32) -> f32 {
+    let pace = 1.0 + 0.12 * (phase * 7.7).sin();
+    let s = |speed: f32, p: f32| (secs * speed * pace + phase * p).sin();
+    1.0 + 0.12 * (0.42 * s(4.7, 1.0) + 0.30 * s(9.1, 1.7) + 0.21 * s(15.7, 2.3) + 0.07 * s(22.0, 3.1))
+}
+
+/// A light at `pos` (see [`PointLight`]) as it burns this moment.
+fn burning(pos: [f32; 4], emission: [u8; 3], reach: f32, secs: f32, phase: f32) -> PointLight {
+    let [r, g, b] = emission.map(f32::from);
+    let glow = if burns(emission) { flicker(secs, phase) } else { 1.0 };
+    PointLight { pos, color: [r, g, b, reach], glow: [glow, 0.0, 0.0, 0.0] }
+}
+
 /// The light held in the player's hand, at `pos` relative to `cam_floor`.
-pub fn held_light(pos: Vec3, emission: [u8; 3]) -> PointLight {
+pub fn held_light(pos: Vec3, emission: [u8; 3], secs: f32) -> PointLight {
     let reach = emission.iter().copied().max().unwrap_or(0) as f32;
-    PointLight {
-        pos: [pos.x, pos.y, pos.z, 0.0],
-        color: [emission[0] as f32, emission[1] as f32, emission[2] as f32, -reach],
-    }
+    burning([pos.x, pos.y, pos.z, 0.0], emission, -reach, secs, 0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesher::pack_emitter;
-    use oc_core::blocks::{LAMP, TORCH};
+    use oc_core::blocks::{AZURE_CRYSTAL, FURNACE_LIT, LAMP, LANTERN, ROSE_CRYSTAL, TORCH, VERDANT_CRYSTAL};
 
     #[test]
     fn gathers_nearest_within_radius() {
@@ -149,15 +179,41 @@ mod tests {
         e.set(ChunkPos(IVec3::ZERO), &[pack_emitter(1, 1, 1, TORCH), pack_emitter(20, 1, 1, LAMP)]);
         e.set(ChunkPos(IVec3::new(5, 0, 0)), &[pack_emitter(0, 0, 0, TORCH)]);
         let mut out = Vec::new();
-        e.gather(DVec3::new(0.5, 1.5, 0.5), IVec3::new(0, 1, 0), 40.0, 8, &mut out);
+        let sure = e.gather(DVec3::new(0.5, 1.5, 0.5), IVec3::new(0, 1, 0), 40.0, 8, 0.0, &mut out);
+        assert_eq!(sure, 40.0 - MAX_REACH);
         assert_eq!(out.len(), 2);
         // Torch first, at its flame (block centre-top) relative to cam_floor.
         assert!((out[0].pos[0] - 1.5).abs() < 1e-4 && out[0].pos[1] > 0.5 && out[0].pos[1] < 1.0);
         assert_eq!(out[0].color[3], 14.0);
         assert_eq!(out[1].pos[3], 0.5);
-        e.gather(DVec3::new(0.5, 1.5, 0.5), IVec3::new(0, 1, 0), 40.0, 1, &mut out);
+        let sure = e.gather(DVec3::new(0.5, 1.5, 0.5), IVec3::new(0, 1, 0), 40.0, 1, 0.0, &mut out);
+        assert!(sure < 0.0, "a light had to be left out: {sure}");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].pos[3], 0.0);
+    }
+
+    #[test]
+    fn only_fires_flicker_gently_and_never_strobe() {
+        for (b, fire) in [(TORCH, true), (FURNACE_LIT, true), (LANTERN, false), (LAMP, false), (AZURE_CRYSTAL, false), (ROSE_CRYSTAL, false), (VERDANT_CRYSTAL, false)] {
+            assert_eq!(burns(b.def().emission), fire, "{}", b.def().name);
+        }
+        for phase in [0.0, 1.3, 47.0, 2900.0] {
+            let glow: Vec<f32> = (0..60 * 60).map(|i| flicker(i as f32 / 60.0, phase)).collect();
+            assert!(glow.iter().all(|g| (0.88..=1.12).contains(g)));
+            let mean = glow.iter().sum::<f32>() / glow.len() as f32;
+            let spread = (glow.iter().map(|g| (g - mean).powi(2)).sum::<f32>() / glow.len() as f32).sqrt();
+            assert!((mean - 1.0).abs() < 0.01 && (0.035..0.06).contains(&spread), "{phase}: {mean} {spread}");
+            // Swings of a tenth that turn back, in a minute.
+            let (mut turns, mut last, mut up) = (0, glow[0], true);
+            for &g in &glow {
+                if (up && g > last) || (!up && g < last) {
+                    last = g;
+                } else if (g - last).abs() > 0.1 {
+                    (up, last, turns) = (!up, g, turns + 1);
+                }
+            }
+            assert!((10..60 * 5).contains(&turns), "{phase}: {turns} turns in a minute");
+        }
     }
 
     #[test]
@@ -170,7 +226,7 @@ mod tests {
         list.extend([pack_emitter(10, 1, 10, LAMP), pack_emitter(11, 1, 10, LAMP), pack_emitter(10, 1, 11, TORCH)]);
         e.set(ChunkPos(IVec3::ZERO), &list);
         let mut out = Vec::new();
-        e.gather(DVec3::new(2.0, 2.0, 2.0), IVec3::ZERO, 40.0, 64, &mut out);
+        e.gather(DVec3::new(2.0, 2.0, 2.0), IVec3::ZERO, 40.0, 64, 0.0, &mut out);
         assert_eq!(out.len(), 4 + 2, "{out:?}");
         let flames: Vec<_> = out.iter().filter(|l| l.color[3] == 14.0 && l.pos[3] < 0.0).collect();
         assert_eq!(flames.len(), 4);

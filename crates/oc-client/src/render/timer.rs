@@ -25,6 +25,8 @@ pub struct GpuTimer {
     period_ns: f32,
     /// Smoothed milliseconds per pass name.
     pub smoothed: Vec<(&'static str, f32)>,
+    /// Every frame's times in turn, if set (for benchmarks).
+    pub history: Option<Vec<Vec<(&'static str, f32)>>>,
 }
 
 impl GpuTimer {
@@ -50,7 +52,7 @@ impl GpuTimer {
                 names: Vec::new(),
             })
             .collect();
-        Self { queries, slots, current: 0, names: Vec::new(), period_ns: queue.get_timestamp_period(), smoothed: Vec::new() }
+        Self { queries, slots, current: 0, names: Vec::new(), period_ns: queue.get_timestamp_period(), smoothed: Vec::new(), history: None }
     }
 
     pub fn begin_frame(&mut self) {
@@ -121,15 +123,20 @@ impl GpuTimer {
                 // Passes overlap on tile-based GPUs, so each is charged from
                 // where the previous one finished.
                 let mut prev_end = 0u64;
+                let mut all = Vec::new();
                 for (i, name) in slot.names.iter().enumerate() {
                     let (a, b) = (stamps[i * 2], stamps[i * 2 + 1]);
                     let start = if prev_end == 0 { a } else { a.max(prev_end) };
                     prev_end = prev_end.max(b);
                     let ms = b.saturating_sub(start) as f32 * self.period_ns / 1e6;
+                    all.push((*name, ms));
                     match self.smoothed.iter_mut().find(|(n, _)| n == name) {
                         Some((_, v)) => *v += (ms - *v) * 0.1,
                         None => self.smoothed.push((name, ms)),
                     }
+                }
+                if let Some(h) = &mut self.history {
+                    h.push(all);
                 }
             }
             // Passes that stopped running fade out of the list.
@@ -138,5 +145,21 @@ impl GpuTimer {
             slot.readback.unmap();
             slot.state.store(FREE, Ordering::Release);
         }
+    }
+
+    /// Time of each pass over the last `n` frames of the history, and
+    /// of the whole frame, with the GPU at full speed.
+    pub fn typical(&self, n: usize) -> Option<(f32, Vec<(&'static str, f32)>)> {
+        let h = self.history.as_ref()?;
+        let h = &h[h.len().saturating_sub(n)..];
+        let typical = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            // The chip slows its clock whenever it catches a breath: the
+            // quicker frames are the ones at full speed.
+            v[v.len() / 5]
+        };
+        let names = h.last()?.iter().map(|p| p.0);
+        let passes = names.map(|name| (name, typical(h.iter().flatten().filter(|p| p.0 == name).map(|p| p.1).collect()))).collect();
+        Some((typical(h.iter().map(|f| f.iter().map(|p| p.1).sum()).collect()), passes))
     }
 }

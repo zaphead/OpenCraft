@@ -567,7 +567,7 @@ impl Server {
     /// has the affected chunks. Returns how many changes were applied.
     fn set_blocks(&mut self, changes: &[(IVec3, BlockId)]) -> usize {
         let mut blocks: FxHashMap<ChunkPos, Vec<(IVec3, BlockId)>> = FxHashMap::default();
-        let mut heights: FxHashMap<ColumnPos, Vec<(u16, i32)>> = FxHashMap::default();
+        let mut heights: FxHashMap<ColumnPos, Vec<(u16, i32, i32)>> = FxHashMap::default();
         let mut applied = 0;
         for &(pos, block) in changes {
             if let Ok(outcome) = self.world.set_block(pos, block) {
@@ -577,8 +577,8 @@ impl Server {
                     self.sim.edits.push(sim::Edit { pos, old: outcome.old, new: block });
                 }
                 blocks.entry(ChunkPos::from_block(pos)).or_default().push((pos, block));
-                if let Some((col, cell, top)) = outcome.height {
-                    heights.entry(col).or_default().push((cell, top));
+                if let Some((col, cell, top, bottom)) = outcome.height {
+                    heights.entry(col).or_default().push((cell, top, bottom));
                 }
             }
         }

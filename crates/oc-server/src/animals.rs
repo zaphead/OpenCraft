@@ -126,7 +126,7 @@ impl Server {
             // Wait until all of it can be seen.
             let top = |s: &Self, (x, z): (i32, i32)| {
                 let col = s.world.columns.get(&ColumnPos::from_block(x, UPPER_LAYER_Y, z))?.ready()?;
-                let y = col.heights[column_index(x & 31, z & 31)];
+                let y = col.heights.top[column_index(x & 31, z & 31)];
                 Some(IVec3::new(x, y, z))
             };
             let spots: Option<Vec<IVec3>> = (1..=14).map(|i| top(self, column(i))).collect();

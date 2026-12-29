@@ -94,7 +94,7 @@ fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
     if below {
         // The underside: bright ripples of the sky above.
         let c = vec3<f32>(0.16, 0.42, 0.52) * l.body * (0.7 + 6.0 * max(n.x + n.z, 0.0)) * speck;
-        return vec4<f32>(finish(apply_fog(c, rel)), mix(0.45, 1.0, smoothstep(fog.x, fog.y, dist)));
+        return vec4<f32>(apply_fog(c, rel), mix(0.45, 1.0, smoothstep(fog.x, fog.y, dist)));
     }
     let thick = water_behind(frag, dist);
     let murk = 1.0 - exp(-thick * 0.13);
@@ -124,10 +124,10 @@ fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
         a = max(a, foam);
     }
     if g.fog.w > 0.5 {
-        return vec4<f32>(finish(apply_fog(c, rel)), max(a, smoothstep(fog.x, fog.y, dist)));
+        return vec4<f32>(apply_fog(c, rel), max(a, smoothstep(fog.x, fog.y, dist)));
     }
     let far = smoothstep(fog.x, fog.y, dist);
-    return vec4<f32>(finish(mix(c, fog_color(rel), far)), mix(a, 1.0, far));
+    return vec4<f32>(mix(c, fog_color(rel), far), mix(a, 1.0, far));
 }
 
 fn open_light() -> vec3<f32> {
