@@ -8,6 +8,8 @@ use std::time::{Instant, SystemTime};
 
 use winit::keyboard::KeyCode;
 
+use oc_update::{Manifest, Status, Updater};
+
 use crate::gui::{self, Gui, Rect, TextEdit};
 use crate::settings::{
     self, Action, Binding, FOV_RANGE, MAX_GUI_SCALE, Paths, SENSITIVITY_RANGE, Settings, VIEW_RANGE,
@@ -199,6 +201,7 @@ pub enum Screen {
     Lighting,
     Controls(ControlsScreen),
     Pause,
+    Update,
     Message { title: String, body: String },
 }
 
@@ -254,6 +257,7 @@ pub enum MenuAction {
     Resume,
     QuitToTitle,
     QuitGame,
+    InstallUpdate,
 }
 
 pub struct MenuContext<'a> {
@@ -261,6 +265,7 @@ pub struct MenuContext<'a> {
     pub paths: &'a Paths,
     pub settings_changed: bool,
     pub in_game: bool,
+    pub updater: &'a Updater,
 }
 
 const BUTTON_W: f32 = 200.0;
@@ -277,6 +282,7 @@ pub fn draw(screen: &mut Screen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActi
         Screen::Lighting => lighting(g, ctx),
         Screen::Controls(c) => controls(c, g, ctx),
         Screen::Pause => pause(g, ctx),
+        Screen::Update => update(g, ctx),
         Screen::Message { title, body } => message(title, body, g, ctx),
     }
 }
@@ -320,7 +326,21 @@ fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAc
     if g.button("quit", r, "Quit Game") {
         action = MenuAction::QuitGame;
     }
-    g.label(4.0 * s, g.h - 12.0 * s, &format!("OpenCraft {}", env!("CARGO_PKG_VERSION")), gui::MUTED, 1.0);
+    let news = match ctx.updater.status() {
+        Status::Quiet => None,
+        Status::Available | Status::Failed(_) => Some("Update Available".to_string()),
+        Status::Downloading(done) => Some(format!("Downloading Update: {:.0}%", done * 100.0)),
+        Status::Ready => Some("Restart to Update".into()),
+    };
+    if let Some(news) = news {
+        let at = column(g, y + 8.0 * s, row + 1);
+        if g.button("update", at, &news) {
+            action = MenuAction::Push(Screen::Update);
+        }
+        // A spot of colour, so that it's seen without getting in the way.
+        g.batch.rect(at.x + 7.0 * s, at.y + 8.0 * s, 4.0 * s, 4.0 * s, gui::ACCENT);
+    }
+    g.label(4.0 * s, g.h - 12.0 * s, &format!("OpenCraft {}", oc_update::VERSION), gui::MUTED, 1.0);
     action
 }
 
@@ -846,6 +866,101 @@ fn message(title: &str, body: &str, g: &mut Gui, ctx: &mut MenuContext) -> MenuA
         return MenuAction::Pop;
     }
     MenuAction::None
+}
+
+/// What the update brings, and how it's getting on.
+fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+    let s = g.s;
+    let Some(news) = ctx.updater.news() else {
+        heading(g, "Looking for a new version", g.h * 0.32);
+        return if g.button("update-back", column(g, g.h * 0.32 + 40.0 * s, 0), "Back") { MenuAction::Pop } else { MenuAction::None };
+    };
+    let status = ctx.updater.status();
+    let cx = g.w / 2.0;
+    let mut y = g.h * 0.16;
+    heading(g, &format!("OpenCraft {}", news.version), y);
+    y += 24.0 * s;
+    g.label_centered(cx, y, &format!("You have {}. This one is {} to download.", oc_update::VERSION, human_bytes(news.size)), gui::MUTED, 1.0);
+    y += 18.0 * s;
+
+    let w = (320.0 * s).min(g.w - 16.0 * s);
+    let cols = ((w - 28.0 * s) / (8.0 * s)) as usize;
+    let lines = note_lines(&news, cols.max(16), 10);
+    if !lines.is_empty() {
+        let panel = Rect::new(cx - w / 2.0, y, w, (lines.len() as f32 * 11.0 + 9.0) * s);
+        g.panel(panel);
+        for (i, (first, line)) in lines.iter().enumerate() {
+            let ly = y + (6.0 + i as f32 * 11.0) * s;
+            if *first {
+                g.batch.rect(panel.x + 9.0 * s, ly + 3.0 * s, 2.0 * s, 2.0 * s, gui::ACCENT);
+            }
+            g.label(panel.x + 18.0 * s, ly, line, gui::TEXT, 1.0);
+        }
+        y += panel.h + 10.0 * s;
+    }
+
+    let warn = |g: &mut Gui, y: &mut f32, text: &str, color| {
+        for line in wrap_text(text, ((g.w * 0.8) / (8.0 * s)) as usize) {
+            g.label_centered(cx, *y, &line, color, 1.0);
+            *y += 11.0 * s;
+        }
+        *y += 5.0 * s;
+    };
+    // Worlds aren't carried over from one format to the next.
+    let loses_worlds = news.world_format != oc_server::storage::LEVEL_FORMAT;
+    if loses_worlds {
+        warn(g, &mut y, "The worlds you have now won't open in this version. They stay on your disk.", gui::WARN);
+    }
+    if let Status::Failed(why) = &status {
+        warn(g, &mut y, &format!("That didn't work: {why}. You still have version {}.", oc_update::VERSION), gui::ERROR);
+    }
+    let stuck = ctx.updater.stuck();
+    if let Some(why) = stuck {
+        warn(g, &mut y, why, gui::WARN);
+    }
+
+    if let Status::Downloading(done) = status {
+        let bar = column(g, y, 0);
+        g.panel(bar);
+        let edge = 2.0 * s;
+        g.batch.rect(bar.x + edge, bar.y + edge, (bar.w - 2.0 * edge) * done, bar.h - 2.0 * edge, [62, 104, 160, 245]);
+        let label = if done >= 1.0 { "Checking...".to_string() } else { format!("{:.0}%", done * 100.0) };
+        g.label_centered(cx, bar.y + (bar.h - g.line_h()) / 2.0, &label, gui::TEXT, 1.0);
+        if g.button("update-hide", column(g, y, 1), "Keep Playing Meanwhile") {
+            return MenuAction::Pop;
+        }
+        return MenuAction::None;
+    }
+    let (l, r) = column(g, y, 0).split_h(GAP * s);
+    let label = match status {
+        Status::Ready => "Restart",
+        Status::Failed(_) => "Try Again",
+        _ => "Update",
+    };
+    if g.button_ex("update-go", l, label, stuck.is_none()) {
+        if status == Status::Ready {
+            return MenuAction::InstallUpdate;
+        }
+        ctx.updater.download();
+    }
+    if g.button("update-later", r, "Later") {
+        return MenuAction::Pop;
+    }
+    MenuAction::None
+}
+
+/// The notes broken into lines, and whether each begins one.
+fn note_lines(news: &Manifest, cols: usize, most: usize) -> Vec<(bool, String)> {
+    let plain = |n: &String| n.chars().filter(|c| (' '..='~').contains(c)).collect::<String>();
+    let mut out: Vec<(bool, String)> = Vec::new();
+    for note in news.notes.iter().map(plain) {
+        let lines = wrap_text(&note, cols);
+        if out.len() + lines.len() > most {
+            break;
+        }
+        out.extend(lines.into_iter().enumerate().map(|(i, l)| (i == 0, l)));
+    }
+    out
 }
 
 fn wrap_text(text: &str, cols: usize) -> Vec<String> {

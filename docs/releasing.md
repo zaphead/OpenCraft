@@ -1,0 +1,80 @@
+# Releases and updates
+
+Every push to `main` runs `.github/workflows/release.yml`: it runs all the
+tests, builds the game, and publishes `v0.1.<run number>` on GitHub. If a test
+fails, nothing is published. If several pushes come in while one is being
+built, only the latest of them is built next.
+
+The newest DMG is always at
+<https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg>.
+
+The notes of a release, shown in the game too, are the first lines of the
+commits since the last one.
+
+## What's in a release
+
+| File | |
+|---|---|
+| `OpenCraft.dmg` | to install from |
+| `OpenCraft-<version>-macos-arm64.zip` | the same app, for the updater |
+| `latest.json` | version, notes, world format, size and hash of the zip |
+| `latest.json.sig` | signature over `latest.json`, once there's a key |
+
+To make them on your own Mac, in `target/dist`:
+
+```bash
+echo "What changed" | scripts/package-macos.sh 0.1.7
+```
+
+## How the game updates itself
+
+`crates/oc-update` does it, only in a released app and never in `cargo run`.
+
+1. On launch it fetches `latest.json`. If it's offline, nothing happens.
+2. A newer version puts an "Update Available" button on the title screen.
+   Nothing is downloaded until the player says so. If the world format is a
+   different one, the screen says that existing worlds won't open.
+3. The zip is fetched and checked: hash, version, code signature, and that it's
+   signed by the same Apple team as the running app, if that is signed.
+4. On Restart the new app is copied beside the old one, checked again, and the
+   two trade places. The old one stays as `.OpenCraft-previous.app`.
+5. The old program waits for the game to quit and opens the new one. When that
+   has drawn its first frames, the old one is removed. If it quits before
+   then, the old one is put back and opened, and says so.
+
+The app has to be somewhere it may write, such as Applications, and not in the
+DMG.
+
+To try it without GitHub, build two versions with
+`OPENCRAFT_UPDATE_URL=http://127.0.0.1:8765` set, serve the newer one's files
+at `/latest/download/latest.json` and `/download/v<version>/<zip>`, and start
+the older one with `--update-now`.
+
+## Signing
+
+Until this is done, releases are test builds. macOS refuses to open them the
+first time; System Settings → Privacy & Security → Open Anyway lets them in.
+
+Once, on your own Mac:
+
+1. **Certificate.** Xcode → Settings → Accounts → your business team → Manage
+   Certificates → + → Developer ID Application. Only the Account Holder can.
+2. **Export it.** Keychain Access → login → the My Certificates tab (Certificates
+   has no Export) → select "Developer ID Application: ..." → File → Export
+   Items, as a `.p12` with a strong password.
+3. **Key for Apple's check.** App Store Connect → Users and Access →
+   Integrations → App Store Connect API → Team Keys → +, with Developer access.
+   The `.p8` can be downloaded only once. Keep its file name, and note the Issuer ID.
+4. **Hand them to GitHub.** This asks for the password and the Issuer ID, makes
+   the key that updates are signed with, and stores it all as secrets:
+
+   ```bash
+   scripts/set-up-signing.sh ~/Downloads/certificate.p12 ~/Downloads/AuthKey_XXXX.p8
+   ```
+
+5. Commit `crates/oc-update/update-key.pub` and push it to `main`.
+6. Back up `~/.config/opencraft/update-key`, the `.p12` and the `.p8` somewhere
+   safe, and delete them from Downloads. Without the update key, games that are
+   already installed can't be sent another update.
+
+From then on the game takes only updates signed with that key.

@@ -23,6 +23,7 @@ use crate::fx::ItemArt;
 use crate::render::{Camera, FrameInput, ModelBatch, Renderer, textures};
 use crate::settings::{Action, Paths, Settings};
 use crate::workers::Workers;
+use oc_update::{Status, Updater};
 
 /// What to do once the window is up.
 pub enum Launch {
@@ -53,6 +54,10 @@ pub struct AppOptions {
     pub drop: u32,
     pub camera: Option<crate::camera::CameraMode>,
     pub look: Option<(f32, f32)>,
+    /// The data folder, if one was asked for; the next version gets it too.
+    pub data_dir: Option<PathBuf>,
+    /// Update without being asked.
+    pub update_now: bool,
     pub debug_overlay: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
@@ -103,6 +108,9 @@ pub struct App {
     started: Instant,
     /// Settings changed since the last save.
     settings_dirty: bool,
+    updater: Updater,
+    /// Frames drawn until this version counts as working.
+    unproven: u8,
     capture: Option<Capture>,
     exit_requested: bool,
     pub error: Option<anyhow::Error>,
@@ -151,6 +159,8 @@ impl App {
             last_frame: Instant::now(),
             started: Instant::now(),
             settings_dirty: false,
+            updater: Updater::new(opts.paths.updates()),
+            unproven: 10,
             capture,
             exit_requested: false,
             error: None,
@@ -185,9 +195,16 @@ impl App {
         let gpu = GpuInfo { present_mode: format!("{:?}", renderer.present_mode()), adapter: renderer.adapter_summary() };
         self.pacing.refresh = refresh_period(&window);
         self.gfx = Some(Gfx { window, renderer, gpu, table, art });
+        self.updater.check();
 
         match self.launch.take().unwrap_or(Launch::Title) {
-            Launch::Title => self.menus.push(Screen::title(&self.opts.paths)),
+            Launch::Title => {
+                self.menus.push(Screen::title(&self.opts.paths));
+                if let Some(version) = self.updater.undone() {
+                    let body = format!("Version {version} didn't start, so you're back on {}. Nothing is lost.", oc_update::VERSION);
+                    self.menus.push(Screen::Message { title: "Update undone".into(), body });
+                }
+            }
             Launch::Play(req) => {
                 if let Err(e) = self.start_session(req) {
                     self.menus.push(Screen::title(&self.opts.paths));
@@ -212,9 +229,10 @@ impl App {
             "settings" => Screen::settings(&self.settings),
             "controls" => Screen::controls(),
             "lighting" => Screen::Lighting,
+            "update" => Screen::Update,
             "pause" if self.session.is_some() => Screen::Pause,
             other => {
-                tracing::warn!("unknown menu '{other}' (title, worlds, create, settings, lighting, controls, pause)");
+                tracing::warn!("unknown menu '{other}' (title, worlds, create, settings, lighting, controls, pause, update)");
                 return;
             }
         };
@@ -379,10 +397,36 @@ impl App {
                 self.menus = vec![Screen::title(&self.opts.paths)];
             }
             MenuAction::QuitGame => self.exit_requested = true,
+            MenuAction::InstallUpdate => self.install_update(),
+        }
+    }
+
+    /// Puts the new version in place and quits, for it to open.
+    fn install_update(&mut self) {
+        // An open world is saved before anything is touched.
+        self.end_session();
+        let pass: Vec<String> = self.opts.data_dir.iter().flat_map(|d| ["--data-dir".into(), d.display().to_string()]).collect();
+        match self.updater.install(&pass) {
+            Ok(()) => self.exit_requested = true,
+            Err(e) => {
+                tracing::error!("installing the update: {e:#}");
+                let body = format!("{e:#}\nNothing has changed: you still have version {}.", oc_update::VERSION);
+                self.menus = vec![Screen::title(&self.opts.paths), Screen::Message { title: "Couldn't update".into(), body }];
+            }
         }
     }
 
     fn frame(&mut self) -> anyhow::Result<()> {
+        if self.opts.update_now {
+            match self.updater.status() {
+                Status::Available => self.updater.download(),
+                Status::Ready => {
+                    self.opts.update_now = false;
+                    self.install_update();
+                }
+                _ => {}
+            }
+        }
         let now = Instant::now();
         let mut update_ms = 0.0;
         let interval = now - self.last_frame;
@@ -476,6 +520,7 @@ impl App {
                 paths: &self.opts.paths,
                 settings_changed: false,
                 in_game: self.session.is_some(),
+                updater: &self.updater,
             };
             let mut g = Gui::new(&mut self.ui, &self.input, &mut self.gui, s, wf, hf);
             let action = menu::draw(top, &mut g, &mut ctx);
@@ -536,6 +581,12 @@ impl App {
                     loaded: glam::Vec3::ZERO,
                 };
                 gfx.renderer.render(&frame)?;
+            }
+        }
+        if self.unproven > 0 {
+            self.unproven -= 1;
+            if self.unproven == 0 {
+                self.updater.say_started();
             }
         }
         Ok(())

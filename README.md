@@ -5,6 +5,14 @@ dry, stony world. Cubic chunks, voxel editing, coloured
 light with ray-traced shadows, and a client/server split built for
 multiplayer from day one. Custom renderer on wgpu (Metal on macOS).
 
+## Download
+
+[OpenCraft.dmg](https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg)
+is the newest version, for Macs with Apple Silicon. Open it and drag OpenCraft
+into Applications. The game tells you on its title screen when there's a newer
+one, and updates itself if you say so. Every push to `main` makes a release;
+see [docs/releasing.md](docs/releasing.md).
+
 ## Run
 
 ```bash
@@ -306,6 +314,7 @@ crates/
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
                furnaces, water (water.rs), loose ground (rubble.rs)
+  oc-update    finds, checks and installs new versions; makes release files
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,
                menus (menu.rs on the gui.rs widgets), console, settings,
                player body and animation (body/), cameras (camera.rs)

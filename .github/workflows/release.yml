@@ -1,0 +1,112 @@
+# Every push to main is tested and becomes a release: a DMG to install, and
+# what the game's own updater needs. See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One at a time. If more pushes come in meanwhile, only the latest is built.
+concurrency:
+  group: release
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    if: github.repository == 'zaphead/OpenCraft'
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --workspace --locked
+
+  package:
+    if: github.repository == 'zaphead/OpenCraft'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      # Compiled before any secret is in reach.
+      - run: MACOSX_DEPLOYMENT_TARGET=13.0 OPENCRAFT_VERSION="0.1.$GITHUB_RUN_NUMBER" cargo build --release --locked -p oc-client -p oc-update
+
+      - name: Load the certificate
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY: ${{ secrets.NOTARY_KEY }}
+        run: scripts/ci-load-certificate.sh
+
+      - name: Package
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          last="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+          git log --no-merges --format=%s -n 8 ${last:+"$last..HEAD"} | scripts/package-macos.sh "0.1.$GITHUB_RUN_NUMBER"
+
+      - name: Forget the certificate
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/notary.p8"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: |
+            target/dist/OpenCraft*
+            target/dist/latest.json*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v0.1.$GITHUB_RUN_NUMBER"
+          {
+            jq -r '.notes[] | "- " + .' dist/latest.json
+            echo
+            echo "**To install:** download OpenCraft.dmg, open it, and drag OpenCraft into Applications. Needs an Apple Silicon Mac."
+            echo "The game updates itself from then on."
+          } > notes.md
+          # Seen by nobody until everything is up.
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "OpenCraft 0.1.$GITHUB_RUN_NUMBER" --notes-file notes.md dist/*
+          gh release edit "$tag" --draft=false --latest

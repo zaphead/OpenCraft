@@ -34,7 +34,7 @@ use crate::menu::PlayRequest;
 use crate::settings::{Paths, Settings};
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "opencraft", version, about = "OpenCraft voxel sandbox")]
+#[command(name = "opencraft", version = oc_update::VERSION, about = "OpenCraft voxel sandbox")]
 pub struct Args {
     /// Skip the title screen: create a fresh world and jump in.
     #[arg(long, conflicts_with_all = ["world", "world_dir", "continue_"])]
@@ -102,7 +102,7 @@ pub struct Args {
     #[arg(long, hide = true, value_parser = parse_size)]
     pub offscreen: Option<(u32, u32)>,
     /// Open a menu at startup: title, worlds, create, settings, lighting,
-    /// controls, pause.
+    /// controls, pause, update.
     #[arg(long, hide = true)]
     pub open_menu: Option<String>,
     /// Open the chat/command bar at startup with this text.
@@ -141,6 +141,12 @@ pub struct Args {
     /// "seconds:command" (for captures of things in motion).
     #[arg(long, hide = true)]
     pub exec_late: Option<String>,
+    /// Take a new version without being asked, if there is one (for tests).
+    #[arg(long, hide = true)]
+    pub update_now: bool,
+    /// Print the format of the worlds this version opens, and exit.
+    #[arg(long, hide = true)]
+    pub world_format: bool,
     /// Worker threads for terrain generation (default: half the cores).
     #[arg(long)]
     pub gen_threads: Option<usize>,
@@ -225,6 +231,11 @@ impl Args {
 }
 
 fn main() -> Result<()> {
+    // The old version seeing off the new one: no window, no worlds.
+    let mut given = std::env::args().skip(1);
+    if given.next().as_deref() == Some("--finish-update") {
+        return oc_update::install::finish(&given.collect::<Vec<_>>());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -233,6 +244,10 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.world_format {
+        println!("{}", oc_server::storage::LEVEL_FORMAT);
+        return Ok(());
+    }
     let root = match &args.data_dir {
         Some(d) => d.clone(),
         None => Paths::default_root().context("no application data directory")?,
@@ -247,7 +262,7 @@ fn main() -> Result<()> {
         }
     }
     args.apply_overrides(&mut settings);
-    tracing::info!(data = %paths.root.display(), "OpenCraft {}", env!("CARGO_PKG_VERSION"));
+    tracing::info!(data = %paths.root.display(), "OpenCraft {}", oc_update::VERSION);
 
     let opts = AppOptions {
         launch: args.launch(&paths)?,
@@ -269,6 +284,8 @@ fn main() -> Result<()> {
         drop: args.drop,
         camera: args.camera,
         look: args.look,
+        data_dir: args.data_dir.clone(),
+        update_now: args.update_now,
         debug_overlay: args.debug_overlay,
         exec: args.exec.clone(),
         exec_late: args.exec_late.as_deref().and_then(|s| s.split_once(':')).and_then(|(t, c)| Some((t.parse().ok()?, c.to_string()))),

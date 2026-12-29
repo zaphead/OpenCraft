@@ -1,0 +1,24 @@
+[package]
+name = "oc-update"
+description = "Finds, checks and installs new versions of the game, and makes the files that announce them."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "oc-release"
+path = "src/bin/oc-release.rs"
+
+[dependencies]
+anyhow.workspace = true
+ed25519-dalek = "2"
+getrandom = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

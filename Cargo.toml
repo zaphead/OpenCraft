@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oc-core", "crates/oc-worldgen", "crates/oc-protocol", "crates/oc-server", "crates/oc-client"]
+members = ["crates/oc-core", "crates/oc-worldgen", "crates/oc-protocol", "crates/oc-server", "crates/oc-client", "crates/oc-update"]
 default-members = ["crates/oc-client"]
 
 [workspace.package]
@@ -14,6 +14,7 @@ oc-core = { path = "crates/oc-core" }
 oc-worldgen = { path = "crates/oc-worldgen" }
 oc-protocol = { path = "crates/oc-protocol" }
 oc-server = { path = "crates/oc-server" }
+oc-update = { path = "crates/oc-update" }
 
 glam = { version = "0.34", features = ["serde", "bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }

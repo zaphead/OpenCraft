@@ -12,6 +12,7 @@ path = "src/main.rs"
 oc-core.workspace = true
 oc-protocol.workspace = true
 oc-server.workspace = true
+oc-update.workspace = true
 oc-worldgen.workspace = true
 wgpu.workspace = true
 winit.workspace = true

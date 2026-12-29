@@ -28,6 +28,10 @@ impl Paths {
     pub fn worlds(&self) -> PathBuf {
         self.root.join("worlds")
     }
+    /// New versions on their way in.
+    pub fn updates(&self) -> PathBuf {
+        self.root.join("updates")
+    }
     pub fn screenshots(&self) -> PathBuf {
         self.root.join("screenshots")
     }
