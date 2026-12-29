@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use glam::IVec3;
-use oc_core::world::BlockAccess;
+use glam::{DVec3, IVec3};
+use oc_core::sea::Sea;
+use oc_core::structure::{Structure, StructureId};
+use oc_core::world::{BlockAccess, block_flow, water_top_with_sea};
 use oc_core::{
     BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, codec, column_index, local_index,
     split_block,
@@ -79,7 +81,6 @@ pub enum EditError {
 
 /// Result of a successful edit.
 pub struct EditOutcome {
-    #[allow(dead_code)]
     pub old: BlockId,
     /// Heightmap cell that changed: (column, cell index, new top).
     pub height: Option<(ColumnPos, u16, i32)>,
@@ -88,6 +89,8 @@ pub struct EditOutcome {
 pub struct ServerWorld {
     pub chunks: FxHashMap<ChunkPos, Slot<ServerChunk>>,
     pub columns: FxHashMap<ColumnPos, Slot<ServerColumn>>,
+    pub sea: Sea,
+    pub structures: FxHashMap<StructureId, Structure>,
     jobs: Jobs,
     generator: Arc<Generator>,
     storage: Arc<WorldStorage>,
@@ -100,6 +103,18 @@ impl BlockAccess for ServerWorld {
         let (c, i) = split_block(p);
         self.chunks.get(&c).and_then(|s| s.ready()).map(|ch| ch.blocks.get(i))
     }
+
+    fn water_top(&self, p: IVec3) -> f64 {
+        water_top_with_sea(self.block(p), &self.sea, p)
+    }
+
+    fn current(&self, p: DVec3) -> DVec3 {
+        block_flow(self, p) + self.sea.current(p)
+    }
+
+    fn structures(&self) -> &FxHashMap<StructureId, Structure> {
+        &self.structures
+    }
 }
 
 impl ServerWorld {
@@ -110,11 +125,17 @@ impl ServerWorld {
         Self {
             chunks: FxHashMap::default(),
             columns: FxHashMap::default(),
+            sea: Sea::default(),
+            structures: FxHashMap::default(),
             jobs,
             generator,
             storage,
             max_in_flight,
         }
+    }
+
+    pub fn generator(&self) -> Arc<Generator> {
+        Arc::clone(&self.generator)
     }
 
     pub fn jobs_in_flight(&self) -> usize {
@@ -257,7 +278,11 @@ impl ServerWorld {
         let (lx, lz) = (x & CHUNK_MASK, z & CHUNK_MASK);
         let mut cpos = ChunkPos::from_block(IVec3::new(x, y, z));
         let mut ly = y & CHUNK_MASK;
+        let floor = cpos.column().min_chunk_y();
         for _ in 0..MAX_COLUMN_SCAN {
+            if cpos.0.y < floor {
+                break;
+            }
             let base = cpos.origin().y;
             let chunk = self.ensure_chunk_sync(cpos);
             while ly >= 0 {

@@ -27,7 +27,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::storage::{Light, pack_light};
 use crate::world::VoxelWorld;
 use crate::{
-    BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, FACE_DIRS, LightStorage,
+    BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, FACE_DIRS, LightStorage,
     column_index, local_index, local_xyz, split_block,
 };
 
@@ -344,7 +344,7 @@ impl Propagator {
         mut queue: VecDeque<Entry>,
         changes: &mut LightChanges,
     ) {
-        let VoxelWorld { chunks, columns } = world;
+        let VoxelWorld { chunks, columns, .. } = world;
         let Some(chunk) = chunks.get_mut(&pos) else { return };
         let heights = columns.get(&pos.column()).map(|c| &c.heights);
         let base_y = pos.origin().y;
@@ -489,7 +489,7 @@ pub fn integrate_chunk(world: &mut VoxelWorld, pos: ChunkPos, changes: &mut Ligh
 /// The heightmap must already reflect the change.
 pub fn relight_block(world: &mut VoxelWorld, p: IVec3, _old: BlockId, new: BlockId, changes: &mut LightChanges) {
     let (cpos, i) = split_block(p);
-    let top = world.column_top(p.x, p.z).unwrap_or(i32::MAX);
+    let top = world.column_top(p.x, p.y, p.z).unwrap_or(i32::MAX);
     for ch in Channel::ALL {
         let mut prop = Propagator::new(ch);
         let Some(chunk) = world.chunks.get_mut(&cpos) else { return };
@@ -523,13 +523,13 @@ pub fn relight_block(world: &mut VoxelWorld, p: IVec3, _old: BlockId, new: Block
 /// `new_top`. Only loaded chunks are touched.
 pub fn on_height_changed(
     world: &mut VoxelWorld,
+    col: ColumnPos,
     x: i32,
     z: i32,
     old_top: i32,
     new_top: i32,
     changes: &mut LightChanges,
 ) {
-    let col = crate::ColumnPos::from_block(x, z);
     let Some(c) = world.columns.get(&col) else { return };
     let (lo_chunk, hi_chunk) = (c.chunk_y_min, c.chunk_y_max);
     if lo_chunk > hi_chunk {
@@ -585,7 +585,7 @@ pub fn on_height_changed(
 mod tests {
     use super::*;
     use crate::blocks::*;
-    use crate::{ColumnPos, LightStorage};
+    use crate::LightStorage;
 
     /// Builds a world of loaded chunks in [-r, r]³ with a flat floor at y = floor_y.
     fn flat_world(r: i32, floor_y: i32) -> (VoxelWorld, LightChanges) {
@@ -686,7 +686,7 @@ mod tests {
         let (mut world, mut ch) = flat_world(1, 0);
         let p = IVec3::new(5, 10, 5);
         world.set_block(p, STONE, &mut ch);
-        assert_eq!(world.column_top(5, 5), Some(10));
+        assert_eq!(world.column_top(5, 0, 5), Some(10));
         // Directly below the new block: lit from the sides only.
         assert_eq!(sky(&world, IVec3::new(5, 9, 5)), 14);
         assert_eq!(sky(&world, IVec3::new(5, 1, 5)), 14);
@@ -704,7 +704,7 @@ mod tests {
                 world.set_block(IVec3::new(5 + dx, 10, 5 + dz), AIR, &mut ch);
             }
         }
-        assert_eq!(world.column_top(5, 5), Some(0));
+        assert_eq!(world.column_top(5, 0, 5), Some(0));
         assert_eq!(sky(&world, IVec3::new(5, 9, 5)), 15);
         assert_eq!(sky(&world, IVec3::new(5, 1, 5)), 15);
     }
@@ -716,7 +716,7 @@ mod tests {
         for y in -5..=0 {
             world.set_block(IVec3::new(3, y, 3), AIR, &mut ch);
         }
-        assert_eq!(world.column_top(3, 3), Some(-6));
+        assert_eq!(world.column_top(3, 0, 3), Some(-6));
         assert_eq!(sky(&world, IVec3::new(3, -5, 3)), 15);
         world.set_block(IVec3::new(4, -5, 3), AIR, &mut ch);
         world.set_block(IVec3::new(5, -5, 3), AIR, &mut ch);

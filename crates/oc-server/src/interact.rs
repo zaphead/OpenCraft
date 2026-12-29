@@ -26,7 +26,7 @@ pub(crate) struct Dig {
 }
 
 impl Server {
-    fn in_reach(&self, ci: usize, pos: IVec3, reach: f64) -> bool {
+    pub(crate) fn in_reach(&self, ci: usize, pos: IVec3, reach: f64) -> bool {
         let c = &self.clients[ci];
         let center = pos.as_dvec3() + DVec3::splat(0.5);
         c.state.eye().distance(center) <= reach + 0.87 && c.sent.contains(&ChunkPos::from_block(pos))
@@ -88,7 +88,7 @@ impl Server {
         c.send(ServerMsg::EditAck { seq });
     }
 
-    fn note_seq(&mut self, ci: usize, seq: u32) {
+    pub(crate) fn note_seq(&mut self, ci: usize, seq: u32) {
         let c = &mut self.clients[ci];
         c.last_seq = c.last_seq.max(seq);
         c.inv_dirty = true;
@@ -130,6 +130,9 @@ impl Server {
             self.reject_edit(ci, seq, pos);
             return;
         }
+        for s in self.chests.remove(&pos).into_iter().flatten().flatten() {
+            self.drop_block_item(pos, s);
+        }
         self.clients[ci].send(ServerMsg::EditAck { seq });
         self.broadcast_broken(ci, pos, block);
         if mode == GameMode::Survival {
@@ -162,6 +165,8 @@ impl Server {
             if drop && let Some(item) = item::drop_for(b, None) {
                 self.drop_block_item(n, oc_core::ItemStack::new(item, 1));
             }
+            // Whatever stood on that.
+            self.pop_unsupported(n, drop);
         }
     }
 
@@ -201,9 +206,20 @@ impl Server {
                 }
                 None => false,
             };
+        if valid && self.launch_block(pos, block) {
+            // It floats: a raft of one block instead of part of the world.
+            self.clients[ci].inv.consume_held(mode);
+            self.reject_edit(ci, seq, pos);
+            return;
+        }
         if !valid || self.set_blocks(&[(pos, block)]) != 1 {
             self.reject_edit(ci, seq, pos);
             return;
+        }
+        if let Some(sim) = &mut self.sim
+            && crate::works::needs_support(block)
+        {
+            sim.built.insert(pos);
         }
         self.clients[ci].inv.consume_held(mode);
         self.clients[ci].send(ServerMsg::EditAck { seq });
@@ -219,6 +235,13 @@ impl Server {
                     && self.world.block(pos) == Some(blocks::CRAFTING_TABLE)
                     && self.in_reach(ci, pos, REACH)
             }
+            InvAction::Open(Window::Chest(pos)) => {
+                mode != GameMode::Spectator
+                    && self.world.block(pos) == Some(blocks::CHEST)
+                    && self.in_reach(ci, pos, REACH)
+                    && !self.clients.iter().any(|o| o.inv.window == Window::Chest(pos))
+            }
+            InvAction::Eat => mode != GameMode::Spectator && self.eat(ci),
             InvAction::Open(Window::None) => false,
             // Spectators can look but not touch.
             InvAction::Select(_) | InvAction::Open(_) | InvAction::Close => true,
@@ -233,6 +256,16 @@ impl Server {
             return;
         }
         let dropped = self.clients[ci].inv.apply(&action, mode);
+        // The chest's own record always matches what its user sees.
+        if let Window::Chest(pos) = self.clients[ci].inv.window {
+            let inv = &mut self.clients[ci].inv;
+            if action == InvAction::Open(Window::Chest(pos)) {
+                inv.chest = self.chests.get(&pos).cloned().unwrap_or_default();
+                inv.chest.resize(oc_core::inventory::CHEST, None);
+            } else {
+                self.chests.insert(pos, inv.chest.clone());
+            }
+        }
         self.throw_items(ci, dropped);
     }
 
@@ -245,6 +278,7 @@ impl Server {
                 Window::CraftingTable(pos) => {
                     self.world.block(pos) != Some(blocks::CRAFTING_TABLE) || !self.in_reach(ci, pos, TABLE_REACH)
                 }
+                Window::Chest(pos) => self.world.block(pos) != Some(blocks::CHEST) || !self.in_reach(ci, pos, TABLE_REACH),
                 Window::Inventory => c.state.mode == GameMode::Spectator,
                 Window::None => false,
             };

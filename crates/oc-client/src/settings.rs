@@ -256,6 +256,10 @@ pub struct Settings {
     /// Multiplier on the base mouse sensitivity.
     pub mouse_sensitivity: f32,
     pub invert_y: bool,
+    /// Walk up single blocks without jumping.
+    pub auto_step: bool,
+    /// The compass, the next goal and the sea gauge.
+    pub show_guide: bool,
     pub bindings: BTreeMap<Action, Binding>,
     pub lighting: crate::render::LightingConfig,
 }
@@ -304,6 +308,8 @@ impl Default for Settings {
             show_fps: false,
             mouse_sensitivity: 1.0,
             invert_y: false,
+            auto_step: true,
+            show_guide: true,
             bindings: Action::ALL.iter().map(|a| (*a, a.default_binding())).collect(),
             lighting: Default::default(),
         }

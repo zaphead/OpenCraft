@@ -43,6 +43,13 @@ pub fn step_item(b: &mut ItemBody, world: &impl BlockAccess, dt: f64) {
         b.on_ground = false;
         return;
     }
+    // Things sink slowly, and moving water takes them along.
+    if world.water_top(b.pos.floor().as_ivec3()) > b.pos.y {
+        let drift = world.current(b.pos);
+        b.vel += drift * (2.0 * dt).min(1.0);
+        b.vel *= 0.04f64.powf(dt);
+        b.vel.y += GRAVITY * 0.85 * dt;
+    }
     b.vel.y = (b.vel.y - GRAVITY * dt).max(-TERMINAL);
     let keep = if b.on_ground { GROUND_FRICTION } else { AIR_DRAG };
     let k = keep.powf(dt);

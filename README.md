@@ -1,7 +1,8 @@
 # OpenCraft
 
-A voxel sandbox engine in Rust: infinite cubic-chunk worlds, voxel editing,
-coloured light with ray-traced shadows, and a client/server split built for
+A voxel sandbox in Rust: a quiet meadow floating a thousand blocks above a
+drowned world whose sea never stays put. Cubic chunks, voxel editing, coloured
+light with ray-traced shadows, and a client/server split built for
 multiplayer from day one. Custom renderer on wgpu (Metal on macOS).
 
 ## Run
@@ -21,6 +22,7 @@ Useful flags (`--help` for all):
 | `--world <name>` | open or create `worlds/<name>` |
 | `--world-dir <path>` | open or create a world in an explicit folder |
 | `--seed <number or text>` | seed for a newly created world |
+| `--world-type <places\|classic>` | the meadow and the sea (default), or endless classic terrain, for a newly created world |
 | `--mode <survival\|creative>` | game mode for a newly created world (default survival) |
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
 | `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
@@ -28,13 +30,13 @@ Useful flags (`--help` for all):
 | `--lighting <potato\|low\|medium\|high\|ultra>` | lighting preset for this run |
 | `--camera <first\|shoulder\|front>` | camera to start in |
 | `--screenshot <png>` | capture once ready (world meshed, or menu drawn), then exit; logs frame-time percentiles and GPU pass times |
-| `--look <yaw,pitch>`, `--hold-forward` | (testing) start facing a direction in degrees; keep walking forward |
+| `--look <yaw,pitch>`, `--hold-forward`, `--exec-late "<seconds>:<command>"` | (testing) start facing a direction in degrees; keep walking forward; run a command that long before the screenshot |
 
 ### Controls (defaults, rebindable in Settings → Controls)
 
 | | |
 |---|---|
-| WASD, Space | move, jump (creative: double-tap Space or press F to fly) |
+| WASD, Space | move (one-block ledges are stepped up; Settings → Step Up Ledges), jump, climb ropes (creative: double-tap Space or press F to fly) |
 | Left Shift / Left Ctrl | sprint / sneak (fly down) |
 | Left / right / middle click | break (hold in survival) / place or use / pick block |
 | E | inventory and 2×2 crafting (creative: item palette) |
@@ -62,6 +64,10 @@ its position.
 `give <item> [count]`, `clear`,
 `setblock <x y z> <block>`, `fill <x1 y1 z1> <x2 y2 z2> <block>`, `seed`,
 `say <message>`, `list`, `save`.
+
+For the two places: `goto <meadow|tower|falls|drain|mill|dam|lighthouse|lift>`
+and `sea <query|calm|storm|flood|tame|raft>`, `sea level <height>` (holds the
+sea there; `sea calm` lets it go).
 
 The grammar is one tree in `oc-protocol/src/commands.rs`: the server parses
 it and the client completes from it. A new command is one `CommandDef` in
@@ -146,6 +152,51 @@ Content that goes with it: coal ore (coal + a stick crafts 4 torches),
 floor and wall torches, and glowing crystals in azure, rose and verdant
 that generate in caves.
 
+## The two places
+
+The design, and the decisions behind it, are in [docs/design.md](docs/design.md).
+What is in the game today:
+
+- **The meadow**: a floating island about 700 across: long grass, drifts of
+  flowers, orchards and lakes, and rivers that run off its edge. A gravel path
+  with lantern posts leads from where you wake past the mill and over a
+  bridge to the dead lift; there are a dam and a lighthouse to find.
+- **Below**: a beach by the lift tower, a drowned town, and a broken
+  causeway that leads on to the old drain. Ropes climb from the water up the
+  tower and the drain (hold jump, also under water).
+- **The guide**: a compass with the landmarks near you, one line
+  on what to do next, and by the sea a gauge of its level and whether it's
+  rising. Settings → Show Guide turns it off.
+- **Running water**: a source fills the cells beside it, thinner for up to
+  seven blocks, falls over edges and dries up when cut off. Two sources side
+  by side over still water or solid ground make another. Water wheels want it
+  running.
+- **Falling blocks** drop where you can see them, bury or hurt whoever is
+  under them, and lie where they land; collapsing buildings shatter into items.
+- **The sea**: a tide, storms that lift it 8 blocks with a warning first, and
+  a great flood of 15 when the old drain opens. It is a level rather than
+  blocks (`oc-core/src/sea.rs`); only enclosed spaces below it are tracked,
+  each with its own volume of water. Walls hold back a depth of water that
+  depends on what they're made of, groan first, and then burst.
+- **Rafts**: place a block that floats on open water, then build onto it.
+  Rafts ride the sea up and down; too much weight sinks them lower.
+- **Building**: blocks you place or disturb need support, and each material
+  reaches only so far. Dry dirt stands 3 high, sand and gravel slide, stone
+  stays. Natural ground is stable.
+- **Machines**: shafts, wires and pipes join by touching. A water wheel turns
+  a shaft, a motor-generator turned by it makes power, and one fed with power
+  turns. Blades in a pipe pump. Networks run with nobody near.
+- **The way through**: pump out the room under the tower, make power, ride the
+  lift home, then power the drain through a whole storm and flood to tame the
+  sea.
+- **Living**: health, food and air. If you die you wake in the meadow with
+  nothing, and your bag floats where you fell (the drain keeps it).
+
+Not there yet: rafts don't drift or steer, and carry no chests or machines;
+the mill turns but grinds nothing; there is no sound; the lighthouse only lights a lamp; no fire,
+animals, fish, farming or cold nights; and digging beside a meadow lake floods
+the hole without lowering the lake.
+
 ## Gameplay
 
 - **Modes**: survival (default for new worlds), creative (instant breaking,
@@ -206,7 +257,8 @@ crates/
   oc-core      shared, engine-agnostic simulation
                coords, block registry, palette-compressed chunk storage,
                chunk codec, lighting, deterministic physics, raycast
-  oc-worldgen  deterministic terrain: continents, mountains, caves, trees
+  oc-worldgen  deterministic terrain: the two places (places.rs), and
+               classic continents, mountains, caves, trees
   oc-protocol  client/server messages, in-process transport, wire encoding
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave
@@ -263,7 +315,7 @@ is a new `Connection` impl, not a redesign.
 
 | | |
 |---|---|
-| Terrain generation | ~0.4 ms / chunk / thread |
+| Terrain generation | meadow 2–3 ms, sea ~0.6 ms, classic ~0.7 ms / chunk / thread |
 | Chunk lighting | ~0.03 ms / chunk |
 | Meshing | ~0.4 ms / non-empty chunk / thread, ~2k quads |
 | Full 12×4 view (3,969 chunks) from a fresh world | ~3 s |

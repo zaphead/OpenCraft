@@ -11,10 +11,13 @@ pub mod entity;
 pub mod inventory;
 pub mod item;
 pub mod light;
+pub mod material;
 pub mod physics;
 pub mod raycast;
 pub mod recipe;
+pub mod sea;
 pub mod storage;
+pub mod structure;
 pub mod view;
 pub mod world;
 

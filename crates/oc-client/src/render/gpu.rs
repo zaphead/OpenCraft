@@ -66,6 +66,7 @@ pub struct Layouts {
     pub post_src: wgpu::BindGroupLayout,
     pub tonemap: wgpu::BindGroupLayout,
     pub exposure: wgpu::BindGroupLayout,
+    pub scene_depth: wgpu::BindGroupLayout,
 }
 
 impl Layouts {
@@ -89,6 +90,7 @@ impl Layouts {
                     entry(5, all, tex(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D3)),
                     entry(6, all, tex(wgpu::TextureSampleType::Sint, wgpu::TextureViewDimension::D2)),
                     entry(7, all, buffer(ro)),
+                    entry(8, all, tex(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2)),
                 ],
             ),
             page: layout("quad page", &[entry(0, wgpu::ShaderStages::VERTEX, buffer(ro))]),
@@ -121,6 +123,7 @@ impl Layouts {
                 "tonemap",
                 &[entry(0, fs, float_tex(true)), entry(1, fs, sampler()), entry(2, fs, float_tex(true)), entry(3, fs, buffer(ro))],
             ),
+            scene_depth: layout("scene depth", &[entry(0, fs, depth_tex())]),
             exposure: layout(
                 "exposure",
                 &[entry(4, cs, float_tex(false)), entry(5, cs, buffer(wgpu::BufferBindingType::Storage { read_only: false }))],
@@ -140,6 +143,11 @@ pub struct Pipelines {
     pub boxes: wgpu::RenderPipeline,
     pub crack: wgpu::RenderPipeline,
     pub lines: wgpu::RenderPipeline,
+    pub sea: wgpu::RenderPipeline,
+    pub sheets: wgpu::RenderPipeline,
+    pub far: wgpu::RenderPipeline,
+    pub falls: wgpu::RenderPipeline,
+    pub rain: wgpu::RenderPipeline,
     pub ui: wgpu::RenderPipeline,
     pub deferred: Option<DeferredPipelines>,
     pub post: Option<PostPipelines>,
@@ -232,7 +240,7 @@ impl Pipelines {
     pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat, layouts: &Layouts, cfg: &LightingConfig) -> Self {
         let b = Builder { device };
         let scene_format = if cfg.hdr { HDR_FORMAT } else { surface_format };
-        let world_module = wgsl(device, "world", include_str!("shaders/world.wgsl"));
+        let world_module = wgsl(device, "world", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/world.wgsl")));
         let sky_module = wgsl(device, "sky", include_str!("shaders/sky.wgsl"));
         let lines_module = wgsl(device, "lines", include_str!("shaders/lines.wgsl"));
         let ui_module = wgsl(device, "ui", include_str!("shaders/ui.wgsl"));
@@ -255,7 +263,17 @@ impl Pipelines {
         };
         let opaque = world("opaque", "fs_opaque", back, true, None);
         let cutout = world("cutout", "fs_cutout", back, true, None);
-        let translucent = world("translucent", "fs_translucent", None, false, Some(wgpu::BlendState::ALPHA_BLENDING));
+        let translucent = b.render(
+            "translucent",
+            &b.layout("world water", &[&layouts.globals, &layouts.page, &layouts.scene_depth]),
+            &world_module,
+            "vs_main",
+            "fs_translucent",
+            &[],
+            tri(None),
+            depth_state(false, greater),
+            &targets(scene_format, Some(wgpu::BlendState::ALPHA_BLENDING)),
+        );
 
         let sky = b.render(
             "sky",
@@ -354,6 +372,28 @@ impl Pipelines {
             &targets(scene_format, Some(multiply)),
         );
 
+        let sea_module = wgsl(device, "sea", concat!(include_str!("shaders/water.wgsl"), include_str!("shaders/sea.wgsl")));
+        let water_layout = b.layout("water", &[&layouts.globals, &layouts.scene_depth]);
+        let water = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
+            let blend = targets(scene_format, Some(wgpu::BlendState::ALPHA_BLENDING));
+            b.render(label, &water_layout, &sea_module, vs, fs, buffers, tri(None), depth_state(false, greater), &blend)
+        };
+        let sea = water("sea", "vs_sea", "fs_sea", &[]);
+        let sheets = water("water sheets", "vs_sheet", "fs_sheet", &[Some(super::sea::SHEET_LAYOUT)]);
+        let falls = water("falls", "vs_fall", "fs_fall", &[Some(super::sea::FALL_LAYOUT)]);
+        let rain = water("rain", "vs_rain", "fs_rain", &[]);
+        let far = b.render(
+            "far island",
+            &globals_only,
+            &sea_module,
+            "vs_far",
+            "fs_far",
+            &[Some(super::sea::FAR_LAYOUT)],
+            tri(None),
+            depth_state(true, greater),
+            &targets(scene_format, None),
+        );
+
         let deferred = cfg.deferred().then(|| {
             let g_targets: Vec<Option<wgpu::ColorTargetState>> = GBUFFER_FORMATS
                 .iter()
@@ -415,7 +455,7 @@ impl Pipelines {
             )
         });
 
-        Self { sky, opaque, cutout, translucent, model, boxes, crack, lines, ui, deferred, post, shafts }
+        Self { sky, opaque, cutout, translucent, model, boxes, crack, lines, sea, sheets, far, falls, rain, ui, deferred, post, shafts }
     }
 }
 
@@ -462,6 +502,7 @@ pub struct Bloom {
 
 pub struct Targets {
     pub depth: Target,
+    pub depth_bg: wgpu::BindGroup,
     pub hdr: Option<Target>,
     pub gbuffer: Option<[Target; 3]>,
     pub traced: Option<Target>,
@@ -552,6 +593,7 @@ impl Targets {
         }
 
         Self {
+            depth_bg: super::sea::depth_bind_group(device, layouts, &depth.view),
             depth,
             hdr,
             gbuffer,

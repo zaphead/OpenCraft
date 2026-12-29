@@ -58,10 +58,14 @@ fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) ->
     }
     let mut heights = Box::new([i32::MIN; CHUNK_AREA]);
     let mut remaining = CHUNK_AREA;
-    let mut cy = generator.column_max_y(col).div_euclid(CHUNK_SIZE);
+    let mut cy = generator.column_max_y(col).div_euclid(CHUNK_SIZE).min(col.max_chunk_y());
     let mut chunks = Vec::new();
-    let mut lowest = cy;
+    let mut lowest = cy + 1;
     for _ in 0..MAX_COLUMN_SCAN {
+        if cy < col.min_chunk_y() {
+            lowest = col.min_chunk_y();
+            break;
+        }
         let pos = col.chunk(cy);
         let loaded = load_or_generate(generator, storage, pos);
         let base = cy * CHUNK_SIZE;

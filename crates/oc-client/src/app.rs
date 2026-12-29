@@ -53,6 +53,7 @@ pub struct AppOptions {
     pub debug_overlay: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
+    pub exec_late: Option<(f32, String)>,
 }
 
 struct Gfx {
@@ -107,6 +108,7 @@ pub struct App {
 struct Capture {
     path: PathBuf,
     ready_since: Option<Instant>,
+    late_done: bool,
     requested: bool,
     /// Per-frame timings (ms) while waiting to capture: interval, update,
     /// scene build, render submit.
@@ -129,7 +131,7 @@ impl App {
     pub fn new(mut opts: AppOptions) -> Self {
         let launch = std::mem::replace(&mut opts.launch, Launch::Title);
         let settings = opts.settings.clone();
-        let capture = opts.screenshot.clone().map(|path| Capture { path, ready_since: None, requested: false, frames: Vec::new() });
+        let capture = opts.screenshot.clone().map(|path| Capture { path, ready_since: None, late_done: false, requested: false, frames: Vec::new() });
         Self {
             launch: Some(launch),
             settings,
@@ -222,6 +224,7 @@ impl App {
             worker_threads: self.opts.gen_threads,
             autosave_interval: Duration::from_secs(30),
             game_mode: req.mode,
+            kind: req.kind,
         })?;
         let workers = Workers::new(self.opts.client_threads, gfx.table.clone());
         let mut game = Game::new(server.connect(), Arc::clone(&server.stats), &self.settings, workers, Arc::clone(&gfx.art));
@@ -515,6 +518,9 @@ impl App {
                     ui: &self.ui,
                     world: None,
                     held_light: None,
+                    sea: None,
+                    far: None,
+                    loaded: glam::Vec3::ZERO,
                 };
                 gfx.renderer.render(&frame)?;
             }
@@ -537,12 +543,19 @@ impl App {
         };
         // Walking forward keeps streaming in new chunks: count from the first
         // time the world was idle.
-        let moving = self.opts.hold_forward && c.ready_since.is_some();
+        let moving = (self.opts.hold_forward || c.late_done) && c.ready_since.is_some();
         if !ready && !moving {
             c.ready_since = None;
             return;
         }
         let since = *c.ready_since.get_or_insert(now);
+        if !c.late_done
+            && let (Some((lead, cmd)), Some(s)) = (&self.opts.exec_late, &mut self.session)
+            && (now - since).as_secs_f32() >= self.opts.screenshot_delay - lead
+        {
+            s.game.run_command(cmd);
+            c.late_done = true;
+        }
         if (now - since).as_secs_f32() >= self.opts.screenshot_delay
             && let Some(gfx) = &mut self.gfx
         {

@@ -15,6 +15,7 @@ pub const HOTBAR: usize = 9;
 pub const MAIN: usize = 27;
 pub const SLOTS: usize = HOTBAR + MAIN;
 pub const GRID: usize = 9;
+pub const CHEST: usize = 27;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStack {
@@ -58,12 +59,15 @@ pub enum Window {
     Inventory,
     /// A crafting table at a position, with the 3×3 grid.
     CraftingTable(IVec3),
+    /// A chest at a position. Its contents are lent to the inventory of
+    /// whoever has it open.
+    Chest(IVec3),
 }
 
 impl Window {
     pub fn grid_width(&self) -> usize {
         match self {
-            Window::None => 0,
+            Window::None | Window::Chest(_) => 0,
             Window::Inventory => 2,
             Window::CraftingTable(_) => 3,
         }
@@ -79,6 +83,8 @@ pub enum SlotRef {
     Grid(u8),
     /// Crafting output.
     Output,
+    /// Slot of the open chest.
+    Chest(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +119,8 @@ pub enum InvAction {
     Pick { item: ItemId },
     Open(Window),
     Close,
+    /// Eats one of the held item, if it's food.
+    Eat,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,11 +132,14 @@ pub struct Inventory {
     /// The open window's crafting grid (2×2 uses the first four cells).
     pub grid: Vec<Slot>,
     pub window: Window,
+    /// Contents of the open chest (empty when none is).
+    #[serde(default)]
+    pub chest: Vec<Slot>,
 }
 
 impl Default for Inventory {
     fn default() -> Self {
-        Self { slots: vec![None; SLOTS], selected: 0, cursor: None, grid: vec![None; GRID], window: Window::None }
+        Self { slots: vec![None; SLOTS], selected: 0, cursor: None, grid: vec![None; GRID], window: Window::None, chest: Vec::new() }
     }
 }
 
@@ -149,6 +160,8 @@ impl Inventory {
         };
         self.slots.iter_mut().for_each(fix);
         self.grid.iter_mut().for_each(fix);
+        self.chest.truncate(CHEST);
+        self.chest.iter_mut().for_each(fix);
         fix(&mut self.cursor);
     }
 
@@ -185,6 +198,7 @@ impl Inventory {
             SlotRef::Grid(i) if (i as usize) < self.grid_len() => self.grid[i as usize],
             SlotRef::Grid(_) => None,
             SlotRef::Output => self.output(),
+            SlotRef::Chest(i) => self.chest.get(i as usize).copied().flatten(),
         }
     }
 
@@ -192,6 +206,7 @@ impl Inventory {
         match r {
             SlotRef::Inv(i) => self.slots.get_mut(i as usize),
             SlotRef::Grid(i) if (i as usize) < self.grid_len() => self.grid.get_mut(i as usize),
+            SlotRef::Chest(i) => self.chest.get_mut(i as usize),
             _ => None,
         }
     }
@@ -201,6 +216,7 @@ impl Inventory {
             SlotRef::Inv(i) => (i as usize) < SLOTS,
             SlotRef::Grid(i) => self.window != Window::None && (i as usize) < self.grid_len(),
             SlotRef::Output => self.window.grid_width() > 0,
+            SlotRef::Chest(i) => (i as usize) < self.chest.len(),
         }
     }
 
@@ -230,6 +246,28 @@ impl Inventory {
             }
         }
         Some(stack)
+    }
+
+    /// Adds as much of `stack` as fits into a run of slots. Returns the rest.
+    pub fn insert_slots(slots: &mut [Slot], mut stack: ItemStack) -> Slot {
+        for s in slots.iter_mut().flatten() {
+            if !s.stacks_with(&stack) {
+                continue;
+            }
+            let n = s.room().min(stack.count);
+            s.count += n;
+            stack.count -= n;
+            if stack.count == 0 {
+                return None;
+            }
+        }
+        match slots.iter_mut().find(|s| s.is_none()) {
+            Some(s) => {
+                *s = Some(stack);
+                None
+            }
+            None => Some(stack),
+        }
     }
 
     /// Picks up `stack`, hotbar first. Returns the remainder.
@@ -411,6 +449,11 @@ impl Inventory {
                 }
             }
             InvAction::Close => dropped.extend(self.close()),
+            InvAction::Eat => {
+                if self.held().is_some_and(|s| s.item.food().is_some()) {
+                    self.consume_held(mode);
+                }
+            }
         }
         dropped
     }
@@ -426,6 +469,8 @@ impl Inventory {
             }
         }
         self.window = Window::None;
+        // Whoever owns the chest has already taken its contents back.
+        self.chest.clear();
         leftovers
     }
 
@@ -488,9 +533,18 @@ impl Inventory {
                     self.grid[i as usize] = self.insert(s);
                 }
             }
+            SlotRef::Chest(i) => {
+                if let Some(s) = self.chest[i as usize].take() {
+                    self.chest[i as usize] = self.insert(s);
+                }
+            }
             SlotRef::Inv(i) => {
                 let i = i as usize;
                 let Some(s) = self.slots[i].take() else { return };
+                if !self.chest.is_empty() {
+                    self.slots[i] = Self::insert_slots(&mut self.chest, s);
+                    return;
+                }
                 // Hotbar <-> main.
                 let order: Vec<usize> = if i < HOTBAR { (HOTBAR..SLOTS).collect() } else { (0..HOTBAR).collect() };
                 self.slots[i] = self.insert_into(s, &order);
@@ -504,7 +558,11 @@ impl Inventory {
         // Partial stacks first, like taking change before notes.
         for pass in 0..2 {
             let refs: Vec<SlotRef> =
-                (0..grid as u8).map(SlotRef::Grid).chain((0..SLOTS as u8).map(SlotRef::Inv)).collect();
+                (0..grid as u8)
+                    .map(SlotRef::Grid)
+                    .chain((0..self.chest.len() as u8).map(SlotRef::Chest))
+                    .chain((0..SLOTS as u8).map(SlotRef::Inv))
+                    .collect();
             for r in refs {
                 if c.room() == 0 {
                     break;

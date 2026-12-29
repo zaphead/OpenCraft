@@ -11,6 +11,8 @@ use oc_core::blocks::*;
 use oc_core::light::LightChanges;
 use oc_core::physics::{self, InputCmd, PlayerState, buttons};
 use oc_core::raycast::{RayHit, raycast};
+use oc_core::sea::Pocket;
+use oc_core::structure::{Structure, StructureId};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{
     BlockId, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, ViewDistance, Window, codec, item,
@@ -26,14 +28,17 @@ use crate::console::{Console, ConsoleLayout, Submit};
 use crate::gui::{self, Clipboard};
 use crate::input::Input;
 use crate::settings::{Action, Settings};
-use crate::mesher::{MeshInput, neighbor_slot};
+use crate::mesher::{MeshInput, neighbor_slot, unpack_emitter};
 use crate::render::ui::UiBatch;
 use crate::mesher::MeshData;
 use crate::body::{self, Animator, Held};
 use crate::camera::{self, CameraMode, CameraRig};
 use crate::render::{Camera, FrameInput, HeldLight, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
 use crate::fx::{DroppedItems, ItemArt, Particles, push_crack};
+use crate::far::FarIsland;
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
+use crate::moving::Moving;
+use crate::shore::Shore;
 
 /// Where finished chunk meshes go (the GPU renderer, or nothing in tests).
 pub trait MeshSink {
@@ -88,6 +93,8 @@ enum InvOp {
 #[derive(Clone, Copy, Debug)]
 struct Dig {
     pos: IVec3,
+    /// The raft or platform `pos` is a cell of.
+    on: Option<StructureId>,
     /// 0..1 of the time needed.
     progress: f32,
 }
@@ -164,6 +171,20 @@ pub struct Game {
     pending_edits: VecDeque<(u32, IVec3)>,
     server_blocks: FxHashMap<IVec3, BlockId>,
     target: Option<RayHit>,
+    /// The target is a block of this raft or platform; its position is then
+    /// a cell of the structure.
+    deck: Option<StructureId>,
+    /// When each moving structure was last heard of.
+    structures_at: FxHashMap<StructureId, Instant>,
+    shore: Shore,
+    moving: Moving,
+    guide: crate::guide::Guide,
+    /// Height still to be made up after stepping onto a ledge, so the view
+    /// glides up instead of jumping.
+    step_lag: f64,
+    /// The island from afar, once a worker thread has built it.
+    far: Option<Arc<FarIsland>>,
+    far_job: Option<std::sync::mpsc::Receiver<FarIsland>>,
     last_break: Option<Instant>,
     last_place: Option<Instant>,
 
@@ -243,6 +264,14 @@ impl Game {
             pending_edits: VecDeque::new(),
             server_blocks: FxHashMap::default(),
             target: None,
+            deck: None,
+            structures_at: FxHashMap::default(),
+            shore: Shore::default(),
+            moving: Moving::default(),
+            guide: Default::default(),
+            step_lag: 0.0,
+            far: None,
+            far_job: None,
             last_break: None,
             last_place: None,
             my_id: 0,
@@ -397,6 +426,7 @@ impl Game {
         match kind {
             ScreenKind::Inventory => self.inv_do(InvAction::Open(Window::Inventory)),
             ScreenKind::Table(pos) => self.inv_do(InvAction::Open(Window::CraftingTable(pos))),
+            ScreenKind::Chest(pos) => self.inv_do(InvAction::Open(Window::Chest(pos))),
             ScreenKind::Creative => {
                 if self.inv.window != Window::None {
                     self.inv_do(InvAction::Close);
@@ -418,7 +448,11 @@ impl Game {
                 }
                 _ => return false,
             },
-            other => tracing::warn!("unknown screen '{other}' (inventory, creative, table)"),
+            "chest" => match self.target {
+                Some(hit) if self.world.block(hit.block) == Some(CHEST) => self.open_screen(ScreenKind::Chest(hit.block)),
+                _ => return false,
+            },
+            other => tracing::warn!("unknown screen '{other}' (inventory, creative, table, chest)"),
         }
         true
     }
@@ -439,7 +473,7 @@ impl Game {
     }
 
     fn suggest_context(&self) -> SuggestContext {
-        SuggestContext { players: self.players.clone(), target: self.target.map(|t| t.block) }
+        SuggestContext { players: self.players.clone(), target: self.target.filter(|_| self.deck.is_none()).map(|t| t.block) }
     }
 
     /// Sends a command (without the leading '/') to the server once the
@@ -541,6 +575,7 @@ impl Game {
             self.handle_actions(input);
         }
 
+        self.shore.advance_sea(&mut self.world, dt as f64);
         self.simulate(dt as f64, input, controls);
         self.update_target();
         self.break_cooldown = (self.break_cooldown - dt).max(0.0);
@@ -550,6 +585,14 @@ impl Game {
             self.stop_digging();
         }
         self.items.update(dt);
+        self.shore.update(dt);
+        self.moving.update(dt, &self.world);
+        self.step_lag *= (-dt as f64 * 13.0).exp();
+        if let Some(Ok(far)) = self.far_job.as_ref().map(|j| j.try_recv()) {
+            self.far = Some(Arc::new(far));
+            self.far_job = None;
+        }
+        self.spray();
         self.particles.update(dt, &self.world);
 
         for c in changes.chunks {
@@ -561,6 +604,18 @@ impl Game {
         let now = Instant::now();
         while self.toasts.front().is_some_and(|(_, t)| now - *t > TOAST_TIME) {
             self.toasts.pop_front();
+        }
+    }
+
+    /// Spray where the falls strike the sea.
+    fn spray(&mut self) {
+        let Some(far) = self.far.clone() else { return };
+        let level = self.world.sea.state.level;
+        for f in &far.falls {
+            let foot = DVec3::new(f.top.x as f64, level, f.top.z as f64);
+            if foot.distance_squared(self.state.pos) < 90.0 * 90.0 {
+                self.particles.spray(foot, f.half_width as f64 + 1.5, &self.art);
+            }
         }
     }
 
@@ -636,7 +691,7 @@ impl Game {
         let dt = (now - self.last_frame).as_secs_f32().clamp(1e-4, 0.1);
         self.last_frame = now;
         let alpha = (self.accumulator / physics::DT).clamp(0.0, 1.0);
-        let pos = self.prev_state.pos.lerp(self.state.pos, alpha);
+        let pos = self.prev_state.pos.lerp(self.state.pos, alpha) - DVec3::Y * self.step_lag;
         let eye = pos + DVec3::Y * self.state.eye_height();
         let spectator = self.state.is_spectator();
         let fov = self.settings.fov.to_radians();
@@ -647,19 +702,22 @@ impl Game {
         // shoulder whenever you move (handled by the animator's speed check).
         let busy = self.dig.is_some() || self.anim.swinging() || (self.rig.mode == CameraMode::Shoulder && self.target.is_some());
         self.anim.update(dt, pos, &self.state, self.yaw, busy);
-        let underwater = self.world.block(cam.pos.floor().as_ivec3()) == Some(WATER);
+        let underwater = self.world.water_top(cam.pos.floor().as_ivec3()) > cam.pos.y;
         let day = self.time.day_fraction(self.time_at.elapsed().as_secs_f64()) as f32;
 
         self.models.clear();
         let collector = pos + DVec3::Y * (self.state.eye_height() * 0.6);
         self.items.draw(&mut self.models, &self.art, &self.world, cam.pos, collector);
         self.particles.draw(&mut self.models, &self.world, cam.pos);
+        self.moving.draw(&mut self.models, &self.art, &self.world, cam.pos);
+        self.shore.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32());
         if let Some(d) = self.dig {
-            push_crack(&mut self.models, &self.art, d.pos, (d.progress * 10.0).clamp(0.0, 9.0) as u8, cam.pos);
+            let at = d.on.and_then(|id| self.world.structures.get(&id)).map_or(DVec3::ZERO, |s| s.pos) + d.pos.as_dvec3();
+            push_crack(&mut self.models, &self.art, at, (d.progress * 10.0).clamp(0.0, 9.0) as u8, cam.pos);
         }
         for &(p, stage) in self.others_digs.values() {
-            if self.dig.is_none_or(|d| d.pos != p) {
-                push_crack(&mut self.models, &self.art, p, stage, cam.pos);
+            if self.dig.is_none_or(|d| d.pos != p || d.on.is_some()) {
+                push_crack(&mut self.models, &self.art, p.as_dvec3(), stage, cam.pos);
             }
         }
 
@@ -684,22 +742,32 @@ impl Game {
             .map(|b| b.def().emission)
             .filter(|e| e.iter().any(|&c| c > 0))
             .map(|emission| HeldLight { emission, pos: camera::open_point(&self.world, eye, hand) });
+        let mut sky = sky_params(
+            day,
+            self.time.moon_phase(self.time_at.elapsed().as_secs_f64()) as f32,
+            self.view,
+            underwater,
+            self.started.elapsed().as_secs_f32(),
+            self.settings.brightness,
+        );
+        let sea = self.shore.sea_frame(&self.world, cam.pos);
+        let far = self.far.as_deref();
+        if let Some(sea) = &sea {
+            places_sky(&mut sky, cam.pos.y, sea.storm);
+        }
+        let deck = self.deck.and_then(|id| self.world.structures.get(&id)).map_or(DVec3::ZERO, |s| s.pos);
         FrameInput {
+            sea,
+            far,
+            loaded: Vec3::new((self.view.horizontal as f32 - 1.0) * 32.0, (self.view.vertical as f32 - 0.5) * 32.0, 0.0),
             camera: cam,
-            sky: sky_params(
-                day,
-                self.time.moon_phase(self.time_at.elapsed().as_secs_f64()) as f32,
-                self.view,
-                underwater,
-                self.started.elapsed().as_secs_f32(),
-                self.settings.brightness,
-            ),
+            sky,
             selection: if self.state.is_spectator() || self.hud_hidden {
                 None
             } else {
                 self.target.map(|t| {
                     let (min, max) = t.id.def().shape.bounds();
-                    Selection { block: t.block, min, max }
+                    Selection { origin: deck + t.block.as_dvec3(), min, max }
                 })
             },
             world: Some(&self.world),
@@ -736,7 +804,13 @@ impl Game {
                 }
             };
             match msg {
-                ServerMsg::Welcome { player, state, yaw, pitch, view, time, .. } => {
+                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, two_places } => {
+                    if two_places {
+                        self.shore.seed = Some(seed);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.far_job = Some(rx);
+                        std::thread::spawn(move || tx.send(crate::far::build(seed)).ok());
+                    }
                     self.my_id = player;
                     self.joined = true;
                     self.state = state;
@@ -760,7 +834,7 @@ impl Game {
                 ServerMsg::HeightUpdates { pos, cells } => {
                     for (cell, top) in cells {
                         let (x, z) = ((cell as i32) & 31, (cell as i32) >> 5);
-                        self.world.set_column_top(pos.0.x * 32 + x, pos.0.y * 32 + z, top, changes);
+                        self.world.set_column_top(pos, pos.0.x * 32 + x, pos.0.y * 32 + z, top, changes);
                     }
                 }
                 ServerMsg::EditAck { seq } => self.edit_ack(seq, changes),
@@ -770,12 +844,15 @@ impl Game {
                 ServerMsg::PlayerList(names) => self.players = names,
                 ServerMsg::Inventory { ack, inv } => self.receive_inventory(ack, *inv),
                 ServerMsg::EntitySpawn { id, kind: EntityKind::Item(stack), pos, .. } => self.items.spawn(id, stack, pos),
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Bag { chest }, pos, .. } => self.shore.spawn_bag(id, pos, chest),
                 ServerMsg::EntityMoves(moves) => {
                     for (id, pos) in moves {
                         self.items.moved(id, pos);
+                        self.shore.move_bag(id, pos);
                     }
                 }
                 ServerMsg::EntityRemove { id, collector } => {
+                    self.shore.remove_bag(id);
                     self.items.remove(id, collector.is_some() && collector == Some(self.my_id));
                 }
                 ServerMsg::DigProgress { player, pos, stage } => match stage {
@@ -787,6 +864,57 @@ impl Game {
                     }
                 },
                 ServerMsg::BlockBroken { pos, block } => self.particles.burst(pos, block, &self.art),
+                ServerMsg::Sea(s) => self.shore.set_sea(&mut self.world, s),
+                ServerMsg::Pocket { id, level, lip, runs } => {
+                    let mut p = Pocket::new(oc_protocol::unpack_runs(&runs).collect(), lip);
+                    p.level = level;
+                    self.shore.put_pocket(&mut self.world, id, p);
+                }
+                ServerMsg::PocketLevels(levels) => {
+                    for (id, level) in levels {
+                        if let Some(p) = self.world.sea.pockets.get_mut(&id) {
+                            p.level = level;
+                        }
+                    }
+                }
+                ServerMsg::PocketGone(id) => {
+                    self.world.sea.remove(id);
+                }
+                ServerMsg::Structure { id, kind, pos, vel, blocks } => {
+                    let s = Structure { kind, pos, vel, blocks: blocks.into_iter().collect() };
+                    self.world.structures.insert(id, s);
+                    self.structures_at.insert(id, Instant::now());
+                }
+                ServerMsg::StructureMoves(moves) => {
+                    for (id, y, vel) in moves {
+                        if let Some(s) = self.world.structures.get_mut(&id) {
+                            // Take up small differences gradually, so decks don't jitter.
+                            let off = y - s.pos.y;
+                            s.pos.y += if off.abs() > 0.3 || vel == 0.0 { off } else { off * 0.35 };
+                            s.vel = vel;
+                            self.structures_at.insert(id, Instant::now());
+                        }
+                    }
+                }
+                ServerMsg::StructureGone(id) => {
+                    self.world.structures.remove(&id);
+                    self.structures_at.remove(&id);
+                }
+                ServerMsg::Vitals(v) => self.shore.set_vitals(v),
+                ServerMsg::Died { reason } => {
+                    self.screen = None;
+                    self.shore.died = Some((Instant::now(), reason));
+                }
+                ServerMsg::Falling(falls) => self.moving.fall(falls),
+                ServerMsg::Goal(g) => self.guide.set_goal(g),
+                ServerMsg::Turning(parts) => self.moving.set_speeds(parts),
+                ServerMsg::Creak(cells) => {
+                    for p in cells.into_iter().take(12) {
+                        if let Some(b) = self.world.block(p).filter(|b| !b.is_air()) {
+                            self.particles.chips(p, IVec3::NEG_Y, b, &self.art);
+                        }
+                    }
+                }
                 ServerMsg::Disconnect { reason } => {
                     self.disconnected = Some(reason);
                 }
@@ -823,6 +951,7 @@ impl Game {
             return;
         }
         renderer.remove_mesh(pos);
+        self.moving.forget(pos);
         self.dirty.remove(&pos);
         self.urgent.remove(&pos);
         let col = pos.column();
@@ -861,6 +990,9 @@ impl Game {
                     self.mesh_micros = self.mesh_micros * 0.95 + micros as f32 * 0.05;
                     if self.world.has_chunk(pos) {
                         renderer.upload_mesh(pos, &mesh);
+                        let base = pos.origin();
+                        let parts = mesh.turners.iter().map(|&t| unpack_emitter(t)).map(|(p, b)| (base + p, b));
+                        self.moving.set_parts(pos, parts.collect());
                     }
                 }
             }
@@ -925,6 +1057,9 @@ impl Game {
             if held(Action::Sprint) {
                 b |= buttons::SPRINT;
             }
+            if st.auto_step {
+                b |= buttons::STEP;
+            }
             cmd.buttons = b;
         }
         if std::mem::take(&mut self.pending_fly_toggle) {
@@ -944,7 +1079,13 @@ impl Game {
             self.accumulator -= physics::DT;
             let cmd = self.sample_input(input, controls);
             self.prev_state = self.state;
+            Shore::advance_structures(&mut self.world, &self.structures_at, physics::DT);
             physics::step(&mut self.state, &cmd, &self.world);
+            let rise = self.state.pos.y - self.prev_state.pos.y;
+            if self.state.on_ground && self.prev_state.on_ground && (0.3..1.2).contains(&rise) {
+                self.step_lag += rise;
+                self.prev_state.pos.y += rise;
+            }
             self.history.push_back((cmd, self.state));
             if self.history.len() > MAX_PREDICTION_HISTORY {
                 self.history.pop_front();
@@ -974,6 +1115,7 @@ impl Game {
             }
             self.state = server;
             self.prev_state = server;
+            self.step_lag = 0.0;
             self.history.clear();
             return;
         }
@@ -986,6 +1128,12 @@ impl Game {
         }
         self.history.pop_front();
         if predicted.approx_eq(&server) {
+            return;
+        }
+        // The two sides see a moving deck or sea at slightly different
+        // moments; only a real difference is worth a correction.
+        let afloat = server.in_water || predicted.in_water || self.near_structure(server.pos);
+        if afloat && predicted.close_enough(&server) {
             return;
         }
         self.corrections += 1;
@@ -1004,18 +1152,57 @@ impl Game {
     // Block edits
     // ------------------------------------------------------------------------
 
+    fn near_structure(&self, p: DVec3) -> bool {
+        self.world.structures.values().any(|s| {
+            let b = s.bounds();
+            p.cmpge(b.min - 2.0).all() && p.cmple(b.max + 2.0).all()
+        })
+    }
+
+    /// Direction from the eyes to what the crosshair is on.
+    fn aim(&self) -> DVec3 {
+        match (self.rig.mode, self.view_cam) {
+            (CameraMode::Shoulder, Some((cam, fwd))) => {
+                camera::aim_dir(&self.world, self.state.eye(), cam, fwd, |b| b.def().selectable)
+            }
+            _ => camera::look_dir(self.yaw, self.pitch),
+        }
+    }
+
     fn update_target(&mut self) {
+        self.deck = None;
         if !self.terrain_ready() || self.state.is_spectator() {
             self.target = None;
             return;
         }
         let eye = self.state.eye();
-        let pick = |b: BlockId| b.def().selectable;
-        let dir = match (self.rig.mode, self.view_cam) {
-            (CameraMode::Shoulder, Some((cam, fwd))) => camera::aim_dir(&self.world, eye, cam, fwd, pick),
-            _ => camera::look_dir(self.yaw, self.pitch),
-        };
-        self.target = raycast(&self.world, eye, dir, REACH, pick);
+        let dir = self.aim();
+        // Lily pads are set down on water.
+        let pad = self.inv.held().and_then(|s| s.item.block()) == Some(LILY_PAD);
+        self.target = raycast(&self.world, eye, dir, REACH, |b| b.def().selectable || pad && matches!(b, WATER | RIVER));
+        // A raft or platform in the way takes over.
+        for (id, s) in &self.world.structures {
+            let reach = self.target.map_or(REACH, |t| t.distance);
+            if let Some((distance, cell, normal)) = s.raycast(eye, dir, reach) {
+                self.target = Some(RayHit { block: cell, id: s.blocks[&cell], normal, distance });
+                self.deck = Some(*id);
+            }
+        }
+    }
+
+    /// The cell at the sea's surface under the crosshair, for setting
+    /// something afloat.
+    fn surface_target(&self) -> Option<IVec3> {
+        let (eye, dir) = (self.state.eye(), self.aim());
+        let level = self.world.sea.state.level;
+        if !self.world.sea.state.enabled || dir.y >= -0.02 || eye.y <= level {
+            return None;
+        }
+        let t = (level - eye.y) / dir.y;
+        let reach = self.target.map_or(REACH, |h| h.distance.min(REACH));
+        let p = eye + dir * t;
+        let cell = DVec3::new(p.x, level - 1e-3, p.z).floor().as_ivec3();
+        (t <= reach && self.world.water_top(cell) > cell.y as f64).then_some(cell)
     }
 
     fn handle_hotbar(&mut self, input: &Input) {
@@ -1056,12 +1243,21 @@ impl Game {
     /// Breaks a block: predicts it, tells the server, and shatters it.
     fn break_block(&mut self, hit: RayHit, changes: &mut LightChanges) {
         let seq = self.next_seq();
-        self.predict_edit(seq, hit.block, AIR, changes);
-        self.conn.send(ClientMsg::BreakBlock { seq, pos: hit.block });
+        let mut at = hit.block;
+        if let Some(id) = self.deck {
+            if let Some(s) = self.world.structures.get_mut(&id) {
+                s.blocks.remove(&hit.block);
+                at = (s.pos + hit.block.as_dvec3() + 0.5).floor().as_ivec3();
+            }
+            self.conn.send(ClientMsg::BreakOn { seq, structure: id, cell: hit.block });
+        } else {
+            self.predict_edit(seq, hit.block, AIR, changes);
+            self.conn.send(ClientMsg::BreakBlock { seq, pos: hit.block });
+        }
         if self.state.mode == GameMode::Survival && hit.id.def().hardness > 0.0 && self.inv.held_tool().is_some() {
             self.predict_inv(seq, InvOp::Damage);
         }
-        self.particles.burst(hit.block, hit.id, &self.art);
+        self.particles.burst(at, hit.id, &self.art);
     }
 
     fn handle_edits(&mut self, dt: f32, input: &Input, changes: &mut LightChanges) {
@@ -1077,6 +1273,27 @@ impl Game {
         if attack && !self.state.is_spectator() {
             self.anim.swing();
         }
+        if use_ && !sneaking && self.state.mode == GameMode::Survival && self.inv.held().is_some_and(|s| s.item.food().is_some()) {
+            if self.shore.vitals.food < oc_protocol::Vitals::MAX {
+                self.inv_do(InvAction::Eat);
+                self.anim.swing();
+            } else {
+                self.toast("You're full");
+            }
+            return;
+        }
+        // Setting something afloat needs nothing to build against.
+        if ready(self.last_place, use_, use_held)
+            && let Some(block) = self.inv.held().and_then(|s| s.item.block()).filter(|b| b.floats())
+            && let Some(pos) = self.surface_target()
+        {
+            self.last_place = Some(now);
+            let seq = self.next_seq();
+            self.predict_inv(seq, InvOp::Consume);
+            self.conn.send(ClientMsg::PlaceBlock { seq, pos, block });
+            self.anim.swing();
+            return;
+        }
         let Some(hit) = self.target else {
             self.stop_digging();
             return;
@@ -1088,11 +1305,13 @@ impl Game {
                 if !attack_held {
                     self.stop_digging();
                 } else if self.break_cooldown <= 0.0 {
-                    if self.dig.is_none_or(|d| d.pos != hit.block) {
+                    if self.dig.is_none_or(|d| d.pos != hit.block || d.on != self.deck) {
                         self.stop_digging();
-                        self.dig = Some(Dig { pos: hit.block, progress: 0.0 });
+                        self.dig = Some(Dig { pos: hit.block, on: self.deck, progress: 0.0 });
                         self.chip_timer = 0.0;
-                        self.conn.send(ClientMsg::StartDig { pos: hit.block });
+                        if self.deck.is_none() {
+                            self.conn.send(ClientMsg::StartDig { pos: hit.block });
+                        }
                     }
                     let need = item::break_time(hit.id, self.inv.held_tool()).unwrap_or(f32::INFINITY);
                     self.anim.swing();
@@ -1101,7 +1320,8 @@ impl Game {
                     self.chip_timer -= dt;
                     if self.chip_timer <= 0.0 {
                         self.chip_timer = 0.16;
-                        self.particles.chips(hit.block, hit.normal, hit.id, &self.art);
+                        let base = self.deck.and_then(|id| self.world.structures.get(&id)).map_or(IVec3::ZERO, |s| s.pos.round().as_ivec3());
+                        self.particles.chips(base + hit.block, hit.normal, hit.id, &self.art);
                     }
                     if self.dig.is_some_and(|d| d.progress >= 1.0) {
                         self.dig = None;
@@ -1126,15 +1346,28 @@ impl Game {
 
         if ready(self.last_place, use_, use_held) {
             self.last_place = Some(now);
-            // Using a crafting table beats placing against it.
-            if hit.id == CRAFTING_TABLE && !sneaking && use_ {
-                self.open_screen(ScreenKind::Table(hit.block));
+            if let Some(id) = self.deck {
+                self.place_on(id, hit);
                 return;
             }
-            let pos = hit.block + hit.normal;
+            // Using a block beats placing against it.
+            if use_ && !sneaking {
+                match hit.id {
+                    CRAFTING_TABLE => return self.open_screen(ScreenKind::Table(hit.block)),
+                    CHEST => return self.open_screen(ScreenKind::Chest(hit.block)),
+                    b if b.usable() => {
+                        self.conn.send(ClientMsg::Use { pos: hit.block });
+                        self.anim.swing();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let Some(item_block) = self.inv.held().and_then(|s| s.item.block()) else { return };
+            // Building into long grass replaces it.
+            let (pos, normal) = if hit.id.def().replaceable { (hit.block, IVec3::Y) } else { (hit.block + hit.normal, hit.normal) };
             // Torches become wall torches on walls; nothing hangs from ceilings.
-            let Some(block) = item_block.placed_variant(hit.normal) else { return };
+            let Some(block) = item_block.placed_variant(normal) else { return };
             let supported = block.is_supported(|d| self.world.block(pos + d).unwrap_or(AIR));
             let replaceable = supported && self.world.block(pos).is_some_and(|b| b.def().replaceable);
             let blocked = block.def().solid && physics::block_intersects_player(&self.state, pos);
@@ -1153,10 +1386,45 @@ impl Game {
         }
     }
 
+    /// Builds onto a raft or platform.
+    fn place_on(&mut self, id: StructureId, hit: RayHit) {
+        let Some(block) = self.inv.held().and_then(|s| s.item.block()) else { return };
+        let cell = hit.block + hit.normal;
+        let Some(s) = self.world.structures.get_mut(&id) else { return };
+        let on_player = block.def().solid && self.state.aabb().intersects(&s.cell_box(cell));
+        if hit.normal == IVec3::ZERO || s.blocks.contains_key(&cell) || on_player {
+            return;
+        }
+        // The server sends the structure back whole if it disagrees.
+        s.blocks.insert(cell, block);
+        let seq = self.next_seq();
+        self.predict_inv(seq, InvOp::Consume);
+        self.conn.send(ClientMsg::PlaceOn { seq, structure: id, cell, block });
+        self.anim.swing();
+    }
+
     fn predict_edit(&mut self, seq: u32, pos: IVec3, block: BlockId, changes: &mut LightChanges) {
-        self.world.set_block(pos, block, changes);
+        self.set_block(pos, block, changes);
         self.pending_edits.push_back((seq, pos));
         self.mark_urgent(pos);
+    }
+
+    /// Changes a block, and guesses what the sea does about it until the
+    /// server says.
+    fn set_block(&mut self, pos: IVec3, block: BlockId, changes: &mut LightChanges) -> bool {
+        let Some(old) = self.world.set_block(pos, block, changes) else { return false };
+        if self.world.sea.state.enabled {
+            if block.holds_water() {
+                self.world.sea.fill_cell(pos);
+            } else if old.holds_water() {
+                let VoxelWorld { chunks, sea, .. } = &mut self.world;
+                sea.open_cell(pos, |p| {
+                    let (c, i) = split_block(p);
+                    chunks.get(&c).is_some_and(|ch| !ch.blocks.get(i).holds_water())
+                });
+            }
+        }
+        true
     }
 
     fn mark_urgent(&mut self, pos: IVec3) {
@@ -1180,7 +1448,7 @@ impl Game {
         }
         if self.pending_edits.iter().any(|(_, p)| *p == pos) {
             self.server_blocks.insert(pos, block);
-        } else if self.world.set_block(pos, block, changes).is_some() {
+        } else if self.set_block(pos, block, changes) {
             self.mark_urgent(pos);
         }
     }
@@ -1196,7 +1464,7 @@ impl Game {
             }
             if let Some(b) = self.server_blocks.remove(&pos)
                 && self.world.block(pos) != Some(b) {
-                    self.world.set_block(pos, b, changes);
+                    self.set_block(pos, b, changes);
                     self.mark_urgent(pos);
                 }
         }
@@ -1319,6 +1587,9 @@ impl Game {
                     ui.outline(x - s, y0 - s, slot + 2.0 * s, slot + 2.0 * s, s.max(2.0), [255, 255, 255, 255]);
                 }
             }
+            if self.state.mode == GameMode::Survival {
+                crate::vitals_hud::bars(ui, &self.shore.vitals, x0, y0 - pad, total, s, self.started.elapsed().as_secs_f32());
+            }
             // The held item's name, briefly, after switching.
             if self.screen.is_none()
                 && let (Some(at), Some(held)) = (self.held_changed, self.inv.held())
@@ -1328,7 +1599,7 @@ impl Game {
                     let fade = ((HELD_NAME_TIME - age).as_secs_f32() / 0.5).min(1.0);
                     let name = held.item.def().display;
                     let nw = UiBatch::text_width(name, s);
-                    ui.label((w - nw) / 2.0, y0 - 12.0 * s, s, [255, 255, 255, (fade * 230.0) as u8], name);
+                    ui.label((w - nw) / 2.0, y0 - 24.0 * s, s, [255, 255, 255, (fade * 230.0) as u8], name);
                 }
             }
             if self.state.mode == GameMode::Creative && self.screen.is_none() {
@@ -1340,6 +1611,16 @@ impl Game {
             let tw = UiBatch::text_width(&text, s);
             ui.label((w - tw) / 2.0, h - 16.0 * s, s, [200, 220, 255, 220], &text);
         }
+        if self.settings.show_guide
+            && self.screen.is_none()
+            && let Some(far) = &self.far
+        {
+            self.guide.draw(ui, &far.marks, self.state.pos, self.yaw, s, w);
+            if self.state.pos.y < oc_core::UPPER_LAYER_Y as f64 {
+                crate::guide::sea_gauge(ui, &self.world.sea.state, self.state.pos.y, s, w, h, self.started.elapsed().as_secs_f32());
+            }
+        }
+        crate::vitals_hud::overlays(ui, &self.shore, s, w, h);
         if let Some(screen) = &self.screen {
             screen.draw(ui, &self.inv, self.state.mode, &self.art, cursor, s, w, h);
         }
@@ -1506,6 +1787,18 @@ impl Game {
                 self.time.day_fraction(self.time_at.elapsed().as_secs_f64())
             ),
         ];
+        if self.world.sea.state.enabled {
+            let sea = &self.world.sea.state;
+            lines.push(format!(
+                "Sea {:.2} ({:+.3}/s)  storm {:.2}  warning {:.2}  {} pockets  {} structures",
+                sea.level,
+                sea.rate,
+                sea.storm,
+                sea.warning,
+                self.world.sea.pockets.len(),
+                self.world.structures.len()
+            ));
+        }
         if let Some(d) = self.dig {
             lines.push(format!("Mining {:.0}%", d.progress * 100.0));
         }
@@ -1552,7 +1845,34 @@ pub fn sky_params(day: f32, moon_phase: f32, view: ViewDistance, underwater: boo
         let end = view.horizontal as f32 * 32.0 - 12.0;
         (end * 0.6, end)
     };
-    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, time: secs, underwater, brightness, moon_phase, moonlight }
+    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, time: secs, underwater, brightness, moon_phase, moonlight, golden: 0.0, overcast: 0.0 }
+}
+
+/// Adjusts the sky for the two places: clear, hazy distances around the
+/// meadow, and storms over the sea.
+fn places_sky(sky: &mut SkyParams, cam_y: f64, storm: f32) {
+    let up = smoothstep(500.0, 900.0, cam_y as f32);
+    if !sky.underwater {
+        // The far island stands in for whatever isn't loaded, so the haze
+        // can stretch over all of it.
+        sky.fog_start += (150.0 - sky.fog_start) * up;
+        sky.fog_end += (1400.0 - sky.fog_end) * up;
+    }
+    sky.golden = up;
+    sky.horizon = sky.horizon.lerp(Vec3::new(1.14, 1.0, 0.78) * sky.horizon.dot(Vec3::new(0.3, 0.5, 0.2)), up * 0.12);
+    let storm = storm * (1.0 - up);
+    let grey = |c: Vec3, k: f32| {
+        let l = c.dot(Vec3::new(0.3, 0.5, 0.2));
+        c.lerp(Vec3::new(0.86, 0.95, 1.0) * l * k, storm * 0.92)
+    };
+    sky.zenith = grey(sky.zenith, 0.45);
+    sky.horizon = grey(sky.horizon, 0.42);
+    sky.overcast = storm;
+    if !sky.underwater {
+        let near = 1.0 - 0.35 * storm;
+        sky.fog_start *= near * near;
+        sky.fog_end *= near;
+    }
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
@@ -1587,6 +1907,10 @@ mod tests {
         }
 
         fn with_mode(mode: GameMode) -> Self {
+            Self::of_kind(mode, oc_server::WorldKind::Classic)
+        }
+
+        fn of_kind(mode: GameMode, kind: oc_server::WorldKind) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let server = oc_server::start(oc_server::ServerConfig {
                 world_dir: dir.path().join("world"),
@@ -1594,6 +1918,7 @@ mod tests {
                 worker_threads: 2,
                 autosave_interval: Duration::from_secs(600),
                 game_mode: mode,
+                kind,
             })
             .unwrap();
             let settings =
@@ -1632,6 +1957,91 @@ mod tests {
                 self.frame();
             }
         }
+    }
+
+    #[test]
+    fn rafts_are_launched_built_on_and_ridden() {
+        let mut h = Harness::of_kind(GameMode::Creative, oc_server::WorldKind::TwoPlaces);
+        h.run_until("terrain", 40.0, |g| g.is_idle());
+        assert!(h.game.shore.seed.is_some());
+        h.game.run_command("goto tower");
+        h.game.run_command("sea level 4");
+        h.run_until("the tower", 40.0, |g| g.state.pos.y < 100.0 && g.is_idle() && g.world.sea.state.level == 4.0);
+        // Float beside the tower and look down at the water.
+        let p = h.game.state.pos.floor();
+        h.game.run_command(&format!("tp {} 6 {}", p.x - 14.0, p.z));
+        h.game.run_command(&format!("fill {} 5 {} {} 5 {} planks", p.x - 14.0, p.z, p.x - 14.0, p.z));
+        h.run_until("a perch", 20.0, |g| g.state.pos.y < 7.0 && g.state.on_ground);
+        h.game.inv_do(InvAction::CreativePick { item: ItemId::for_block(PLANKS).unwrap() });
+        h.game.yaw = 0.0;
+        h.game.pitch = (-56f32).to_radians();
+        h.frame();
+        assert!(h.game.surface_target().is_some(), "not aiming at the sea");
+        h.input.mouse(1, true);
+        h.frame();
+        h.input.mouse(1, false);
+        let raft = |g: &Game| g.world.structures.values().find(|s| s.kind == oc_core::structure::Kind::Raft).map_or(0, |s| s.blocks.len());
+        h.run_until("a raft", 5.0, |g| raft(g) == 1);
+
+        // Build onto it.
+        h.run_for(0.4);
+        h.run_until("aim at the raft", 3.0, |g| g.deck.is_some());
+        h.input.mouse(1, true);
+        h.frame();
+        h.input.mouse(1, false);
+        h.run_for(0.5);
+        assert_eq!(raft(&h.game), 2, "building on the raft was refused");
+
+        // Stand on a bigger one while the sea rises.
+        h.game.run_command("sea raft");
+        h.run_until("a big raft", 5.0, |g| g.world.structures.values().any(|s| s.blocks.len() == 25));
+        let deck = h.game.world.structures.values().find(|s| s.blocks.len() == 25).unwrap().bounds();
+        h.game.run_command(&format!("tp {} {} {}", deck.min.x + 2.5, deck.max.y + 0.5, deck.min.z + 2.5));
+        h.run_until("aboard", 5.0, |g| (g.state.pos.x - deck.min.x - 2.5).abs() < 0.1 && g.state.on_ground);
+        let y = h.game.state.pos.y;
+        h.game.run_command("sea level 8");
+        h.run_for(4.0);
+        assert!(h.game.state.pos.y - y > 3.0, "left behind at {:.2} (from {y:.2})", h.game.state.pos.y);
+        assert!(h.game.state.on_ground, "not standing on the deck");
+        assert!(!h.game.state.in_water, "awash");
+        assert!(h.game.corrections < 12, "{} corrections riding a raft", h.game.corrections);
+    }
+
+    #[test]
+    fn eating_dying_and_chests() {
+        let mut h = Harness::of_kind(GameMode::Survival, oc_server::WorldKind::TwoPlaces);
+        h.run_until("terrain", 40.0, |g| g.is_idle());
+        h.run_until("landing", 10.0, |g| g.state.on_ground || g.state.in_water);
+        h.run_until("vitals", 5.0, |g| g.shore.vitals.health > 0.0);
+
+        // A chest in front: using it opens it, and it takes items.
+        let chest = h.game.state.pos.floor().as_ivec3() + IVec3::new(0, 1, -2);
+        h.game.run_command(&format!("setblock {} {} {} chest", chest.x, chest.y, chest.z));
+        h.game.run_command("give stone 5");
+        h.game.yaw = 0.0;
+        h.game.pitch = -0.1;
+        h.run_until("a chest", 5.0, |g| g.target.is_some_and(|t| t.id == CHEST) && g.inv.held().is_some());
+        h.input.mouse(1, true);
+        h.frame();
+        h.input.mouse(1, false);
+        assert!(h.game.screen.is_some(), "using a chest opens it");
+        h.game.inv_do(InvAction::Click { slot: oc_core::SlotRef::Inv(0), button: oc_core::inventory::Button::Left, shift: true });
+        h.run_for(0.4);
+        assert!(h.game.inv.chest.iter().flatten().any(|s| s.count == 5), "nothing in the chest");
+        h.game.close_screen();
+        h.run_for(0.3);
+        h.input.mouse(1, true);
+        h.frame();
+        h.input.mouse(1, false);
+        h.run_until("the stone again", 3.0, |g| g.inv.chest.iter().flatten().any(|s| s.count == 5));
+        h.game.close_screen();
+
+        // A fall far too long.
+        let p = h.game.state.pos;
+        h.game.run_command(&format!("tp {} {} {}", p.x, p.y + 60.0, p.z));
+        h.run_until("death", 20.0, |g| g.shore.died.is_some());
+        h.run_until("waking up", 10.0, |g| g.shore.vitals.health > 15.0);
+        assert!(h.game.inv.slots.iter().all(|s| s.is_none()), "kept something");
     }
 
     #[test]

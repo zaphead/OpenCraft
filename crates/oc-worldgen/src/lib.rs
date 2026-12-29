@@ -7,6 +7,7 @@
 //! caves sample a world-aligned lattice so they line up exactly across chunks.
 
 pub mod noise;
+pub mod places;
 
 use std::sync::Arc;
 
@@ -15,10 +16,12 @@ use noise::{Simplex, hash2, lerp, smoothstep, spline, splitmix64, unit};
 use oc_core::blocks::*;
 use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, local_index};
 use parking_lot::Mutex;
+use places::Places;
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 
 /// Bump when generation output changes, so saves know chunks are not reproducible.
-pub const GENERATOR_VERSION: u32 = 2;
+pub const GENERATOR_VERSION: u32 = 3;
 pub const SEA_LEVEL: i32 = 0;
 
 const PAD: i32 = 3; // tree leaves reach 2 blocks from the trunk; +1 for slope sampling
@@ -36,7 +39,17 @@ const CRYSTAL_CELL: i32 = 12;
 /// Crystals only grow below this depth.
 const CRYSTAL_MAX_Y: i32 = -24;
 
-fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
+/// Which world a save holds.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum WorldKind {
+    /// Endless rolling terrain, from before the two places.
+    #[default]
+    Classic,
+    /// A floating meadow above a flooded world.
+    TwoPlaces,
+}
+
+pub(crate) fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
     splitmix64(hash2(seed, x, z) ^ (y as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
@@ -92,10 +105,15 @@ pub struct Generator {
     cave_b: Simplex,
     cavern: Simplex,
     columns: Mutex<FxHashMap<ColumnPos, Arc<ColumnInfo>>>,
+    places: Option<Places>,
 }
 
 impl Generator {
     pub fn new(seed: u64) -> Self {
+        Self::with_kind(seed, WorldKind::Classic)
+    }
+
+    pub fn with_kind(seed: u64, kind: WorldKind) -> Self {
         let s = |k: u64| Simplex::new(splitmix64(seed ^ splitmix64(k)));
         Self {
             seed,
@@ -110,7 +128,13 @@ impl Generator {
             cave_b: s(9),
             cavern: s(10),
             columns: Mutex::new(FxHashMap::default()),
+            places: (kind == WorldKind::TwoPlaces).then(|| Places::new(seed)),
         }
+    }
+
+    /// Layout of the two places, in worlds that have them.
+    pub fn places(&self) -> Option<&Places> {
+        self.places.as_ref()
     }
 
     pub fn seed(&self) -> u64 {
@@ -291,12 +315,24 @@ impl Generator {
 
     /// Highest y any generated block can occupy in a column.
     pub fn column_max_y(&self, col: ColumnPos) -> i32 {
+        if let Some(p) = &self.places {
+            return p.column_max_y(col);
+        }
+        if col.1 != 0 {
+            return i32::MIN;
+        }
         let info = self.column(col);
         let tree_top = info.trees.iter().map(|t| t.root_y + t.height + 1).max().unwrap_or(i32::MIN);
         info.max_h.max(SEA_LEVEL).max(tree_top)
     }
 
     pub fn generate(&self, pos: ChunkPos) -> BlockStorage {
+        if let Some(p) = &self.places {
+            return p.generate(pos, self);
+        }
+        if pos.column().1 != 0 {
+            return BlockStorage::Uniform(AIR);
+        }
         let info = self.column(pos.column());
         let origin = pos.origin();
         let y0 = origin.y;
@@ -461,10 +497,12 @@ impl Generator {
         CaveLattice { v }
     }
 
-    /// A safe spawn point: on dry land near the origin.
     /// A dry, open spot on natural ground near the origin: not in water,
     /// on a tree, or at the bottom of a cave that breaks the surface.
     pub fn find_spawn(&self) -> DVec3 {
+        if let Some(p) = &self.places {
+            return p.find_spawn(|x, z| self.solid_top(x, p.land_height(x, z) + 24, z));
+        }
         let mut fallback = None;
         for r in 0..512 {
             for i in -r..=r {
@@ -473,7 +511,7 @@ impl Generator {
                     if h <= SEA_LEVEL + 3 || h >= 80 {
                         continue;
                     }
-                    let (top, block) = self.solid_top(x, z);
+                    let (top, block) = self.solid_top(x, self.column_max_y(ColumnPos::from_block(x, 0, z)), z);
                     fallback.get_or_insert((x, top, z));
                     let natural = matches!(block, GRASS | DIRT | SAND | SNOW | GRAVEL | STONE);
                     if natural && (top - h).abs() <= 1 {
@@ -483,15 +521,15 @@ impl Generator {
             }
         }
         let (x, top, z) = fallback.unwrap_or_else(|| {
-            let (top, _) = self.solid_top(0, 0);
+            let (top, _) = self.solid_top(0, self.column_max_y(ColumnPos::new(0, 0)), 0);
             (0, top, 0)
         });
         DVec3::new(x as f64 + 0.5, (top + 1) as f64, z as f64 + 0.5)
     }
 
-    /// Highest solid block of a column (trees and caves included).
-    fn solid_top(&self, x: i32, z: i32) -> (i32, BlockId) {
-        let top = self.column_max_y(ColumnPos::from_block(x, z));
+    /// Highest solid block of a column at or below `top` (trees and caves
+    /// included).
+    fn solid_top(&self, x: i32, top: i32, z: i32) -> (i32, BlockId) {
         let mut chunk: Option<(ChunkPos, BlockStorage)> = None;
         let mut y = top + 1;
         while y > top - 512 {

@@ -2,9 +2,11 @@
 //!
 //! ```text
 //! <world>/level.json            seed, time, players, block registry names
+//! <world>/places.bin            the sea, dry rooms, rafts, machines, what players built
+//! <world>/things.bin            chests and lost bags
 //! <world>/session.lock          exclusive lock while a server has the world open
 //! <world>/chunks/c.X.Y.Z.ocr    8×8×8 chunks per region (edited chunks only)
-//! <world>/columns/h.X.Z.ocr     16×16 column heightmaps per region
+//! <world>/columns/h.X.Z.ocr     16×16 column heightmaps per region (u.X.Z.ocr: upper layer)
 //! ```
 //!
 //! Only chunks that differ from the generator are saved; everything else is
@@ -22,8 +24,9 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender};
-use glam::{IVec2, IVec3};
+use glam::IVec3;
 use oc_core::{BlockId, BlockStorage, CHUNK_AREA, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
+use oc_worldgen::WorldKind;
 use parking_lot::Mutex;
 use region::RegionFile;
 use rustc_hash::FxHashMap;
@@ -52,6 +55,9 @@ pub struct SavedPlayer {
     pub inventory: Vec<Option<SavedStack>>,
     #[serde(default)]
     pub selected: u8,
+    /// Health, food and air.
+    #[serde(default)]
+    pub vitals: Option<[f32; 3]>,
 }
 
 impl SavedPlayer {
@@ -138,6 +144,17 @@ pub struct LevelMeta {
     pub default_mode: GameMode,
     #[serde(default)]
     pub items: Vec<SavedItem>,
+    /// Worlds from before the two places are classic.
+    #[serde(default)]
+    pub kind: WorldKind,
+}
+
+impl LevelMeta {
+    /// The two places were laid out differently when this world was made:
+    /// land not yet saved won't meet what is.
+    pub fn outdated(&self) -> bool {
+        self.kind == WorldKind::TwoPlaces && self.generator_version != oc_worldgen::GENERATOR_VERSION
+    }
 }
 
 /// Reads a world's `level.json` without opening (or locking) the world,
@@ -152,6 +169,8 @@ enum IoCmd {
     Chunk(ChunkPos, Arc<[u8]>),
     Column(ColumnPos, Arc<[u8]>),
     Level(Vec<u8>),
+    /// A file of its own, by name.
+    Side(&'static str, Vec<u8>),
     Flush(Sender<()>),
 }
 
@@ -160,7 +179,7 @@ type RegionMap<K> = Mutex<FxHashMap<K, Arc<Mutex<RegionFile>>>>;
 struct Shared {
     dir: PathBuf,
     chunk_regions: RegionMap<IVec3>,
-    column_regions: RegionMap<IVec2>,
+    column_regions: RegionMap<IVec3>,
     pending_chunks: Mutex<FxHashMap<ChunkPos, Arc<[u8]>>>,
     pending_columns: Mutex<FxHashMap<ColumnPos, Arc<[u8]>>>,
     /// Saved block id -> current id; `None` if the registry is unchanged.
@@ -181,10 +200,11 @@ fn chunk_region(pos: ChunkPos) -> (IVec3, usize) {
     (r, slot)
 }
 
-fn column_region(pos: ColumnPos) -> (IVec2, usize) {
+/// Region key (x, z, layer) and slot of a column.
+fn column_region(pos: ColumnPos) -> (IVec3, usize) {
     let r = pos.0 >> COLUMN_REGION_BITS;
     let l = pos.0 & ((1 << COLUMN_REGION_BITS) - 1);
-    (r, (l.x | (l.y << COLUMN_REGION_BITS)) as usize)
+    (IVec3::new(r.x, r.y, pos.1 as i32), (l.x | (l.y << COLUMN_REGION_BITS)) as usize)
 }
 
 impl Shared {
@@ -225,11 +245,11 @@ impl Shared {
         )
     }
 
-    fn column_region_file(&self, r: IVec2, create: bool) -> std::io::Result<Option<Arc<Mutex<RegionFile>>>> {
+    fn column_region_file(&self, r: IVec3, create: bool) -> std::io::Result<Option<Arc<Mutex<RegionFile>>>> {
         Self::region(
             &self.column_regions,
             r,
-            || self.dir.join("columns").join(format!("h.{}.{}.ocr", r.x, r.y)),
+            || self.dir.join("columns").join(format!("{}.{}.{}.ocr", if r.z == 0 { "h" } else { "u" }, r.x, r.y)),
             COLUMN_SLOTS,
             create,
         )
@@ -252,9 +272,15 @@ impl WorldStorage {
         let level_path = dir.join("level.json");
         let meta = if level_path.exists() {
             let text = std::fs::read(&level_path).with_context(|| format!("reading {}", level_path.display()))?;
-            let meta: LevelMeta = serde_json::from_slice(&text).context("parsing level.json")?;
+            let mut meta: LevelMeta = serde_json::from_slice(&text).context("parsing level.json")?;
             if meta.format != LEVEL_FORMAT {
                 bail!("unsupported level format {}", meta.format);
+            }
+            // New blocks only ever go on the end, so older saves' ids still
+            // hold; from now on this world may contain the new ones too.
+            let current = oc_core::block::registry_names();
+            if current.starts_with(&meta.block_names) {
+                meta.block_names = current;
             }
             meta
         } else {
@@ -364,6 +390,15 @@ impl WorldStorage {
         }
     }
 
+    /// Writes one of the world's other files.
+    pub fn save_side(&self, name: &'static str, bytes: Vec<u8>) {
+        self.send(IoCmd::Side(name, bytes));
+    }
+
+    pub fn load_side(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.shared.dir.join(name)).ok()
+    }
+
     /// Blocks until every queued write is on disk.
     pub fn flush(&self) {
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -411,8 +446,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn io_loop(shared: Arc<Shared>, rx: Receiver<IoCmd>) {
     let mut touched_chunks: FxHashMap<IVec3, Arc<Mutex<RegionFile>>> = FxHashMap::default();
-    let mut touched_columns: FxHashMap<IVec2, Arc<Mutex<RegionFile>>> = FxHashMap::default();
-    let sync_all = |c: &mut FxHashMap<IVec3, Arc<Mutex<RegionFile>>>, h: &mut FxHashMap<IVec2, Arc<Mutex<RegionFile>>>| {
+    let mut touched_columns: FxHashMap<IVec3, Arc<Mutex<RegionFile>>> = FxHashMap::default();
+    let sync_all = |c: &mut FxHashMap<IVec3, Arc<Mutex<RegionFile>>>, h: &mut FxHashMap<IVec3, Arc<Mutex<RegionFile>>>| {
         for r in c.values().map(|r| r.lock().sync()).chain(h.values().map(|r| r.lock().sync())) {
             if let Err(e) = r {
                 tracing::error!("syncing region: {e}");
@@ -464,6 +499,11 @@ fn io_loop(shared: Arc<Shared>, rx: Receiver<IoCmd>) {
                     tracing::error!("writing level.json: {e}");
                 }
             }
+            IoCmd::Side(name, bytes) => {
+                if let Err(e) = write_atomic(&shared.dir.join(name), &bytes) {
+                    tracing::error!("writing {name}: {e}");
+                }
+            }
             IoCmd::Flush(done) => {
                 sync_all(&mut touched_chunks, &mut touched_columns);
                 let _ = done.send(());
@@ -489,6 +529,7 @@ mod tests {
             players: BTreeMap::new(),
             default_mode: GameMode::Survival,
             items: Vec::new(),
+            kind: WorldKind::Classic,
         }
     }
 

@@ -6,15 +6,20 @@ mod app;
 mod body;
 mod camera;
 mod console;
+mod far;
 mod fx;
 mod game;
 mod gui;
+mod guide;
 mod input;
 mod inv_screen;
 mod menu;
 mod mesher;
+mod moving;
 mod render;
 mod settings;
+mod shore;
+mod vitals_hud;
 mod workers;
 
 use std::path::PathBuf;
@@ -48,6 +53,10 @@ pub struct Args {
     /// Game mode for a newly created world: survival or creative.
     #[arg(long, value_parser = ["survival", "creative"])]
     pub mode: Option<String>,
+    /// Kind of world to create: "places" (the meadow above the sea) or
+    /// "classic" endless terrain. Ignored for existing worlds.
+    #[arg(long, value_parser = ["places", "classic"], default_value = "places")]
+    pub world_type: String,
     /// Folder for settings, worlds and screenshots
     /// (default: ~/Library/Application Support/OpenCraft).
     #[arg(long)]
@@ -123,6 +132,10 @@ pub struct Args {
     /// Run a command after joining, e.g. --exec "time set midnight" (repeatable).
     #[arg(long = "exec", value_name = "COMMAND")]
     pub exec: Vec<String>,
+    /// Run a command this many seconds before the screenshot, as
+    /// "seconds:command" (for captures of things in motion).
+    #[arg(long, hide = true)]
+    pub exec_late: Option<String>,
     /// Worker threads for terrain generation (default: half the cores).
     #[arg(long)]
     pub gen_threads: Option<usize>,
@@ -182,7 +195,8 @@ impl Args {
             Some("creative") => oc_core::GameMode::Creative,
             _ => oc_core::GameMode::Survival,
         };
-        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed, mode });
+        let kind = if self.world_type == "classic" { oc_server::WorldKind::Classic } else { oc_server::WorldKind::TwoPlaces };
+        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed, mode, kind });
         Ok(if let Some(dir) = &self.world_dir {
             let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
             req(name, dir.clone())
@@ -251,6 +265,7 @@ fn main() -> Result<()> {
         look: args.look,
         debug_overlay: args.debug_overlay,
         exec: args.exec.clone(),
+        exec_late: args.exec_late.as_deref().and_then(|s| s.split_once(':')).and_then(|(t, c)| Some((t.parse().ok()?, c.to_string()))),
     };
 
     let event_loop = EventLoop::new()?;

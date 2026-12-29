@@ -8,8 +8,16 @@ mod commands;
 mod entities;
 mod interact;
 mod jobs;
+mod machines;
+mod sim;
 pub mod storage;
+mod structures;
+mod vitals;
+mod waters;
+mod works;
 mod world;
+#[cfg(test)]
+mod places_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,9 +31,11 @@ use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, Inventory, ViewDistance};
 use oc_protocol::{
-    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg,
+    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg, Vitals,
     WorldTime, local_pair,
 };
+pub use oc_worldgen::places::Places;
+pub use oc_worldgen::{WorldKind, places};
 use oc_worldgen::{GENERATOR_VERSION, Generator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use storage::{LEVEL_FORMAT, LevelMeta, SavedPlayer, WorldStorage};
@@ -33,6 +43,8 @@ use world::ServerWorld;
 
 pub const TICK_RATE: u32 = 20;
 pub const DAY_LENGTH_TICKS: u64 = 24_000;
+const SIM_FILE: &str = "places.bin";
+const THINGS_FILE: &str = "things.bin";
 /// Chunks sent to one client per tick.
 const SEND_BUDGET: usize = 192;
 /// How long finished chunk jobs are batched before streaming between ticks.
@@ -49,6 +61,8 @@ pub struct ServerConfig {
     pub autosave_interval: Duration,
     /// Mode for new players; used only when creating a new world.
     pub game_mode: GameMode,
+    /// What kind of world to make; used only when creating one.
+    pub kind: WorldKind,
 }
 
 /// Live counters for debug overlays.
@@ -104,8 +118,8 @@ impl Drop for ServerHandle {
     }
 }
 
-/// Opens the world and starts the server thread.
-pub fn start(config: ServerConfig) -> Result<ServerHandle> {
+/// Opens the world, ready to tick.
+fn open(config: ServerConfig, incoming: Receiver<ServerEndpoint>) -> Result<Server> {
     let seed = config.seed.unwrap_or_else(random_seed);
     let (storage, mut meta) = WorldStorage::open(&config.world_dir, || LevelMeta {
         format: LEVEL_FORMAT,
@@ -117,6 +131,7 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         players: Default::default(),
         default_mode: config.game_mode,
         items: Vec::new(),
+        kind: config.kind,
     })
     .with_context(|| format!("opening world at {}", config.world_dir.display()))?;
     if meta.generator_version != GENERATOR_VERSION {
@@ -126,7 +141,7 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
             "world was created by a different generator version; unedited terrain will differ"
         );
     }
-    let generator = Arc::new(Generator::new(meta.seed));
+    let generator = Arc::new(Generator::with_kind(meta.seed, meta.kind));
     let items = entities::Items::load(&meta.items);
     if meta.spawn.iter().any(|v| v.is_nan()) {
         let s = generator.find_spawn();
@@ -136,26 +151,38 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
     tracing::info!(seed = meta.seed, dir = %config.world_dir.display(), "world opened");
 
     let stats = Arc::new(ServerStats::default());
-    let stop = Arc::new(AtomicBool::new(false));
-    let (incoming_tx, incoming_rx) = crossbeam_channel::unbounded();
-    let world_seed = meta.seed;
     let storage = Arc::new(storage);
     let threads = config.worker_threads.max(1);
-    let server = Server {
+    let mut server = Server {
         world: ServerWorld::new(Arc::clone(&generator), Arc::clone(&storage), threads),
         storage,
         meta,
         clients: Vec::new(),
         handshaking: Vec::new(),
-        incoming: incoming_rx,
+        incoming,
         next_player: 1,
-        stats: Arc::clone(&stats),
+        stats,
         tick: 0,
         autosave_interval: config.autosave_interval,
         last_save: Instant::now(),
         items,
         dirty_cells: FxHashSet::default(),
+        sim: None,
+        chests: FxHashMap::default(),
+        bags: FxHashMap::default(),
     };
+    server.load_things();
+    let saved = server.storage.load_side(SIM_FILE);
+    server.load_sim(saved);
+    Ok(server)
+}
+
+/// Opens the world and starts the server thread.
+pub fn start(config: ServerConfig) -> Result<ServerHandle> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (incoming_tx, incoming_rx) = crossbeam_channel::unbounded();
+    let server = open(config, incoming_rx)?;
+    let (stats, world_seed) = (Arc::clone(&server.stats), server.meta.seed);
     let stop2 = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("server".into())
@@ -174,6 +201,8 @@ struct Client {
     name: String,
     conn: ServerEndpoint,
     state: PlayerState,
+    /// What they were last told to do next.
+    goal: Option<oc_protocol::Goal>,
     yaw: f32,
     pitch: f32,
     last_input: u32,
@@ -199,6 +228,10 @@ struct Client {
     /// What `/spectator` toggles back to.
     mode_before_spectator: GameMode,
     known_entities: FxHashSet<EntityId>,
+    vitals: Vitals,
+    vitals_dirty: bool,
+    /// Height the current fall began at.
+    fall_from: f64,
 }
 
 impl Client {
@@ -229,6 +262,7 @@ impl Client {
             mode: Some(self.state.mode),
             inventory: Vec::new(),
             selected: 0,
+            vitals: Some([self.vitals.health, self.vitals.food, self.vitals.air]),
         };
         saved.store_inventory(&inv);
         saved
@@ -250,6 +284,11 @@ struct Server {
     items: entities::Items,
     /// Blocks changed this tick (wakes resting items nearby).
     dirty_cells: FxHashSet<glam::IVec3>,
+    /// The sea and all that goes with it, in worlds that have one.
+    sim: Option<sim::Sim>,
+    /// Contents of chests, by position.
+    chests: FxHashMap<IVec3, Vec<oc_core::Slot>>,
+    bags: FxHashMap<EntityId, vitals::Bag>,
 }
 
 impl Server {
@@ -328,8 +367,11 @@ impl Server {
         }
         self.tick_digging();
         self.check_windows();
+        self.tick_sim();
+        self.tick_vitals();
         self.tick_items();
         self.sync_items();
+        self.tick_bags();
 
         if self.tick.is_multiple_of(TICK_RATE as u64) {
             let time = self.time();
@@ -337,6 +379,7 @@ impl Server {
                 c.send(ServerMsg::Time(time));
             }
             self.sweep();
+            self.refresh_parts();
         }
         for c in &mut self.clients {
             if c.state_changed || c.teleport {
@@ -418,8 +461,17 @@ impl Server {
                     flying: default_mode == GameMode::Spectator,
                     ..Default::default()
                 };
-                (state, 0.0, 0.0, Inventory::default())
+                // Wake looking down the river, towards the mill.
+                let yaw = self.world.generator().places().map_or(0.0, |p| {
+                    let d = p.layout.mill.as_dvec3() - state.pos;
+                    (-d.x).atan2(-d.z) as f32
+                });
+                (state, yaw, 0.0, Inventory::default())
             }
+        };
+        let vitals = match self.meta.players.get(&name).and_then(|p| p.vitals) {
+            Some([health, food, air]) if health > 0.0 => Vitals { health, food, air },
+            _ => Vitals::FULL,
         };
         let view = view.clamped();
         let mut client = Client {
@@ -427,6 +479,7 @@ impl Server {
             name: name.clone(),
             conn,
             state,
+            goal: None,
             yaw,
             pitch,
             last_input: 0,
@@ -446,10 +499,14 @@ impl Server {
             dig: None,
             mode_before_spectator: if default_mode == GameMode::Spectator { GameMode::Creative } else { default_mode },
             known_entities: FxHashSet::default(),
+            vitals,
+            vitals_dirty: true,
+            fall_from: state.pos.y,
         };
-        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time() });
+        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), two_places: self.sim.is_some() });
         tracing::info!(player = id, %name, "player joined");
         self.clients.push(client);
+        self.send_sim(self.clients.len() - 1);
         self.broadcast_chat(ChatKind::Info, format!("{name} joined the game"));
         self.broadcast_player_list();
     }
@@ -463,6 +520,9 @@ impl Server {
             ClientMsg::BreakBlock { seq, pos } => self.handle_break(ci, seq, pos),
             ClientMsg::PlaceBlock { seq, pos, block } => self.handle_place(ci, seq, pos, block),
             ClientMsg::Inventory { seq, action } => self.handle_inventory(ci, seq, action),
+            ClientMsg::BreakOn { seq, structure, cell } => self.handle_break_on(ci, seq, structure, cell),
+            ClientMsg::PlaceOn { seq, structure, cell, block } => self.handle_place_on(ci, seq, structure, cell, block),
+            ClientMsg::Use { pos } => self.handle_use(ci, pos),
             ClientMsg::SetViewDistance(v) => {
                 let c = &mut self.clients[ci];
                 c.view = v.clamped();
@@ -490,11 +550,13 @@ impl Server {
         c.yaw = cmd.yaw;
         c.pitch = cmd.pitch;
         c.last_input = cmd.seq;
-        let mut state = c.state;
+        let before = c.state;
+        let mut state = before;
         physics::step(&mut state, &cmd, &self.world);
         let c = &mut self.clients[ci];
         c.state = state;
         c.state_changed = true;
+        self.track_fall(ci, &before);
     }
 
     /// Applies block changes and sends them, batched, to every client that
@@ -507,6 +569,11 @@ impl Server {
             if let Ok(outcome) = self.world.set_block(pos, block) {
                 applied += 1;
                 self.dirty_cells.insert(pos);
+                if let Some(sim) = &mut self.sim
+                    && outcome.old != block
+                {
+                    sim.edits.push(sim::Edit { pos, old: outcome.old, new: block });
+                }
                 blocks.entry(ChunkPos::from_block(pos)).or_default().push((pos, block));
                 if let Some((col, cell, top)) = outcome.height {
                     heights.entry(col).or_default().push((cell, top));
@@ -553,6 +620,7 @@ impl Server {
     fn teleport(&mut self, ci: usize, pos: DVec3) {
         let c = &mut self.clients[ci];
         c.state.pos = pos;
+        c.fall_from = pos.y;
         c.state.vel = DVec3::ZERO;
         c.state.on_ground = false;
         c.teleport = true;
@@ -648,17 +716,48 @@ impl Server {
     }
 
     fn save(&mut self, flush: bool) {
+        self.land_all();
         let (chunks, columns) = self.world.save_all();
         for c in &self.clients {
             self.meta.players.insert(c.name.clone(), c.saved());
         }
         self.meta.items = self.items.save();
+        if let Some(bytes) = self.save_sim() {
+            self.storage.save_side(SIM_FILE, bytes);
+        }
+        self.save_things();
         self.storage.save_level(&self.meta);
         if flush {
             self.storage.flush();
         }
         self.last_save = Instant::now();
         tracing::debug!(chunks, columns, "autosave queued");
+    }
+
+    fn load_things(&mut self) {
+        let Some(bytes) = self.storage.load_side(THINGS_FILE) else { return };
+        match postcard::from_bytes::<sim::SavedThings>(&bytes) {
+            Ok(mut t) => {
+                t.remap();
+                self.chests = t.chests.into_iter().collect();
+                for (pos, chest, items) in t.bags {
+                    self.add_bag(pos, items, chest);
+                }
+            }
+            Err(e) => tracing::error!("reading chests: {e}"),
+        }
+    }
+
+    fn save_things(&self) {
+        let things = sim::SavedThings {
+            items: oc_core::ItemId::all().map(|i| i.def().name.to_string()).collect(),
+            chests: self.chests.iter().map(|(p, s)| (*p, s.clone())).collect(),
+            bags: self.bags.values().map(|b| (b.pos, b.chest, b.items.clone())).collect(),
+        };
+        match postcard::to_allocvec(&things) {
+            Ok(b) => self.storage.save_side(THINGS_FILE, b),
+            Err(e) => tracing::error!("saving chests: {e}"),
+        }
     }
 
     fn shutdown(&mut self) {
@@ -684,6 +783,7 @@ mod tests {
             worker_threads: 4,
             autosave_interval: Duration::from_secs(3600),
             game_mode: GameMode::Creative,
+            kind: WorldKind::Classic,
         }
     }
 

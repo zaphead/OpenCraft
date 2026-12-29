@@ -58,6 +58,18 @@ struct Globals {
     // Bounding sphere of the occluder boxes: centre relative to cam_floor, w: radius
     occ_sphere: vec4<f32>,
     occ: array<OccBox, 16>,
+    // x: sea level relative to the camera, y: storm 0..1, z: there is a sea
+    // (0/1), w: texture layer of falling water
+    sea: vec4<f32>,
+    // Haze start and end for the far island (x, y) and the sea (z, w)
+    sea_fog: vec4<f32>,
+    // x, z: lowest corner of the sea mask relative to cam_floor; w: water's
+    // texture layer
+    mask_min: vec4<i32>,
+    // x: radius and y: half height of the loaded chunks; z: overcast 0..1
+    loaded: vec4<f32>,
+    // The island's middle relative to the camera
+    far_origin: vec4<f32>,
 };
 
 // An oriented box that casts traced shadows (the player's body), as three
@@ -69,6 +81,7 @@ struct OccBox {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(8) var sea_mask: texture_2d<u32>;
 
 const NEAR: f32 = 0.05;
 
@@ -102,11 +115,14 @@ fn finish(c: vec3<f32>) -> vec3<f32> {
 
 fn fog_color(dir: vec3<f32>) -> vec3<f32> {
     if g.fog.w > 0.5 {
-        return vec3<f32>(0.07, 0.24, 0.42) * (0.25 + 0.75 * g.sun.w) * g.sky_zenith.w;
+        // As bright as the daylight that gets down here.
+        let day = min(dot(g.ambient.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * 2.2, 1.0);
+        let deep = exp(-clamp(g.sea.x, 0.0, 60.0) * vec3<f32>(0.06, 0.03, 0.02));
+        return vec3<f32>(0.07, 0.24, 0.42) * day * deep * g.sky_zenith.w;
     }
     // Horizon colour warmed towards the sun at dawn/dusk.
     let sun_amount = max(dot(normalize(dir), g.sun.xyz), 0.0);
-    let warm = vec3<f32>(1.0, 0.62, 0.35) * pow(sun_amount, 8.0) * (1.0 - g.sun.w) * 0.8;
+    let warm = vec3<f32>(1.0, 0.62, 0.35) * pow(sun_amount, 8.0) * (1.0 - g.sun.w) * 0.8 * smoothstep(-0.35, -0.05, g.sun.y);
     return (g.sky_horizon.rgb + warm) * g.sky_zenith.w;
 }
 
@@ -144,22 +160,34 @@ fn moon_disc(dir: vec3<f32>, phase: f32) -> vec3<f32> {
 }
 
 // Sky radiance seen along `dir` (normalised): gradient, sun, moon, stars.
-fn sky_color(dir: vec3<f32>) -> vec3<f32> {
+// The sky's gradient alone, without sun, moon or stars.
+fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let horizon = fog_color(dir);
     if g.fog.w > 0.5 {
         return horizon;
     }
     let up = max(dir.y, 0.0);
     var c = mix(horizon, g.sky_zenith.rgb * g.sky_zenith.w, pow(up, 0.55));
-    if dir.y < 0.0 {
+    // Over the sea the haze meets the water without an edge.
+    if dir.y < 0.0 && g.sea.z < 0.5 {
         c = horizon * (1.0 - min(-dir.y * 2.0, 0.35));
+    }
+    return c;
+}
+
+fn sky_color(dir: vec3<f32>) -> vec3<f32> {
+    var c = sky_base(dir);
+    if g.fog.w > 0.5 {
+        return c;
     }
     // Sun disc and glow: far brighter than the sky so it blooms in HDR.
     let hdr = g.params.y;
+    // Storm clouds hide all of it.
+    let clear = max(1.0 - g.loaded.z * 1.6, 0.0);
     let s = dot(dir, g.sun.xyz);
-    c += vec3<f32>(1.0, 0.95, 0.8) * smoothstep(0.9993, 0.9996, s) * mix(1.0, 24.0, hdr);
-    c += vec3<f32>(1.0, 0.8, 0.5) * pow(max(s, 0.0), 300.0) * mix(0.4, 2.0, hdr);
-    let night = 1.0 - g.sun.w;
+    c += vec3<f32>(1.0, 0.95, 0.8) * smoothstep(0.9993, 0.9996, s) * mix(1.0, 24.0, hdr) * clear;
+    c += vec3<f32>(1.0, 0.8, 0.5) * pow(max(s, 0.0), 300.0) * mix(0.4, 2.0, hdr) * clear;
+    let night = (1.0 - g.sun.w) * clear;
     let phase = g.sky_horizon.w;
     let moonlight = pow((1.0 + cos(phase * 6.2832)) * 0.5, 1.7);
     // Stars: more and brighter on dark nights, each its own brightness.
@@ -231,13 +259,34 @@ fn sky_gate(sky: f32) -> f32 {
     return smoothstep(0.0, 0.3, sky);
 }
 
+const MASK: i32 = 256;
+
+// The sea's surface at this column belongs to an enclosed space.
+fn sea_kept_out(rel: vec3<f32>) -> bool {
+    let c = vec2<i32>(floor(rel.xz + g.cam_frac.xz)) - g.mask_min.xz;
+    if any(c < vec2<i32>(0)) || any(c >= vec2<i32>(MASK)) {
+        return false;
+    }
+    return textureLoad(sea_mask, c, 0).r != 0u;
+}
+
+// Daylight left after passing through the sea above a point.
+fn sea_light(rel: vec3<f32>) -> vec3<f32> {
+    let depth = g.sea.x - rel.y;
+    if g.sea.z < 0.5 || depth <= 0.0 || sea_kept_out(rel) {
+        return vec3<f32>(1.0);
+    }
+    return exp(-depth * vec3<f32>(0.11, 0.05, 0.04));
+}
+
 // Incoming light (to be multiplied by albedo). `blk` is RGB flood light 0..1,
 // `point` already-weighted direct light from traced point lights, `kept` the
 // share of flood light they leave (1 for anything they don't reach: forward
-// shading, models, water).
-fn surface_light(n: vec3<f32>, sky: f32, blk: vec3<f32>, sun_vis: f32, point: vec3<f32>, kept: f32) -> vec3<f32> {
-    var l = g.ambient.rgb * light_curve(sky) * ambient_shade(n);
-    l += g.light_color.rgb * max(dot(n, g.light_dir.xyz), 0.0) * sun_vis;
+// shading, models, water). `water` is the daylight left by the sea above
+// (see `sea_light`).
+fn surface_light(n: vec3<f32>, sky: f32, blk: vec3<f32>, sun_vis: f32, point: vec3<f32>, kept: f32, water: vec3<f32>) -> vec3<f32> {
+    var l = g.ambient.rgb * light_curve(sky) * ambient_shade(n) * water;
+    l += g.light_color.rgb * max(dot(n, g.light_dir.xyz), 0.0) * sun_vis * water;
     l += light_curve3(blk) * g.ambient.w * kept * ambient_shade(n);
     l += point;
     // The brightness setting also lifts the darkest areas a little.

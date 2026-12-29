@@ -25,7 +25,7 @@ pub enum WorkResult {
     },
     Meshed {
         pos: ChunkPos,
-        mesh: MeshData,
+        mesh: Box<MeshData>,
         micros: u32,
     },
 }
@@ -72,7 +72,7 @@ impl Workers {
         let table = Arc::clone(&self.table);
         self.pool.spawn(move || {
             let t = Instant::now();
-            let mesh = mesher::mesh_chunk(&input, &table);
+            let mesh = Box::new(mesher::mesh_chunk(&input, &table));
             let micros = t.elapsed().as_micros() as u32;
             let _ = tx.send(WorkResult::Meshed { pos: input.pos, mesh, micros });
         });

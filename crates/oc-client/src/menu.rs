@@ -3,6 +3,7 @@
 //! itself and returns what the app should do.
 
 use oc_core::GameMode;
+use oc_server::WorldKind;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -25,6 +26,9 @@ pub struct WorldInfo {
     pub seed: u64,
     pub last_played: SystemTime,
     pub size_bytes: u64,
+    /// Made when the two places were laid out differently: new land won't
+    /// meet what was saved.
+    pub outdated: bool,
 }
 
 /// Worlds in `dir`, most recently played first. Unreadable folders are skipped.
@@ -41,7 +45,7 @@ pub fn list_worlds(dir: &Path) -> Vec<WorldInfo> {
             }
             let meta = oc_server::storage::read_level_meta(&dir).ok()?;
             let last_played = std::fs::metadata(dir.join("level.json")).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            Some(WorldInfo { name, size_bytes: dir_size(&dir), dir, seed: meta.seed, last_played })
+            Some(WorldInfo { name, size_bytes: dir_size(&dir), dir, seed: meta.seed, last_played, outdated: meta.outdated() })
         })
         .collect();
     out.sort_by(|a, b| b.last_played.cmp(&a.last_played).then_with(|| a.name.cmp(&b.name)));
@@ -151,6 +155,7 @@ pub struct CreateWorldScreen {
     name: TextEdit,
     seed: TextEdit,
     mode: GameMode,
+    kind: WorldKind,
     error: Option<String>,
     focused: bool,
 }
@@ -162,6 +167,7 @@ impl CreateWorldScreen {
             name: TextEdit::new(&name, 32),
             seed: TextEdit::new("", 32),
             mode: GameMode::Survival,
+            kind: WorldKind::TwoPlaces,
             error: None,
             focused: false,
         }
@@ -230,9 +236,10 @@ impl Screen {
 pub struct PlayRequest {
     pub name: String,
     pub dir: PathBuf,
-    /// Seed and mode apply only when the world is created.
+    /// Seed, mode and kind apply only when the world is created.
     pub seed: Option<u64>,
     pub mode: GameMode,
+    pub kind: WorldKind,
 }
 
 pub enum MenuAction {
@@ -296,7 +303,7 @@ fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAc
     if let Some(last) = last {
         let label = format!("Continue: {}", last.name);
         if g.button("continue", column(g, y, row), &label) {
-            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival });
+            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival, kind: WorldKind::TwoPlaces });
         }
         row += 1;
     }
@@ -347,20 +354,20 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
             }
             let name = g.fit(&world.name, 1.0, r.w - 8.0 * s);
             g.label(r.x + 4.0 * s, r.y + 5.0 * s, &name, gui::TEXT, 1.0);
-            let detail = format!(
-                "{}  -  {}  -  seed {}",
-                relative_time(world.last_played),
-                human_bytes(world.size_bytes),
-                world.seed
-            );
+            let when = relative_time(world.last_played);
+            let (detail, color) = if world.outdated {
+                (format!("Older map  -  {when}"), gui::WARN)
+            } else {
+                (format!("{when}  -  {}  -  seed {}", human_bytes(world.size_bytes), world.seed), gui::MUTED)
+            };
             let detail = g.fit(&detail, 1.0, r.w - 8.0 * s);
-            g.label(r.x + 4.0 * s, r.y + 16.0 * s, &detail, gui::MUTED, 1.0);
+            g.label(r.x + 4.0 * s, r.y + 16.0 * s, &detail, color, 1.0);
             if hover && g.input.mouse_pressed[0] {
                 let double = w.last_click.is_some_and(|(j, t)| j == i && t.elapsed().as_millis() < 400);
                 w.selected = Some(i);
                 w.last_click = Some((i, Instant::now()));
                 if double {
-                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
+                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival, kind: WorldKind::TwoPlaces });
                 }
             }
         }
@@ -372,7 +379,7 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
     let chosen = w.selected.and_then(|i| w.worlds.get(i)).cloned();
     if g.button_ex("play", l, "Play Selected World", chosen.is_some())
         && let Some(world) = &chosen {
-            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
+            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival, kind: WorldKind::TwoPlaces });
         }
     if g.button("create", r, "Create New World") {
         action = MenuAction::Push(Screen::CreateWorld(CreateWorldScreen::new(ctx.paths)));
@@ -445,6 +452,16 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
     };
     g.label(x, y, blurb, [110, 116, 128, 255], 1.0);
     y += 14.0 * s;
+    let (kind_label, blurb) = match c.kind {
+        WorldKind::TwoPlaces => ("World: Meadow and Sea", "A quiet meadow, and a drowned world far below"),
+        WorldKind::Classic => ("World: Classic", "Endless hills, caves and lakes"),
+    };
+    if g.button("world-kind", Rect::new(x, y, W * s, BUTTON_H * s), kind_label) {
+        c.kind = if c.kind == WorldKind::Classic { WorldKind::TwoPlaces } else { WorldKind::Classic };
+    }
+    y += (BUTTON_H + 2.0) * s;
+    g.label(x, y, blurb, [110, 116, 128, 255], 1.0);
+    y += 14.0 * s;
     if let Some(e) = &c.error {
         g.label_centered(g.w / 2.0, y, e, gui::ERROR, 1.0);
     }
@@ -464,6 +481,7 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
                     name,
                     seed: parse_seed(&c.seed.text),
                     mode: c.mode,
+                    kind: c.kind,
                 });
             }
             Err(e) => c.error = Some(e),
@@ -578,6 +596,9 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
         changed = true;
     }
     changed |= g.toggle("fps", cell(x1, y), "Show FPS", &mut st.show_fps);
+    y += row_h;
+    changed |= g.toggle("step", cell(x0, y), "Step Up Ledges", &mut st.auto_step);
+    changed |= g.toggle("guide", cell(x1, y), "Show Guide", &mut st.show_guide);
     y += row_h;
 
     let mut action = MenuAction::None;

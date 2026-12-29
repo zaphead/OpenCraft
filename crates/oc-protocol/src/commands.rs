@@ -166,6 +166,27 @@ fn build() -> Vec<CommandDef> {
                 z1.then(Node::coords(["x2", "y2", "z2"], |z2| z2.then(Node::arg("block", Block).exec())))
             })),
         },
+        CommandDef {
+            name: "sea",
+            aliases: &[],
+            help: "Query the sea, or set its weather",
+            root: Node::lit("sea")
+                .then(Node::lit("query").exec())
+                .then(Node::lit("calm").exec())
+                .then(Node::lit("storm").exec())
+                .then(Node::lit("flood").exec())
+                .then(Node::lit("tame").exec())
+                .then(Node::lit("raft").exec())
+                .then(Node::lit("level").then(Node::arg("height", Int { min: -8, max: 18 }).exec())),
+        },
+        CommandDef {
+            name: "goto",
+            aliases: &[],
+            help: "Teleport to one of the places",
+            root: ["meadow", "tower", "falls", "drain", "mill", "dam", "lighthouse", "lift"]
+                .into_iter()
+                .fold(Node::lit("goto"), |n, p| n.then(Node::lit(p).exec())),
+        },
         CommandDef { name: "seed", aliases: &[], help: "Show the world seed", root: Node::lit("seed").exec() },
         CommandDef {
             name: "say",

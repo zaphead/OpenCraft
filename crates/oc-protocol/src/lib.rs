@@ -12,10 +12,12 @@ use std::sync::Arc;
 
 use glam::{DVec3, IVec3};
 use oc_core::physics::{InputCmd, PlayerState};
+use oc_core::sea::{PocketId, SeaState};
+use oc_core::structure::{Kind, StructureId};
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -37,6 +39,12 @@ pub enum ClientMsg {
     /// Places the held item's block.
     PlaceBlock { seq: u32, pos: IVec3, block: BlockId },
     Inventory { seq: u32, action: InvAction },
+    /// Breaks a block of a raft or platform, by its cell in the structure.
+    BreakOn { seq: u32, structure: StructureId, cell: IVec3 },
+    /// Adds the held block to a raft or platform.
+    PlaceOn { seq: u32, structure: StructureId, cell: IVec3, block: BlockId },
+    /// Works a machine part: turns a crank, throws a switch, calls the lift.
+    Use { pos: IVec3 },
     SetViewDistance(ViewDistance),
     /// A chat line, broadcast to everyone.
     Chat(String),
@@ -55,6 +63,8 @@ pub enum ServerMsg {
         pitch: f32,
         view: ViewDistance,
         time: WorldTime,
+        /// A meadow above a sea, rather than classic terrain.
+        two_places: bool,
     },
     /// Sky heightmap for a column; always sent before the column's first chunk.
     Column { pos: ColumnPos, heights: Arc<[u8]> },
@@ -88,12 +98,96 @@ pub enum ServerMsg {
     DigProgress { player: PlayerId, pos: IVec3, stage: Option<u8> },
     /// Another player broke a block here (for particles and sound).
     BlockBroken { pos: IVec3, block: BlockId },
+    /// The sea's level and weather. Between these the client carries the
+    /// level on at `rate`.
+    Sea(SeaState),
+    /// An enclosed space with its own water, as runs of cells along x.
+    Pocket { id: PocketId, level: f64, lip: i32, runs: Vec<(IVec3, u16)> },
+    PocketLevels(Vec<(PocketId, f64)>),
+    PocketGone(PocketId),
+    /// A raft or platform appeared, or its blocks changed.
+    Structure { id: StructureId, kind: Kind, pos: DVec3, vel: f64, blocks: Vec<(IVec3, BlockId)> },
+    /// New height and vertical speed of structures that moved.
+    StructureMoves(Vec<(StructureId, f64, f64)>),
+    StructureGone(StructureId),
+    Vitals(Vitals),
+    /// You died; the bag with your things is where it happened.
+    Died { reason: String },
+    /// Blocks are about to give way.
+    Creak(Vec<IVec3>),
+    /// Blocks on their way down. They are gone from `from` already.
+    Falling(Vec<Fall>),
+    /// Machine parts that turn, in revolutions per second. Parts not named
+    /// stand still.
+    Turning(Vec<(IVec3, f32)>),
+    /// What there is to do next.
+    Goal(Goal),
     Disconnect { reason: String },
+}
+
+/// The next thing to do, going by where a player is and what still works.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Goal {
+    Explore,
+    Dive,
+    PumpRoom,
+    Winch,
+    Drain,
+    Free,
+}
+
+/// A block between two places.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fall {
+    pub from: IVec3,
+    pub to: IVec3,
+    pub block: BlockId,
+    /// How long it takes, in ticks.
+    pub ticks: u16,
+}
+
+/// How a player is doing. Each runs from 0 to 20.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Vitals {
+    pub health: f32,
+    pub food: f32,
+    pub air: f32,
+}
+
+impl Vitals {
+    pub const MAX: f32 = 20.0;
+    pub const FULL: Vitals = Vitals { health: Self::MAX, food: Self::MAX, air: Self::MAX };
+}
+
+impl Default for Vitals {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+/// Packs cells into runs along x.
+pub fn cell_runs(cells: impl IntoIterator<Item = IVec3>) -> Vec<(IVec3, u16)> {
+    let mut all: Vec<IVec3> = cells.into_iter().collect();
+    all.sort_unstable_by_key(|c| (c.y, c.z, c.x));
+    let mut runs: Vec<(IVec3, u16)> = Vec::new();
+    for c in all {
+        match runs.last_mut() {
+            Some((s, n)) if s.y == c.y && s.z == c.z && s.x + *n as i32 == c.x && *n < u16::MAX => *n += 1,
+            _ => runs.push((c, 1)),
+        }
+    }
+    runs
+}
+
+pub fn unpack_runs(runs: &[(IVec3, u16)]) -> impl Iterator<Item = IVec3> + '_ {
+    runs.iter().flat_map(|(s, n)| (0..*n as i32).map(move |i| *s + IVec3::X * i))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EntityKind {
     Item(ItemStack),
+    /// Somebody's things, or a chest that lost its footing.
+    Bag { chest: bool },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +342,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cells_pack_into_runs_and_back() {
+        let cells = [IVec3::new(3, 0, 0), IVec3::new(1, 0, 0), IVec3::new(2, 0, 0), IVec3::new(2, 1, 0), IVec3::new(5, 0, 0)];
+        let runs = cell_runs(cells);
+        assert_eq!(runs.len(), 3);
+        let mut back: Vec<IVec3> = unpack_runs(&runs).collect();
+        let mut want = cells.to_vec();
+        back.sort_by_key(|c| c.to_array());
+        want.sort_by_key(|c| c.to_array());
+        assert_eq!(back, want);
+    }
+
+    #[test]
     fn every_message_roundtrips_through_wire_codec() {
         let client = vec![
             ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "p".into(), view: ViewDistance::default() },
@@ -255,6 +361,9 @@ mod tests {
             ClientMsg::BreakBlock { seq: 1, pos: IVec3::new(-5, 70, 1_000_000) },
             ClientMsg::PlaceBlock { seq: 2, pos: IVec3::new(1, 2, 3), block: BlockId(4) },
             ClientMsg::StartDig { pos: IVec3::new(4, 5, 6) },
+            ClientMsg::BreakOn { seq: 4, structure: 2, cell: IVec3::new(-1, 0, 2) },
+            ClientMsg::PlaceOn { seq: 5, structure: 2, cell: IVec3::new(1, 1, 2), block: BlockId(9) },
+            ClientMsg::Use { pos: IVec3::new(1, -8, 0) },
             ClientMsg::AbortDig,
             ClientMsg::Inventory {
                 seq: 3,
@@ -278,6 +387,7 @@ mod tests {
                 pitch: -0.5,
                 view: ViewDistance::default(),
                 time: WorldTime { ticks: 5, day_length: 24000, tick_rate: 20 },
+                two_places: true,
             },
             ServerMsg::Column { pos: ColumnPos::new(-1, 2), heights: Arc::from(vec![1u8, 2, 3]) },
             ServerMsg::Chunk { pos: ChunkPos::new(1, -2, 3), data: Arc::from(vec![9u8; 100]) },
@@ -295,6 +405,17 @@ mod tests {
             ServerMsg::DigProgress { player: 2, pos: IVec3::ONE, stage: Some(4) },
             ServerMsg::BlockBroken { pos: IVec3::ONE, block: BlockId(2) },
             ServerMsg::Time(WorldTime { ticks: 1, day_length: 2, tick_rate: 20 }),
+            ServerMsg::Sea(SeaState { enabled: true, level: -1.5, rate: 0.03, storm: 0.5, ..Default::default() }),
+            ServerMsg::Pocket { id: 3, level: -8.0, lip: 4, runs: cell_runs([IVec3::ZERO, IVec3::X, IVec3::Y]) },
+            ServerMsg::PocketLevels(vec![(3, -7.5)]),
+            ServerMsg::PocketGone(3),
+            ServerMsg::Structure { id: 1, kind: Kind::Raft, pos: DVec3::ONE, vel: 0.1, blocks: vec![(IVec3::X, BlockId(9))] },
+            ServerMsg::StructureMoves(vec![(1, 2.5, -0.1)]),
+            ServerMsg::StructureGone(1),
+            ServerMsg::Vitals(Vitals { health: 12.5, ..Vitals::FULL }),
+            ServerMsg::Died { reason: "fell".into() },
+            ServerMsg::Creak(vec![IVec3::ONE]),
+            ServerMsg::EntitySpawn { id: 8, kind: EntityKind::Bag { chest: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::Disconnect { reason: "bye".into() },
         ];
         let mut buf = Vec::new();

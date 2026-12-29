@@ -9,6 +9,7 @@ oc-core.workspace = true
 glam.workspace = true
 rustc-hash.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

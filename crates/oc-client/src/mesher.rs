@@ -8,18 +8,26 @@
 //! Quad layout (4 × u32), block quads:
 //! * w0: origin x,y,z (6 bits each, 0..=32) | face (3) | width-1 (5) | height-1 (5) | liquid-top (1)
 //! * w1: AO per corner (4 × 2 bits) | texture layer (12) | diagonal flip (1) | fine = 0 (1) | emissive (1)
+//!   | tinted (1) | shuffled (1) | river (1)
 //!
-//! Fine quads (small shapes such as torches), in sixteenths of a block:
+//! Fine quads (small shapes such as torches, and plants), in sixteenths of a block:
 //! * w0: origin x,y,z (10 bits each, 0..=512)
 //! * w1: width-1 (4) | height-1 (4) | texture layer (12) | flip (1) | fine = 1 (1) | face (3) | emissive (1)
+//!   | back side (1) | texture by place in the block (1) | rooted (1) | tinted (1) | spill = 0 (1)
 //!
-//! Both: w2 = light of corners 0, 1 and w3 = corners 2, 3, 16 bits each
+//! Faces 6 and 7 are the two crossed sheets of a plant.
+//!
+//! Spill quads (running water, whose corners differ in height):
+//! * w0: cell x,y,z (5 bits each) | height of corners 0..=3 in sixteenths (4 bits each; 15 is a whole block)
+//! * w1: texture layer at 8 (12) | flip (1) | face at 22 (3) | spill = 1 at 30
+//!
+//! All: w2 = light of corners 0, 1 and w3 = corners 2, 3, 16 bits each
 //! (sky << 12 | red << 8 | green << 4 | blue).
 
 use std::sync::Arc;
 
 use oc_core::block::Shape;
-use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, Light, LightStorage, RenderLayer, local_index};
+use oc_core::{BlockId, BlockStorage, blocks, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, Light, LightStorage, RenderLayer, local_index};
 
 const N: i32 = CHUNK_SIZE;
 const P: i32 = N + 2;
@@ -39,16 +47,20 @@ pub fn unpack_emitter(e: Emitter) -> (glam::IVec3, BlockId) {
     (glam::IVec3::new((e & 31) as i32, ((e >> 5) & 31) as i32, ((e >> 10) & 31) as i32), BlockId((e >> 15) as u16))
 }
 
-/// Groups in upload order: six opaque face directions, cutout, translucent.
-pub const GROUP_COUNT: usize = 8;
+/// Groups in upload order: six opaque face directions, cutout, translucent,
+/// plants (cutout too, but not drawn far off).
+pub const GROUP_COUNT: usize = 9;
 pub const GROUP_CUTOUT: usize = 6;
 pub const GROUP_TRANSLUCENT: usize = 7;
+pub const GROUP_PLANTS: usize = 8;
 
 #[derive(Default)]
 pub struct MeshData {
     pub groups: [Vec<Quad>; GROUP_COUNT],
     /// Light sources, for the renderer's point lights.
     pub emitters: Vec<Emitter>,
+    /// Parts that may turn, drawn apart from the mesh (packed the same way).
+    pub turners: Vec<Emitter>,
 }
 
 impl MeshData {
@@ -77,15 +89,30 @@ pub struct BlockTable {
     cull_same: Vec<bool>,
     /// Texture layer per face direction.
     textures: Vec<[u16; 6]>,
+    /// `KEY_TINT | KEY_SHUFFLE | KEY_RIVER` per block, by whether it's a top face.
+    marks: Vec<[Key; 2]>,
+    /// Fine-quad flags that depend only on the block.
+    fine: Vec<u32>,
+    /// The side of grass that runs on down a slope.
+    grass_run: u16,
 }
 
 impl BlockTable {
     pub fn new(texture_layer: impl Fn(&str) -> u16) -> Self {
-        let mut t = BlockTable { layer: Vec::new(), kind: Vec::new(), cull_same: Vec::new(), textures: Vec::new() };
+        let mut t = BlockTable {
+            layer: Vec::new(),
+            kind: Vec::new(),
+            cull_same: Vec::new(),
+            textures: Vec::new(),
+            marks: Vec::new(),
+            fine: Vec::new(),
+            grass_run: texture_layer("grass_run"),
+        };
         for id in BlockId::all() {
             let d = id.def();
             t.layer.push(d.layer);
             t.kind.push(match d.layer {
+                _ if id.flow_depth().is_some() => KIND_SPILL,
                 _ if d.shape != Shape::Cube => KIND_MODEL,
                 RenderLayer::Invisible => KIND_INVISIBLE,
                 RenderLayer::Opaque => KIND_OPAQUE,
@@ -93,6 +120,14 @@ impl BlockTable {
                 RenderLayer::Translucent => 3,
             });
             t.cull_same.push(d.cull_same);
+            let green = id.is_leaves() && id != blocks::BLOSSOM_LEAVES || id == blocks::GRASS;
+            let tint = if green { KEY_TINT } else { 0 };
+            let ground = matches!(id, blocks::GRASS | blocks::DIRT | blocks::SAND | blocks::GRAVEL | blocks::SNOW | blocks::MUD | blocks::STONE);
+            let river = if id == blocks::RIVER { KEY_RIVER } else { 0 };
+            t.marks.push([tint | river, tint | river | if ground { KEY_SHUFFLE } else { 0 }]);
+            let whole = d.shape == Shape::Pad || id == blocks::LANTERN || id.is_slab();
+            let tinted = matches!(id, blocks::TALL_GRASS | blocks::FERN | blocks::LILY_PAD | blocks::REEDS);
+            t.fine.push((whole as u32) << 27 | (tinted as u32) << 29);
             t.textures.push(std::array::from_fn(|f| texture_layer(d.textures.for_face(f))));
         }
         t
@@ -125,6 +160,8 @@ const KIND_INVISIBLE: u8 = 0;
 const KIND_OPAQUE: u8 = 1;
 /// Small shapes: never hide neighbours, meshed separately as fine quads.
 const KIND_MODEL: u8 = 4;
+/// Running water: meshed separately, with sloping tops.
+const KIND_SPILL: u8 = 5;
 
 #[inline(always)]
 fn pidx(x: i32, y: i32, z: i32) -> usize {
@@ -190,7 +227,7 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
     let mut out = MeshData::default();
     // Fast exits for chunks that can't produce faces.
     let centre = input.blocks[13].as_ref().expect("centre chunk");
-    let has_special = centre.palette().iter().any(|b| b.def().emits() || b.def().shape != Shape::Cube);
+    let has_special = centre.palette().iter().any(|b| b.def().emits() || b.def().shape != Shape::Cube || b.flow_depth().is_some());
     if let Some(b) = centre.uniform()
         && !has_special
     {
@@ -240,15 +277,21 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
                     let ci = (row_base + u * u_off) as usize;
                     let kind = vol.kind[ci];
                     let mut key = 0u128;
-                    if kind != KIND_INVISIBLE && kind != KIND_MODEL {
+                    if kind != KIND_INVISIBLE && kind < KIND_MODEL {
                         let fi = (ci as i32 + normal_off) as usize;
                         let nk = vol.kind[fi];
                         let visible = match nk {
                             KIND_OPAQUE => false,
                             KIND_INVISIBLE | KIND_MODEL => true,
                             _ => {
-                                let b = vol.blocks[ci];
-                                !(vol.blocks[fi] == b && table.cull_same[b.0 as usize])
+                                let (b, n) = (vol.blocks[ci], vol.blocks[fi]);
+                                if b.is_water() {
+                                    // Water of any kind is one body, except
+                                    // where falls stand above a shallow run.
+                                    !n.is_water() || b == blocks::WATERFALL && n.flow_depth().is_some_and(|d| d < 7)
+                                } else {
+                                    !(n == b && table.cull_same[b.0 as usize])
+                                }
                             }
                         };
                         if visible {
@@ -281,13 +324,14 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
         }
     }
     if has_special {
-        special_blocks(&vol, table, &mut out);
+        special_blocks(input.pos, &vol, table, &mut out);
     }
     out
 }
 
 /// Emitters and small shapes (torches) of the centre chunk.
-fn special_blocks(vol: &Volume, table: &BlockTable, out: &mut MeshData) {
+fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut MeshData) {
+    let base = pos.origin();
     for y in 0..N {
         for z in 0..N {
             for x in 0..N {
@@ -297,11 +341,25 @@ fn special_blocks(vol: &Volume, table: &BlockTable, out: &mut MeshData) {
                 if def.emits() {
                     out.emitters.push(pack_emitter(x, y, z, b));
                 }
+                if vol.kind[ci] == KIND_SPILL {
+                    spill(vol, table, x, y, z, out);
+                    continue;
+                }
                 if vol.kind[ci] != KIND_MODEL {
+                    continue;
+                }
+                if crate::moving::turns_visibly(b) {
+                    out.turners.push(pack_emitter(x, y, z, b));
                     continue;
                 }
                 let l = vol.light[ci];
                 let tex = table.textures[b.0 as usize];
+                let flags = table.fine[b.0 as usize];
+                if def.shape == Shape::Cross {
+                    let stacked = vol.blocks[ci - P2 as usize] == b;
+                    cross(base.x + x, base.z + z, [x, y, z], tex[0], flags | (!stacked as u32) << 28, l, out);
+                    continue;
+                }
                 for &(lo, hi) in def.shape.boxes() {
                     for face in 0..6 {
                         let (axis, ua, va) = FACE_AXES[face];
@@ -326,13 +384,83 @@ fn special_blocks(vol: &Volume, table: &BlockTable, out: &mut MeshData) {
                         let h = (hi[va] - lo[va]) as u32;
                         let w0 = origin[0] | origin[1] << 10 | origin[2] << 20;
                         let emissive = def.emits() as u32;
-                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | emissive << 25;
+                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | emissive << 25 | flags;
                         let lw = l as u32 | (l as u32) << 16;
                         out.groups[GROUP_CUTOUT].push([w0, w1, lw, lw]);
                     }
                 }
             }
         }
+    }
+}
+
+/// A plant: two crossed sheets seen from both sides, a little off the
+/// middle of the block so rows of them don't line up.
+fn cross(wx: i32, wz: i32, cell: [i32; 3], tex: u16, flags: u32, l: Light, out: &mut MeshData) {
+    let h = (wx.wrapping_mul(0x2F0B_4C47) ^ wz.wrapping_mul(0x1B87_3593)) as u32;
+    let h = (h ^ (h >> 15)).wrapping_mul(0x85EB_CA6B) >> 8;
+    let off = [(h % 7) as i32 - 3, (h / 7 % 7) as i32 - 3];
+    let at = |c: i32, o: i32| (c * 16 + o).max(0) as u32;
+    let (x, y, z) = (at(cell[0], off[0]), at(cell[1], 0), at(cell[2], off[1]));
+    let lw = l as u32 | (l as u32) << 16;
+    for (face, z) in [(6u32, z), (7, z + 16)] {
+        for back in 0..2u32 {
+            let w0 = x | y << 10 | z << 20;
+            let w1 = 0xFF | (tex as u32) << 8 | 1 << 21 | face << 22 | back << 26 | flags;
+            out.groups[GROUP_PLANTS].push([w0, w1, lw, lw]);
+        }
+    }
+}
+
+/// Running water: its surface slopes between the levels of the cells that
+/// meet at each corner.
+fn spill(vol: &Volume, table: &BlockTable, x: i32, y: i32, z: i32, out: &mut MeshData) {
+    let ci = pidx(x, y, z);
+    let b = vol.blocks[ci];
+    let corner = |dx: i32, dz: i32| -> u32 {
+        let (mut sum, mut n, mut still) = (0, 0, false);
+        for (ox, oz) in [(dx - 1, dz - 1), (dx, dz - 1), (dx - 1, dz), (dx, dz)] {
+            let i = pidx(x + ox, y, z + oz);
+            let c = vol.blocks[i];
+            if c.is_water() {
+                if vol.blocks[i + P2 as usize].is_water() {
+                    return 15;
+                }
+                still |= c.flow_depth().is_none();
+                sum += c.flow_depth().unwrap_or(7) as u32 * 2;
+                n += 1;
+            } else if !vol.opaque[i] {
+                n += 1;
+            }
+        }
+        if still { 14 } else { (sum / n.max(1)).max(1) }
+    };
+    let h = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
+    let l = vol.light[ci] as u32;
+    let lw = l | l << 16;
+    let tex = table.textures[b.0 as usize][2] as u32;
+    let mut push = |face: usize, heights: [u32; 4]| {
+        let w0 = x as u32 | (y as u32) << 5 | (z as u32) << 10 | heights[0] << 15 | heights[1] << 19 | heights[2] << 23 | heights[3] << 27;
+        out.groups[GROUP_TRANSLUCENT].push([w0, tex << 8 | (face as u32) << 22 | 1 << 30, lw, lw]);
+    };
+    if !vol.blocks[ci + P2 as usize].is_water() {
+        push(2, std::array::from_fn(|k| {
+            let (du, dv) = corner_duv(2, k);
+            h[(du + dv * 2) as usize]
+        }));
+    }
+    for face in [0usize, 1, 4, 5] {
+        let d = oc_core::FACE_DIRS[face];
+        let n = pidx(x + d.x, y, z + d.z);
+        if vol.opaque[n] || vol.blocks[n].is_water() {
+            continue;
+        }
+        push(face, std::array::from_fn(|k| {
+            let (du, dv) = corner_duv(face, k);
+            // The two upper corners of this side, by where they stand.
+            let (cx, cz) = if face < 2 { ((face == 0) as i32, du) } else { (du, (face == 4) as i32) };
+            if dv == 0 { 0 } else { h[(cx + cz * 2) as usize] }
+        }));
     }
 }
 
@@ -345,6 +473,9 @@ fn special_blocks(vol: &Volume, table: &BlockTable, out: &mut MeshData) {
 // 87      mergeable (all corners equal)
 // 88      flip diagonal
 // 89      emissive
+// 90      tinted
+// 91      shuffled
+// 92      river
 // 127     present
 type Key = u128;
 const KEY_AO_SHIFT: u32 = 64;
@@ -354,6 +485,10 @@ const KEY_LAYER_SHIFT: u32 = 85;
 const KEY_MERGEABLE: Key = 1 << 87;
 const KEY_FLIP: Key = 1 << 88;
 const KEY_EMISSIVE: Key = 1 << 89;
+const KEY_TINT: Key = 1 << 90;
+const KEY_SHUFFLE: Key = 1 << 91;
+const KEY_RIVER: Key = 1 << 92;
+const KEY_MARKS: u32 = 90;
 const KEY_PRESENT: Key = 1 << 127;
 const LAYER_OPAQUE: u8 = 0;
 const LAYER_CUTOUT: u8 = 1;
@@ -415,13 +550,17 @@ fn face_key(
         light[k] = (avg(0) | avg(16) << 4 | avg(32) << 8 | avg(48) << 12) as Light;
     }
 
-    let tex = table.textures[b.0 as usize][face] as Key;
+    let mut tex = table.textures[b.0 as usize][face] as Key;
+    if b == blocks::GRASS && face != 2 && face != 3 && vol.blocks[front - P2 as usize] == b {
+        // A step in a grassy slope is grass all the way down.
+        tex = table.grass_run as Key;
+    }
     let layer_bits = match layer {
         RenderLayer::Cutout => LAYER_CUTOUT,
         RenderLayer::Translucent => LAYER_TRANSLUCENT,
         _ => LAYER_OPAQUE,
     } as Key;
-    let mut key = KEY_PRESENT | (tex << KEY_TEX_SHIFT) | (layer_bits << KEY_LAYER_SHIFT);
+    let mut key = table.marks[b.0 as usize][(face == 2) as usize] | KEY_PRESENT | (tex << KEY_TEX_SHIFT) | (layer_bits << KEY_LAYER_SHIFT);
     if b.def().emits() {
         key |= KEY_EMISSIVE;
     }
@@ -431,7 +570,7 @@ fn face_key(
     }
     if translucent && face != 3 {
         let above = cell + P2 as usize;
-        if vol.blocks[above] != b {
+        if !vol.blocks[above].is_water() {
             key |= KEY_LIQUID;
         }
     }
@@ -503,7 +642,8 @@ fn pack_quad(origin: [i32; 3], face: usize, w: i32, h: i32, key: Key) -> Quad {
     let tex = ((key >> KEY_TEX_SHIFT) & 0xFFF) as u32;
     let flip = ((key & KEY_FLIP) != 0) as u32;
     let emissive = ((key & KEY_EMISSIVE) != 0) as u32;
-    let w1 = ao | tex << 8 | flip << 20 | emissive << 22;
+    let marks = ((key >> KEY_MARKS) & 7) as u32;
+    let w1 = ao | tex << 8 | flip << 20 | emissive << 22 | marks << 23;
     let w2 = (key & 0xFFFF_FFFF) as u32;
     let w3 = ((key >> 32) & 0xFFFF_FFFF) as u32;
     [w0, w1, w2, w3]

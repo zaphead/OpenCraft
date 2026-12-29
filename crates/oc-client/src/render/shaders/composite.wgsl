@@ -81,7 +81,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if g.shadow.y < 0.5 {
         point = hand_light(rel, n);
     }
-    let l = surface_light(n, sky, flood.yzw, sun_vis, point, flood_share(dist));
+    let l = surface_light(n, sky, flood.yzw, sun_vis, point, flood_share(dist), sea_light(rel));
     var c = albedo.rgb * l;
     if albedo.a > 0.5 {
         c += emissive_glow(albedo.rgb);

@@ -46,7 +46,12 @@ pub(crate) struct Items {
 }
 
 impl Items {
-    fn random(&mut self) -> f64 {
+    pub fn new_id(&mut self) -> EntityId {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn random(&mut self) -> f64 {
         self.rng = self.rng.wrapping_add(1);
         (oc_worldgen::noise::splitmix64(self.rng) >> 11) as f64 / (1u64 << 53) as f64
     }
@@ -59,8 +64,7 @@ impl Items {
                 self.removed.push((oldest, None));
             }
         }
-        self.next_id += 1;
-        let id = self.next_id;
+        let id = self.new_id();
         self.map.insert(id, ItemEntity { body, stack, age, pickup_delay, sent_pos: body.pos, stack_changed: false });
         id
     }

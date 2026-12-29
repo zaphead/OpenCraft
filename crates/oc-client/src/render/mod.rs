@@ -20,6 +20,9 @@ pub mod arena;
 pub mod config;
 mod gpu;
 pub mod lights;
+mod nature_art;
+mod place_art;
+pub mod sea;
 pub mod textures;
 pub mod tool_art;
 mod timer;
@@ -39,11 +42,13 @@ use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::mesher::{GROUP_COUNT, GROUP_CUTOUT, GROUP_TRANSLUCENT, MeshData};
+use crate::far::FarIsland;
+use crate::mesher::{GROUP_COUNT, GROUP_CUTOUT, GROUP_PLANTS, GROUP_TRANSLUCENT, MeshData};
 use arena::{Alloc, QUAD_BYTES, QuadArena};
 pub use config::{LightingConfig, Preset, Shafts};
 use gpu::{GBUFFER_FORMATS, Layouts, Pipelines, Targets};
 use lights::{Emitters, PointLight};
+use sea::SeaRenderer;
 use timer::GpuTimer;
 pub use timer::MAX_PASSES;
 use ui::{UiBatch, UiVertex};
@@ -87,6 +92,11 @@ struct Globals {
     height_min: [i32; 4],
     occ_sphere: [f32; 4],
     occ: [[[f32; 4]; 3]; MAX_OCCLUDERS],
+    sea: [f32; 4],
+    sea_fog: [f32; 4],
+    mask_min: [i32; 4],
+    loaded: [f32; 4],
+    far_origin: [f32; 4],
 }
 
 /// Most boxes that cast traced shadows (see `occluded` in common.wgsl).
@@ -259,12 +269,16 @@ pub struct SkyParams {
     /// Lunar cycle position (0 = full, 0.5 = new) and the light it gives.
     pub moon_phase: f32,
     pub moonlight: f32,
+    /// How golden the sunlight is, 0..1.
+    pub golden: f32,
+    /// Storm cloud cover, 0..1.
+    pub overcast: f32,
 }
 
 /// The outlined block: its position and the box (in block-local units).
 #[derive(Clone, Copy, Debug)]
 pub struct Selection {
-    pub block: IVec3,
+    pub origin: DVec3,
     pub min: Vec3,
     pub max: Vec3,
 }
@@ -279,6 +293,11 @@ pub struct FrameInput<'a> {
     pub world: Option<&'a VoxelWorld>,
     /// A light-emitting block held in the hand.
     pub held_light: Option<HeldLight>,
+    pub sea: Option<sea::SeaFrame<'a>>,
+    /// The island as seen from beyond the loaded chunks.
+    pub far: Option<&'a FarIsland>,
+    /// Radius and half height of what is loaded around the camera.
+    pub loaded: Vec3,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -403,12 +422,13 @@ impl TerrainCtx<'_> {
         }
     }
 
-    fn draw_translucent(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline, stats: &mut RenderStats) {
+    fn draw_translucent(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline, depth: &wgpu::BindGroup, stats: &mut RenderStats) {
         if self.draws.translucent.is_empty() {
             return;
         }
         pass.set_pipeline(pipeline);
         pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_bind_group(2, depth, &[]);
         let mut bound = usize::MAX;
         for (_, page, d) in &self.draws.translucent {
             if *page != bound {
@@ -499,6 +519,9 @@ pub struct Renderer {
     line_vertices: wgpu::Buffer,
     voxels: VoxelGrid,
     emitters: Emitters,
+    sea: SeaRenderer,
+    /// Texture layers of falling and still water.
+    water_layers: [u16; 2],
     timer: Option<GpuTimer>,
     arena: QuadArena,
     meshes: FxHashMap<ChunkPos, ChunkMesh>,
@@ -669,6 +692,7 @@ impl Renderer {
         let indirect = GrowBuffer::new(&device, "indirect draws", wgpu::BufferUsages::INDIRECT, 256 * 1024);
         let point_buf = GrowBuffer::new(&device, "point lights", wgpu::BufferUsages::STORAGE, 64 * std::mem::size_of::<PointLight>() as u64);
         let voxels = VoxelGrid::new(&device, lighting.traces());
+        let sea = SeaRenderer::new(&device);
         let ui_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui"),
             layout: &layouts.ui,
@@ -700,7 +724,7 @@ impl Renderer {
         let ui_indices = GrowBuffer::new(&device, "ui indices", wgpu::BufferUsages::INDEX, 32 * 1024);
         let model_instances = GrowBuffer::new(&device, "model instances", wgpu::BufferUsages::VERTEX, 64 * 1024);
         let box_instances = GrowBuffer::new(&device, "box instances", wgpu::BufferUsages::VERTEX, 16 * 1024);
-        let globals_bg = globals_bind_group(&device, &layouts, &globals_buf, &block_view, &block_sampler, &offsets.buffer, &voxels, &point_buf.buffer);
+        let globals_bg = globals_bind_group(&device, &layouts, &globals_buf, &block_view, &block_sampler, &offsets.buffer, &voxels, &point_buf.buffer, &sea.mask_view);
 
         Ok(Self {
             surface,
@@ -732,6 +756,8 @@ impl Renderer {
             line_vertices,
             voxels,
             emitters: Emitters::default(),
+            sea,
+            water_layers: [textures.layer("waterfall"), textures.layer("water")],
             timer,
             arena,
             meshes: FxHashMap::default(),
@@ -814,6 +840,7 @@ impl Renderer {
             &self.offsets.buffer,
             &self.voxels,
             &self.point_buf.buffer,
+            &self.sea.mask_view,
         );
     }
 
@@ -891,19 +918,35 @@ impl Renderer {
             }
         }
         let surface_tex = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => t,
+            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
                 self.surface.configure(&self.device, &self.config);
-                t
+                Some(t)
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 return Ok(stats);
             }
+            // Nothing to show it on, but a screenshot can still be taken.
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded if self.screenshot.is_some() => None,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(stats),
             wgpu::CurrentSurfaceTexture::Validation => anyhow::bail!("surface validation error"),
         };
-        let view = surface_tex.texture.create_view(&Default::default());
+        let output = match &surface_tex {
+            Some(t) => t.texture.clone(),
+            None => self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("offscreen"),
+                size: wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            }),
+        };
+        let view = output.create_view(&Default::default());
 
         // --- camera -------------------------------------------------------------
         let cam = &frame.camera;
@@ -960,6 +1003,15 @@ impl Renderer {
             Shafts::Low => 8.0,
             Shafts::High => 16.0,
         };
+        let sea_level = frame.sea.as_ref().map_or(f64::NEG_INFINITY, |s| s.level);
+        let sea_above = cam.pos.y - sea_level;
+        let plane_fog = sea::sea_fog((sky.fog_start, sky.fog_end), if frame.sea.is_some() { sea_above } else { 0.0 });
+        let mask_min = frame.sea.as_ref().map_or(IVec3::ZERO, |s| s.mask_min - cam_floor);
+        // Without height data to tell what's covered, rain only falls when
+        // the camera is out in it.
+        let in_open = self.voxels.active || frame.world.and_then(|w| w.light(cam_floor)).is_none_or(|l| oc_core::light_sky(l) >= 14);
+        let rain = if in_open && !sky.underwater { smoothstep(0.35, 0.9, sky.overcast) } else { 0.0 };
+        self.sea.update(&self.device, &self.queue, frame.sea.as_ref(), frame.far, rain);
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -1000,6 +1052,16 @@ impl Renderer {
             ],
             occ_sphere,
             occ,
+            sea: [
+                if frame.sea.is_some() { -sea_above as f32 } else { -1e6 },
+                frame.sea.as_ref().map_or(0.0, |s| s.storm),
+                if frame.sea.is_some() { 1.0 } else { 0.0 },
+                self.water_layers[0] as f32,
+            ],
+            sea_fog: [150.0, 1400.0, plane_fog.0, plane_fog.1],
+            mask_min: [mask_min.x, 0, mask_min.z, self.water_layers[1] as i32],
+            loaded: frame.loaded.with_z(sky.overcast).extend(0.0).to_array(),
+            far_origin: sea::far_origin(cam.pos).extend(0.0).to_array(),
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         if cfg.hdr && (!cfg.auto_exposure || self.exposure_reset) {
@@ -1025,12 +1087,14 @@ impl Renderer {
             }
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        // How far off grass and flowers are drawn.
+        let plants = if cfg.sun_shadows { 180.0 } else { 90.0 };
         for &(_, pos) in &visible {
             let mesh = &self.meshes[&pos];
             let rel = (pos.origin().as_dvec3() - cam.pos).as_vec3();
             let max = rel + Vec3::splat(size);
             let slot = offsets.len() as u32;
-            offsets.push([rel.x, rel.y, rel.z, 0.0]);
+            offsets.push([rel.x, rel.y, rel.z, plants]);
             stats.visible_chunks += 1;
             // A face direction is only visible from its front side.
             let dir_visible = [max.x - size < 0.0, rel.x + size > 0.0, max.y - size < 0.0, rel.y + size > 0.0, max.z - size < 0.0, rel.z + size > 0.0];
@@ -1041,6 +1105,10 @@ impl Renderer {
                 }
             }
             push_draws(&mut draws.cutout[page], mesh.group(GROUP_CUTOUT), slot, &mut stats);
+            // The nearest corner decides, so none vanish before they've shrunk.
+            if rel.max(-max).max(Vec3::ZERO).length() < plants {
+                push_draws(&mut draws.cutout[page], mesh.group(GROUP_PLANTS), slot, &mut stats);
+            }
             let (start, count) = mesh.group(GROUP_TRANSLUCENT);
             if count > 0 {
                 let mut v = Vec::new();
@@ -1071,7 +1139,7 @@ impl Renderer {
 
         // --- selection box -----------------------------------------------------
         if let Some(sel) = &frame.selection {
-            let base = (sel.block.as_dvec3() - cam.pos).as_vec3();
+            let base = (sel.origin - cam.pos).as_vec3();
             let v = selection_lines(base + sel.min - Vec3::splat(0.002), base + sel.max + Vec3::splat(0.002));
             self.queue.write_buffer(&self.line_vertices, 0, bytemuck::cast_slice(&v));
         }
@@ -1124,6 +1192,8 @@ impl Renderer {
         let q_light = cfg.deferred().then(|| reserve("light pass")).flatten();
         let q_composite = cfg.deferred().then(|| reserve("composite")).flatten();
         let q_over = cfg.deferred().then(|| reserve("models+water")).flatten();
+        let wet = self.sea.active() || !terrain.draws.translucent.is_empty();
+        let q_sea = wet.then(|| reserve("sea")).flatten();
         let q_shafts = p.shafts.is_some().then(|| reserve("light shafts")).flatten();
         let q_bloom = (cfg.bloom || cfg.auto_exposure).then(|| reserve("bloom+exposure")).flatten();
         let q_tonemap = cfg.hdr.then(|| reserve("tonemap")).flatten();
@@ -1134,7 +1204,7 @@ impl Renderer {
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let scene_view = t.hdr.as_ref().map_or(&view, |h| &h.view);
-        let keep_depth = cfg.deferred() || p.shafts.is_some();
+        let keep_depth = cfg.deferred() || p.shafts.is_some() || wet;
         let depth_store = if keep_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
 
         if let (Some(d), Some(g), Some(lbg), Some(cbg)) = (&p.deferred, &t.gbuffer, &t.light_pass_bg, &t.composite_bg) {
@@ -1195,8 +1265,10 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 overlays.draw_models(&mut pass, p, &mut stats);
-                terrain.draw_translucent(&mut pass, &p.translucent, &mut stats);
-                overlays.draw_lines(&mut pass, p);
+                self.sea.draw_far(&mut pass, p);
+                if !wet {
+                    overlays.draw_lines(&mut pass, p);
+                }
             }
         } else {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1216,7 +1288,33 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             terrain.draw(&mut pass, &p.opaque, &p.cutout, &mut stats);
             overlays.draw_models(&mut pass, p, &mut stats);
-            terrain.draw_translucent(&mut pass, &p.translucent, &mut stats);
+            self.sea.draw_far(&mut pass, p);
+            if !wet {
+                overlays.draw_lines(&mut pass, p);
+            }
+        }
+        if wet {
+            // Water looks through to the depth behind it, so the depth buffer
+            // is only read from here on.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sea"),
+                color_attachments: &[color(scene_view, wgpu::LoadOp::Load)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth.view, depth_ops: None, stencil_ops: None }),
+                timestamp_writes: rts(q_sea, true, true),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            // Nothing here writes depth, so the further surface goes first:
+            // the sea seen from above it, falls and rivers seen from below.
+            let above = sea_above > 0.0;
+            if self.sea.active() && above {
+                self.sea.draw_water(&mut pass, p, &t.depth_bg);
+            }
+            terrain.draw_translucent(&mut pass, &p.translucent, &t.depth_bg, &mut stats);
+            if self.sea.active() && !above {
+                self.sea.draw_water(&mut pass, p, &t.depth_bg);
+            }
             overlays.draw_lines(&mut pass, p);
         }
 
@@ -1334,7 +1432,7 @@ impl Renderer {
                 mapped_at_creation: false,
             });
             encoder.copy_texture_to_buffer(
-                surface_tex.texture.as_image_copy(),
+                output.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
                     buffer: &buf,
                     layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
@@ -1361,7 +1459,9 @@ impl Renderer {
                 tracing::info!(path = %path.display(), preset = self.lighting.preset.label(), gpu = gpu.unwrap_or_default(), "screenshot saved");
             }
         }
-        self.queue.present(surface_tex);
+        if let Some(t) = surface_tex {
+            self.queue.present(t);
+        }
         let _ = self.device.poll(wgpu::PollType::Poll);
         Ok(stats)
     }
@@ -1428,6 +1528,8 @@ fn light_environment(sky: &SkyParams) -> LightEnv {
     // Full moon: enough to find your way; a new moon gives none at all.
     let moon = Vec3::new(0.06, 0.07, 0.1) * moon_k * sky.moonlight;
     let (dir, color) = if s >= 0.0 { (sky.sun_dir, sun) } else { (-sky.sun_dir, moon) };
+    let gold = Vec3::ONE.lerp(Vec3::new(1.10, 0.94, 0.70), if s >= 0.0 { sky.golden } else { 0.0 });
+    let color = color * gold * (1.0 - sky.overcast * 0.9);
     // Ambient follows the sky's colour, part-desaturated. At night that's
     // the moonlit sky, down to faint starlight under a new moon.
     let sky_avg = sky.zenith * 0.6 + sky.horizon * 0.4;
@@ -1453,6 +1555,7 @@ fn globals_bind_group(
     offsets: &wgpu::Buffer,
     voxels: &VoxelGrid,
     points: &wgpu::Buffer,
+    mask: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("globals"),
@@ -1466,6 +1569,7 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&voxels.bricks_view) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&voxels.heights_view) },
             wgpu::BindGroupEntry { binding: 7, resource: points.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(mask) },
         ],
     })
 }

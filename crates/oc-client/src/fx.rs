@@ -122,6 +122,17 @@ pub fn extrude(rgba: &[u8], depth: &[f32; 256]) -> Vec<ItemVoxel> {
         .collect()
 }
 
+/// A small-part block's own boxes as an item model.
+fn part_model(b: BlockId, layer: u16) -> ItemModel {
+    let voxels = b.def().shape.boxes().iter().map(|(lo, hi)| {
+        let (l, h) = (lo.map(|v| v as f32 / 16.0), hi.map(|v| v as f32 / 16.0));
+        let (l, h) = (Vec3::from(l), Vec3::from(h));
+        let (y0, y1) = (16 - hi[1] as u32, 16 - lo[1] as u32);
+        ItemVoxel { center: (l + h) * 0.5 - 0.5, half: (h - l) * 0.5, rect: lo[0] as u32 | y0 << 5 | (hi[0] as u32) << 10 | y1 << 15 }
+    });
+    ItemModel { layer, voxels: voxels.collect(), emissive: false, hold: Hold::Flat, grip: Vec3::ZERO, tip: Vec3::ZERO }
+}
+
 /// A sprite's grip (three pixels up from its lowest row, the centre of
 /// that row's pixels) and tip (the centre of its top row), in item space.
 fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
@@ -171,6 +182,8 @@ impl ItemArt {
                 // upright profiles, thicker at the head; materials are flat.
                 let (layer, depth, emissive, hold) = match i.block() {
                     Some(b) if b.def().shape == Shape::Cube => return ItemModel::default(),
+                    Some(b) if matches!(b.def().shape, Shape::Model(_)) => return part_model(b, t.layer(b.def().textures.side)),
+                    Some(b) if b.def().shape.is_flat() => (t.layer(b.def().textures.side), [1.0; 256], false, Hold::Flat),
                     Some(b) => (t.layer(b.def().textures.side), [2.0; 256], b.def().emission.iter().any(|&e| e > 0), Hold::Handle),
                     None => match tool_art::by_icon(i.def().texture) {
                         Some(tool) => (t.layer(tool.model), tool.depth(), false, Hold::Handle),
@@ -202,6 +215,8 @@ impl ItemArt {
     /// cubes, everything else as its flat sprite.
     pub fn icon(&self, ui: &mut UiBatch, x: f32, y: f32, size: f32, item: ItemId, alpha: u8) {
         match item.block() {
+            Some(b) if matches!(b.def().shape, Shape::Model(_)) => self.part_icon(ui, x, y, size, b, alpha),
+            Some(b) if b.def().shape.is_flat() => ui.icon(x, y, size, self.faces(b)[2], [255, 255, 255, alpha]),
             Some(b) => {
                 let [top, _, side] = self.faces(b);
                 let (cx, s) = (x + size / 2.0, size);
@@ -227,6 +242,31 @@ impl ItemArt {
                 );
             }
             None => ui.icon(x, y, size, self.sprite(item), [255, 255, 255, alpha]),
+        }
+    }
+
+    /// A machine part or plant from the same angle as the cubes: the three
+    /// near faces of each of its boxes, back to front.
+    fn part_icon(&self, ui: &mut UiBatch, x: f32, y: f32, size: f32, b: BlockId, alpha: u8) {
+        let [top, _, side] = self.faces(b);
+        let at = |p: [u8; 3]| {
+            let [a, h, c] = p.map(|v| v as f32 / 16.0);
+            [x + size * (0.5 + (a - c) * 0.5), y + size * (0.5 + (a + c) * 0.25 - h * 0.5)]
+        };
+        let mut boxes = b.def().shape.boxes().to_vec();
+        boxes.sort_by_key(|(lo, hi)| (0..3).map(|i| lo[i] as i32 + hi[i] as i32).sum::<i32>());
+        for (l, h) in boxes {
+            let uv = |w: u8, t: u8| {
+                let (w, t) = (w as f32 / 16.0, t as f32 / 16.0);
+                [[0.0, 0.0], [w, 0.0], [w, t], [0.0, t]]
+            };
+            let (w, t, d) = (h[0] - l[0], h[1] - l[1], h[2] - l[2]);
+            let up = [[l[0], h[1], l[2]], [h[0], h[1], l[2]], [h[0], h[1], h[2]], [l[0], h[1], h[2]]].map(at);
+            ui.textured_quad(up, uv(w, d), [255, 255, 255, alpha], top);
+            let left = [[l[0], h[1], h[2]], [h[0], h[1], h[2]], [h[0], l[1], h[2]], [l[0], l[1], h[2]]].map(at);
+            ui.textured_quad(left, uv(w, t), [200, 200, 200, alpha], side);
+            let right = [[h[0], h[1], h[2]], [h[0], h[1], l[2]], [h[0], l[1], l[2]], [h[0], l[1], h[2]]].map(at);
+            ui.textured_quad(right, uv(d, t), [158, 158, 158, alpha], side);
         }
     }
 
@@ -392,9 +432,9 @@ fn push_item(out: &mut ModelBatch, art: &ItemArt, stack: &ItemStack, pos: DVec3,
 }
 
 /// Crack overlay for a block being mined (`stage` 0..=9).
-pub fn push_crack(out: &mut ModelBatch, art: &ItemArt, pos: IVec3, stage: u8, eye: DVec3) {
+pub fn push_crack(out: &mut ModelBatch, art: &ItemArt, pos: DVec3, stage: u8, eye: DVec3) {
     let layer = art.cracks[(stage as usize).min(CRACK_STAGES - 1)];
-    let center = (pos.as_dvec3() + DVec3::splat(0.5) - eye).as_vec3();
+    let center = (pos + DVec3::splat(0.5) - eye).as_vec3();
     out.cracks.push(ModelInstance {
         center: center.to_array(),
         size: 0.5025,
@@ -509,6 +549,25 @@ impl Particles {
                 size: 0.03 + self.rand() * 0.03,
                 layer,
                 uv,
+            };
+            self.push(p);
+        }
+    }
+
+    /// Drops thrown up from a round patch of water.
+    pub fn spray(&mut self, center: DVec3, radius: f64, art: &ItemArt) {
+        let layer = art.faces(oc_core::blocks::SNOW)[0];
+        for _ in 0..2 {
+            let (a, r) = (self.rand() * std::f32::consts::TAU, self.rand().sqrt());
+            let out = Vec3::new(a.cos(), 0.0, a.sin()) * r;
+            let p = Particle {
+                pos: center + out.as_dvec3() * radius + DVec3::Y * 0.2,
+                vel: out * 2.5 + Vec3::Y * (3.0 + self.rand() * 5.0),
+                age: 0.0,
+                life: 0.7 + self.rand() * 0.6,
+                size: 0.06 + self.rand() * 0.10,
+                layer,
+                uv: self.patch(),
             };
             self.push(p);
         }

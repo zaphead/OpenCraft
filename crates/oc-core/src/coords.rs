@@ -3,8 +3,11 @@
 //! * Block coordinates are `IVec3` world positions of individual voxels.
 //! * The world is split into cubic chunks of `CHUNK_SIZE`³ voxels in all three
 //!   dimensions, so the world is unbounded vertically as well as horizontally.
-//! * A *column* is the infinite vertical stack of chunks sharing an (x, z)
-//!   chunk coordinate. Columns carry the sky-light heightmap.
+//! * A *column* is a vertical stack of chunks sharing an (x, z) chunk
+//!   coordinate and a *layer*. Columns carry the sky-light heightmap. The
+//!   world has two layers, one per place: everything from [`UPPER_LAYER_Y`]
+//!   up (the meadow) and everything below it (the sea). Each has its own
+//!   sky, so a floating island doesn't black out the world beneath it.
 
 use glam::{IVec2, IVec3};
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,10 @@ pub const CHUNK_SIZE: i32 = 1 << CHUNK_BITS;
 pub const CHUNK_MASK: i32 = CHUNK_SIZE - 1;
 pub const CHUNK_AREA: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
 pub const CHUNK_VOLUME: usize = CHUNK_AREA * CHUNK_SIZE as usize;
+
+/// Lowest block y of the upper layer.
+pub const UPPER_LAYER_Y: i32 = 512;
+const UPPER_LAYER_CHUNK_Y: i32 = UPPER_LAYER_Y >> CHUNK_BITS;
 
 /// The six axis-aligned face directions, in a fixed order used throughout
 /// the engine (meshing, lighting, culling).
@@ -49,7 +56,7 @@ impl ChunkPos {
 
     #[inline]
     pub fn column(self) -> ColumnPos {
-        ColumnPos(IVec2::new(self.0.x, self.0.z))
+        ColumnPos(IVec2::new(self.0.x, self.0.z), (self.0.y >= UPPER_LAYER_CHUNK_Y) as u8)
     }
 
     #[inline]
@@ -65,17 +72,31 @@ impl ChunkPos {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
-pub struct ColumnPos(pub IVec2);
+pub struct ColumnPos(pub IVec2, pub u8);
 
 impl ColumnPos {
+    /// A column of the lower layer.
     #[inline]
     pub const fn new(x: i32, z: i32) -> Self {
-        Self(IVec2::new(x, z))
+        Self(IVec2::new(x, z), 0)
     }
 
+    /// The column holding a block position.
     #[inline]
-    pub fn from_block(x: i32, z: i32) -> Self {
-        Self(IVec2::new(x >> CHUNK_BITS, z >> CHUNK_BITS))
+    pub fn from_block(x: i32, y: i32, z: i32) -> Self {
+        Self(IVec2::new(x >> CHUNK_BITS, z >> CHUNK_BITS), (y >= UPPER_LAYER_Y) as u8)
+    }
+
+    /// Lowest chunk y in this column's layer.
+    #[inline]
+    pub const fn min_chunk_y(self) -> i32 {
+        if self.1 == 0 { i32::MIN } else { UPPER_LAYER_CHUNK_Y }
+    }
+
+    /// Highest chunk y in this column's layer.
+    #[inline]
+    pub const fn max_chunk_y(self) -> i32 {
+        if self.1 == 0 { UPPER_LAYER_CHUNK_Y - 1 } else { i32::MAX }
     }
 
     #[inline]
@@ -127,6 +148,16 @@ mod tests {
         let (c, i) = split_block(IVec3::new(-1, 5, -32));
         assert_eq!(c, ChunkPos::new(-1, 0, -1));
         assert_eq!(local_xyz(i), (31, 5, 0));
+    }
+
+    #[test]
+    fn layers_split_columns() {
+        let low = ColumnPos::from_block(5, UPPER_LAYER_Y - 1, 5);
+        let high = ColumnPos::from_block(5, UPPER_LAYER_Y, 5);
+        assert_ne!(low, high);
+        assert_eq!(ChunkPos::from_block(IVec3::new(5, UPPER_LAYER_Y - 1, 5)).column(), low);
+        assert_eq!(ChunkPos::from_block(IVec3::new(5, UPPER_LAYER_Y, 5)).column(), high);
+        assert_eq!((low.max_chunk_y() + 1, high.min_chunk_y()), (16, 16));
     }
 
     #[test]

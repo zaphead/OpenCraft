@@ -3,21 +3,79 @@
 //! The client keeps one of these as its replica of the server's world. Block
 //! data is reference counted so mesh jobs can snapshot chunks without copying.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use glam::IVec3;
+use glam::{DVec3, IVec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::light::{self, LightChanges};
+use crate::sea::Sea;
+use crate::structure::{Structure, StructureId};
 use crate::{
-    BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, LightStorage, column_index,
-    split_block,
+    BlockId, BlockStorage, CHUNK_AREA, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, LightStorage, blocks,
+    column_index, split_block,
 };
 
 /// Read access to blocks for physics and raycasts. `None` means the chunk is
 /// not loaded; callers decide how to treat unknown space.
 pub trait BlockAccess {
     fn block(&self, p: IVec3) -> Option<BlockId>;
+
+    /// Height of the water in a cell, or negative infinity if it's dry.
+    /// Compare with the cell's floor: the sea may stand partway up it.
+    fn water_top(&self, p: IVec3) -> f64 {
+        match self.block(p) {
+            Some(b) if b.is_water() => p.y as f64 + b.water_depth(),
+            _ => f64::NEG_INFINITY,
+        }
+    }
+
+    /// Velocity of moving water at a point.
+    fn current(&self, p: DVec3) -> DVec3 {
+        block_flow(self, p)
+    }
+
+    /// Moving block groups to collide with.
+    fn structures(&self) -> &FxHashMap<StructureId, Structure> {
+        static NONE: OnceLock<FxHashMap<StructureId, Structure>> = OnceLock::new();
+        NONE.get_or_init(FxHashMap::default)
+    }
+}
+
+/// Rivers run from the island's middle to its edge, falls go straight down,
+/// and spilled water runs towards wherever it's shallower.
+pub fn block_flow(world: &(impl BlockAccess + ?Sized), p: DVec3) -> DVec3 {
+    let c = p.floor().as_ivec3();
+    match world.block(c) {
+        Some(b) if b.flow_depth().is_some() => {
+            let here = b.water_depth();
+            let mut run = DVec3::ZERO;
+            for d in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+                if let Some(n) = world.block(c + d)
+                    && !n.def().solid
+                {
+                    run += d.as_dvec3() * (here - n.water_depth());
+                }
+            }
+            run.normalize_or_zero() * 1.6
+        }
+        Some(blocks::RIVER) => DVec3::new(p.x, 0.0, p.z).normalize_or_zero() * 1.4,
+        Some(blocks::WATERFALL) => DVec3::NEG_Y * 14.0,
+        _ => DVec3::ZERO,
+    }
+}
+
+/// Water of a world with a sea: blocks of water, or the sea and its pockets.
+#[inline]
+pub fn water_top_with_sea(block: Option<BlockId>, sea: &Sea, p: IVec3) -> f64 {
+    match block {
+        Some(b) if b.is_water() => p.y as f64 + b.water_depth(),
+        Some(b) if !b.holds_water() => {
+            let top = sea.surface(p);
+            if top > p.y as f64 { top } else { f64::NEG_INFINITY }
+        }
+        _ => f64::NEG_INFINITY,
+    }
 }
 
 pub struct ChunkData {
@@ -44,6 +102,8 @@ pub struct ColumnData {
 pub struct VoxelWorld {
     pub chunks: FxHashMap<ChunkPos, ChunkData>,
     pub columns: FxHashMap<ColumnPos, ColumnData>,
+    pub sea: Sea,
+    pub structures: FxHashMap<StructureId, Structure>,
 }
 
 impl BlockAccess for VoxelWorld {
@@ -51,6 +111,18 @@ impl BlockAccess for VoxelWorld {
     fn block(&self, p: IVec3) -> Option<BlockId> {
         let (c, i) = split_block(p);
         self.chunks.get(&c).map(|ch| ch.blocks.get(i))
+    }
+
+    fn water_top(&self, p: IVec3) -> f64 {
+        water_top_with_sea(self.block(p), &self.sea, p)
+    }
+
+    fn current(&self, p: DVec3) -> DVec3 {
+        block_flow(self, p) + self.sea.current(p)
+    }
+
+    fn structures(&self) -> &FxHashMap<StructureId, Structure> {
+        &self.structures
     }
 }
 
@@ -64,8 +136,9 @@ impl VoxelWorld {
         self.chunks.get(&c).map(|ch| ch.light.get(i))
     }
 
-    pub fn column_top(&self, x: i32, z: i32) -> Option<i32> {
-        let col = ColumnPos::from_block(x, z);
+    /// Heightmap top of the column cell above or below `y` in its layer.
+    pub fn column_top(&self, x: i32, y: i32, z: i32) -> Option<i32> {
+        let col = ColumnPos::from_block(x, y, z);
         self.columns.get(&col).map(|c| c.heights[column_index(x & CHUNK_MASK, z & CHUNK_MASK)])
     }
 
@@ -84,7 +157,7 @@ impl VoxelWorld {
                     if old[i] != heights[i] {
                         let wx = col.0.x * CHUNK_SIZE + x;
                         let wz = col.0.y * CHUNK_SIZE + z;
-                        self.set_column_top(wx, wz, heights[i], changes);
+                        self.set_column_top(col, wx, wz, heights[i], changes);
                     }
                 }
             }
@@ -150,7 +223,7 @@ impl VoxelWorld {
 
         // Heightmap maintenance (client-side estimate; the server's value wins
         // when it arrives).
-        if let Some(top) = self.column_top(p.x, p.z) {
+        if let Some(top) = self.column_top(p.x, p.y, p.z) {
             let mut new_top = top;
             if block.opacity() > 0 && p.y > top {
                 new_top = p.y;
@@ -158,7 +231,7 @@ impl VoxelWorld {
                 new_top = self.scan_down_for_top(p.x, p.y - 1, p.z);
             }
             if new_top != top {
-                self.set_column_top(p.x, p.z, new_top, changes);
+                self.set_column_top(cpos.column(), p.x, p.z, new_top, changes);
             }
         }
 
@@ -170,8 +243,12 @@ impl VoxelWorld {
     /// loaded chunks. If loaded data runs out, returns the y just below the
     /// lowest loaded voxel scanned.
     fn scan_down_for_top(&self, x: i32, mut y: i32, z: i32) -> i32 {
+        let floor = ColumnPos::from_block(x, y, z).min_chunk_y();
         loop {
             let (c, _) = split_block(IVec3::new(x, y, z));
+            if c.0.y < floor {
+                return y;
+            }
             let Some(chunk) = self.chunks.get(&c) else { return y };
             let lx = x & CHUNK_MASK;
             let lz = z & CHUNK_MASK;
@@ -188,8 +265,7 @@ impl VoxelWorld {
     }
 
     /// Sets one heightmap cell and re-lights the affected voxels.
-    pub fn set_column_top(&mut self, x: i32, z: i32, new_top: i32, changes: &mut LightChanges) {
-        let col = ColumnPos::from_block(x, z);
+    pub fn set_column_top(&mut self, col: ColumnPos, x: i32, z: i32, new_top: i32, changes: &mut LightChanges) {
         let Some(c) = self.columns.get_mut(&col) else { return };
         let idx = column_index(x & CHUNK_MASK, z & CHUNK_MASK);
         let old_top = c.heights[idx];
@@ -198,7 +274,7 @@ impl VoxelWorld {
         }
         c.heights[idx] = new_top;
         c.version += 1;
-        light::on_height_changed(self, x, z, old_top, new_top, changes);
+        light::on_height_changed(self, col, x, z, old_top, new_top, changes);
     }
 
     /// Chunk positions currently loaded in a column.

@@ -169,11 +169,13 @@ impl VoxelGrid {
         // --- columns -----------------------------------------------------------
         let cam_col = IVec2::new(cam_chunk.x, cam_chunk.z);
         let min_col = cam_col - IVec2::splat(HEIGHT_COLUMNS / 2);
+        // Sunlight belongs to the place the camera is in.
+        let layer = ChunkPos(cam_chunk).column().1;
         self.min_column_block = min_col * CHUNK_SIZE;
         let mut uploads = 0;
         let mut max_height = NO_HEIGHT;
         for o in &self.col_order {
-            let col = ColumnPos(min_col + *o);
+            let col = ColumnPos(min_col + *o, layer);
             let slot = (col.0.y.rem_euclid(HEIGHT_COLUMNS) * HEIGHT_COLUMNS + col.0.x.rem_euclid(HEIGHT_COLUMNS)) as usize;
             let data = world.columns.get(&col);
             let want = (col, data.map_or(u64::MAX, |c| c.version));

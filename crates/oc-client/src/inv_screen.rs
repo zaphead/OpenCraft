@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use glam::IVec3;
-use oc_core::inventory::{Button, HOTBAR, SLOTS};
+use oc_core::inventory::{Button, CHEST, HOTBAR, SLOTS};
 use oc_core::{GameMode, InvAction, Inventory, ItemId, ItemStack, SlotRef};
 use winit::keyboard::KeyCode;
 
@@ -28,6 +28,8 @@ pub enum ScreenKind {
     Inventory,
     /// A crafting table's 3×3 grid.
     Table(IVec3),
+    /// A chest's 27 slots.
+    Chest(IVec3),
     /// The creative item palette.
     Creative,
 }
@@ -132,6 +134,15 @@ impl InvScreen {
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), "Crafting Table")
             }
+            ScreenKind::Chest(_) => {
+                for i in 0..CHEST {
+                    let (cx, cy) = ((i % 9) as f32, (i / 9) as f32);
+                    targets.push((Target::Slot(SlotRef::Chest(i as u8)), slot_rect(7.0 + cx * SLOT, 17.0 + cy * SLOT)));
+                }
+                inv_label = Some((px + u(8.0), py + u(73.0)));
+                inventory_rows(&mut targets, 84.0);
+                (px + u(8.0), py + u(6.0), "Chest")
+            }
             ScreenKind::Creative => {
                 let items = palette_items();
                 palette_rows = items.len().div_ceil(9);
@@ -151,7 +162,7 @@ impl InvScreen {
             }
         };
         // Creative players can flip between the palette and their inventory.
-        if mode == GameMode::Creative && !matches!(self.kind, ScreenKind::Table(_)) {
+        if mode == GameMode::Creative && !matches!(self.kind, ScreenKind::Table(_) | ScreenKind::Chest(_)) {
             let tab_w = u(80.0);
             let tabs = [(ScreenKind::Creative, 0.0), (ScreenKind::Inventory, 1.0)];
             for (kind, i) in tabs {
@@ -357,6 +368,7 @@ fn slot_stack(inv: &Inventory, slot: SlotRef) -> Option<ItemStack> {
         SlotRef::Inv(i) if (i as usize) < SLOTS => inv.slots[i as usize],
         SlotRef::Grid(i) => inv.grid.get(i as usize).copied().flatten(),
         SlotRef::Output => inv.output(),
+        SlotRef::Chest(i) => inv.chest.get(i as usize).copied().flatten(),
         _ => None,
     }
 }
@@ -372,6 +384,9 @@ fn tooltip(ui: &mut UiBatch, st: &ItemStack, cursor: (f32, f32), s: f32, w: f32)
     let mut lines = vec![st.item.def().display.to_string()];
     if let Some(t) = st.item.tool() {
         lines.push(format!("Durability {} / {}", t.durability - st.damage, t.durability));
+    }
+    if let Some(n) = st.item.food() {
+        lines.push(format!("Food: restores {n}"));
     }
     let width = lines.iter().map(|l| UiBatch::text_width(l, s)).fold(0.0, f32::max) + 8.0 * s;
     let height = lines.len() as f32 * 10.0 * s + 4.0 * s;

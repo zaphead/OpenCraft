@@ -136,7 +136,9 @@ fn cs_exposure(@builtin(local_invocation_index) li: u32, @builtin(local_invocati
     }
     if li == 0u {
         let avg = exp2(partial_sum[0] / max(partial_w[0], 1e-4));
-        let target_e = clamp(0.16 / max(avg, 1e-4), g.post.z, g.post.w);
+        // Under storm clouds things stay gloomy.
+        let key = 0.16 * (1.0 - 0.55 * g.loaded.z);
+        let target_e = clamp(key / max(avg, 1e-4), g.post.z, g.post.w);
         let current = exposure_rw[0];
         var e = target_e;
         if current > 0.0 {

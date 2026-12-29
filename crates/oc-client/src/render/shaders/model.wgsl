@@ -114,7 +114,7 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
     if g.shadow.x > 0.5 {
         sun_vis = trace_sun(in.rel + g.cam_frac.xyz, n) * sky_gate(sky);
     }
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0, sea_light(in.rel));
     return vec4<f32>(finish(apply_fog(c.rgb * l, in.rel)), 1.0);
 }
 
@@ -281,7 +281,7 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let sky = in.light.x;
     let sun_vis = select(sun_from_sky(sky), in.sun, g.shadow.x > 0.5);
-    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0);
+    let l = surface_light(n, sky, in.light.yzw, sun_vis, hand_light(in.rel, n), 1.0, sea_light(in.rel));
     var col = c.rgb * l;
     if (in.info.y & FLAG_EMISSIVE) != 0u {
         if max(c.r, max(c.g, c.b)) > 0.75 {

@@ -31,6 +31,8 @@ pub enum ItemKind {
     /// Places the block with the same name.
     Block,
     Material,
+    /// Eaten to restore this much hunger (of 20).
+    Food(u8),
     Tool(ToolSpec),
 }
 
@@ -50,6 +52,10 @@ const fn block(name: &'static str, display: &'static str) -> ItemDef {
 
 const fn material(name: &'static str, display: &'static str) -> ItemDef {
     ItemDef { name, display, kind: ItemKind::Material, max_stack: 64, texture: name }
+}
+
+const fn food(name: &'static str, display: &'static str, restores: u8) -> ItemDef {
+    ItemDef { name, display, kind: ItemKind::Food(restores), max_stack: 64, texture: name }
 }
 
 const fn tool(name: &'static str, display: &'static str, kind: ToolKind, tier: u8) -> ItemDef {
@@ -81,7 +87,70 @@ static ITEMS: &[ItemDef] = &[
     block("rose_crystal", "Rose Crystal"),
     block("verdant_crystal", "Verdant Crystal"),
     ItemDef { name: "torch", display: "Torch", kind: ItemKind::Block, max_stack: 64, texture: "torch" },
+    block("floatstone", "Floating Rock"),
+    block("clay", "Clay"),
+    block("hardwood_log", "Hardwood Log"),
+    block("hardwood_planks", "Hardwood Planks"),
+    block("thatch", "Thatch"),
+    block("black_stone", "Black Stone"),
+    block("mud", "Mud"),
+    block("shell_rock", "Shell Rock"),
+    block("copper_ore", "Copper Ore"),
+    block("lodestone", "Lodestone"),
+    block("iron_ore", "Iron Ore"),
+    block("mangrove_log", "Mangrove Log"),
+    block("driftwood", "Driftwood"),
+    block("reeds", "Reeds"),
+    block("kelp", "Kelp"),
+    block("fruit_leaves", "Fruit Leaves"),
+    block("old_brick", "Old Brick"),
+    block("relic_cable", "Old Lift Cable"),
+    block("mossy_stone", "Mossy Stone"),
+    block("pale_log", "Pale Log"),
+    block("blossom_leaves", "Blossom"),
+    block("tall_grass", "Tall Grass"),
+    block("fern", "Fern"),
+    block("poppy", "Poppy"),
+    block("daisy", "Daisy"),
+    block("cornflower", "Cornflower"),
+    block("buttercup", "Buttercup"),
+    block("lily_pad", "Lily Pad"),
+    block("sea_grass", "Sea Grass"),
+    block("rose_coral", "Rose Coral"),
+    block("gold_coral", "Gold Coral"),
+    block("thatch_slab", "Thatch Slab"),
+    block("plank_slab", "Plank Slab"),
+    block("hardwood_slab", "Hardwood Slab"),
+    block("cobblestone_slab", "Cobblestone Slab"),
+    block("old_brick_slab", "Old Brick Slab"),
+    block("lantern", "Lantern"),
+    block("sealed_bricks", "Sealed Bricks"),
+    block("sealed_planks", "Sealed Planks"),
+    block("chest", "Chest"),
+    block("rope", "Rope"),
+    block("resin_knot", "Resin Knot"),
+    block("shaft", "Shaft"),
+    block("gear", "Gear"),
+    block("crank", "Crank"),
+    block("water_wheel", "Water Wheel"),
+    block("blades", "Blades"),
+    block("motor_generator", "Motor Generator"),
+    block("wire", "Wire"),
+    block("switch", "Switch"),
+    block("pipe", "Pipe"),
+    block("valve", "Valve"),
+    block("float", "Float"),
+    block("electric_lamp", "Electric Lamp"),
+    block("lift_control", "Lift Control"),
+    block("winch", "Winch"),
+    block("drain_gate", "Drain Gate"),
+    block("drain_control", "Drain Control"),
     material("stick", "Stick"),
+    material("copper", "Copper"),
+    material("iron", "Iron"),
+    material("resin", "Resin"),
+    food("fruit", "Fruit", 5),
+    food("shellfish", "Shellfish", 6),
     material("coal", "Coal"),
     tool("wooden_pickaxe", "Wooden Pickaxe", ToolKind::Pickaxe, 1),
     tool("wooden_axe", "Wooden Axe", ToolKind::Axe, 1),
@@ -151,6 +220,15 @@ impl ItemId {
     /// The item for a block (none for air and water).
     pub fn for_block(b: BlockId) -> Option<ItemId> {
         tables().block_item.get(b.0 as usize).copied().flatten()
+    }
+
+    /// Hunger restored by eating this. Kelp is a food you can also plant.
+    pub fn food(self) -> Option<u8> {
+        match self.def().kind {
+            ItemKind::Food(n) => Some(n),
+            _ if self.block() == Some(crate::blocks::KELP) => Some(2),
+            _ => None,
+        }
     }
 
     pub fn tool(self) -> Option<ToolSpec> {
