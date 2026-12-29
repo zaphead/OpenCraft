@@ -35,6 +35,8 @@ pub enum ItemKind {
     /// Eaten to restore this much hunger (of 20).
     Food(u8),
     Tool(ToolSpec),
+    /// Takes up a block's worth of water, or holds one to pour out.
+    Bucket { full: bool },
 }
 
 #[derive(Debug)]
@@ -71,6 +73,10 @@ const fn tool(name: &'static str, display: &'static str, kind: ToolKind, tier: u
     ItemDef { kind: ItemKind::Tool(ToolSpec { kind, speed, tier, durability }), max_stack: 1, ..material(name, display) }
 }
 
+const fn bucket(name: &'static str, display: &'static str, full: bool) -> ItemDef {
+    ItemDef { kind: ItemKind::Bucket { full }, max_stack: 1, ..material(name, display) }
+}
+
 /// Something put into the ground to grow into `places`.
 const fn planted(def: ItemDef, places: &'static str) -> ItemDef {
     ItemDef { places, ..def }
@@ -93,6 +99,7 @@ static ITEMS: &[ItemDef] = &[
     block("cracked_earth", "Cracked Earth"),
     block("coal_ore", "Coal Ore"),
     block("iron_ore", "Iron Ore"),
+    block("spring", "Spring"),
     block("azure_crystal", "Azure Crystal"),
     block("rose_crystal", "Rose Crystal"),
     block("verdant_crystal", "Verdant Crystal"),
@@ -204,6 +211,8 @@ static ITEMS: &[ItemDef] = &[
     tool("steel_hoe", "Steel Hoe", ToolKind::Hoe, 4),
     tool("shears", "Shears", ToolKind::Shears, 3),
     ItemDef { max_stack: 1, ..material("glider", "Glider") },
+    bucket("bucket", "Bucket", false),
+    bucket("water_bucket", "Water Bucket", true),
 ];
 
 struct Tables {
@@ -274,6 +283,14 @@ impl ItemId {
     pub fn food(self) -> Option<u8> {
         match self.def().kind {
             ItemKind::Food(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a bucket, and then whether it's a full one.
+    pub fn bucket(self) -> Option<bool> {
+        match self.def().kind {
+            ItemKind::Bucket { full } => Some(full),
             _ => None,
         }
     }
@@ -381,12 +398,12 @@ mod tests {
             }
         }
         assert!(ItemId::for_block(AIR).is_none() && ItemId::for_block(WATER).is_none());
-        // Every selectable block has an item (so pick-block and drops work),
-        // but nobody carries off a spring.
-        assert!(ItemId::for_block(SPRING).is_none());
-        for b in BlockId::all().filter(|b| b.def().selectable && *b != SPRING) {
+        // Every selectable block has an item (so pick-block and drops work).
+        for b in BlockId::all().filter(|b| b.def().selectable) {
             assert!(ItemId::for_block(b).is_some(), "{} has no item", b.def().name);
         }
+        // Nobody carries off a spring: those are for creative builders.
+        assert_eq!(SPRING.def().drops, Drops::Nothing);
         // Named drops exist.
         for b in BlockId::all() {
             if let Drops::Item(name) = b.def().drops {

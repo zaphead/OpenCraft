@@ -334,6 +334,17 @@ impl Inventory {
         }
     }
 
+    /// Fills the held bucket or empties it. In creative it stays as it is,
+    /// for as many goes as you like.
+    pub fn turn_bucket(&mut self, mode: GameMode) {
+        let slot = &mut self.slots[self.selected as usize];
+        if mode == GameMode::Survival
+            && let Some(full) = slot.and_then(|s| s.item.bucket())
+        {
+            *slot = ItemId::by_name(if full { "bucket" } else { "water_bucket" }).map(|i| ItemStack::new(i, 1));
+        }
+    }
+
     /// Wears the held tool by one use; it breaks when worn out.
     pub fn damage_held(&mut self, mode: GameMode) {
         if mode != GameMode::Survival {

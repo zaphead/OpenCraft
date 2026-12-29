@@ -173,6 +173,11 @@ How it stays fast:
   light colours fade toward a cool grey, as eyes see at night. The phase follows the
   day (`time query`): full on days 1, 9, 17..., new on days 5, 13, 21...;
   `time add 24000` moves on one day.
+- **Light on water** (torches, and the shade of banks and trees) is traced
+  for one pixel in sixteen before the water is drawn, and blended between
+  those. Only where neighbours disagree about a torch, at the edge of its
+  shadow, is it traced again for the pixel itself. Ripples, foam and grain
+  are worked out only where they show.
 - **Under water** the view stays clear close up and fades into blue-green
   with distance (fog from 6 to 64 blocks), with a gentle tint.
 
@@ -220,7 +225,10 @@ What is in the game today:
 - **Water** is an amount that goes where it can: breach a lake and it drains,
   dam a river and it backs up until it finds a way round, drop sand into a
   full tank and it runs over. Rivers and some lakes are fed by spring blocks,
-  which can be destroyed but not taken. Thin puddles soak away. It's drawn as
+  which can be destroyed but not taken, though creative builders can place
+  their own. A bucket (three iron) scoops up a block's worth, drawn from all
+  around where it's dipped, and pours it out again anywhere. Thin puddles
+  soak away. It's drawn as
   one surface that glides from level to level and bends over edges, white only
   where it breaks. You can't swim up a waterfall.
 - **The guide**: a compass with the landmarks and islands near you, and one

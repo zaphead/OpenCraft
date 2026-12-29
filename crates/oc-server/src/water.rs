@@ -46,6 +46,13 @@ const SOAK_STILL: f32 = 0.03;
 const REST: u8 = 30;
 /// Rain fills a lake up again by so many blocks a second.
 const RAIN_FILLS: f32 = 0.01;
+/// What a bucket holds, how many blocks around it draws from, and how many
+/// ticks it takes to pour out.
+const BUCKET: f32 = 1.0;
+/// This much fills one too: a little always soaks away when it's poured.
+const BUCKETFUL: f32 = 0.9;
+const DIPS: usize = 3;
+const POURS: f32 = 10.0;
 /// How far up a gap is looked at.
 const TALL: i32 = 32;
 /// An unloaded chunk this far down is as good as the open sky.
@@ -162,6 +169,8 @@ pub(crate) struct Waters {
     /// Every moved surface still loaded, just as clients know them. The
     /// world holds them between ticks (see `Server::with_water`).
     pub surfaces: Surfaces,
+    /// Buckets being poured out, and what's left in each.
+    pouring: Vec<(IVec3, f32)>,
     /// Puddles don't soak away in the rain.
     pub raining: bool,
     out: Changes,
@@ -439,6 +448,86 @@ impl Waters {
         }
     }
 
+    /// Takes a bucketful from the water a cell is in, a little from each
+    /// column around so that no hole is left. False if there isn't enough.
+    pub fn scoop(&mut self, w: &impl BlockAccess, p: IVec3) -> bool {
+        let Some(g) = gap(w, p.x, p.y, p.z).filter(|g| !g.2) else { return false };
+        let first = self.node(w, p.x, p.z, g);
+        // Blocks show water a touch higher or lower than it is.
+        let n = &self.nodes[first as usize];
+        if n.depth <= 0.0 || n.level() < p.y as f32 - 0.1 {
+            return false;
+        }
+        let mut from = vec![first];
+        let mut ring = 0..1;
+        for _ in 0..DIPS {
+            for i in ring.clone() {
+                let id = from[i];
+                self.wake(w, id);
+                for l in &self.nodes[id as usize].links {
+                    let l = &self.links[*l as usize];
+                    let n = if l.a == id { l.b } else { l.a };
+                    let o = &self.nodes[n as usize];
+                    if !o.void && o.depth > 0.0 && o.level() > l.sill && self.nodes[id as usize].level() > l.sill && !from.contains(&n) {
+                        from.push(n);
+                    }
+                }
+            }
+            ring = ring.end..from.len();
+        }
+        // The shallowest give what they have, and the others make up for it.
+        from.sort_by(|a, b| self.nodes[*a as usize].depth.total_cmp(&self.nodes[*b as usize].depth));
+        if from.iter().map(|i| self.nodes[*i as usize].depth).sum::<f32>() < BUCKETFUL {
+            return false;
+        }
+        let mut left = BUCKET;
+        for (i, id) in from.iter().enumerate() {
+            let n = &mut self.nodes[*id as usize];
+            let take = n.depth.min(left / (from.len() - i) as f32);
+            n.depth -= take;
+            left -= take;
+            self.wake(w, *id);
+        }
+        true
+    }
+
+    /// Starts pouring a bucketful out at a cell. False if it has no room.
+    pub fn pour_bucket(&mut self, w: &impl BlockAccess, p: IVec3) -> bool {
+        let Some(g) = gap(w, p.x, p.y, p.z) else { return false };
+        let level = self.level_at(w, p).unwrap_or(g.0 as f32);
+        if !g.2 && (g.1 as f32 - level) < BUCKET {
+            return false;
+        }
+        self.pouring.push((p, BUCKET));
+        true
+    }
+
+    fn pour_buckets(&mut self, w: &impl BlockAccess) {
+        for (p, mut left) in std::mem::take(&mut self.pouring) {
+            // A block put where it was going leaves it to come out above.
+            let Some((at, g)) = [p, p + IVec3::Y].into_iter().find_map(|q| Some((q, gap(w, q.x, q.y, q.z)?))) else { continue };
+            let some = left.min(BUCKET / POURS);
+            let id = self.node(w, at.x, at.z, g);
+            let n = &mut self.nodes[id as usize];
+            if g.2 || at.y as f32 - n.level() > FALLS {
+                // From up here it comes down as a fall.
+                let y = at.y as f32;
+                let f = n.fall.get_or_insert(Fall { top: y + 0.5, front: y, top_speed: 0.0, front_speed: 0.0, held: 0.0, starved: 0 });
+                f.held += some;
+                if f.top <= y + 0.5 {
+                    (f.top, f.top_speed, f.starved) = (y + 0.5, 0.0, 0);
+                }
+                self.wake(w, id);
+            } else {
+                self.pour(w, at, some);
+            }
+            left -= some;
+            if left > 1e-4 {
+                self.pouring.push((p, left));
+            }
+        }
+    }
+
     /// Height of the water in the gap a cell is in.
     fn level_at(&self, w: &impl BlockAccess, p: IVec3) -> Option<f32> {
         let g = gap(w, p.x, p.y, p.z)?;
@@ -684,6 +773,7 @@ impl Waters {
     pub fn tick(&mut self, w: &impl BlockAccess) -> Changes {
         self.ticks += 1;
         self.well_up(w);
+        self.pour_buckets(w);
         self.push();
         let woken = self.carry();
         for id in woken {
@@ -974,8 +1064,8 @@ impl Server {
     }
 
     fn add_spring(&mut self, p: IVec3) {
-        // One put somewhere by command gives a brook's worth.
-        let (rate, head, ease) = self.world.generator().islands().spring(p.x, p.z).unwrap_or((2.0, p.y as f32 + 2.5, 1.0));
+        // One that somebody put there gives a brook's worth.
+        let (rate, head, ease) = self.world.generator().islands().spring(p.x, p.z).filter(|s| (0.0..16.0).contains(&(s.1 - p.y as f32))).unwrap_or((2.0, p.y as f32 + 2.5, 1.0));
         self.sim.water.springs.insert(p, Spring { rate, head, ease });
     }
 
@@ -1213,6 +1303,51 @@ mod tests {
         p.run(200);
         assert_eq!(p.water.moving(), 0);
         assert!((p.top(8, 8) - 2.875).abs() < 0.02);
+    }
+
+    #[test]
+    fn a_bucket_takes_from_all_around_and_gives_it_all_back() {
+        let mut p = Pit::new();
+        p.basin((0, 9), (0, 9), 4, 2.0);
+        p.set(IVec3::new(12, 0, 4), STONE);
+        // Blocks at rest only tell to the nearest eighth.
+        let all = |p: &Pit| (0..10).flat_map(|x| (0..10).map(move |z| (x, z))).map(|(x, z)| p.top(x, z)).sum::<f32>();
+        let before = all(&p);
+        let at = IVec3::new(4, 1, 4);
+        assert!(p.water.scoop(&Blocks(&p.blocks, true), at));
+        p.run(1);
+        assert!((all(&p) - before + BUCKET).abs() < 0.01, "{} of {before}", all(&p));
+        assert!(p.top(4, 4) > 1.9, "no hole where it was dipped: {}", p.top(4, 4));
+        p.run(300);
+        assert!((p.top(0, 0) - 1.99).abs() < 0.01 && (p.top(4, 4) - 1.99).abs() < 0.01);
+        // Back it goes, from above and into the thick of it.
+        for y in [3, 0] {
+            let before = all(&p);
+            assert!(p.water.pour_bucket(&Blocks(&p.blocks, true), IVec3::new(4, y, 4)));
+            p.run(200);
+            assert!((all(&p) - before - BUCKET).abs() < 0.01, "from {y}: {} of {before}", all(&p));
+        }
+        p.run(1200);
+        assert_eq!(p.water.moving(), 0);
+        // A cupful isn't a bucketful, and a full tank has no room.
+        let mut p = Pit::new();
+        p.basin((0, 1), (0, 0), 2, 0.375);
+        assert!(!p.water.scoop(&Blocks(&p.blocks, true), IVec3::ZERO));
+        let mut p = Pit::new();
+        p.basin((0, 0), (0, 0), 1, 0.5);
+        p.set(IVec3::Y, STONE);
+        assert!(!p.water.pour_bucket(&Blocks(&p.blocks, true), IVec3::ZERO));
+    }
+
+    #[test]
+    fn a_bucket_emptied_over_the_edge_is_gone() {
+        let mut p = Pit { floor: false, ..Default::default() };
+        p.blocks.insert(IVec3::ZERO, STONE);
+        assert!(p.water.pour_bucket(&Blocks(&p.blocks, false), IVec3::X));
+        p.run(5);
+        assert_eq!(p.blocks.get(&IVec3::X), Some(&WATERFALL));
+        p.run(400);
+        assert!(p.blocks.values().all(|b| !b.is_water()) && p.water.moving() == 0, "nothing hangs in the air");
     }
 
     #[test]

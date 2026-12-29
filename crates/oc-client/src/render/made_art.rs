@@ -451,6 +451,24 @@ fn glider(x: u32, y: u32) -> Rgba {
     picture(&rows, &[(b'r', 0xBC5748), (b'w', 0xEBE5D7), (b'k', 0x3B2A20), (b'h', 0x7D5A35)], x, y)
 }
 
+const BUCKET: [&str; 16] = [
+    "", "     hhhhhh", "    h      h", "   h        h", "  kkkkkkkkkkkk", " kaiiiiiiiiiibk", " kkaabbbbbbcckk", "  kabbbbbbcck", "  kabbbbbbcck", "  kdddddddddk", "   kabbbbcck", "   kabbbbcck", "   kabbbbcck",
+    "    kbbbcck", "     kkkkk", "",
+];
+
+fn pail(x: u32, y: u32, inside: u32) -> Rgba {
+    let key = [(b'h', 0x7D5A35), (b'k', 0x494845), (b'a', 0xE4E2DD), (b'b', 0xC2C0BC), (b'c', 0x96948F), (b'd', 0x7F7D79), (b'i', inside)];
+    picture(&BUCKET, &key, x, y)
+}
+
+fn bucket(x: u32, y: u32) -> Rgba {
+    pail(x, y, 0x5E5C58)
+}
+
+fn water_bucket(x: u32, y: u32) -> Rgba {
+    pail(x, y, if x % 5 == 1 { 0x8FC0DC } else { 0x4F8FBC })
+}
+
 // --- hides ---------------------------------------------------------------------------------
 
 fn cow_hide(x: u32, y: u32) -> Rgba {
@@ -542,6 +560,8 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("cooked_chicken", cooked_chicken),
     ("door", door_icon),
     ("glider", glider),
+    ("bucket", bucket),
+    ("water_bucket", water_bucket),
     ("sail", sail),
     ("cow_hide", cow_hide),
     ("cow_face", cow_face),

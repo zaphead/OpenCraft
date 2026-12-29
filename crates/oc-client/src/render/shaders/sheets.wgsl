@@ -4,6 +4,10 @@
 @group(0) @binding(1) var block_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var block_sampler: sampler;
 @group(1) @binding(0) var scene_depth: texture_depth_2d;
+@group(1) @binding(1) var water_light: texture_2d<f32>;
+
+// Pixels to a side for each one of `water_light`; as in gpu.rs.
+const LIGHT_SCALE: f32 = 4.0;
 
 // Speed a corner's full deflection stands for; as in waters.rs.
 const TOP_RUN: f32 = 8.0;
@@ -68,30 +72,84 @@ fn vs_sheet(
     return out;
 }
 
-// Light on the water, with the shade of banks and trees lying on it.
-fn light_on(rel: vec3<f32>, light: vec4<f32>) -> Lit {
-    let sky = light_curve(light.x);
-    let dist = length(rel);
-    let glow = block_light(light.yzw) * g.ambient.w * flood_share(dist)
-        + direct_light(rel, rel + g.cam_frac.xyz + vec3<f32>(0.0, 0.02, 0.0), vec3<f32>(0.0, 1.0, 0.0), true);
-    var l = Lit(open_light() * sky + glow, sky);
-    if dist < 80.0 && sky > 0.0 {
-        let open = trace_sun(rel + g.cam_frac.xyz, vec3<f32>(0.0, 1.0, 0.0)) * sky_gate(light.x);
-        l.body -= g.light_color.rgb * max(g.light_dir.y, 0.0) * 0.9 * sky * (1.0 - open);
+// --- the light on it, for one pixel in sixteen ---------------------------------
+
+// What sheets and curtains both begin with.
+struct LightIn {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) light: vec4<f32>,
+};
+
+fn torchlight(rel: vec3<f32>) -> vec3<f32> {
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    return direct_light(rel, rel + g.cam_frac.xyz + up * 0.02, up, true);
+}
+
+// Torchlight, and how much of the sun gets there past banks and trees.
+@fragment
+fn fs_light(in: LightIn) -> @location(0) vec4<f32> {
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let p = in.rel + g.cam_frac.xyz;
+    let torch = torchlight(in.rel);
+    var open = 1.0;
+    if dot(in.rel, in.rel) < 6400.0 && in.light.x > 0.0 && g.light_color.g > 1e-4 {
+        open = trace_sun(p, up) * sky_gate(in.light.x);
     }
-    return l;
+    return vec4<f32>(torch, open);
+}
+
+// What it found, between the four nearest that lie on water. Where they don't
+// agree about the torches a shadow ends, and that's worth a closer look: its
+// edge is sharp.
+fn found_light(frag: vec2<f32>, rel: vec3<f32>) -> vec4<f32> {
+    let at = frag / LIGHT_SCALE - 0.5;
+    let i = vec2<i32>(floor(at));
+    let f = at - floor(at);
+    let last = vec2<i32>(textureDimensions(water_light)) - 1;
+    var sum = vec4<f32>(0.0);
+    var all = 0.0;
+    var least = 1e9;
+    var most = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let d = vec2<i32>(k & 1, k >> 1);
+        let l = textureLoad(water_light, clamp(i + d, vec2<i32>(0), last), 0);
+        if l.a >= 0.0 {
+            let w = mix(1.0 - f.x, f.x, f32(d.x)) * mix(1.0 - f.y, f.y, f32(d.y)) + 1e-3;
+            sum += l * w;
+            all += w;
+            least = min(least, l.r);
+            most = max(most, l.r);
+        }
+    }
+    if all == 0.0 {
+        return vec4<f32>(torchlight(rel), 1.0);
+    }
+    let found = sum / all;
+    if most - least > 0.2 * most + 0.002 {
+        return vec4<f32>(torchlight(rel), found.a);
+    }
+    return found;
+}
+
+fn light_on(frag: vec2<f32>, rel: vec3<f32>, light: vec4<f32>) -> Lit {
+    let sky = light_curve(light.x);
+    let found = found_light(frag, rel);
+    let glow = block_light(light.yzw) * g.ambient.w * flood_share(length(rel)) + found.rgb;
+    let shade = g.light_color.rgb * max(g.light_dir.y, 0.0) * 0.9 * sky * (1.0 - found.a);
+    return Lit(open_light() * sky + glow - shade, sky);
 }
 
 @fragment
 fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
     let dist = length(in.rel);
     let up = normalize(vec3<f32>(-in.lean.x, 1.0, -in.lean.y));
-    let l = light_on(in.rel, in.light);
+    let l = light_on(in.clip.xy, in.rel, in.light);
     let speed = length(in.run);
     // White where it hurries downhill and where a fall comes in.
     let churn = clamp(in.foam * 0.95 + smoothstep(1.6, 4.5, speed) * 0.35 + smoothstep(0.25, 0.7, length(up.xz)) * 0.45 * smoothstep(0.3, 1.5, speed), 0.0, 1.0);
     let n = normalize(flowing_ripple(floor(plane_pos(in.rel) * 16.0) / 16.0, dist, in.run) + vec3<f32>(up.x, 0.0, up.z) * 0.8);
-    return shade_water(in.clip.xy, in.rel, n, l, g.fog.xy, in.upright == 1u, in.run, churn, in.deep);
+    return shade_water(in.clip.xyz, in.rel, n, l, g.fog.xy, in.upright == 1u, in.run, churn, in.deep);
 }
 
 struct CurtainOut {
@@ -161,7 +219,7 @@ fn fs_curtain(in: CurtainOut) -> @location(0) vec4<f32> {
         // It frays into mist.
         end = 1.0 - smoothstep(0.35, 1.0, in.st.y / all + (cell_noise(vec2<f32>(q.x * 1.3, q.y * 0.15 - g.fog.z * 1.5)) - 0.5) * 0.3);
     }
-    let l = light_on(in.rel, in.light);
-    let c = shade_fall(in.clip.xy, in.rel, normalize(in.normal), l, q, over, in.open == 0u);
+    let l = light_on(in.clip.xy, in.rel, in.light);
+    let c = shade_fall(in.clip.xyz, in.rel, normalize(in.normal), l, q, over, in.open == 0u);
     return vec4<f32>(c.rgb, c.a * end);
 }

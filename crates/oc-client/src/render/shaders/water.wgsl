@@ -20,13 +20,14 @@ fn ripple(p: vec2<f32>, dist: f32) -> vec3<f32> {
     return normalize(vec3<f32>(-s.x * amp, 1.0, -s.y * amp));
 }
 
-// Water behind a surface point, along the view ray.
-fn water_behind(frag: vec2<f32>, dist: f32) -> f32 {
-    let d = textureLoad(scene_depth, vec2<i32>(frag), 0);
+// Water behind a surface point, along the view ray. Depth is one over the
+// distance ahead, so the two tell how many times further the ground is.
+fn water_behind(frag: vec3<f32>, dist: f32) -> f32 {
+    let d = textureLoad(scene_depth, vec2<i32>(frag.xy), 0);
     if d <= 0.0 {
         return 1000.0;
     }
-    return max(length(reconstruct(frag, d)) - dist, 0.0);
+    return max((frag.z / d - 1.0) * dist, 0.0);
 }
 
 struct Lit {
@@ -61,20 +62,28 @@ fn flowing_ripple(p: vec2<f32>, dist: f32, flow: vec2<f32>) -> vec3<f32> {
 
 // `flow`: which way and how fast it runs; `churn`: 0 calm to 1 white water;
 // `deep`: how deep it is.
-fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<f32>, upright: bool, flow: vec2<f32>, churn: f32, deep_here: f32) -> vec4<f32> {
+fn shade_water(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<f32>, upright: bool, flow: vec2<f32>, churn: f32, deep_here: f32) -> vec4<f32> {
     let dist = max(length(rel), 1e-3);
     let v = rel / dist;
     let below = !upright && dot(v, vec3<f32>(0.0, 1.0, 0.0)) > 0.0;
     let wp = plane_pos(rel);
     let near = 1.0 - smoothstep(20.0, 70.0, dist);
-    let run = slide(flow);
-    let drift_uv = wp + vec2<f32>(g.fog.z * 0.05);
-    let grain = mix(
-        textureSampleLevel(block_tex, block_sampler, drift_uv - run.a, u32(g.weather.z), 0.0).rgb,
-        textureSampleLevel(block_tex, block_sampler, drift_uv - run.b, u32(g.weather.z), 0.0).rgb,
-        run.k,
-    );
-    let speck = mix(1.0, 0.75 + dot(grain, vec3<f32>(0.33)) * 0.55, near);
+    // Most water stands still, and most of it is calm: only what shows is
+    // worked out.
+    let runs = dot(flow, flow) >= 1e-4;
+    var run = Slide(vec2<f32>(0.0), vec2<f32>(0.0), 0.0);
+    if runs {
+        run = slide(flow);
+    }
+    var speck = 1.0;
+    if near > 0.0 {
+        let drift_uv = wp + vec2<f32>(g.fog.z * 0.05);
+        var grain = textureSampleLevel(block_tex, block_sampler, drift_uv - run.a, u32(g.weather.z), 0.0).rgb;
+        if runs {
+            grain = mix(grain, textureSampleLevel(block_tex, block_sampler, drift_uv - run.b, u32(g.weather.z), 0.0).rgb, run.k);
+        }
+        speck = mix(1.0, 0.75 + dot(grain, vec3<f32>(0.33)) * 0.55, near);
+    }
     if below {
         // The underside: bright ripples of the sky above.
         let c = vec3<f32>(0.16, 0.42, 0.52) * l.body * (0.7 + 6.0 * max(n.x + n.z, 0.0)) * speck;
@@ -98,13 +107,22 @@ fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
         a = max(a, f);
         // Foam along the shore.
         let px = floor(wp * 16.0) / 16.0;
-        let drift = cell_noise(px * 1.5 + vec2<f32>(g.fog.z * 0.4, g.fog.z * 0.25));
         let depth_down = thick * abs(v.y);
         // Along the banks of real water, not all over a trickle.
-        let shore = step(depth_down, 0.10 + drift * 0.28) * step(thick, 900.0) * smoothstep(0.35, 0.9, deep_here);
+        var shore = 0.0;
+        if depth_down < 0.38 && deep_here > 0.35 && thick < 900.0 {
+            let drift = cell_noise(px * 1.5 + vec2<f32>(g.fog.z * 0.4, g.fog.z * 0.25));
+            shore = step(depth_down, 0.10 + drift * 0.28) * smoothstep(0.35, 0.9, deep_here);
+        }
         // Streaks of white where it runs fast.
-        let fast = mix(cell_noise((px - run.a) * 2.6), cell_noise((px - run.b) * 2.6), run.k);
-        let white = smoothstep(1.0 - churn * 0.8, 1.05 - churn * 0.45, fast) * step(0.01, churn);
+        var white = 0.0;
+        if churn > 0.01 {
+            var fast = cell_noise((px - run.a) * 2.6);
+            if runs {
+                fast = mix(fast, cell_noise((px - run.b) * 2.6), run.k);
+            }
+            white = smoothstep(1.0 - churn * 0.8, 1.05 - churn * 0.45, fast);
+        }
         let foam = max(white * 0.8, shore * 0.55) * (1.0 - smoothstep(60.0, 200.0, dist));
         c = mix(c, vec3<f32>(0.85, 0.92, 0.95) * l.body * 0.8, foam);
         a = max(a, foam);
@@ -120,7 +138,7 @@ fn shade_water(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
 
 // Falling water: the very same water, seen upright. `st`: along its edge and
 // how far it has come; `over`: how far it still has to go.
-fn shade_fall(frag: vec2<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, st: vec2<f32>, over: f32, lands: bool) -> vec4<f32> {
+fn shade_fall(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, st: vec2<f32>, over: f32, lands: bool) -> vec4<f32> {
     let dist = max(length(rel), 1e-3);
     let v = rel / dist;
     let t = g.fog.z;

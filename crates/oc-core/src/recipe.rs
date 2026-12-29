@@ -49,6 +49,7 @@ static RECIPES: &[RecipeDef] = &[
     shaped(&["X", "S", "S"], &[('X', "steel"), ('S', "stick")], "steel_shovel", 1),
     shaped(&["XX", " S", " S"], &[('X', "steel"), ('S', "stick")], "steel_hoe", 1),
     shaped(&[" I", "I "], &[('I', "iron")], "shears", 1),
+    shaped(&["I I", " I "], &[('I', "iron")], "bucket", 1),
     // Light and heat.
     shaped(&["C", "S"], &[('C', "#coal"), ('S', "stick")], "torch", 4),
     shapeless(&["torch", "glass"], "lantern", 1),
@@ -346,9 +347,10 @@ mod tests {
                 }
             }
         }
-        for want in ["steel_pickaxe", "glider", "bellows", "rope_bridge", "door", "gate", "lamp", "brick_stairs", "bread"] {
+        for want in ["steel_pickaxe", "glider", "bucket", "bellows", "rope_bridge", "door", "gate", "lamp", "brick_stairs", "bread"] {
             assert!(have.contains(&ItemId::by_name(want).unwrap()), "no way to make {want}");
         }
+        assert!(!have.contains(&ItemId::by_name("spring").unwrap()), "springs are for creative builders");
     }
 
     #[test]

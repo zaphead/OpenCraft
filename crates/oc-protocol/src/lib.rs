@@ -17,7 +17,7 @@ use oc_core::physics::{InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -38,6 +38,7 @@ pub enum ClientMsg {
     BreakBlock { seq: u32, pos: IVec3 },
     /// Uses the held block on a face of the one at `hit`, looking towards a
     /// side. Both ends work out where it goes with `oc_core::place`.
+    /// A bucket is filled from the water at `hit`, or poured out against it.
     PlaceBlock { seq: u32, hit: IVec3, normal: IVec3, look: u8 },
     Inventory { seq: u32, action: InvAction },
     /// Works a door, gate or bellows, or tills the ground with a hoe.

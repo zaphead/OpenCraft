@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, IVec2, IVec3, Vec3};
-use oc_core::block::side_from_yaw;
+use oc_core::block::{Shape, side_from_yaw};
 use oc_core::blocks::*;
 use oc_core::entity::Animal;
 use oc_core::light::LightChanges;
@@ -201,6 +201,9 @@ pub struct Game {
     far: Option<FarWatch>,
     last_break: Option<Instant>,
     last_place: Option<Instant>,
+    /// The last go with a bucket the server hasn't answered, and whether it
+    /// was full.
+    pending_bucket: Option<(u32, bool)>,
 
     my_id: PlayerId,
     /// Predicted inventory: the server's snapshot plus pending actions.
@@ -298,6 +301,7 @@ impl Game {
             far: None,
             last_break: None,
             last_place: None,
+            pending_bucket: None,
             my_id: 0,
             inv: Inventory::default(),
             server_inv: Inventory::default(),
@@ -1274,6 +1278,10 @@ impl Game {
             self.last_place = Some(now);
             return;
         }
+        if use_ && let Some(full) = self.inv.held().and_then(|s| s.item.bucket()) {
+            self.use_bucket(full);
+            return;
+        }
         // Eating, unless what you hold can be planted here.
         if use_
             && self.state.mode == GameMode::Survival
@@ -1362,6 +1370,27 @@ impl Game {
             .filter(|cells| !cells.iter().any(|(p, b)| place::overlaps(&self.state, *p, *b)))
     }
 
+    /// Dips the bucket into the water in view, or pours it out against a
+    /// block. The server says how that went: it knows how much there is.
+    fn use_bucket(&mut self, full: bool) {
+        if self.state.is_spectator() || self.pending_bucket.is_some() {
+            return;
+        }
+        let wet = |b: BlockId| b.is_water() && b != WATERFALL;
+        let hit = if full {
+            self.target
+        } else {
+            // Past the reeds and grass on the bank.
+            let stops = |b: BlockId| wet(b) || b.def().selectable && b.def().shape != Shape::Cross;
+            raycast(&self.world, self.state.eye(), self.aim(), REACH, stops).filter(|h| wet(h.id))
+        };
+        let Some(hit) = hit else { return };
+        let seq = self.next_seq();
+        self.pending_bucket = Some((seq, full));
+        self.conn.send(ClientMsg::PlaceBlock { seq, hit: hit.block, normal: hit.normal, look: side_from_yaw(self.yaw) });
+        self.anim.swing();
+    }
+
     /// Whether what's held is anything to this animal.
     fn offers(&self, id: EntityId) -> bool {
         let (Some(held), Some((kind, young, shorn))) = (self.inv.held(), self.creatures.kind(id)) else { return false };
@@ -1441,6 +1470,11 @@ impl Game {
     }
 
     fn edit_ack(&mut self, seq: u32, ok: bool, changes: &mut LightChanges) {
+        if let Some((_, full)) = self.pending_bucket.take_if(|b| b.0 <= seq)
+            && !ok
+        {
+            self.toast(if full { "There's no room for it here" } else { "Not enough water to fill it" });
+        }
         while self.pending_edits.front().is_some_and(|e| e.seq <= seq) {
             let e = self.pending_edits.pop_front().unwrap();
             if self.pending_edits.iter().any(|later| later.pos == e.pos) {
@@ -2009,6 +2043,32 @@ mod tests {
         h.click(0);
         h.settle();
         assert_eq!(halves(&h.game), [AIR, AIR], "it breaks whole");
+    }
+
+    #[test]
+    fn buckets_pour_out_and_fill_up() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Survival);
+        // A hole in the floor to pour into.
+        let at = p + IVec3::new(0, -1, -2);
+        for (q, b) in [(at - IVec3::Y, "stone"), (at, "air")] {
+            h.game.run_command(&format!("setblock {} {} {} {b}", q.x, q.y, q.z));
+        }
+        h.game.run_command("give water_bucket 1");
+        let bucket = |g: &Game| g.inv.held().and_then(|s| s.item.bucket());
+        h.run_until("a full bucket", 5.0, |g| bucket(g) == Some(true));
+        h.run_for(0.5);
+        let to = at.as_dvec3() + DVec3::new(0.5, 0.5, 0.0) - h.game.state.eye();
+        h.game.pitch = (to.y / to.with_y(0.0).length()).atan() as f32;
+        h.frame();
+        assert!(h.game.target.is_some(), "something to pour against");
+        h.click(1);
+        h.run_until("the bucket empty", 3.0, |g| bucket(g) == Some(false));
+        h.run_until("water", 3.0, |g| g.world.block(at) == Some(WATER));
+        h.run_for(0.5);
+        h.click(1);
+        h.run_until("the bucket full", 3.0, |g| bucket(g) == Some(true));
+        h.run_until("no water", 3.0, |g| g.world.block(at) == Some(AIR));
+        assert!(h.game.pending_bucket.is_none());
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn fs_fall(in: FallOut) -> @location(0) vec4<f32> {
     if is_loaded(in.rel) || g.fog.w > 0.5 {
         discard;
     }
-    let c = shade_fall(in.clip.xy, in.rel, vec3<f32>(-normalize(in.rel).x, 0.05, -normalize(in.rel).z), Lit(open_light(), 1.0), in.st, 99.0, false);
+    let c = shade_fall(in.clip.xyz, in.rel, vec3<f32>(-normalize(in.rel).x, 0.05, -normalize(in.rel).z), Lit(open_light(), 1.0), in.st, 99.0, false);
     return vec4<f32>(c.rgb, c.a * (1.0 - smoothstep(0.35, 1.0, in.st.y / FALL_LENGTH)));
 }
 

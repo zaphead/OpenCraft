@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use super::gpu::{Layouts, Pipelines};
+use super::gpu::Pipelines;
 use crate::far::{FarLand, FarVertex};
 
 const RAIN_STREAKS: f32 = 16000.0;
@@ -87,14 +87,6 @@ fn upload(device: &wgpu::Device, f: &FarLand) -> FarMesh {
         fall_count: falls.len() as u32,
         version: f.version,
     }
-}
-
-pub fn depth_bind_group(device: &wgpu::Device, layouts: &Layouts, depth: &wgpu::TextureView) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("scene depth"),
-        layout: &layouts.scene_depth,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }],
-    })
 }
 
 pub const FAR_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {

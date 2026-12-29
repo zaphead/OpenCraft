@@ -1152,6 +1152,7 @@ impl Renderer {
         let q_composite = reserve("composite");
         let q_over = reserve("models");
         let wet = self.distance.misty() || self.water.any();
+        let q_water_light = self.water.any().then(|| reserve("light on water")).flatten();
         let q_water = wet.then(|| reserve("water")).flatten();
         let q_shafts = p.shafts.is_some().then(|| reserve("light shafts")).flatten();
         let q_bloom = (cfg.bloom || cfg.auto_exposure).then(|| reserve("bloom+exposure")).flatten();
@@ -1236,6 +1237,28 @@ impl Renderer {
             }
         }
         if wet {
+            // The light on it changes little from pixel to pixel and takes
+            // rays to find, so that comes first, for one in sixteen.
+            if self.water.any() {
+                let [light, depth] = &t.water_light;
+                let nothing = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("light on water"),
+                    color_attachments: &[color(&light.view, wgpu::LoadOp::Clear(nothing))],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth.view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: rts(q_water_light, true, true),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                let (w, h) = (t.depth.texture.width() as f32, t.depth.texture.height() as f32);
+                pass.set_viewport(0.0, 0.0, w / gpu::WATER_LIGHT_SCALE as f32, h / gpu::WATER_LIGHT_SCALE as f32, 0.0, 1.0);
+                self.water.draw(&mut pass, &p.sheet_light, &p.curtain_light, &mut stats);
+            }
             // Water looks through to the depth behind it, so the depth buffer
             // is only read from here on.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1249,7 +1272,8 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bg, &[]);
             // Nothing here writes depth, so the furthest goes first.
             self.distance.draw_falls(&mut pass, p, &t.depth_bg);
-            self.water.draw(&mut pass, p, &t.depth_bg, &mut stats);
+            pass.set_bind_group(1, &t.depth_bg, &[]);
+            self.water.draw(&mut pass, &p.sheets, &p.curtains, &mut stats);
             self.distance.draw_rain(&mut pass, p, &t.depth_bg);
             overlays.draw_lines(&mut pass, p);
         }

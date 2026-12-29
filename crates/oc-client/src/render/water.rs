@@ -5,7 +5,6 @@ use glam::{DVec3, IVec2, Vec3};
 use oc_core::CHUNK_SIZE;
 use rustc_hash::FxHashMap;
 
-use super::gpu::Pipelines;
 use super::{GrowBuffer, RenderStats, aabb_visible};
 use crate::waters::{CurtainInstance, SheetInstance, Waters};
 
@@ -68,21 +67,17 @@ impl WaterRenderer {
         !self.visible.is_empty()
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass, p: &Pipelines, depth: &wgpu::BindGroup, stats: &mut RenderStats) {
-        if self.visible.is_empty() {
-            return;
-        }
-        pass.set_bind_group(1, depth, &[]);
+    pub fn draw(&self, pass: &mut wgpu::RenderPass, sheets: &wgpu::RenderPipeline, curtains: &wgpu::RenderPipeline, stats: &mut RenderStats) {
         for (_, at) in &self.visible {
             let b = &self.patches[at];
             if b.counts.0 > 0 {
-                pass.set_pipeline(&p.sheets);
+                pass.set_pipeline(sheets);
                 pass.set_vertex_buffer(0, b.sheets.buffer.slice(..));
                 pass.draw(0..6, 0..b.counts.0);
                 stats.draws += 1;
             }
             if b.counts.1 > 0 {
-                pass.set_pipeline(&p.curtains);
+                pass.set_pipeline(curtains);
                 pass.set_vertex_buffer(0, b.curtains.buffer.slice(..));
                 pass.draw(0..PIECES * 6, 0..b.counts.1);
                 stats.draws += 1;

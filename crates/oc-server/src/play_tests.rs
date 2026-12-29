@@ -674,3 +674,42 @@ fn a_tank_filled_at_once_holds_just_what_was_put_in() {
     let moved: usize = msgs.iter().map(|m| if let ServerMsg::BlockUpdates(l) = m { l.iter().filter(|(p, b)| b.water_depth() > 0.0 && p.y > base.y + 4).count() } else { 0 }).sum();
     assert_eq!(moved, 0);
 }
+
+#[test]
+fn a_bucket_carries_water_and_creative_places_springs() {
+    let mut g = Game::new();
+    // A tub with two blocks of water in it, and an empty one beside it.
+    let base = g.floor() + IVec3::new(2, 0, 0);
+    let tub = |at: IVec3, b: BlockId| {
+        (-1..=1).flat_map(move |z| (-1..=1).map(move |x| (at + IVec3::new(x, 0, z), if x == 0 && z == 0 { b } else { STONE })))
+    };
+    let dry = base + IVec3::Z * 3;
+    g.build(tub(base, WATER).chain(tub(base + IVec3::Y, WATER)).chain(tub(dry, AIR)));
+    g.tick(2);
+    g.hold("bucket", 1);
+    g.place(base + IVec3::Y, IVec3::Y, 0);
+    assert_eq!((g.count("bucket"), g.count("water_bucket")), (0, 1));
+    g.tick(60);
+    assert!(g.block(base).is_water() && g.block(base + IVec3::Y).is_air(), "a block's worth is gone");
+    g.place(dry - IVec3::Y, IVec3::Y, 0);
+    assert_eq!((g.count("bucket"), g.count("water_bucket")), (1, 0));
+    g.tick(60);
+    assert_eq!(g.block(dry), WATER, "and is all in the other one");
+    // There's none in the air or in stone.
+    for p in [dry + IVec3::Y * 2, dry - IVec3::Y] {
+        g.place(p, IVec3::Y, 0);
+        assert_eq!(g.count("bucket"), 1);
+    }
+    // In creative a full one stays full.
+    g.mode(GameMode::Creative);
+    g.hold("water_bucket", 1);
+    g.place(dry - IVec3::Y, IVec3::Y, 0);
+    assert_eq!(g.count("water_bucket"), 1);
+    // And springs can be put anywhere.
+    let at = base + IVec3::new(-6, 0, 0);
+    g.act(InvAction::CreativePick { item: item("spring") });
+    g.place(at - IVec3::Y, IVec3::Y, 0);
+    assert_eq!(g.block(at), SPRING);
+    g.tick(40);
+    assert!(g.block(at + IVec3::Y).is_water(), "it wells up");
+}

@@ -43,7 +43,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | What gets checked for support? | Only blocks players placed or disturbed. Natural ground is stable. |
 | One world or two? | One continuous world. The islands sit around y 1000, the stone near y 0. |
 | The clock | One clock for both. Mood comes from light and weather. |
-| What does running water do? | It has a real amount: lakes drain, dammed rivers back up, thin puddles soak away. Springs feed it; they can be destroyed, not taken. One surface, no steps or flicker. Nobody climbs a waterfall. Waves come later. |
+| What does running water do? | It has a real amount: lakes drain, dammed rivers back up, thin puddles soak away. Springs feed it; they can be destroyed, not taken, and only creative places them. A bucket carries one block of it. One surface, no steps or flicker. Nobody climbs a waterfall. Waves come later. |
 | How do things fall? | Visibly, taking real time. Loose ground lands in pieces, collapsing buildings break into items. |
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
 | How do you know what to do? | One goal line at a time, from what you have made so far. No quest log. |

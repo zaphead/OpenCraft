@@ -16,6 +16,9 @@ const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// Screen pixels to a side for each one light shafts are worked out for; must
 /// match volumetric.wgsl.
 const SHAFT_SCALE: u32 = 6;
+/// Screen pixels to a side for each one the light on water is worked out for;
+/// must match water.wgsl.
+pub const WATER_LIGHT_SCALE: u32 = 4;
 /// Bloom starts at a quarter of the screen's size and halves from there.
 pub const BLOOM_LEVELS: usize = 5;
 
@@ -155,7 +158,7 @@ impl Layouts {
                 "tonemap",
                 &[entry(0, fs, float_tex(true)), entry(1, fs, sampler()), entry(2, fs, float_tex(true)), entry(3, fs, buffer(ro))],
             ),
-            scene_depth: layout("scene depth", &[entry(0, fs, depth_tex())]),
+            scene_depth: layout("scene depth", &[entry(0, fs, depth_tex()), entry(1, fs, float_tex(false))]),
             exposure: layout(
                 "exposure",
                 &[entry(4, cs, float_tex(false)), entry(5, cs, buffer(wgpu::BufferBindingType::Storage { read_only: false }))],
@@ -169,6 +172,9 @@ impl Layouts {
 pub struct Pipelines {
     pub sheets: wgpu::RenderPipeline,
     pub curtains: wgpu::RenderPipeline,
+    /// The light on either, before they're drawn.
+    pub sheet_light: wgpu::RenderPipeline,
+    pub curtain_light: wgpu::RenderPipeline,
     pub model: wgpu::RenderPipeline,
     pub boxes: wgpu::RenderPipeline,
     pub crack: wgpu::RenderPipeline,
@@ -382,6 +388,11 @@ impl Pipelines {
         let sheets_module = wgsl(device, "sheets");
         let sheets = water("water sheets", &sheets_module, "vs_sheet", "fs_sheet", &[Some(super::water::SHEET_LAYOUT)]);
         let curtains = water("water curtains", &sheets_module, "vs_curtain", "fs_curtain", &[Some(super::water::CURTAIN_LAYOUT)]);
+        let water_light = |label: &str, vs: &str, layout| {
+            b.render(label, &globals_only, &sheets_module, vs, "fs_light", &[Some(layout)], tri(None), depth_state(true, greater), &targets(HDR_FORMAT, None))
+        };
+        let sheet_light = water_light("light on sheets", "vs_sheet", super::water::SHEET_LAYOUT);
+        let curtain_light = water_light("light on curtains", "vs_curtain", super::water::CURTAIN_LAYOUT);
         let far = b.render(
             "far land",
             &globals_only,
@@ -454,7 +465,7 @@ impl Pipelines {
             )
         });
 
-        Self { sheets, curtains, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
+        Self { sheets, curtains, sheet_light, curtain_light, model, boxes, crack, lines, far, falls, rain, ui, deferred, post, shafts }
     }
 }
 
@@ -501,7 +512,9 @@ pub struct Bloom {
 
 pub struct Targets {
     pub depth: Target,
+    /// The depth behind the water, and the light on it.
     pub depth_bg: wgpu::BindGroup,
+    pub water_light: [Target; 2],
     pub hdr: Target,
     pub gbuffer: [Target; 2],
     pub traced: Target,
@@ -553,6 +566,9 @@ impl Targets {
             &[(0, tv(&depth.view)), (1, tv(albedo)), (2, tv(light)), (3, tv(&traced.view)), (4, tv(&surface.view)), (5, wgpu::BindingResource::Sampler(linear))],
         );
 
+        let water_light = [("light on water", HDR_FORMAT), ("light on water depth", DEPTH_FORMAT)]
+            .map(|(name, format)| target(device, name, w.div_ceil(WATER_LIGHT_SCALE), h.div_ceil(WATER_LIGHT_SCALE), format, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+
         let mut shafts = None;
         let mut shafts_bg = None;
         let mut shafts_apply_bg = None;
@@ -585,7 +601,8 @@ impl Targets {
         let bloom = Bloom { levels, read, read_scene };
 
         Self {
-            depth_bg: super::distance::depth_bind_group(device, layouts, &depth.view),
+            depth_bg: bind_group(device, "scene depth", &layouts.scene_depth, &[(0, tv(&depth.view)), (1, tv(&water_light[0].view))]),
+            water_light,
             depth,
             hdr,
             gbuffer,

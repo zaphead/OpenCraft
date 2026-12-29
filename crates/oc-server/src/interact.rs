@@ -191,6 +191,10 @@ impl Server {
     }
 
     pub(crate) fn handle_place(&mut self, ci: usize, seq: u32, hit: IVec3, normal: IVec3, look: u8) {
+        if let Some(full) = self.clients[ci].inv.held().and_then(|s| s.item.bucket()) {
+            self.use_bucket(ci, seq, full, hit, normal);
+            return;
+        }
         self.note_seq(ci, seq);
         let c = &self.clients[ci];
         let mode = c.state.mode;
@@ -220,6 +224,21 @@ impl Server {
         }
         self.clients[ci].inv.consume_held(mode);
         self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
+    }
+
+    /// Fills a bucket from the water at `hit`, or pours it out against it.
+    fn use_bucket(&mut self, ci: usize, seq: u32, full: bool, hit: IVec3, normal: IVec3) {
+        self.note_seq(ci, seq);
+        let mode = self.clients[ci].state.mode;
+        let able = mode != GameMode::Spectator && normal.abs().element_sum() <= 1 && self.in_reach(ci, hit, REACH);
+        // Grass and the like is washed out of the way.
+        let passes = self.world.block(hit).is_some_and(|b| !b.holds_water());
+        let at = if passes { hit } else { hit + normal };
+        let ok = able && self.with_water(|water, w| if full { water.pour_bucket(w, at) } else { water.scoop(w, hit) });
+        if ok {
+            self.clients[ci].inv.turn_bucket(mode);
+        }
+        self.clients[ci].send(ServerMsg::EditAck { seq, ok });
     }
 
     pub(crate) fn handle_inventory(&mut self, ci: usize, seq: u32, action: InvAction) {
