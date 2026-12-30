@@ -148,7 +148,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("parachute", "", "Jump in midair to open it. Ride rising air to go up."),
     ("balloon", "", "Place it in the open and climb in. It burns coal and drifts with the wind."),
     ("cannon", "", "Fires you or a cargo bag at the islands. Needs powder. Hang it from a block to shoot down."),
-    ("hover_skiff", "", "Flies two people between islands. Charge it on a skiff dock."),
+    ("hover_skiff", "", "Carries two people low over land and water. Charge it on a skiff dock."),
     ("electric_cannon", "", "A cannon that runs on power instead of powder. Takes 20 seconds to charge."),
     ("cargo_bag", "", "Load it in a cannon to send up to 27 stacks. It has its own parachute."),
     ("lift_platform", "", "Use it on a lift winch to hang it. Carries anything standing on it."),

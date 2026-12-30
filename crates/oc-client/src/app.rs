@@ -122,6 +122,8 @@ pub struct App {
     stir: u8,
     launch: Option<Launch>,
     grabbed: bool,
+    /// There while you play, if Cmd does something in the game.
+    menu_keys: Option<crate::platform::MenuKeysOff>,
     focused: bool,
     /// The window is fully covered or minimized.
     occluded: bool,
@@ -179,6 +181,7 @@ impl App {
             hosting: None,
             stir: 0,
             grabbed: false,
+            menu_keys: None,
             focused: true,
             occluded: false,
             pacing: Pacing::default(),
@@ -722,6 +725,11 @@ impl App {
         self.update_capture(now);
         self.input.end_frame();
 
+        // Its inventory too: there it drops a whole stack.
+        let playing = self.session.is_some() && self.menus.is_empty();
+        if self.menu_keys.is_some() != (playing && self.settings.uses_super()) {
+            self.menu_keys = if self.menu_keys.is_some() { None } else { Some(crate::platform::MenuKeysOff::new()) };
+        }
         let want = self.wants_grab();
         if want != self.grabbed {
             self.set_grab(want);

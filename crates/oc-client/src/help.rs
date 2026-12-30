@@ -119,7 +119,7 @@ impl Topic {
             Topic::Lift => vec![(vec![use_], "Down, stop, up"), (vec![sneak, use_], "Cargo"), apart],
             Topic::OnLift => vec![(vec![jump], "Up"), (vec![sneak], "Down"), (vec![use_], "Stop"), cargo, out("Step off")],
             Topic::Skiff => vec![(vec![use_], "Get on"), (vec![Of(Action::Attack)], "Pack up, losing its charge")],
-            Topic::OnSkiff => vec![(MOVE.to_vec(), "Fly"), (vec![jump], "Up"), (vec![sneak], "Down"), out("Get off")],
+            Topic::OnSkiff => vec![(MOVE.to_vec(), "Drive"), (vec![jump], "Lift off"), (vec![sneak], "Set down"), out("Get off")],
             Topic::Passenger => vec![out("Get off")],
             Topic::Bag => vec![(vec![use_], "Open")],
         }
@@ -174,6 +174,6 @@ mod tests {
         }
         let st = Settings::default();
         let words = Topic::OnLift.card(&st).words();
-        assert_eq!(words, ["Lift", "[Space] Up", "[Ctrl] Down", &format!("[{}] Stop", icon::USE), "[E] Cargo", &format!("[{}] Step off", st.binding(Action::GetOut).label())]);
+        assert_eq!(words, ["Lift", "[Space] Up", &format!("[{}] Down", st.binding(Action::Sneak).short()), &format!("[{}] Stop", icon::USE), "[E] Cargo", &format!("[{}] Step off", st.binding(Action::GetOut).label())]);
     }
 }

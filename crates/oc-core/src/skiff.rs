@@ -1,29 +1,25 @@
 //! The hover skiff: how it flies, and what that takes out of its battery.
 //!
-//! Over ground and water it keeps a little way up and follows the land. Off
-//! an edge it holds its height, and can climb, but only up among the islands:
-//! further down floatstone lifts it no higher than a hop, just as nothing
-//! floats down there by itself.
+//! It keeps a little way up over ground and water, and follows the land. It
+//! can't climb by itself, and off an edge it sinks gently till there's
+//! something under it again.
 
 use glam::{DVec3, IVec3, Vec3Swizzles};
 
-use crate::UPPER_LAYER_Y;
 use crate::blocks::{SKIFF_DOCK, WATERFALL};
 use crate::physics::{Aabb, any_solid, clip_axis};
 use crate::power::{TICKS_PER_HOUR, rating, skiff_draws};
 use crate::ride::{RideBody, RideKind, ease, move_ride};
 use crate::world::BlockAccess;
 
-/// Blocks a second at its best, climbing, and sinking.
+/// Blocks a second at its best, and sinking.
 pub const SPEED: f64 = 16.0;
-pub const CLIMB: f64 = 5.0;
 pub const SINK: f64 = 4.0;
 /// What's left to steer with once it's flat.
 const GLIDE: f64 = 4.0;
 /// How far it can go backwards, as a share of forwards. Sideways is between.
 const ASTERN: f64 = 0.4;
-/// How far up it keeps from what's under it, and from how near it does. Any
-/// higher and it flies.
+/// How far up it keeps from what's under it, and from how near it does.
 pub const HOVER: f64 = 1.2;
 const CLINGS: f64 = 2.6;
 /// How fast it follows the land up.
@@ -46,19 +42,13 @@ pub fn holds() -> f32 {
 
 /// How far it gets on so many watt-hours, straight on at full speed.
 pub fn range(wh: f32) -> f64 {
-    let hours = wh / skiff_draws(1.0, false);
+    let hours = wh / skiff_draws(1.0);
     hours as f64 * SPEED * SECS_PER_HOUR
 }
 
-/// The watt-hours it takes from one place to another, straight there and
-/// climbing on the way.
+/// The watt-hours it takes from one place to another, straight there.
 pub fn takes(from: DVec3, to: DVec3) -> f32 {
-    let along = (to - from).with_y(0.0).length() / SPEED;
-    let climbing = (to.y - from.y).max(0.0) / CLIMB;
-    let secs = |at: f64, watts: f32| (at / SECS_PER_HOUR) as f32 * watts;
-    let both = along.min(climbing);
-    // What's left of the climb it does standing still.
-    secs(along - both, skiff_draws(1.0, false)) + secs(both, skiff_draws(1.0, true)) + secs(climbing - both, skiff_draws(0.0, true))
+    ((to - from).with_y(0.0).length() / SPEED / SECS_PER_HOUR) as f32 * skiff_draws(1.0)
 }
 
 /// The docks that a skiff standing at `at` is on.
@@ -70,11 +60,6 @@ pub fn docks(world: &impl BlockAccess, at: DVec3) -> impl Iterator<Item = IVec3>
     cells.filter(|p| world.block(*p).is_some_and(|b| b.family() == SKIFF_DOCK))
 }
 
-/// Whether it can fly at some height, and not only hover.
-pub fn flies_at(y: f64) -> bool {
-    y >= UPPER_LAYER_Y as f64
-}
-
 /// What a skiff is made to do.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SkiffHelm {
@@ -84,6 +69,7 @@ pub struct SkiffHelm {
     pub wish: DVec3,
     /// It's backing up, not coming round.
     pub astern: bool,
+    /// Off the ground, to hover.
     pub up: bool,
     pub down: bool,
 }
@@ -147,23 +133,19 @@ pub fn step_skiff(b: &mut RideBody, helm: &SkiffHelm, world: &impl BlockAccess, 
         }
     }
 
-    let high = flies_at(b.pos.y);
     let over = floor.map(|f| b.pos.y - f);
     // Softly, the last of the way down.
     let down = -SINK.min(over.map_or(SINK, |h| h.max(0.0) * 2.0 + 0.6));
-    let climbs = runs && helm.up && high;
     let rise = match over {
         _ if !runs || helm.down => down,
-        _ if climbs => CLIMB,
         Some(h) if h < CLINGS => ((HOVER - h) * 4.0).clamp(-SINK, FOLLOW),
-        _ if high => 0.0,
         _ => down,
     };
     let slow = if b.on_ground && !runs { 8.0 } else { 1.4 };
     b.vel = DVec3::new(ease(b.vel.x, go.x, slow, dt), ease(b.vel.y, rise, 5.0, dt), ease(b.vel.z, go.z, slow, dt));
     move_ride(RideKind::Skiff, b, world, dt);
     // Held up by a wall, it draws no more than standing still.
-    if runs { skiff_draws((b.vel.xz().length() / SPEED) as f32, climbs && b.vel.y > 0.0) } else { 0.0 }
+    if runs { skiff_draws((b.vel.xz().length() / SPEED) as f32) } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -204,7 +186,7 @@ mod tests {
     const GO: SkiffHelm = SkiffHelm { on: true, wish: DVec3::X, astern: false, up: false, down: false };
 
     #[test]
-    fn it_hovers_over_land_and_water_and_crosses_a_gap_level() {
+    fn it_hovers_over_land_and_water_and_sinks_off_an_edge() {
         let mut b = at(-90.0, 1000.0);
         b.on_ground = true;
         assert_eq!(fly(&mut b, SkiffHelm { on: true, ..Default::default() }, 2.0), 0.0, "set down, it draws nothing");
@@ -216,12 +198,9 @@ mod tests {
             assert!((b.pos.y - 1000.0 - HOVER).abs() < 0.3, "at {}", b.pos);
         }
         assert!((b.vel.x - SPEED).abs() < 0.2);
-        while b.pos.x < 57.0 {
-            fly(&mut b, GO, DT);
-        }
-        assert!((1001.0..1003.4).contains(&b.pos.y), "it holds its height: {}", b.pos.y);
         fly(&mut b, GO, 2.0);
-        assert!(b.pos.x > 75.0 && (b.pos.y - 1002.0 - HOVER).abs() < 0.2, "and onto the other side, at {}", b.pos);
+        assert!((991.0..998.0).contains(&b.pos.y) && b.vel.y >= -SINK - 1e-9, "it goes down gently: {}", b.pos.y);
+        let mut b = at(80.0, 1002.0 + HOVER);
         // Let go of, it stands still over the ground, for much less.
         let wh = fly(&mut b, SkiffHelm { on: true, ..Default::default() }, 50.0);
         assert!(b.vel.length() < 0.01 && (95.0..125.0).contains(&wh), "{wh}");
@@ -238,23 +217,24 @@ mod tests {
         // The last step of the hill is twenty blocks high.
         assert!((-141.0..-138.0).contains(&b.pos.x) && (b.pos.y - 1019.0 - HOVER).abs() < 1.5, "at {}", b.pos);
         fly(&mut b, SkiffHelm { up: true, ..back }, 6.0);
-        assert!(b.pos.y > 1040.0 && b.pos.x < -142.0, "and over it with a climb: {}", b.pos);
+        assert!(b.pos.x > -141.0 && b.pos.y < 1022.0, "there's no climbing over it: {}", b.pos);
     }
 
     #[test]
-    fn it_climbs_only_up_among_the_islands() {
+    fn it_only_hovers_however_high_it_is() {
         let up = SkiffHelm { on: true, up: true, ..Default::default() };
-        let mut b = at(30.0, 1000.0);
-        let wh = fly(&mut b, up, 10.0);
-        assert!((1045.0..1051.0).contains(&b.pos.y) && (37.0..41.0).contains(&wh), "{} for {wh}", b.pos.y);
-        // Down on the stony ground it hovers, and that's all.
-        let mut b = at(30.0, 101.0);
-        fly(&mut b, up, 20.0);
-        assert!((b.pos.y - 100.0 - HOVER).abs() < 0.1, "at {}", b.pos.y);
-        // And once it's below, it comes the rest of the way down.
-        let mut b = at(30.0, 500.0);
-        fly(&mut b, up, 10.0);
-        assert!((455.0..465.0).contains(&b.pos.y), "at {}", b.pos.y);
+        for (x, ground) in [(-20.0, 1000.0), (30.0, 100.0)] {
+            let mut b = at(x, ground);
+            b.on_ground = true;
+            fly(&mut b, up, 20.0);
+            assert!((b.pos.y - ground - HOVER).abs() < 0.1, "at {}", b.pos.y);
+        }
+        // Over nothing it comes down, among the islands or below them.
+        for y in [1000.0, 280.0] {
+            let mut b = at(30.0, y);
+            fly(&mut b, up, 10.0);
+            assert!((y - 41.0..y - 37.0).contains(&b.pos.y), "at {}", b.pos.y);
+        }
     }
 
     #[test]
@@ -275,16 +255,8 @@ mod tests {
     }
 
     #[test]
-    fn a_charge_is_good_for_one_island_and_back() {
-        // Great islands stand about 720 blocks apart (see `CELL` in the land
-        // generator), and up to 230 higher.
-        let there = 720.0;
+    fn a_charge_takes_it_so_far() {
         assert_eq!(range(holds()), 2000.0);
-        let far = DVec3::new(there, 230.0, 0.0);
-        let back = takes(DVec3::ZERO, far) + takes(far, DVec3::ZERO);
-        assert!(back < holds() * 0.95, "{back}");
-        // Straight up it stands still, which takes less a second.
-        assert_eq!(takes(DVec3::ZERO, DVec3::Y * 250.0), 200.0);
-        assert!(there * 2.0 * 2.0 > range(holds()), "but not to the next one and back");
+        assert!((takes(DVec3::ZERO, DVec3::new(0.0, 30.0, 2000.0)) - holds()).abs() < 0.01);
     }
 }

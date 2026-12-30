@@ -42,6 +42,61 @@ impl Drop for Awake {
     }
 }
 
+/// Keeps the shortcuts of the Mac's menu bar out of the way until it's
+/// dropped: with Cmd held in the game, Q would quit it and H hide it.
+pub struct MenuKeysOff {
+    #[cfg(target_os = "macos")]
+    was: Vec<(objc2::rc::Retained<objc2::runtime::AnyObject>, objc2::rc::Retained<objc2_foundation::NSString>)>,
+}
+
+impl MenuKeysOff {
+    /// Has to be called, and dropped, on the main thread.
+    pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::rc::Retained;
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send};
+            use objc2_foundation::NSString;
+            let mut was = Vec::new();
+            // SAFETY: these are the documented methods of NSApplication, NSMenu
+            // and NSMenuItem, with the types they have; the indices are within
+            // the menus, which only this thread changes.
+            unsafe {
+                let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+                let bar: Option<Retained<AnyObject>> = msg_send![&app, mainMenu];
+                let items = |menu: &AnyObject| -> Vec<Retained<AnyObject>> {
+                    let n: isize = msg_send![menu, numberOfItems];
+                    (0..n).filter_map(|i| msg_send![menu, itemAtIndex: i]).collect()
+                };
+                for menu in bar.iter().flat_map(|b| items(b)) {
+                    let inner: Option<Retained<AnyObject>> = msg_send![&menu, submenu];
+                    for item in inner.iter().flat_map(|m| items(m)) {
+                        let key: Retained<NSString> = msg_send![&item, keyEquivalent];
+                        if !key.is_empty() {
+                            let _: () = msg_send![&item, setKeyEquivalent: &*NSString::new()];
+                            was.push((item, key));
+                        }
+                    }
+                }
+            }
+            Self { was }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self {}
+    }
+}
+
+impl Drop for MenuKeysOff {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        for (item, key) in &self.was {
+            // SAFETY: as above; it takes back what it had.
+            let _: () = unsafe { objc2::msg_send![item, setKeyEquivalent: &**key] };
+        }
+    }
+}
+
 #[cfg(windows)]
 fn stay_awake(on: bool) {
     use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};

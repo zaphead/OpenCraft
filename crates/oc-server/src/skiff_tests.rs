@@ -48,49 +48,70 @@ fn body(g: &Game, id: u64) -> (DVec3, f64) {
     (g.s.rides[&id].body.pos, g.s.rides[&id].fire)
 }
 
-/// Flies to over a place, at a height, and says how much that took.
-fn fly_to(g: &mut Game, id: u64, to: DVec2, high: f64) -> f64 {
-    let before = body(g, id).1;
-    for _ in 0..12_000 {
-        let (p, _) = body(g, id);
-        let way = DVec3::new(to.x - p.x, 0.0, to.y - p.z);
-        if way.length() < 12.0 {
-            return before - body(g, id).1;
-        }
-        // High enough before its rim, and not up against its underside.
-        let on = high - p.y <= (way.length() - 300.0).max(0.0) / 16.0 * 5.0;
-        steer(g, None, way, on as i8, if p.y < high { buttons::JUMP } else { 0 });
-        if body(g, id).0 == p {
-            // The land ahead isn't there yet.
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-    panic!("it never got to {to}: {} with {} Wh", body(g, id).0, body(g, id).1);
+/// One with a full charge and the first player at its helm, `high` over open
+/// stony ground. Says how high that ground is.
+fn over_the_stony_ground(g: &mut Game, high: f64) -> (u64, f64) {
+    let islands = g.s.world.generator();
+    let islands = islands.islands();
+    let open = |x: i32| islands.isles_in(DVec2::new(x as f64 - 30.0, -30.0), DVec2::new(x as f64 + 30.0, 30.0)).is_empty();
+    let x = (26..).map(|i| i * 16).find(|x| open(*x)).unwrap() as f64;
+    let ground = islands.stony().height(x as i32, 0) as f64;
+    let at = DVec3::new(x, ground + high, 0.5);
+    g.go(at);
+    let mut r = Ride::new(RideKind::Skiff, at, 0.0);
+    r.fire = holds() as f64;
+    r.seats[0] = Some(g.s.clients[0].name.clone());
+    let id = g.s.add_ride(r);
+    g.s.clients[0].state.ride = Some(oc_core::Seat { ride: id, place: 0 });
+    (id, ground)
 }
 
 #[test]
-fn a_charge_reaches_a_great_island_and_comes_back_but_not_much_further() {
+fn it_sinks_off_an_edge_up_there_just_as_it_does_down_here() {
     let mut g = Game::new();
-    let c = g.floor();
-    let id = skiff(&mut g, c);
-    g.s.rides.get_mut(&id).unwrap().fire = holds() as f64;
-    let home = me_at(&g);
-    let reach = DVec2::splat(1100.0);
-    let mut great: Vec<_> = g.s.world.generator().islands().isles_in(-reach, reach).into_iter().filter(|i| i.great && !i.home).collect();
-    great.sort_by(|a, b| a.center.length().total_cmp(&b.center.length()));
-    let (near, far) = (&great[1], &great[3]);
-    let start = DVec2::new(home.x, home.z);
-    // High enough for its hills.
-    let high = near.base.max(home.y as i32) as f64 + 60.0;
-    let out = fly_to(&mut g, id, near.center, high);
-    let back = fly_to(&mut g, id, start, high);
-    let left = body(&g, id).1;
-    println!("{:.0} blocks off and {:.0} up: {out:.0} Wh there, {back:.0} back, {left:.0} left", near.center.distance(start), high - home.y);
-    assert!((50.0..500.0).contains(&left), "{left} left");
-    assert!(range(left as f32) < near.center.length() * 2.0, "but not for another");
-    // Even the fourth is within a charge, there and back.
-    let climb = ((far.base as f64 - home.y).max(0.0) + 60.0) / 5.0 / 50.0 * 100.0;
-    assert!(far.center.length() * 2.0 / range(1.0) + climb < holds() as f64, "{} off", far.center.length());
+    let mut fell = Vec::new();
+    for high in [900.0, 150.0] {
+        let (id, _) = over_the_stony_ground(&mut g, high);
+        until(&mut g, "some land", 2000, |g| g.s.rides[&id].body.vel.y < 0.0);
+        let from = body(&g, id).0;
+        for _ in 0..100 {
+            steer(&mut g, None, DVec3::X, 0, buttons::JUMP);
+        }
+        fell.push(from.y - body(&g, id).0.y);
+        g.s.get_out(0);
+        g.s.rides.remove(&id);
+        g.tick(2);
+    }
+    assert!((15.0..20.5).contains(&fell[0]) && (fell[0] - fell[1]).abs() < 1.0, "{fell:?}");
+}
+
+#[test]
+fn a_charge_goes_as_far_as_it_says() {
+    let mut g = Game::new();
+    let (id, _) = over_the_stony_ground(&mut g, 2.0);
+    until(&mut g, "some land", 2000, |g| g.s.rides[&id].body.on_ground || g.s.rides[&id].over);
+    // Some way or other there's no cliff.
+    let gone = [DVec3::X, DVec3::Z, DVec3::NEG_X, DVec3::NEG_Z].into_iter().find_map(|way| {
+        let from = body(&g, id);
+        let mut stuck = 0;
+        while stuck < 40 {
+            let p = body(&g, id).0;
+            steer(&mut g, None, way, 1, 0);
+            let to = body(&g, id);
+            if to.0 == p {
+                // The land ahead isn't there yet.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            stuck = if (to.0 - p).with_y(0.0).length() < 0.05 { stuck + 1 } else { 0 };
+            if (to.0 - from.0).with_y(0.0).length() > 80.0 {
+                return Some(from.1 - to.1);
+            }
+        }
+        None
+    });
+    // Hills slow it down a little.
+    let says = range(gone.expect("80 blocks of open ground") as f32);
+    assert!((78.0..160.0).contains(&says), "{says} for 80 blocks");
 }
 
 #[test]
@@ -160,16 +181,16 @@ fn two_go_along_and_either_can_steer() {
     g.tick(2);
     assert_eq!(g.s.clients[fi].state.ride.map(|s| s.place), Some(1));
     heard(&f);
-    // Up, and off the island.
+    // Off the ground, and no higher however long they try.
     for _ in 0..200 {
         steer(&mut g, None, DVec3::X, 0, buttons::JUMP);
     }
     let up = body(&g, id).0;
-    assert!(up.y > c.y as f64 + 40.0);
+    assert!((up.y - c.y as f64 - HOVER).abs() < 1.1, "{up} over {c}");
     assert!((g.s.clients[fi].state.pos - up).length() < 1.5 && (me_at(&g) - up).length() < 1.5);
     let seen = heard(&f);
     assert!(seen.iter().any(|m| matches!(m, ServerMsg::RideMoves { moves, .. } if moves.iter().any(|(i, _)| *i == id))));
-    assert!(seen.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Skiff { down: false, draws, .. }) if *draws == 200.0)));
+    assert!(seen.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Skiff { down: false, draws, .. }) if *draws == 100.0)));
     // The one behind can't steer, until the other jumps off.
     let hold = body(&g, id).0;
     for _ in 0..20 {
@@ -200,7 +221,9 @@ fn two_go_along_and_either_can_steer() {
         steer(&mut g, None, DVec3::Z, 1, 0);
     }
     assert!(body(&g, id).0.z > from.z + 10.0);
-    // With nobody left it waits up there, and draws nothing.
+    // With nobody left it waits up in the air, and draws nothing.
+    g.s.rides.get_mut(&id).unwrap().body.pos.y += 40.0;
+    steer(&mut g, None, DVec3::Z, 0, 0);
     let left = body(&g, id);
     g.s.clients[0].disconnected = true;
     for _ in 0..60 {
@@ -214,18 +237,8 @@ fn two_go_along_and_either_can_steer() {
 fn flat_over_nothing_it_brings_you_down_alive() {
     let mut g = Game::new();
     g.mode(GameMode::Survival);
-    // Off the edge of home, over the stony ground.
-    let islands = g.s.world.generator();
-    let islands = islands.islands();
-    let open = |x: i32| islands.isles_in(DVec2::new(x as f64 - 30.0, -30.0), DVec2::new(x as f64 + 30.0, 30.0)).is_empty();
-    let x = (26..).map(|i| i * 16).find(|x| open(*x)).unwrap() as f64;
-    let ground = islands.stony().height(x as i32, 0) as f64;
-    g.go(DVec3::new(x, ground + 200.0, 0.5));
-    let mut r = Ride::new(RideKind::Skiff, DVec3::new(x, ground + 200.0, 0.5), 0.0);
-    r.fire = 0.4;
-    r.seats[0] = Some(g.s.clients[0].name.clone());
-    let id = g.s.add_ride(r);
-    g.s.clients[0].state.ride = Some(oc_core::Seat { ride: id, place: 0 });
+    let (id, _) = over_the_stony_ground(&mut g, 200.0);
+    g.s.rides.get_mut(&id).unwrap().fire = 0.4;
     let mut fastest: f64 = 0.0;
     let mut last = body(&g, id).0.y;
     until(&mut g, "the ground", 4000, |g| {

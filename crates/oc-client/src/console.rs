@@ -304,6 +304,7 @@ impl Console {
         let ty = r.y + 3.0 * s;
         let (first, shown) = self.edit.window(r.w / s - 8.0);
         let upto = |i: usize| tx + self.edit.width(first, i) * s;
+        gui::draw_selected(batch, tx, ty, s, &self.edit, (first, shown));
         batch.text(tx, ty, s, gui::TEXT, shown);
         // Ghost completion of the selected suggestion.
         if let Some(item) = self.suggestions.items.get(self.selected)

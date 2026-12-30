@@ -2857,6 +2857,12 @@ mod tests {
             (h, p)
         }
 
+        /// Holds the sneak key, whichever it is here, or lets go of it.
+        fn sneak(&mut self, down: bool) {
+            let crate::settings::Binding::Key(k) = Settings::default().binding(Action::Sneak) else { panic!("no key to sneak") };
+            self.input.key(k, down, false);
+        }
+
         fn click(&mut self, button: usize) {
             self.input.mouse(button, true);
             self.frame();
@@ -3091,12 +3097,12 @@ mod tests {
         h.game.run_command("gamemode survival");
         let says = |g: &Game| g.ride_card(id).map_or(String::new(), |c| c.words().join("|"));
         h.run_until("what it has", 5.0, |g| says(g) == "2,000 m Full");
-        // Up and away from it, looking back at where it was.
+        // Up off it, and away over the edge.
         (h.game.yaw, h.game.pitch) = (0.0, 0.0);
         h.input.key(KeyCode::Space, true, false);
         h.run_for(3.0);
         h.input.key(KeyCode::Space, false, false);
-        assert!(h.game.state.pos.y > at.y + 8.0 && !h.game.rides.landed(), "at {}", h.game.state.pos);
+        assert!((at.y + 0.5..at.y + 3.0).contains(&h.game.state.pos.y), "at {}", h.game.state.pos);
         h.input.key(KeyCode::KeyW, true, false);
         h.run_until("some way off", 10.0, |g| g.state.pos.z < at.z - 40.0);
         let now = says(&h.game);
@@ -3266,9 +3272,9 @@ mod tests {
         assert!(!h.game.rides.has_bag(id));
         tap(&mut h);
         assert!(!h.game.rides.lit(id));
-        h.input.key(KeyCode::ControlLeft, true, false);
+        h.sneak(true);
         h.click(1);
-        h.input.key(KeyCode::ControlLeft, false, false);
+        h.sneak(false);
         h.run_until("its hold", 5.0, |g| matches!(g.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Hold(..))));
         let slot = h.game.inv.slots.iter().position(|s| s.is_some_and(|s| s.item.def().name == "cargo_bag")).expect("a bag") as u8;
         h.game.inv_do(InvAction::Click { slot: oc_core::SlotRef::Inv(slot), button: oc_core::inventory::Button::Left, shift: true });
@@ -3289,9 +3295,9 @@ mod tests {
         h.game.pitch = -0.3;
         h.run_until("aiming at it", 5.0, |g| g.craft.is_some());
         // It brings a stack of coal along.
-        h.input.key(KeyCode::ControlLeft, true, false);
+        h.sneak(true);
         h.click(1);
-        h.input.key(KeyCode::ControlLeft, false, false);
+        h.sneak(false);
         h.run_until("its hold", 5.0, |g| g.inv.chest.first().copied().flatten().is_some_and(|s| s.count == 100));
         assert!(matches!(h.game.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Hold(..))));
         h.game.close_screen();

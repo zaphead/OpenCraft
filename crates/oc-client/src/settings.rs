@@ -179,7 +179,8 @@ impl Action {
             Action::Right => KeyD,
             Action::Jump => Space,
             Action::Sprint => ShiftLeft,
-            Action::Sneak => ControlLeft,
+            // Holding Ctrl makes a Mac's click a right click.
+            Action::Sneak => if cfg!(target_os = "macos") { SuperLeft } else { ControlLeft },
             Action::ToggleFly => KeyF,
             Action::Attack => return Binding::Mouse(0),
             Action::Use => return Binding::Mouse(1),
@@ -310,6 +311,9 @@ pub fn key_name(k: KeyCode) -> String {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Which defaults it was made with; see `renew`.
+    #[serde(default = "unmarked")]
+    pub version: u8,
     pub player_name: String,
     /// Vertical field of view in degrees.
     pub fov: f32,
@@ -375,6 +379,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            version: VERSION,
             player_name: "Player".into(),
             fov: 75.0,
             view_distance: 12,
@@ -448,6 +453,22 @@ impl Settings {
         out
     }
 
+    /// Moves older settings on to defaults that have changed since. What
+    /// somebody chose themself stays.
+    fn renew(&mut self, mac: bool) {
+        use KeyCode::{ControlLeft, SuperLeft};
+        let taken = self.bindings.values().any(|b| *b == Binding::Key(SuperLeft));
+        if self.version < 1 && mac && !taken && self.bindings.get(&Action::Sneak) == Some(&Binding::Key(ControlLeft)) {
+            self.bindings.insert(Action::Sneak, Binding::Key(SuperLeft));
+        }
+        self.version = VERSION;
+    }
+
+    /// Whether Cmd, or the Windows key, does something in the game.
+    pub fn uses_super(&self) -> bool {
+        self.bindings.values().any(|b| matches!(b, Binding::Key(KeyCode::SuperLeft | KeyCode::SuperRight)))
+    }
+
     pub fn load(path: &Path) -> Self {
         let mut s = match std::fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
@@ -465,6 +486,7 @@ impl Settings {
                 Settings::default()
             }
         };
+        s.renew(cfg!(target_os = "macos"));
         s.sanitize();
         s
     }
@@ -486,6 +508,14 @@ impl Settings {
         let auto = (height / ROOM.1).min(width / ROOM.0).clamp(1, MAX_GUI_SCALE as u32);
         if self.gui_scale == 0 { auto as f32 } else { self.gui_scale as f32 }
     }
+}
+
+/// Goes up when a default changes that older settings should follow.
+const VERSION: u8 = 1;
+
+/// Settings from before they had a version.
+fn unmarked() -> u8 {
+    0
 }
 
 /// The bindings this version of the game knows. One for something it has no
@@ -523,8 +553,36 @@ mod tests {
     fn defaults_swap_sprint_and_sneak() {
         let s = Settings::default();
         assert_eq!(s.binding(Action::Sprint), Binding::Key(KeyCode::ShiftLeft));
-        assert_eq!(s.binding(Action::Sneak), Binding::Key(KeyCode::ControlLeft));
+        assert_eq!(s.binding(Action::Sneak).short(), if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
         assert!(s.conflicts().is_empty(), "{:?}", s.conflicts());
+    }
+
+    #[test]
+    fn older_settings_follow_a_new_default_once() {
+        let old = |sneak, sprint| {
+            let mut s: Settings = serde_json::from_str("{}").unwrap();
+            s.bindings.insert(Action::Sneak, Binding::Key(sneak));
+            s.bindings.insert(Action::Sprint, Binding::Key(sprint));
+            s
+        };
+        use KeyCode::{ControlLeft, KeyZ, ShiftLeft, SuperLeft};
+        for (sneak, sprint, mac, then) in [
+            (ControlLeft, ShiftLeft, true, SuperLeft),
+            (ControlLeft, ShiftLeft, false, ControlLeft),
+            (KeyZ, ShiftLeft, true, KeyZ),
+            (ControlLeft, SuperLeft, true, ControlLeft),
+        ] {
+            let mut s = old(sneak, sprint);
+            s.renew(mac);
+            assert_eq!(s.binding(Action::Sneak), Binding::Key(then));
+        }
+        // Whoever goes back to it keeps it.
+        let mut s = old(ControlLeft, ShiftLeft);
+        s.renew(true);
+        s.bindings.insert(Action::Sneak, Binding::Key(ControlLeft));
+        let mut s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        s.renew(true);
+        assert_eq!(s.binding(Action::Sneak), Binding::Key(ControlLeft));
     }
 
     #[test]

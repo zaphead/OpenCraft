@@ -7,6 +7,7 @@
 //! have an edge that catches the light.
 
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::time::Instant;
 
 use winit::keyboard::KeyCode;
@@ -184,6 +185,8 @@ pub fn key(ui: &mut UiBatch, x: f32, y: f32, s: f32, text: &str) -> f32 {
 pub struct TextEdit {
     pub text: String,
     caret: usize,
+    /// Where what's selected begins or ends; the caret is at its other end.
+    mark: Option<usize>,
     max: usize,
 }
 
@@ -191,7 +194,7 @@ impl TextEdit {
     pub fn new(text: &str, max: usize) -> Self {
         let text: String = text.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(max).collect();
         let caret = text.len();
-        Self { text, caret, max }
+        Self { text, caret, mark: None, max }
     }
 
     pub fn caret(&self) -> usize {
@@ -218,13 +221,35 @@ impl TextEdit {
 
     pub fn clear(&mut self) {
         self.text.clear();
-        self.caret = 0;
+        (self.caret, self.mark) = (0, None);
+    }
+
+    /// What's selected of it, if anything is.
+    pub fn selected(&self) -> Option<Range<usize>> {
+        self.mark.filter(|m| *m != self.caret).map(|m| m.min(self.caret)..m.max(self.caret))
+    }
+
+    /// Takes away what's selected. True if anything was.
+    fn cut(&mut self) -> bool {
+        let part = self.selected();
+        self.mark = None;
+        let Some(part) = part else { return false };
+        self.caret = part.start;
+        self.text.replace_range(part, "");
+        true
+    }
+
+    /// Puts the caret somewhere, selecting what it passes if asked to.
+    fn go(&mut self, to: usize, select: bool) {
+        self.mark = if select { self.mark.or(Some(self.caret)) } else { None };
+        self.caret = to;
     }
 
     fn insert(&mut self, s: &str) -> bool {
-        let mut changed = false;
-        for ch in s.chars() {
-            if ch.is_ascii() && !ch.is_ascii_control() && self.text.len() < self.max {
+        let fits = |ch: &char| ch.is_ascii() && !ch.is_ascii_control();
+        let mut changed = s.chars().any(|c| fits(&c)) && self.cut();
+        for ch in s.chars().filter(fits) {
+            if self.text.len() < self.max {
                 self.text.insert(self.caret, ch);
                 self.caret += 1;
                 changed = true;
@@ -264,7 +289,10 @@ impl TextEdit {
         if !m.shortcut() && !m.ctrl {
             changed |= self.insert(&input.text);
         }
-        if input.typed_key(KeyCode::Backspace) && self.caret > 0 {
+        let (back, del) = (input.typed_key(KeyCode::Backspace), input.typed_key(KeyCode::Delete));
+        if (back || del) && self.cut() {
+            changed = true;
+        } else if back && self.caret > 0 {
             let from = if m.shortcut() {
                 0
             } else if m.alt {
@@ -275,51 +303,64 @@ impl TextEdit {
             self.text.replace_range(from..self.caret, "");
             self.caret = from;
             changed = true;
-        }
-        if input.typed_key(KeyCode::Delete) && self.caret < self.text.len() {
+        } else if del && self.caret < self.text.len() {
             let to = if m.alt { self.word_right() } else { self.caret + 1 };
             self.text.replace_range(self.caret..to, "");
             changed = true;
         }
         if input.typed_key(KeyCode::ArrowLeft) {
-            self.caret = if m.shortcut() {
-                0
-            } else if m.alt {
-                self.word_left()
-            } else {
-                self.caret.saturating_sub(1)
+            let to = match self.selected() {
+                _ if m.shortcut() => 0,
+                _ if m.alt => self.word_left(),
+                Some(part) if !m.shift => part.start,
+                _ => self.caret.saturating_sub(1),
             };
+            self.go(to, m.shift);
         }
         if input.typed_key(KeyCode::ArrowRight) {
-            self.caret = if m.shortcut() {
-                self.text.len()
-            } else if m.alt {
-                self.word_right()
-            } else {
-                (self.caret + 1).min(self.text.len())
+            let to = match self.selected() {
+                _ if m.shortcut() => self.text.len(),
+                _ if m.alt => self.word_right(),
+                Some(part) if !m.shift => part.end,
+                _ => (self.caret + 1).min(self.text.len()),
             };
+            self.go(to, m.shift);
         }
         if input.typed_key(KeyCode::Home) {
-            self.caret = 0;
+            self.go(0, m.shift);
         }
         if input.typed_key(KeyCode::End) {
-            self.caret = self.text.len();
+            self.go(self.text.len(), m.shift);
         }
         if m.shortcut() {
+            if input.typed_key(KeyCode::KeyA) {
+                (self.mark, self.caret) = (Some(0), self.text.len());
+            }
+            // All of it, if nothing is selected.
+            let part = self.selected().unwrap_or(0..self.text.len());
             if input.typed_key(KeyCode::KeyV)
                 && let Some(t) = clipboard.get() {
                     changed |= self.insert(&t.replace(['\n', '\r', '\t'], " "));
                 }
-            if input.typed_key(KeyCode::KeyC) {
-                clipboard.set(&self.text);
-            }
-            if input.typed_key(KeyCode::KeyX) {
-                clipboard.set(&self.text);
-                self.clear();
-                changed = true;
+            if input.typed_key(KeyCode::KeyC) && !part.is_empty() {
+                clipboard.set(&self.text[part]);
+            } else if input.typed_key(KeyCode::KeyX) && !part.is_empty() {
+                clipboard.set(&self.text[part.clone()]);
+                (self.mark, self.caret) = (Some(part.start), part.end);
+                changed |= self.cut();
             }
         }
         changed
+    }
+}
+
+/// Marks what's selected of a text shown from `first` on, in the line at `y`.
+pub fn draw_selected(ui: &mut UiBatch, x: f32, y: f32, s: f32, edit: &TextEdit, (first, shown): (usize, &str)) {
+    let Some(part) = edit.selected() else { return };
+    let (from, to) = (part.start.max(first), part.end.min(first + shown.len()));
+    if from < to {
+        let at = x + (edit.width(first, from) - 1.0) * s;
+        ui.rect(at, y - 2.0 * s, (edit.width(from, to) + 1.0) * s, 11.0 * s, [84, 112, 150, 255]);
     }
 }
 
@@ -346,6 +387,9 @@ pub fn draw_field(ui: &mut UiBatch, r: Rect, s: f32, edit: &TextEdit, look: Fiel
     if edit.text.is_empty() && !look.focused {
         ui.text(tx, ty, s, FAINT, look.placeholder);
     } else {
+        if look.focused {
+            draw_selected(ui, tx, ty, s, edit, (first, shown));
+        }
         ui.text(tx, ty, s, TEXT, shown);
     }
     if look.focused && (look.since.elapsed().as_millis() / 530).is_multiple_of(2) {
@@ -729,6 +773,32 @@ mod tests {
         let long = TextEdit::new("aaaaaaaaaabbbbbbbbbb", 32);
         assert_eq!(long.window(26.0), (15, "bbbbb"));
         assert_eq!(e.window(500.0), (0, "ello world"));
+        // With shift it selects, and what's typed takes the place of that.
+        let shift = |keys: &[KeyCode], alt| {
+            let mut i = typing(keys, "", alt);
+            i.modifiers.shift = true;
+            i
+        };
+        let mut e = TextEdit::new("one two three", 32);
+        e.handle(&shift(&[KeyCode::ArrowLeft], true), &mut clip);
+        assert_eq!(e.selected(), Some(8..13));
+        assert!(e.handle(&typing(&[], "2", false), &mut clip) && e.text == "one two 2" && e.selected().is_none());
+        e.handle(&shift(&[KeyCode::Home], false), &mut clip);
+        e.handle(&typing(&[KeyCode::ArrowRight], "", false), &mut clip);
+        assert!(e.selected().is_none() && e.caret() == 9, "it goes to that end");
+        // All of it.
+        let all = || {
+            let mut i = typing(&[KeyCode::KeyA], "a", false);
+            (i.modifiers.logo, i.modifiers.ctrl) = (cfg!(target_os = "macos"), !cfg!(target_os = "macos"));
+            i
+        };
+        assert!(!e.handle(&all(), &mut clip) && e.selected() == Some(0..9) && e.text == "one two 2");
+        assert!(!e.handle(&typing(&[], "\u{e9}", false), &mut clip) && e.selected().is_some(), "nothing it can write");
+        assert!(e.handle(&typing(&[KeyCode::Backspace], "", false), &mut clip) && e.text.is_empty());
+        // One that's full takes something else instead.
+        let mut e = TextEdit::new("abcd", 4);
+        e.handle(&all(), &mut clip);
+        assert!(e.handle(&typing(&[], "xy", false), &mut clip) && e.text == "xy" && e.caret() == 2);
         // Non-ASCII is dropped (the font is ASCII) and the length is capped.
         let mut e = TextEdit::new("", 4);
         e.handle(&typing(&[], "héllo", false), &mut clip);

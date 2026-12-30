@@ -105,11 +105,10 @@ pub const RATINGS: &[Rating] = &[
 /// climbing on top of that.
 const SKIFF_HOVERS: f32 = 100.0;
 const SKIFF_GOES: f32 = 300.0;
-const SKIFF_CLIMBS: f32 = 100.0;
 
 /// The watts it draws at a share of its best speed.
-pub fn skiff_draws(speed: f32, climbs: bool) -> f32 {
-    SKIFF_HOVERS + SKIFF_GOES * speed.clamp(0.0, 1.0) + if climbs { SKIFF_CLIMBS } else { 0.0 }
+pub fn skiff_draws(speed: f32) -> f32 {
+    SKIFF_HOVERS + SKIFF_GOES * speed.clamp(0.0, 1.0)
 }
 
 /// "50 W", or "1.6 kW".

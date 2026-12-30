@@ -62,18 +62,18 @@ Useful flags (`--help` for all):
 | | |
 |---|---|
 | WASD, Space | move (one-block ledges are stepped up; Settings → Step Up Ledges), jump, climb ropes and ladders, tap again in the air to open a parachute (creative: double-tap Space or press F to fly) |
-| Left Shift / Left Ctrl | sprint / sneak (fly down) |
+| Left Shift / Left Ctrl (Left Cmd on a Mac) | sprint / sneak (fly down) |
 | Left / right / middle click | break (hold in survival) / place or use / pick block |
 | E | inventory and 2×2 crafting (creative: every item, with a search box ready to type in; Esc closes it) |
 | C | hold to look closer, anywhere |
 | G | field guide; over an item, its page |
 | H | shows the controls for what you're doing, and hides them again |
-| Q | drop one of the held item (Ctrl+Q: the whole stack) |
+| Q | drop one of the held item (with Ctrl, or Cmd on a Mac: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
 | At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold C or right click to zoom in, hold sneak to look round without turning it, = and - zoom the map in and out, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
 | B | looking at a cannon with a cargo bag in it: fires the bag from where you stand, and stops it again |
 | On a lift | use the platform to send it down, stop it, send it up and stop it again; sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
-| On a skiff | WASD flies it, Space goes up, sneak goes down and lands, R gets off |
+| On a skiff | WASD drives it, Space lifts off, sneak sets it down, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
 | V | toggle spectator (noclip flight) |
@@ -329,17 +329,15 @@ What is in the game today:
   stand on, and never drops. If something is in its shaft it won't leave, and
   marks it in red.
 - **The hover skiff** (hardwood, floatstone, steel, a generator and two small
-  batteries) carries two. It keeps a little over a block above land and water,
-  follows the ground, and flies level off an edge, at up to 16 blocks a
-  second. Up among the islands it can climb, 5 blocks a second. Below y 512 it
-  only hovers, so it's no way back up from the stony world, but a lift can
-  carry it. It draws 100 W to stay up, 400 W at full speed and 100 W more
-  while it climbs. The 1 kWh it holds is good for 2,000 blocks on the level:
-  to a neighbouring island and back, but not much further. It tells how far it
-  still gets, where its dock is, and when to turn back. Flat, it sinks gently,
-  so nobody falls. A **skiff dock** (iron, copper and wire) with a wire to it
-  fills a skiff that is set down on it, at 200 W, in a little over 4 minutes.
-  A new one is empty, and taking one apart loses its charge.
+  batteries) carries two. It keeps a little over a block above land and water
+  and follows the ground, at up to 16 blocks a second. It can't climb by
+  itself: off an edge it sinks gently, 4 blocks a second, till there's
+  something under it again. A lift can carry it back up. It draws 100 W to stay
+  up and 400 W at full speed. The 1 kWh it holds is good for 2,000 blocks. It
+  tells how far it still gets, where its dock is, and when to turn back. Flat,
+  it sinks too, so nobody falls. A **skiff dock** (iron, copper and wire) with
+  a wire to it fills a skiff that is set down on it, at 200 W, in a little over
+  4 minutes. A new one is empty, and taking one apart loses its charge.
 - **Fire**: what you light burns down. A torch lasts 10 minutes, a pumpkin
   lantern 20 and a lantern 40, but only while somebody is within 64 blocks. It
   dims for its last tenth and then goes out where it is. Flint and steel (flint

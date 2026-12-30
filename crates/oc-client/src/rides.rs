@@ -38,8 +38,10 @@ const LEAP: f64 = 25.0;
 const SMOKES: f64 = 25.0;
 /// How far off they cast shadows.
 const SHADOWS: f64 = 90.0;
-/// This near to where a skiff can't climb, whoever flies it is warned.
-const LOW: f64 = 60.0;
+/// How much higher up a skiff's dock may be for the way back to be over land,
+/// and how much once it's in the air.
+const HILLS: f64 = 300.0;
+const LEDGE: f64 = 40.0;
 
 struct Ride {
     kind: RideKind,
@@ -385,8 +387,8 @@ impl Rides {
                 _ => icon::RIGHT,
             };
             let needs = skiff::takes(at, to);
-            // From below there's no climbing back up to it.
-            let reach = has >= needs && (skiff::flies_at(at.y) || to.y < at.y + skiff::HOVER);
+            // It can't climb back up from below an island.
+            let reach = has >= needs && to.y - at.y < if over { HILLS } else { LEDGE };
             let (c, more) = match () {
                 _ if endless || reach && has > needs * 1.25 + 40.0 => (gui::TEXT, None),
                 _ if reach => (gui::WARN, Some("Turn back")),
@@ -397,11 +399,6 @@ impl Rides {
         }
         if !line.is_empty() {
             card.line(line);
-        }
-        if !down && !flat && !skiff::flies_at(at.y) {
-            card.line([text(gui::WARN, icon::WARN), text(gui::WARN, "Too low to climb")]);
-        } else if !over && !flat && !skiff::flies_at(at.y - LOW) {
-            card.line([text(gui::WARN, icon::WARN), text(gui::WARN, "Don't go any lower")]);
         }
     }
 
@@ -941,9 +938,11 @@ mod tests {
         assert_eq!(say(1000.0, 320.0, dock(600), true, FRAC_PI_2), ("640 m 400 W Dock 600 m Turn back".into(), Some(icon::DOWN)));
         let (words, side) = say(1000.0, 200.0, dock(-600), true, FRAC_PI_2);
         assert!(words.contains("Out of range") && side == Some(icon::UP), "{words}");
-        assert!(say(400.0, 900.0, dock(100), false, 0.0).0.contains("Out of range"), "it can't climb from there");
-        assert!(say(400.0, 900.0, None, true, 0.0).0.contains("Too low") && say(550.0, 900.0, None, false, 0.0).0.contains("any lower"));
-        assert!(!say(550.0, 900.0, None, true, 0.0).0.contains("lower"), "over ground it can't sink");
+        for (y, over) in [(100.0, true), (900.0, false)] {
+            assert!(say(y, 900.0, dock(100), over, 0.0).0.contains("Out of range"), "it can't climb from there");
+        }
+        assert!(!say(980.0, 900.0, dock(100), false, 0.0).0.contains("Out of range"), "it's only off a ledge");
+        assert_eq!(say(400.0, 900.0, None, false, 0.0).0, "1,800 m 400 W");
         assert!(say(1000.0, 0.0, None, false, 0.0).0.starts_with("Flat"));
     }
 
