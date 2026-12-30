@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::animals::Beast;
 use crate::furnace::Furnace;
+use crate::rides::{Ride, SavedRide};
 use crate::water::{Shores, Waters};
 use crate::weather::Sky;
 use crate::{SIDES, Server};
@@ -27,7 +28,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 2;
+const SIM_VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -96,10 +97,14 @@ struct Saved {
 }
 
 /// What later versions added, in the order it follows [`Saved`] in the file.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct Later {
     /// Version 2: lights that burn down.
     fires: Vec<(IVec3, u32)>,
+    /// Version 3: whose bags those are, in the same order, and things to
+    /// ride in.
+    owners: Vec<Option<String>>,
+    rides: Vec<SavedRide>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,7 +136,7 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         bail!("it's of version {version}, which this version of the game doesn't know");
     }
     let (saved, mut rest) = postcard::take_from_bytes(body)?;
-    let later = Later { fires: next(&mut rest, version >= 2)? };
+    let later = Later { fires: next(&mut rest, version >= 2)?, owners: next(&mut rest, version >= 3)?, rides: next(&mut rest, version >= 3)? };
     if !rest.is_empty() {
         bail!("there's more in it than there should be");
     }
@@ -167,8 +172,16 @@ impl Server {
             ..Default::default()
         };
         self.chests = s.chests.into_iter().map(|(p, c)| (p, c.into_iter().map(slot).collect())).collect();
-        for (pos, chest, items) in s.bags {
-            self.add_bag(pos, items.into_iter().filter_map(|s| renamed(&map, s)).collect(), chest);
+        let owners = later.owners.into_iter().chain(std::iter::repeat(None));
+        for ((pos, chest, items), owner) in s.bags.into_iter().zip(owners) {
+            self.add_bag(pos, items.into_iter().filter_map(|s| renamed(&map, s)).collect(), chest, owner);
+        }
+        for r in later.rides {
+            let what = r.kind.clone();
+            let Some(ride) = Ride::load(SavedRide { hold: r.hold.into_iter().map(slot).collect(), ..r }) else {
+                bail!("this world has things this version of the game doesn't know ({what})");
+            };
+            self.add_ride(ride);
         }
         for a in s.animals {
             let id = self.items.new_id();
@@ -191,9 +204,15 @@ impl Server {
             sky: sim.sky,
             looted: sim.looted,
         };
-        let fires: Vec<_> = sim.fires.iter().map(|(p, s)| (*p, *s)).collect();
+        let later = Later {
+            fires: sim.fires.iter().map(|(p, s)| (*p, *s)).collect(),
+            owners: self.bags.values().map(|b| b.owner.clone()).collect(),
+            rides: self.rides.values().map(Ride::save).collect(),
+        };
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
-        match postcard::to_extend(&saved, head).and_then(|b| postcard::to_extend(&fires, b)) {
+        // A struct is its fields one after another, so this can be read back
+        // one at a time.
+        match postcard::to_extend(&saved, head).and_then(|b| postcard::to_extend(&later, b)) {
             Ok(b) => self.storage.save_side(SIM_FILE, b),
             Err(e) => tracing::error!("saving {SIM_FILE}: {e}"),
         }

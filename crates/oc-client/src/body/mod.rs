@@ -27,6 +27,7 @@ const EQUIP_SECS: f32 = 0.22;
 const WALK_SPEED: f32 = 4.3;
 
 use crate::fx::{Hold, ItemModel};
+use crate::rides::{push_line, push_part};
 #[cfg(test)]
 use crate::fx::ItemVoxel;
 
@@ -60,7 +61,7 @@ pub struct Animator {
     amount: f32,
     sneak: f32,
     air: f32,
-    glide: f32,
+    chute: f32,
     /// Swing progress 0..1; 1 when idle.
     swing: f32,
     equip: f32,
@@ -81,8 +82,8 @@ pub struct Pose {
     pub sneak: f32,
     /// Airborne or flying, 0..1.
     pub air: f32,
-    /// Hanging from a glider, 0..1.
-    pub glide: f32,
+    /// Hanging from a parachute, 0..1.
+    pub chute: f32,
     pub swing: f32,
     pub equip: f32,
     pub time: f32,
@@ -109,16 +110,18 @@ impl Animator {
         let step = self.prev_feet.map_or(DVec3::ZERO, |p| feet - p);
         self.prev_feet = Some(feet);
         // Teleports shouldn't spin the legs.
-        let horizontal = if step.length() > 4.0 { 0.0 } else { step.with_y(0.0).length() as f32 };
+        // Nor does being carried along.
+        let carried = state.ride.is_some();
+        let horizontal = if carried || step.length() > 4.0 { 0.0 } else { step.with_y(0.0).length() as f32 };
         let speed = horizontal / dt.max(1e-4);
-        let grounded = state.on_ground && !state.flying;
+        let grounded = carried || state.on_ground && !state.flying;
         if grounded || state.in_water {
             self.phase = (self.phase + horizontal * 2.0 * PI / STRIDE).rem_euclid(4.0 * PI);
         }
         let target = if grounded { (speed / WALK_SPEED).min(1.35) } else { 0.0 };
         self.amount = approach(self.amount, target, 12.0, dt);
         self.air = approach(self.air, if grounded { 0.0 } else { 1.0 }, 8.0, dt);
-        self.glide = approach(self.glide, if state.gliding { 1.0 } else { 0.0 }, 9.0, dt);
+        self.chute = approach(self.chute, if state.parachuting { 1.0 } else { 0.0 }, 9.0, dt);
         self.sneak = approach(self.sneak, if state.sneaking { 1.0 } else { 0.0 }, 14.0, dt);
 
         let diff = wrap_angle(look_yaw - self.body_yaw);
@@ -158,7 +161,7 @@ impl Animator {
             amount: self.amount,
             sneak: self.sneak,
             air: self.air,
-            glide: self.glide,
+            chute: self.chute,
             swing: self.swing,
             equip: self.equip,
             time: self.time,
@@ -258,63 +261,62 @@ fn rig(pose: &Pose, feet_rel: Vec3, holding: bool) -> Rig {
     let walk = pose.phase.sin() * 0.85 * pose.amount * (1.0 - pose.air);
     let lean = pose.sneak * 0.45;
     let swing = swing_curve(pose.swing);
-    // Under a glider the body leans into the wind, arms up on the bar.
-    let g = pose.glide;
+    // Under a parachute the arms are up on its lines, and the legs hang.
+    let g = pose.chute;
     let root = Affine3A::from_rotation_translation(ry(pose.body_yaw), feet_rel - Vec3::Y * (pose.sneak * 1.6 * PX));
     // The torso twists toward the swinging arm.
-    let torso = joint(root, Vec3::new(0.0, 11.0, 0.0), ry(-swing * 0.25) * rx(-lean - g * 0.35));
-    let head = joint(torso, Vec3::new(0.0, 10.0, 0.0), ry(pose.head_yaw + swing * 0.25) * rx(pose.head_pitch + lean + g * 0.35));
+    let torso = joint(root, Vec3::new(0.0, 11.0, 0.0), ry(-swing * 0.25) * rx(-lean - g * 0.06));
+    let head = joint(torso, Vec3::new(0.0, 10.0, 0.0), ry(pose.head_yaw + swing * 0.25) * rx(pose.head_pitch + lean + g * 0.06));
 
     let sway = (pose.time * 1.3).sin() * 0.03;
     let air_spread = pose.air * 0.18;
     let hold = if holding { 0.35 } else { 0.0 };
     let reach = pose.sneak * 0.25;
-    let arm_r = joint(torso, Vec3::new(6.05, 9.0, 0.0), rx((-walk * 0.8 + hold + reach) * (1.0 - g) + g * GLIDE_REACH + swing * 1.5) * rz((0.05 + sway + air_spread) * (1.0 - g) - swing * 0.3));
-    let arm_l = joint(torso, Vec3::new(-6.05, 9.0, 0.0), rx((walk * 0.8 + reach) * (1.0 - g) + g * GLIDE_REACH) * rz((-0.05 - sway - air_spread) * (1.0 - g)));
+    let arm_r = joint(torso, Vec3::new(6.05, 9.0, 0.0), rx((-walk * 0.8 + hold + reach) * (1.0 - g) + g * CHUTE_REACH + swing * 1.5) * rz((0.05 + sway + air_spread) * (1.0 - g) - g * 0.12 - swing * 0.3));
+    let arm_l = joint(torso, Vec3::new(-6.05, 9.0, 0.0), rx((walk * 0.8 + reach) * (1.0 - g) + g * CHUTE_REACH) * rz((-0.05 - sway - air_spread) * (1.0 - g) + g * 0.12));
     // Flying: legs trail a little, swaying.
     let dangle = pose.air * (0.12 + (pose.time * 2.0).sin() * 0.05);
-    let leg_r = joint(root, Vec3::new(2.0, 11.0, 0.0), rx(walk - dangle - g * 0.55 - pose.sneak * 0.15) * rz(pose.air * 0.04));
-    let leg_l = joint(root, Vec3::new(-2.0, 11.0, 0.0), rx(-walk - dangle * 0.6 - g * 0.7 - pose.sneak * 0.15) * rz(-pose.air * 0.04));
+    let leg_r = joint(root, Vec3::new(2.0, 11.0, 0.0), rx(walk - dangle + g * 0.22 - pose.sneak * 0.15) * rz(pose.air * 0.04));
+    let leg_l = joint(root, Vec3::new(-2.0, 11.0, 0.0), rx(-walk - dangle * 0.6 - g * 0.12 - pose.sneak * 0.15) * rz(-pose.air * 0.04));
     Rig { torso, head, arm_r, arm_l, leg_r, leg_l }
 }
 
-/// How far round the arms go to hold a glider's bar.
-const GLIDE_REACH: f32 = 2.95;
+/// How far round the arms go to hold a parachute's lines.
+const CHUTE_REACH: f32 = 2.8;
 
-/// The open glider: two swept wings of cloth on a wooden frame, over the
-/// shoulders. `open`: 0 folded to 1 spread. Seen from under it in first
-/// person too, along the top of the view, by setting it further `ahead`.
+/// The open parachute: a canopy of cloth drawn down at its edges, on lines
+/// from the shoulders. `open`: 0 folded to 1 full. `near` brings it down and
+/// forward, to show along the top of the view in first person.
 #[allow(clippy::too_many_arguments)]
-pub fn push_glider(out: &mut ModelBatch, art: &ItemArt, yaw: f32, feet_rel: Vec3, ahead: f32, light: u32, open: f32, time: f32) {
+pub fn push_parachute(out: &mut ModelBatch, art: &ItemArt, yaw: f32, feet_rel: Vec3, near: bool, light: u32, open: f32, time: f32) {
     if open < 0.05 {
         return;
     }
-    let root = Affine3A::from_rotation_translation(ry(yaw) * rx(-0.12), feet_rel + Vec3::Y * 2.42) * Affine3A::from_translation(Vec3::NEG_Z * ahead);
-    let [cloth, wood] = [art.extra("sail") as u32, art.faces(oc_core::blocks::PLANKS)[2] as u32];
-    let mut bar = |frame: Affine3A, center: Vec3, half: Vec3, layer: u32| {
-        let axes = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].map(|a| frame.transform_vector3(a));
-        // Pixels as big as the world's.
-        let px = (half * 32.0).max(Vec3::ONE).round();
-        let size = px.x as u32 | (px.y as u32) << 6 | (px.z as u32) << 12;
-        let tex = [crate::render::BOX_PART, layer | layer << 10 | layer << 20, size, 0];
-        out.boxes.push(BoxInstance::new(frame.transform_point3(center), axes, light, tex));
-    };
-    for side in [-1.0f32, 1.0] {
-        // Strips from the keel outwards, each set further back and narrower.
-        let beat = (time * 5.0 + side).sin() * 0.015;
-        let wing = root * Affine3A::from_rotation_z(side * (0.16 + beat));
-        for i in 0..4 {
-            let k = i as f32;
-            let center = Vec3::new(side * (0.2 + k * 0.4) * open, 0.0, -0.18 + k * 0.17);
-            bar(wing, center, Vec3::new(0.2 * open, 0.018, 0.62 - k * 0.115), cloth);
-            bar(wing, center + Vec3::new(0.0, -0.03, -0.60 + k * 0.115), Vec3::new(0.21 * open, 0.03, 0.03), wood);
+    // It swings a little, about the shoulders.
+    let swing = rx((time * 1.1).sin() * 0.035) * rz((time * 0.8).cos() * 0.045);
+    let body = Affine3A::from_rotation_translation(ry(yaw) * swing, feet_rel + Vec3::Y * 1.4);
+    let at = if near { Vec3::new(0.0, 1.75, -0.75) } else { Vec3::new(0.0, 2.7, 0.0) };
+    // It fills from a bundle outwards.
+    let wide = 0.25 + 0.75 * open;
+    let canopy = body * Affine3A::from_translation(at * (0.5 + 0.5 * open));
+    let [cloth, line] = [art.extra("sail") as u32, art.faces(oc_core::blocks::ROPE)[2] as u32];
+    let breathe = 1.0 + (time * 3.1).sin() * 0.02;
+    let r = 0.62 * wide * breathe;
+    push_part(out, canopy, Vec3::ZERO, Vec3::new(r, 0.03, r), cloth, [0; 3], light);
+    for i in 0..8 {
+        let turn = canopy * Affine3A::from_quat(ry(i as f32 * PI / 4.0));
+        // Panels hang from the sides of the middle, and smaller ones close
+        // the corners.
+        let (out_by, half, down) = if i % 2 == 0 { (r, Vec3::new(r, 0.03, 0.42 * wide), 0.55) } else { (r * 1.3, Vec3::new(0.42 * wide, 0.028, 0.4 * wide), 0.62) };
+        let flap = turn * Affine3A::from_rotation_translation(rx(-down), Vec3::NEG_Z * out_by);
+        push_part(out, flap, Vec3::NEG_Z * half.z, half, cloth, [(i % 2) as u32 * 8, 0, 0], light);
+        if i % 2 == 1 {
+            let rim = flap.transform_point3(Vec3::NEG_Z * half.z * 1.9);
+            let rim = body.inverse().transform_point3(rim);
+            let from = Vec3::new(0.26 * rim.x.signum(), 0.0, 0.08 * rim.z.signum());
+            push_line(out, body, from, rim, if near { 0.018 } else { 0.03 }, line, light);
         }
     }
-    bar(root, Vec3::new(0.0, 0.0, -0.1), Vec3::new(0.035, 0.035, 0.78), wood);
-    for x in [-0.32, 0.32] {
-        bar(root, Vec3::new(x, -0.24, -0.28), Vec3::new(0.022, 0.24, 0.022), wood);
-    }
-    bar(root, Vec3::new(0.0, -0.47, -0.28), Vec3::new(0.42, 0.028, 0.028), wood);
 }
 
 fn size(p: &Part) -> Vec3 {

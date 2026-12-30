@@ -206,7 +206,7 @@ impl Server {
             if b.is_chest() {
                 self.break_effect(p, b);
                 let items = self.take_chest(p);
-                self.add_bag(p.as_dvec3() + DVec3::new(0.5, 0.1, 0.5), items, true);
+                self.add_bag(p.as_dvec3() + DVec3::new(0.5, 0.1, 0.5), items, true, None);
             } else {
                 self.spill_furnace(p);
                 let to = self.landing(p).unwrap_or(p);

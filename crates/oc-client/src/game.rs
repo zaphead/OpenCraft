@@ -15,12 +15,12 @@ use oc_core::physics::{self, InputCmd, PlayerState, buttons};
 use oc_core::raycast::{RayHit, raycast};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{
-    BlockId, Burn, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, ToolKind, ViewDistance, Window, codec, item, light,
+    BlockId, Burn, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, RideKind, ToolKind, ViewDistance, Window, codec, item, light,
     place, split_block,
 };
 use oc_protocol::commands::SuggestContext;
 use oc_protocol::{
-    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, Role, ServerMsg, Weather, WorldTime,
+    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, RidePose, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -42,6 +42,7 @@ use crate::field_guide::FieldGuide;
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
 use crate::others::Others;
+use crate::rides::Rides;
 use crate::creatures::Creatures;
 use crate::waters::Waters;
 use crate::vitals_hud::Condition;
@@ -93,6 +94,8 @@ const MAX_PREDICTION_HISTORY: usize = 240;
 
 /// Radians of turn per pixel of mouse motion at 100% sensitivity.
 const BASE_SENSITIVITY: f32 = 0.0025;
+/// How long you're reminded how to work what you've got into.
+const LEARNING: Duration = Duration::from_secs(20);
 const TOAST_TIME: Duration = Duration::from_millis(2200);
 
 /// An inventory change predicted locally until the server confirms it.
@@ -220,6 +223,15 @@ pub struct Game {
     /// Height still to be made up after stepping onto a ledge, so the view
     /// glides up instead of jumping.
     step_lag: f64,
+    rides: Rides,
+    /// The ride under the crosshair.
+    craft: Option<EntityId>,
+    /// When you got into the ride you're in, and when you last asked to get
+    /// out of it in mid-air.
+    aboard: Option<Instant>,
+    leaving: Option<Instant>,
+    /// Where your things lie.
+    lost: Vec<DVec3>,
     /// The land beyond the loaded chunks.
     far: Option<FarWatch>,
     /// How much of the view has been meshed, for far land to stand in for the
@@ -328,6 +340,11 @@ impl Game {
             book: Default::default(),
             ambience: Default::default(),
             step_lag: 0.0,
+            rides: Rides::default(),
+            craft: None,
+            aboard: None,
+            leaving: None,
+            lost: Vec::new(),
             far: None,
             ready: Ready::default(),
             last_break: None,
@@ -489,6 +506,7 @@ impl Game {
             ScreenKind::Inventory => self.inv_do(InvAction::Open(Window::Inventory)),
             ScreenKind::Table(pos) => self.inv_do(InvAction::Open(Window::CraftingTable(pos))),
             ScreenKind::Chest(pos) => self.inv_do(InvAction::Open(Window::Chest(pos))),
+            ScreenKind::Hold(id) => self.inv_do(InvAction::Open(Window::Hold(id))),
             ScreenKind::Furnace(pos) => {
                 self.furnace = FurnaceState::default();
                 self.inv_do(InvAction::Open(Window::Furnace(pos)));
@@ -503,8 +521,8 @@ impl Game {
     }
 
     /// Opens a screen by name (for captures): inventory, creative, guide (or
-    /// guide:item for its page), or table, chest or furnace (the one in
-    /// view). False while it can't open yet.
+    /// guide:item for its page), hold (of the nearest ride), or table, chest
+    /// or furnace (the one in view). False while it can't open yet.
     pub fn open_named_screen(&mut self, name: &str) -> bool {
         match name {
             "inventory" => self.open_screen(ScreenKind::Inventory),
@@ -515,11 +533,15 @@ impl Game {
                 }
                 self.open_screen(ScreenKind::Guide);
             }
+            "hold" => {
+                let Some(id) = self.rides.nearest(self.state.pos) else { return false };
+                self.open_screen(ScreenKind::Hold(id));
+            }
             "table" | "chest" | "furnace" => {
                 let Some(kind) = self.target.and_then(|t| screen_of(t.id, t.block)) else { return false };
                 self.open_screen(kind);
             }
-            other => tracing::warn!("unknown screen '{other}' (inventory, creative, guide, table, chest, furnace)"),
+            other => tracing::warn!("unknown screen '{other}' (inventory, creative, guide, hold, table, chest, furnace)"),
         }
         true
     }
@@ -654,6 +676,11 @@ impl Game {
         }
 
         self.simulate(dt as f64, input, controls);
+        self.rides.update(dt);
+        // Whoever sits in something goes where it's shown to go.
+        if let Some(at) = self.state.ride.and_then(|s| self.rides.seat(s)) {
+            (self.state.pos, self.prev_state.pos) = (at, at);
+        }
         self.update_target();
         self.break_cooldown = (self.break_cooldown - dt).max(0.0);
         if controls && !self.state.is_spectator() {
@@ -707,7 +734,7 @@ impl Game {
             self.toasts.pop_front();
         }
         let digs = &self.others_digs;
-        self.others.update(dt, |id| digs.contains_key(&id));
+        self.others.update(dt, |id| digs.contains_key(&id), |seat| self.rides.seat(seat));
         self.place_camera();
     }
 
@@ -744,6 +771,12 @@ impl Game {
         let open_inventory = input.action_pressed(st, Action::Inventory);
         let open_guide = input.action_pressed(st, Action::Guide);
         let drop = input.action_pressed(st, Action::Drop);
+        if input.action_pressed(st, Action::GetOut) {
+            self.get_out();
+        }
+        if input.action_pressed(&self.settings, Action::Jump) {
+            self.check_fuel();
+        }
         if toggle_spectator {
             self.send_command("spectator");
         }
@@ -751,6 +784,10 @@ impl Game {
             self.pending_fly_toggle = true;
         }
         if open_inventory {
+            if let Some(seat) = self.state.ride {
+                self.open_screen(ScreenKind::Hold(seat.ride));
+                return;
+            }
             match self.state.mode {
                 GameMode::Survival => self.open_screen(ScreenKind::Inventory),
                 GameMode::Creative => self.open_screen(ScreenKind::Creative),
@@ -781,6 +818,45 @@ impl Game {
         } else {
             self.handle_hotbar(input);
         }
+    }
+
+    /// Gets out of what you're in. In mid-air that takes asking twice.
+    fn get_out(&mut self) {
+        if self.state.ride.is_none() {
+            return;
+        }
+        let landed = self.rides.report.is_some_and(|r| r.landed);
+        if !landed && self.leaving.is_none_or(|t| t.elapsed() > TOAST_TIME) {
+            self.leaving = Some(Instant::now());
+            let key = self.settings.binding(Action::GetOut).label();
+            self.toast(format!("You're in the air! Press {key} again to jump out"));
+            return;
+        }
+        self.leaving = None;
+        self.conn.send(ClientMsg::GetOut);
+    }
+
+    /// Says why the fire won't light.
+    fn check_fuel(&mut self) {
+        if self.state.ride.is_some() && self.state.mode == GameMode::Survival && self.rides.report.is_some_and(|r| r.fuel <= 0.0) {
+            let key = self.settings.binding(Action::Inventory).label();
+            self.toast(format!("There's nothing to burn: press {key} and put in some coal"));
+        }
+    }
+
+    /// Gets into the nearest ride (for captures). True once you're in it.
+    pub fn board_nearest(&mut self) -> bool {
+        if self.state.ride.is_none()
+            && let Some(id) = self.rides.nearest(self.state.pos)
+        {
+            self.conn.send(ClientMsg::Tend { id });
+        }
+        self.state.ride.is_some()
+    }
+
+    /// Whether the ride you're in has its fire lit.
+    pub fn fire_lit(&self) -> bool {
+        self.state.ride.is_some_and(|s| self.rides.fire(s.ride).is_some())
     }
 
     /// Settles where this frame is seen from.
@@ -831,8 +907,8 @@ impl Game {
 
         // The body (or, in first person, just its shadow) and the arm.
         let held_stack = self.inv.held();
-        // Both hands are on the bar under a glider.
-        let held = if self.state.gliding { Held::Empty } else { Held::of(held_stack.as_ref(), &self.art) };
+        // Both hands are on the lines under a parachute.
+        let held = if self.state.parachuting { Held::Empty } else { Held::of(held_stack.as_ref(), &self.art) };
         let pose = self.anim.pose(self.yaw, self.pitch);
         let mut hand = eye;
         if !spectator {
@@ -840,9 +916,11 @@ impl Game {
             let feet_rel = (pos - cam.pos).as_vec3();
             let body_hand = body::push_body(&mut self.models, &self.art, &pose, feet_rel, light, self.art.skin as u32, held, view.body_visible);
             hand = cam.pos + body_hand.as_dvec3();
-            let ahead = if self.rig.mode == CameraMode::FirstPerson { 0.7 } else { 0.0 };
-            body::push_glider(&mut self.models, &self.art, pose.body_yaw, feet_rel, ahead, light, pose.glide, pose.time);
-            if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden && !self.state.gliding {
+            let near = self.rig.mode == CameraMode::FirstPerson;
+            // In first person it hangs the way you look.
+            let yaw = if near { self.yaw } else { pose.body_yaw };
+            body::push_parachute(&mut self.models, &self.art, yaw, feet_rel, near, light, pose.chute, pose.time);
+            if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden && !self.state.parachuting {
                 let light = crate::fx::light_at(&self.world, eye);
                 let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin as u32, held);
                 hand = cam.pos + vm_hand.as_dvec3();
@@ -850,16 +928,20 @@ impl Game {
         }
         let torch = held_stack.and_then(|s| s.item.shown_block()) == Some(oc_core::blocks::TORCH);
         self.flames.held.clear();
-        if torch && view.body_visible && !spectator && !self.state.gliding {
+        if torch && view.body_visible && !spectator && !self.state.parachuting {
             self.flames.held.push(hand);
         }
         self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
+        self.rides.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
         self.creatures.cast(&mut self.models, cam.pos);
+        let fire = self.state.ride.and_then(|s| self.rides.fire(s.ride));
         let held_light = held_stack
             .and_then(|s| s.item.shown_block())
             .map(|b| b.def().emission)
             .filter(|e| e.iter().any(|&c| c > 0))
-            .map(|emission| HeldLight { emission, pos: camera::open_point(&self.world, eye, hand) });
+            .map(|emission| HeldLight { emission, pos: camera::open_point(&self.world, eye, hand) })
+            // Or else the fire over your head.
+            .or(fire.map(|pos| HeldLight { emission: oc_core::blocks::TORCH.def().emission, pos }));
         let mut sky = sky_params(
             day,
             self.time.moon_phase(self.time_at.elapsed().as_secs_f64()) as f32,
@@ -978,6 +1060,15 @@ impl Game {
                 ServerMsg::EntitySpawn { id, kind: EntityKind::Animal { kind, young, shorn }, pos, .. } => {
                     self.creatures.spawn_animal(id, pos, kind, young, shorn)
                 }
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, lit }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw }, lit),
+                ServerMsg::RideMoves { tick, moves } => self.rides.moved(tick, moves),
+                ServerMsg::Riding(now) => {
+                    let had = self.rides.report.replace(now);
+                    if now.fuel <= 0.0 && !now.landed && had.is_some_and(|r| r.fuel > 0.0) && self.state.mode == GameMode::Survival {
+                        self.toast("That was the last of the fuel");
+                    }
+                }
+                ServerMsg::Lost(places) => self.lost = places,
                 ServerMsg::EntityMoves(moves) => {
                     for (id, pos) in moves {
                         self.items.moved(id, pos);
@@ -986,6 +1077,7 @@ impl Game {
                 }
                 ServerMsg::EntityRemove { id, collector } => {
                     self.creatures.remove(id);
+                    self.rides.remove(id);
                     self.items.remove(id, collector.is_some() && collector == Some(self.my_id));
                 }
                 ServerMsg::DigProgress { player, pos, stage } => match stage {
@@ -1233,6 +1325,9 @@ impl Game {
     /// Server-authoritative correction: rewind to the server's state for the
     /// acknowledged input and replay everything sent since.
     fn reconcile(&mut self, ack: u32, server: PlayerState, teleport: bool) {
+        if server.ride != self.state.ride {
+            (self.aboard, self.leaving) = (server.ride.map(|_| Instant::now()), None);
+        }
         if teleport {
             if server.mode != self.state.mode && self.joined {
                 let name = match server.mode {
@@ -1255,8 +1350,15 @@ impl Game {
             self.history.clear();
             return;
         }
+        // Whoever rides moves nothing by themselves: there's nothing to replay.
+        if server.ride.is_some() {
+            let at = self.state.pos;
+            self.state = PlayerState { pos: at, ..server };
+            self.history.clear();
+            return;
+        }
         // What you carry and the wind are only the server's to say.
-        (self.state.can_glide, self.state.wind, self.state.heavy) = (server.can_glide, server.wind, server.heavy);
+        (self.state.has_parachute, self.state.wind, self.state.heavy) = (server.has_parachute, server.wind, server.heavy);
         while self.history.front().is_some_and(|(c, _)| c.seq < ack) {
             self.history.pop_front();
         }
@@ -1270,7 +1372,7 @@ impl Game {
         }
         // The two sides see running water and gusts of wind at slightly
         // different moments; only a real difference is worth a correction.
-        let adrift = server.in_water || predicted.in_water || server.gliding || predicted.gliding;
+        let adrift = server.in_water || predicted.in_water || server.parachuting || predicted.parachuting;
         if adrift && predicted.close_enough(&server) {
             return;
         }
@@ -1302,11 +1404,12 @@ impl Game {
 
     /// Falling with nothing to slow it (for captures).
     pub fn falling(&self) -> bool {
-        !self.state.on_ground && !self.state.gliding && self.state.vel.y < -4.0
+        !self.state.on_ground && !self.state.parachuting && self.state.vel.y < -4.0
     }
 
     fn update_target(&mut self) {
         self.beast = None;
+        self.craft = None;
         if !self.terrain_ready() || self.state.is_spectator() {
             self.target = None;
             return;
@@ -1318,10 +1421,14 @@ impl Game {
         self.target = raycast(&self.world, eye, dir, REACH, |b| b.def().selectable || pad && b.holds_water() && b.is_water());
         // An animal in the way takes over.
         let reach = self.target.map_or(ARM, |t| t.distance.min(ARM));
-        if let Some((id, _)) = self.creatures.aimed_at(eye, dir, reach) {
-            self.beast = Some(id);
-            self.target = None;
+        let beast = self.creatures.aimed_at(eye, dir, reach);
+        let craft = self.rides.aimed_at(eye, dir, reach, self.state.ride.map(|s| s.ride));
+        match (beast, craft) {
+            (Some((id, d)), c) if c.is_none_or(|(_, far)| d <= far) => self.beast = Some(id),
+            (_, Some((id, _))) => self.craft = Some(id),
+            _ => return,
         }
+        self.target = None;
     }
 
     fn handle_hotbar(&mut self, input: &Input) {
@@ -1396,12 +1503,27 @@ impl Game {
             }
             return;
         }
+        if let Some(id) = self.craft {
+            self.stop_digging();
+            if attack {
+                self.conn.send(ClientMsg::Strike { id });
+            } else if use_ && sneaking {
+                self.open_screen(ScreenKind::Hold(id));
+            } else if use_ {
+                self.conn.send(ClientMsg::Tend { id });
+            }
+            return;
+        }
         if use_ && !sneaking && self.use_target(changes) {
             self.last_place = Some(now);
             return;
         }
         if use_ && let Some(full) = self.inv.held().and_then(|s| s.item.bucket()) {
             self.use_bucket(full);
+            return;
+        }
+        if use_ && let Some(kind) = self.inv.held().and_then(|s| RideKind::of(s.item)) {
+            self.put_down(kind);
             return;
         }
         // Eating, unless what you hold can be planted here.
@@ -1509,6 +1631,21 @@ impl Game {
         let Some(hit) = hit else { return };
         let seq = self.next_seq();
         self.pending_bucket = Some((seq, full));
+        self.conn.send(ClientMsg::PlaceBlock { seq, hit: hit.block, normal: hit.normal, look: side_from_yaw(self.yaw) });
+        self.anim.swing();
+    }
+
+    /// Puts down the ride you hold, where you look. The server does it, if
+    /// there's room.
+    fn put_down(&mut self, kind: RideKind) {
+        let Some(hit) = self.target else { return };
+        if kind.spot(&self.world, hit.block, hit.normal).is_none() {
+            let (lo, hi) = kind.around(DVec3::ZERO);
+            let (wide, high) = ((hi.x - lo.x).ceil(), hi.y.ceil());
+            self.toast(format!("No room: a {} needs {wide:.0} blocks each way and {high:.0} up", kind.def().name));
+            return;
+        }
+        let seq = self.next_seq();
         self.conn.send(ClientMsg::PlaceBlock { seq, hit: hit.block, normal: hit.normal, look: side_from_yaw(self.yaw) });
         self.anim.swing();
     }
@@ -1728,6 +1865,23 @@ impl Game {
                 ui.rect(cx - t / 2.0, cy - len, t, 2.0 * len, [240, 240, 240, 230]);
             }
 
+            // What can be done with the ride in view.
+            if self.screen.is_none()
+                && let Some(kind) = self.craft.and_then(|id| self.rides.kind(id))
+            {
+                let key = |a: Action| self.settings.binding(a).label();
+                let use_ = key(Action::Use);
+                let lines = [
+                    format!("{use_}: get into the {}", kind.def().name),
+                    format!("{} + {use_}: cargo", key(Action::Sneak)),
+                    format!("{}: take it apart", key(Action::Attack)),
+                ];
+                for (i, text) in lines.iter().enumerate() {
+                    let tw = UiBatch::text_width(text, s);
+                    ui.label(((w - tw) / 2.0).round(), h / 2.0 + (14.0 + 11.0 * i as f32) * s, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
+                }
+            }
+
             // Hotbar.
             let slot = 20.0 * s;
             let pad = 2.0 * s;
@@ -1749,6 +1903,19 @@ impl Game {
             }
             if self.state.mode == GameMode::Survival {
                 crate::vitals_hud::bars(ui, &self.you.vitals, x0, y0 - pad, total, s, self.started.elapsed().as_secs_f32());
+            }
+            // How the ride you're in is doing, and for a while how to work it.
+            if let (None, Some(seat)) = (&self.screen, self.state.ride) {
+                let keys = [Action::Jump, Action::Sneak, Action::Inventory, Action::GetOut].map(|a| self.settings.binding(a).label());
+                let new = self.rides.report.is_none_or(|r| r.landed) || self.aboard.is_some_and(|t| t.elapsed() < LEARNING);
+                if let Some(lines) = self.rides.say(seat.ride, self.state.mode == GameMode::Creative, keys) {
+                    for (i, text) in lines.iter().take(1 + new as usize).enumerate() {
+                        let tw = UiBatch::text_width(text, s);
+                        let y = y0 - (36.0 + 12.0 * i as f32) * s;
+                        ui.rect((w - tw) / 2.0 - 4.0 * s, y - 2.0 * s, tw + 8.0 * s, 12.0 * s, [0, 0, 0, 100]);
+                        ui.label((w - tw) / 2.0, y, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
+                    }
+                }
             }
             // The held item's name, briefly, after switching.
             if self.screen.is_none()
@@ -1773,7 +1940,7 @@ impl Game {
         }
         if self.settings.show_guide && self.screen.is_none() {
             let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
-            self.guide.draw(ui, land, self.state.pos, self.yaw, s, w);
+            self.guide.draw(ui, land, &self.lost, self.state.pos, self.yaw, s, w);
         }
         crate::vitals_hud::overlays(ui, &self.you, s, w, h);
         if let Some(screen) = &self.screen {
@@ -1877,9 +2044,9 @@ impl Game {
                 oc_core::light_rgb(light),
                 if self.state.flying { "flying " } else { "" },
                 if self.state.on_ground { "grounded " } else { "" },
-                match (self.state.in_water, self.state.gliding) {
+                match (self.state.in_water, self.state.parachuting) {
                     (true, _) => "swimming",
-                    (_, true) => "gliding",
+                    (_, true) => "parachuting",
                     _ => "",
                 }
             ),
@@ -2427,10 +2594,10 @@ mod tests {
     }
 
     #[test]
-    fn a_glider_opens_and_carries_you() {
+    fn a_parachute_opens_and_lets_you_down_gently() {
         let (mut h, p) = Harness::on_a_platform(GameMode::Survival);
-        h.game.run_command("give glider");
-        h.run_until("the glider", 5.0, |g| g.state.can_glide);
+        h.game.run_command("give parachute");
+        h.run_until("the parachute", 5.0, |g| g.state.has_parachute);
         h.game.run_command(&format!("tp {} {} {}", p.x as f64 + 0.5, p.y + 40, p.z as f64 + 0.5));
         h.run_until("falling", 5.0, |g| g.state.pos.y > p.y as f64 + 20.0 && g.state.vel.y < -3.0);
         h.input.key(KeyCode::Space, true, false);
@@ -2438,12 +2605,64 @@ mod tests {
         h.frame();
         h.frame();
         h.input.key(KeyCode::Space, false, false);
-        h.run_until("gliding", 2.0, |g| g.state.gliding);
-        let from = h.game.state.pos;
-        h.run_for(2.0);
-        let gone = h.game.state.pos - from;
-        assert!(h.game.state.gliding, "it stays open");
-        assert!(gone.with_y(0.0).length() > 2.0 * -gone.y, "it carries further than it falls: {gone}");
+        h.run_until("the canopy", 2.0, |g| g.state.parachuting);
+        h.run_for(1.5);
+        assert!(h.game.state.parachuting, "it stays open");
+        assert!((-5.0..-3.0).contains(&h.game.state.vel.y), "falls at {}", h.game.state.vel);
+        assert!(h.game.corrections < 4, "{} corrections", h.game.corrections);
+    }
+
+    #[test]
+    fn a_balloon_is_boarded_climbs_smoothly_and_lets_you_out() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Survival);
+        h.game.run_command("summon balloon");
+        h.run_until("a balloon", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
+        h.game.pitch = -0.3;
+        h.run_until("aiming at it", 5.0, |g| g.craft.is_some());
+        // It brings 64 pieces of coal along.
+        h.input.key(KeyCode::ControlLeft, true, false);
+        h.click(1);
+        h.input.key(KeyCode::ControlLeft, false, false);
+        h.run_until("its hold", 5.0, |g| g.inv.chest.first().copied().flatten().is_some_and(|s| s.count == 64));
+        assert!(matches!(h.game.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Hold(_))));
+        h.game.close_screen();
+        h.run_for(0.2);
+        h.click(1);
+        h.run_until("getting in", 5.0, |g| g.state.ride.is_some());
+        let id = h.game.state.ride.unwrap().ride;
+        assert!(!h.game.fire_lit());
+
+        // It takes hold and rises, no frame going back or leaping.
+        h.run_for(0.2);
+        h.input.key(KeyCode::Space, true, false);
+        h.run_for(0.2);
+        h.input.key(KeyCode::Space, false, false);
+        h.run_until("the fire", 3.0, |g| g.fire_lit());
+        h.run_until("rising", 5.0, |g| g.state.pos.y > p.y as f64 + 4.0);
+        let start = Instant::now();
+        let mut last = h.game.state.pos.y;
+        while start.elapsed().as_secs_f32() < 2.0 {
+            let dt = Instant::now();
+            h.frame();
+            let (y, dt) = (h.game.state.pos.y, dt.elapsed().as_secs_f64());
+            assert!((0.0..dt * 5.0 * 1.6 + 0.12).contains(&(y - last)), "from {last} to {y} in {dt} s");
+            last = y;
+        }
+        assert!(h.game.state.pos.y > p.y as f64 + 10.0);
+
+        // Out in mid-air takes two goes.
+        let key = |h: &mut Harness| {
+            h.input.key(KeyCode::KeyR, true, false);
+            h.frame();
+            h.input.key(KeyCode::KeyR, false, false);
+            h.run_for(0.3);
+        };
+        key(&mut h);
+        assert!(h.game.state.ride.is_some());
+        key(&mut h);
+        h.run_until("getting out", 3.0, |g| g.state.ride.is_none());
+        h.run_until("falling", 3.0, |g| g.state.vel.y < -3.0);
+        assert!(h.game.rides.fire(id).is_none(), "nobody's left to keep it burning");
     }
 
     #[test]

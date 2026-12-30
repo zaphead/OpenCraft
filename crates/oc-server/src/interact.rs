@@ -197,6 +197,9 @@ impl Server {
             self.use_bucket(ci, seq, full, hit, normal);
             return;
         }
+        if self.place_ride(ci, seq, hit, normal) {
+            return;
+        }
         self.note_seq(ci, seq);
         let c = &self.clients[ci];
         let mode = c.state.mode;
@@ -266,6 +269,9 @@ impl Server {
                     && self.in_reach(ci, pos, REACH)
                     && !self.clients.iter().any(|o| o.inv.window == w)
             }
+            InvAction::Open(w @ Window::Hold(id)) => {
+                self.rides.get(&id).is_some_and(|r| !r.hold.is_empty()) && self.beside_ride(ci, id) && !self.clients.iter().any(|o| o.inv.window == w)
+            }
             InvAction::Eat => mode != GameMode::Spectator && self.eat(ci),
             InvAction::Open(Window::None) => false,
             // Spectators can look but not touch.
@@ -292,6 +298,16 @@ impl Server {
             }
             Window::Chest(pos) => {
                 self.chests.insert(pos, self.clients[ci].inv.chest.clone());
+            }
+            Window::Hold(id) => {
+                if let Some(r) = self.rides.get_mut(&id) {
+                    let chest = &mut self.clients[ci].inv.chest;
+                    if opened {
+                        *chest = r.hold.clone();
+                    } else {
+                        r.hold = chest.clone();
+                    }
+                }
             }
             Window::Furnace(pos) => {
                 let f = self.sim.furnaces.entry(pos).or_default();
@@ -384,6 +400,7 @@ impl Server {
                     self.world.block(pos) != Some(blocks::CRAFTING_TABLE) || !self.in_reach(ci, pos, TABLE_REACH)
                 }
                 w @ (Window::Chest(pos) | Window::Furnace(pos)) => !self.holds_window(w) || !self.in_reach(ci, pos, TABLE_REACH),
+                Window::Hold(id) => !self.beside_ride(ci, id),
                 Window::Inventory => c.state.mode == GameMode::Spectator,
                 Window::None => false,
             };
@@ -415,6 +432,7 @@ impl Server {
         c.inv_dirty = true;
         self.abort_dig(ci);
         if mode == GameMode::Spectator {
+            self.unseat(ci);
             let dropped = self.clients[ci].inv.close();
             self.throw_items(ci, dropped);
         }

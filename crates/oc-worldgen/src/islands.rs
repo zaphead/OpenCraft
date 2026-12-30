@@ -64,6 +64,14 @@ const BRIDGE_AT: f64 = 94.0;
 const ORCHARD_RADIUS: f64 = 19.0;
 /// Radius of a column of rising air.
 pub const DRAFT_RADIUS: f64 = 7.0;
+/// A parachute comes down 1.15 blocks for each it goes along. Rising air
+/// reaches this far up or down for each block there is to cross to it, or
+/// from it.
+const DRAFT_RISE: f64 = 1.3;
+/// It stands this much of the way over to the higher island.
+const DRAFT_OUT: f64 = 0.45;
+/// Where there's more than this to cross, no rising air is enough.
+const DRAFT_ACROSS: f64 = 420.0;
 /// Islands with less than this between them need none.
 const DRAFT_FROM: i32 = 30;
 /// Side of the plates crystal islands are broken into.
@@ -151,8 +159,8 @@ struct Group {
     drafts: Vec<Updraft>,
 }
 
-/// A column of rising air beside a low island, that carries a glider up to
-/// where it can reach a higher one.
+/// A column of rising air beside a low island, that carries a parachute up
+/// to where it can come down on a higher one.
 #[derive(Clone, Copy, Debug)]
 pub struct Updraft {
     pub center: DVec2,
@@ -626,15 +634,20 @@ impl Islands {
         let to = high.center - low.center;
         let ahead = to.y.atan2(to.x);
         let clear = |c: DVec2| string.iter().all(|i| c.distance(i.center) > i.radius * 1.36 + DRAFT_RADIUS + 3.0);
+        let gap = to.length() - self.rim(&low, ahead) - self.rim(&high, ahead + TAU / 2.0);
+        if gap > DRAFT_ACROSS {
+            return None;
+        }
+        let out = gap.max(0.0) * DRAFT_OUT;
         // Beside the string, not in its way.
         (0..24).find_map(|i| {
             let angle = ahead + (0.14 + 0.05 * (i / 2) as f64) * if i % 2 == 0 { 1.0 } else { -1.0 };
             let wet = low.rivers.iter().any(|v| DVec2::from_angle(v.heading).dot(DVec2::from_angle(angle)) > 0.96);
-            let center = low.center + polar(angle, self.rim(&low, angle) + DRAFT_RADIUS + 6.0);
+            let center = low.center + polar(angle, self.rim(&low, angle) + DRAFT_RADIUS + 6.0 + out);
             (!wet && clear(center)).then(|| {
                 let back = center - high.center;
                 let away = (back.length() - self.rim(&high, back.y.atan2(back.x))).max(0.0);
-                Updraft { center, to: high.center, low: low.base - 50, high: high.base + 24 + (away * 0.17) as i32 }
+                Updraft { center, to: high.center, low: low.base - 50 - (out * DRAFT_RISE) as i32, high: high.base + 45 + (away * DRAFT_RISE) as i32 }
             })
         })
     }
@@ -1891,9 +1904,10 @@ mod tests {
             let w = Islands::new(seed);
             let reach = DVec2::splat(CELL as f64 * 1.6);
             let (isles, drafts) = (w.isles_in(-reach, reach), w.drafts_in(-reach, reach));
+            println!("seed {seed}: {} up to {}", drafts.len(), drafts.iter().map(|d| d.high).max().unwrap());
             assert!(drafts.len() >= 4, "seed {seed} has only {}", drafts.len());
             for d in &drafts {
-                assert!(d.high < 1500 && d.low > 520, "{d:?}");
+                assert!(d.high < 1700 && d.low > 450, "{d:?}");
                 let clear = isles.iter().all(|i| {
                     let to = d.center - i.center;
                     to.length() > w.rim(i, to.y.atan2(to.x)) + DRAFT_RADIUS
@@ -2026,10 +2040,11 @@ mod tests {
         assert_eq!(share.len(), Kind::ALL.len());
     }
 
-    /// Flies every updraft near home the way a player would: in off the low
-    /// island, round and round to the top, then across to the higher one.
+    /// Rides every updraft near home the way a player would: off the edge of
+    /// the low island and into it, up to the top, then across to the higher
+    /// one.
     #[test]
-    fn a_glider_gets_up_every_updraft_and_lands_on_the_island_above() {
+    fn a_parachute_gets_up_every_updraft_and_lands_on_the_island_above() {
         use oc_core::physics::{InputCmd, DT, PlayerState, step};
         struct Air<'a>(Look<'a>);
         impl oc_core::world::BlockAccess for Air<'_> {
@@ -2043,24 +2058,35 @@ mod tests {
         assert!(drafts.len() >= 4, "only {}", drafts.len());
         for d in drafts {
             let air = Air(look(&g));
-            let mut s = PlayerState { pos: DVec3::new(d.center.x + 3.0, d.low as f64 + 45.0, d.center.y), can_glide: true, gliding: true, ..Default::default() };
+            let w = g.islands();
+            // The low island is the great one whose shore is nearest.
+            let from = |i: &Isle| {
+                let v = d.center - i.center;
+                (v.length() - w.rim(i, v.y.atan2(v.x)), i.center + v.normalize() * (w.rim(i, v.y.atan2(v.x)) + 2.0))
+            };
+            let near = DVec2::splat(CELL as f64);
+            let low = w.isles_in(d.center - near, d.center + near).into_iter().filter(|i| i.great && i.center != d.to && i.base < d.high);
+            let low = low.min_by(|a, b| from(a).0.total_cmp(&from(b).0)).unwrap();
+            let shore = from(&low).1;
+            let mut s = PlayerState { pos: DVec3::new(shore.x, low.base as f64 + 8.0, shore.y), has_parachute: true, parachuting: true, ..Default::default() };
             let toward = |s: &PlayerState, to: DVec2| (s.pos.x - to.x).atan2(s.pos.z - to.y) as f32;
             let (mut t, mut left) = (0.0, false);
-            while !s.on_ground && t < 240.0 {
+            while !s.on_ground && t < 400.0 {
                 left |= s.pos.y > d.high as f64 - 6.0;
-                let yaw = if left { toward(&s, d.to) } else { t as f32 * 1.8 };
-                step(&mut s, &InputCmd { yaw, ..Default::default() }, &air);
+                let to = if left { d.to } else { d.center };
+                let there = !left && DVec2::new(s.pos.x, s.pos.z).distance(to) < 1.0;
+                let cmd = InputCmd { yaw: toward(&s, to), forward: !there as i8, ..Default::default() };
+                step(&mut s, &cmd, &air);
                 t += DT;
             }
             let at = DVec2::new(s.pos.x, s.pos.z);
-            assert!(left, "{d:?}: fell out of the air at {}", s.pos);
-            assert!(s.on_ground && at.distance(d.to) < CELL as f64 * 0.5, "{d:?}: ended at {} after {t:.0} s", s.pos);
-            println!("{:.0} up in {t:.0} s", s.pos.y - d.low as f64 - 45.0);
+            assert!(left, "{d:?}: fell out of the air at {} from {shore}", s.pos);
+            assert!(s.on_ground && at.distance(d.to) < CELL as f64 * 0.5 && s.pos.y > d.low as f64, "{d:?}: ended at {} after {t:.0} s", s.pos);
+            println!("{:.0} up in {t:.0} s, by way of {}", s.pos.y - low.base as f64, d.high);
         }
     }
 
-    /// From the top of each column of air a glider can reach the island it's
-    /// for, sinking 1 in 6 or so on the way.
+
     #[test]
     #[ignore = "prints where the rising air is"]
     fn where_the_updrafts_are() {

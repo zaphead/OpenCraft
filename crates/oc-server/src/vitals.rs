@@ -23,6 +23,8 @@ pub(crate) struct Bag {
     vel: f64,
     pub items: Vec<ItemStack>,
     pub chest: bool,
+    /// Who died and left it there.
+    pub owner: Option<String>,
     sent: DVec3,
 }
 
@@ -36,13 +38,13 @@ pub(crate) fn pack_weight(inv: &Inventory) -> f32 {
 }
 
 impl Server {
-    /// Looks at a pack that changed: whether there's a glider in it, or
+    /// Looks at a pack that changed: whether there's a parachute in it, or
     /// anything they never had before.
     pub(crate) fn note_pack(&mut self, ci: usize) {
         let c = &mut self.clients[ci];
-        let glider = c.inv.slots.iter().flatten().any(|s| s.item.def().name == "glider");
-        if glider != c.state.can_glide {
-            c.state.can_glide = glider;
+        let parachute = c.inv.slots.iter().flatten().any(|s| s.item.def().name == "parachute");
+        if parachute != c.state.has_parachute {
+            c.state.has_parachute = parachute;
             c.state_changed = true;
         }
         let new: Vec<_> = c.inv.slots.iter().flatten().map(|s| s.item).filter(|i| c.found.insert(*i)).collect();
@@ -55,16 +57,16 @@ impl Server {
     pub(crate) fn track_fall(&mut self, ci: usize, before: &oc_core::physics::PlayerState) {
         let c = &mut self.clients[ci];
         let s = c.state;
-        // A glider breaks a fall, as a rope or ladder does.
-        if s.mode != GameMode::Survival || s.flying || s.gliding {
+        // A parachute breaks a fall, as a rope or ladder does.
+        if s.mode != GameMode::Survival || s.flying || s.parachuting || s.ride.is_some() {
             c.fall_from = s.pos.y;
             return;
         }
         let fell = c.fall_from - s.pos.y;
         let below = s.pos.y < UPPER_LAYER_Y as f64 && c.fall_from >= UPPER_LAYER_Y as f64;
         if below && (s.on_ground || s.in_water) {
-            // Nothing is ever got back from down there.
-            self.kill(ci, "fell to the stony world", false);
+            // What they carried waits down there, for whoever goes and gets it.
+            self.kill(ci, "fell to the stony world", true);
         } else if s.in_water && !before.in_water && fell > SAFE_FALL {
             // Shallow water only softens it.
             let cell = s.pos.floor().as_ivec3();
@@ -131,7 +133,8 @@ impl Server {
         };
         c.send(ServerMsg::Died { reason: you });
         if leave_bag && !items.is_empty() {
-            self.add_bag(pos + DVec3::Y * 0.3, items, false);
+            self.add_bag(pos + DVec3::Y * 0.3, items, false, Some(name));
+            self.tell_lost(ci);
         }
         self.broadcast_chat(ChatKind::Info, reason);
         let spawn = DVec3::from_array(self.meta.spawn);
@@ -202,9 +205,16 @@ impl Server {
         true
     }
 
-    pub(crate) fn add_bag(&mut self, pos: DVec3, items: Vec<ItemStack>, chest: bool) {
+    pub(crate) fn add_bag(&mut self, pos: DVec3, items: Vec<ItemStack>, chest: bool, owner: Option<String>) {
         let id = self.items.new_id();
-        self.bags.insert(id, Bag { pos, vel: 0.0, items, chest, sent: pos });
+        self.bags.insert(id, Bag { pos, vel: 0.0, items, chest, owner, sent: pos });
+    }
+
+    /// Tells a player where their things are lying.
+    pub(crate) fn tell_lost(&mut self, ci: usize) {
+        let c = &mut self.clients[ci];
+        let lost = self.bags.values().filter(|b| b.owner.as_ref() == Some(&c.name)).map(|b| b.pos).collect();
+        c.send(ServerMsg::Lost(lost));
     }
 
     /// Bags fall, float, and are picked up by whoever reaches them.
@@ -254,7 +264,10 @@ impl Server {
             }
         }
         for (id, who) in emptied {
-            if self.bags.remove(&id).is_some() {
+            if let Some(bag) = self.bags.remove(&id) {
+                if let Some(owner) = bag.owner.and_then(|name| self.clients.iter().position(|c| c.name == name)) {
+                    self.tell_lost(owner);
+                }
                 for c in &mut self.clients {
                     if c.known_entities.remove(&id) {
                         c.send(ServerMsg::EntityRemove { id, collector: Some(who) });

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::BlockId;
 use crate::block::{Shape, side_dir};
+use crate::ride::Seat;
 use crate::world::{BlockAccess, current};
 
 pub const TICK_HZ: u32 = 60;
@@ -43,13 +44,17 @@ pub const SPECTATOR_SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0
 pub const SPECTATOR_DEFAULT_LEVEL: u8 = 3;
 const LEDGE_STEP: f64 = 0.6;
 const CLIMB_SPEED: f64 = 3.0;
-/// Gliding level: speed forward, and down.
-const GLIDE_SPEED: f64 = 10.0;
-const GLIDE_SINK: f64 = 1.5;
-/// How fast rising air lifts a glider, and how slowly it flies meanwhile:
-/// slow enough to circle inside a column.
-const UPDRAFT_LIFT: f64 = 12.0;
-const UPDRAFT_GLIDE: f64 = 5.5;
+/// How fast an open parachute comes down, and how fast it can be coaxed
+/// along: slower than walking.
+const PARACHUTE_SINK: f64 = 4.0;
+const PARACHUTE_STEER: f64 = 3.5;
+/// How fast rising air lifts one.
+const UPDRAFT_LIFT: f64 = 10.0;
+/// What a full storm drags it along at.
+const PARACHUTE_WIND: f64 = 4.0;
+/// Which way the wind blows, always: the way the grass leans and the snow
+/// drifts.
+pub const WINDWARD: DVec3 = DVec3::new(0.94, 0.0, 0.34);
 /// Landing on a mushroom cap faster than this bounces, and the fastest it
 /// throws you.
 const BOUNCE_FROM: f64 = 8.0;
@@ -83,6 +88,13 @@ impl InputCmd {
     #[inline]
     pub fn has(&self, b: u8) -> bool {
         self.buttons & b != 0
+    }
+
+    /// Which way the feet are asked to go: level, and no longer than 1.
+    pub fn wish(&self) -> DVec3 {
+        let (sy, cy) = (self.yaw as f64).sin_cos();
+        let (forward, right) = (DVec3::new(-sy, 0.0, -cy), DVec3::new(cy, 0.0, -sy));
+        (forward * self.forward.clamp(-1, 1) as f64 + right * self.strafe.clamp(-1, 1) as f64).normalize_or_zero()
     }
 
     /// Makes a command from an untrusted client safe to simulate: finite look
@@ -134,9 +146,12 @@ pub struct PlayerState {
     pub in_water: bool,
     /// Carrying more than anyone could swim with.
     pub heavy: bool,
-    /// Has a glider, and has it open.
-    pub can_glide: bool,
-    pub gliding: bool,
+    /// Has a parachute, and has it open.
+    pub has_parachute: bool,
+    pub parachuting: bool,
+    /// Where they sit, if they're in something that carries them. It moves
+    /// them, not their own legs.
+    pub ride: Option<Seat>,
     /// Jump was held last tick, so holding it doesn't count again.
     pub jump_held: bool,
     /// How hard the wind blows, in 255ths of a full storm.
@@ -163,7 +178,7 @@ impl PlayerState {
         self.pos.distance_squared(other.pos) < 0.04
             && self.vel.distance_squared(other.vel) < 4.0
             && self.flying == other.flying
-            && self.gliding == other.gliding
+            && self.parachuting == other.parachuting
             && self.mode == other.mode
     }
 
@@ -172,7 +187,7 @@ impl PlayerState {
         self.pos.distance_squared(other.pos) < 1e-8
             && self.vel.distance_squared(other.vel) < 1e-6
             && self.flying == other.flying
-            && self.gliding == other.gliding
+            && self.parachuting == other.parachuting
             && self.on_ground == other.on_ground
             && self.mode == other.mode
     }
@@ -303,7 +318,7 @@ pub fn submerged(world: &impl BlockAccess, aabb: &Aabb) -> f64 {
 
 /// Clips movement `d` along `axis` against solid voxels. Exact (swept), so no
 /// speed can tunnel through blocks.
-fn clip_axis(world: &impl BlockAccess, aabb: &Aabb, axis: usize, d: f64) -> f64 {
+pub(crate) fn clip_axis(world: &impl BlockAccess, aabb: &Aabb, axis: usize, d: f64) -> f64 {
     if d == 0.0 {
         return 0.0;
     }
@@ -407,37 +422,30 @@ fn smoothing(rate: f64) -> f64 {
     1.0 - (-rate * DT).exp()
 }
 
-/// Gliding: always forward, sinking slowly. Looking down trades height for
-/// speed; looking up only slows. The wind tugs at the wing.
-fn glide(s: &mut PlayerState, input: &InputCmd, forward: DVec3, lifted: bool) {
-    let look = (input.pitch as f64).sin();
-    let dive = (-look).clamp(0.0, 1.0);
-    let flare = look.clamp(0.0, 0.6);
-    let level = if lifted { UPDRAFT_GLIDE } else { GLIDE_SPEED };
-    let speed = level + 14.0 * dive - level * 0.6 * flare;
-    let mut sink = GLIDE_SINK + 16.0 * dive * dive + 1.2 * flare;
-    if lifted {
-        sink -= UPDRAFT_LIFT + GLIDE_SINK;
-    }
+/// Under an open parachute: down at a steady pace from any height, nudged
+/// along a little and slow to answer. The wind takes it along, and rising
+/// air takes it up.
+fn parachute(s: &mut PlayerState, wish: DVec3, lifted: bool) {
     let wind = s.wind as f64 / 255.0;
-    let mut push = DVec3::ZERO;
-    if wind > 0.0 {
-        // Gusts that belong to places, so both sides feel the same ones.
-        let p = s.pos * DVec3::new(0.11, 0.17, 0.13);
-        push = DVec3::new((p.x + p.y).sin(), 0.0, (p.z - p.y).cos()) * 5.0 * wind;
-        sink += (1.5 + 3.0 * (p.x * 1.7 + p.z * 1.3).sin()) * wind;
-    }
-    let k = smoothing(1.8);
-    s.vel.x = approach(s.vel.x, forward.x * speed + push.x, k);
-    s.vel.z = approach(s.vel.z, forward.z * speed + push.z, k);
-    // The wing catches a fall quickly, but takes its time to dive.
-    s.vel.y = approach(s.vel.y, -sink, smoothing(if s.vel.y < -sink { 4.5 } else { 2.2 }));
+    let go = wish * PARACHUTE_STEER + WINDWARD * PARACHUTE_WIND * wind;
+    let k = smoothing(1.2);
+    s.vel.x = approach(s.vel.x, go.x, k);
+    s.vel.z = approach(s.vel.z, go.z, k);
+    let climb = if lifted { UPDRAFT_LIFT } else { -PARACHUTE_SINK };
+    // It catches a fall quickly.
+    s.vel.y = approach(s.vel.y, climb, smoothing(if s.vel.y < climb { 4.5 } else { 2.2 }));
 }
 
 /// Advances the player by one fixed tick.
 pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
     if s.mode == GameMode::Spectator {
         step_spectator(s, input, world);
+        return;
+    }
+    if s.ride.is_some() {
+        s.vel = DVec3::ZERO;
+        (s.on_ground, s.flying, s.sneaking, s.in_water, s.parachuting) = (true, false, false, false, false);
+        s.jump_held = input.has(buttons::JUMP);
         return;
     }
     if !s.mode.can_fly() {
@@ -472,10 +480,10 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
     let up_ladder = rope.is_some_and(|(_, b)| !b.hangs() && wish.dot(side_dir(b.def().variant).as_dvec3()) > 0.3);
     let tapped = jump && !s.jump_held;
     s.jump_held = jump;
-    if s.gliding {
-        s.gliding = s.can_glide && !tapped && !sneak && !s.on_ground && !s.in_water && !s.flying && rope.is_none();
-    } else if tapped && s.can_glide && !s.on_ground && !s.in_water && !s.flying && rope.is_none() {
-        s.gliding = true;
+    if s.parachuting {
+        s.parachuting = s.has_parachute && !tapped && !sneak && !s.on_ground && !s.in_water && !s.flying && rope.is_none();
+    } else if tapped && s.has_parachute && !s.on_ground && !s.in_water && !s.flying && rope.is_none() {
+        s.parachuting = true;
     }
     if s.flying {
         let speed = if sprint { FLY_SPRINT_SPEED } else { FLY_SPEED };
@@ -484,9 +492,9 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         s.vel.z = approach(s.vel.z, wish.z * speed, k);
         let vertical = (jump as i32 - sneak as i32) as f64 * FLY_VERTICAL_SPEED * if sprint { 2.0 } else { 1.0 };
         s.vel.y = approach(s.vel.y, vertical, k);
-    } else if s.gliding {
+    } else if s.parachuting {
         let lifted = world.block(middle.floor().as_ivec3()) == Some(crate::blocks::UPDRAFT);
-        glide(s, input, forward, lifted);
+        parachute(s, wish, lifted);
     } else if let (Some((at, b)), true) = (rope, jump || up_ladder) {
         // Climbing holds on to the rope, in water or out, whichever way you
         // push, until your feet are at the top of it.
@@ -848,45 +856,60 @@ mod tests {
     }
 
     #[test]
-    fn rising_air_lifts_a_circling_glider_but_nobody_else() {
+    fn rising_air_lifts_a_parachute_but_nobody_else() {
         struct Column;
         impl BlockAccess for Column {
             fn block(&self, p: IVec3) -> Option<BlockId> {
                 Some(if p.x * p.x + p.z * p.z < 49 && p.y < 200 { crate::blocks::UPDRAFT } else { crate::blocks::AIR })
             }
         }
-        let fly = |can_glide: bool| {
-            let mut s = PlayerState { pos: DVec3::new(3.0, 100.0, 0.0), can_glide, gliding: can_glide, ..Default::default() };
+        let fly = |has_parachute: bool| {
+            let mut s = PlayerState { pos: DVec3::new(3.0, 100.0, 0.0), has_parachute, parachuting: has_parachute, ..Default::default() };
             for i in 0..60 * 8 {
                 step(&mut s, &InputCmd { yaw: i as f32 * 0.03, ..Default::default() }, &Column);
             }
             s.pos
         };
         let up = fly(true);
-        assert!(up.y > 170.0 && up.x.hypot(up.z) < 9.0, "ended at {up}");
+        assert!(up.y > 170.0 && up.x.hypot(up.z) < 4.0, "ended at {up}");
         assert!(fly(false).y < 0.0);
     }
 
     #[test]
-    fn gliders_carry_far_at_any_height() {
+    fn whoever_rides_goes_nowhere_by_themselves() {
         let w = world();
-        let mut s = PlayerState { pos: DVec3::new(0.5, 1000.0, 0.5), can_glide: true, ..Default::default() };
+        let seat = Some(Seat { ride: 3, place: 0 });
+        let mut s = PlayerState { pos: DVec3::new(0.5, 90.0, 0.5), ride: seat, has_parachute: true, ..Default::default() };
+        let from = s.pos;
+        run(&mut s, InputCmd { forward: 1, buttons: buttons::JUMP, ..Default::default() }, &w, 60);
+        assert!(s.pos == from && s.ride == seat && !s.parachuting);
+    }
+
+    #[test]
+    fn parachutes_open_at_any_height_and_hardly_steer() {
+        let w = world();
+        let mut s = PlayerState { pos: DVec3::new(0.5, 1000.0, 0.5), has_parachute: true, ..Default::default() };
         run(&mut s, InputCmd::default(), &w, 30);
         let falling = s.vel.y;
         run(&mut s, InputCmd { buttons: buttons::JUMP, ..Default::default() }, &w, 1);
-        assert!(s.gliding && falling < -10.0);
+        assert!(s.parachuting && falling < -10.0);
         let from = s.pos;
-        run(&mut s, InputCmd::default(), &w, 600);
+        run(&mut s, InputCmd { forward: 1, ..Default::default() }, &w, 600);
         let d = s.pos - from;
-        assert!(-d.z > 80.0 && d.y > -25.0, "went {d}");
+        assert!((-36.0..-28.0).contains(&d.z) && (-60.0..-39.0).contains(&d.y), "went {d}");
+        // A storm takes it further than you can.
+        s.wind = 255;
+        let from = s.pos;
+        run(&mut s, InputCmd { yaw: std::f32::consts::FRAC_PI_2, forward: 1, ..Default::default() }, &w, 600);
+        assert!(s.pos.x > from.x, "blown to {}", s.pos - from);
         // Tapping jump again folds it away; without one nothing opens.
         run(&mut s, InputCmd { buttons: buttons::JUMP, ..Default::default() }, &w, 1);
-        assert!(!s.gliding);
+        assert!(!s.parachuting);
         let mut none = PlayerState { pos: DVec3::new(0.5, 1000.0, 0.5), ..Default::default() };
         run(&mut none, InputCmd { buttons: buttons::JUMP, ..Default::default() }, &w, 5);
-        assert!(!none.gliding);
-        let mut low = PlayerState { pos: DVec3::new(0.5, 500.0, 0.5), can_glide: true, gliding: true, ..Default::default() };
+        assert!(!none.parachuting);
+        let mut low = PlayerState { pos: DVec3::new(0.5, 500.0, 0.5), has_parachute: true, parachuting: true, ..Default::default() };
         run(&mut low, InputCmd::default(), &w, 180);
-        assert!(low.gliding && low.vel.y > -3.0, "sinking at {}", low.vel.y);
+        assert!(low.parachuting && low.vel.y > -4.1, "sinking at {}", low.vel.y);
     }
 }

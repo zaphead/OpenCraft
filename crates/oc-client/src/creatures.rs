@@ -190,7 +190,7 @@ fn spread(id: EntityId) -> f32 {
 }
 
 /// How far along a ray it enters a box.
-fn enters(from: DVec3, dir: DVec3, lo: DVec3, hi: DVec3) -> Option<f64> {
+pub fn enters(from: DVec3, dir: DVec3, lo: DVec3, hi: DVec3) -> Option<f64> {
     let inv = dir.recip();
     let (a, b) = ((lo - from) * inv, (hi - from) * inv);
     let (near, far) = (a.min(b).max_element(), a.max(b).min_element());

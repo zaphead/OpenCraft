@@ -66,6 +66,7 @@ pub enum Action {
     PickBlock,
     Inventory,
     Drop,
+    GetOut,
     Chat,
     Command,
     PlayerList,
@@ -80,7 +81,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 24] = [
+    pub const ALL: [Action; 25] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -95,6 +96,7 @@ impl Action {
         Action::Inventory,
         Action::Guide,
         Action::Drop,
+        Action::GetOut,
         Action::Chat,
         Action::Command,
         Action::PlayerList,
@@ -123,6 +125,7 @@ impl Action {
             Action::Inventory => "Inventory",
             Action::Guide => "Field guide",
             Action::Drop => "Drop item",
+            Action::GetOut => "Get out",
             Action::Chat => "Open chat",
             Action::Command => "Open command",
             Action::PlayerList => "Player list",
@@ -153,6 +156,7 @@ impl Action {
             Action::Inventory => KeyE,
             Action::Guide => KeyG,
             Action::Drop => KeyQ,
+            Action::GetOut => KeyR,
             Action::Chat => KeyT,
             Action::Command => Slash,
             Action::PlayerList => Tab,

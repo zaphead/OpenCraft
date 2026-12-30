@@ -66,7 +66,8 @@ static RECIPES: &[RecipeDef] = &[
     shaped(&["R", "R", "R"], &[('R', "reeds")], "rope", 3),
     shaped(&["R R", "PPP"], &[('R', "rope"), ('P', "#planks")], "rope_bridge", 8),
     shapeless(&["wool"], "cloth", 2),
-    shaped(&["CCC", "SIS", "R R"], &[('C', "cloth"), ('S', "stick"), ('I', "iron"), ('R', "rope")], "glider", 1),
+    shaped(&["CCC", "R R"], &[('C', "cloth"), ('R', "rope")], "parachute", 1),
+    shaped(&["CCC", "CIC", "RBR"], &[('C', "cloth"), ('I', "iron"), ('R', "rope"), ('B', "chest")], "balloon", 1),
     // Building.
     shaped(&["SS", "SS"], &[('S', "stone")], "stone_bricks", 4),
     shaped(&["SS", "SS"], &[('S', "red_rock")], "red_bricks", 4),
@@ -367,7 +368,7 @@ mod tests {
                 }
             }
         }
-        for want in ["steel_pickaxe", "glider", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
+        for want in ["steel_pickaxe", "parachute", "balloon", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
             assert!(have.contains(&ItemId::by_name(want).unwrap()), "no way to make {want}");
         }
         assert!(!have.contains(&ItemId::by_name("spring").unwrap()), "springs are for creative builders");

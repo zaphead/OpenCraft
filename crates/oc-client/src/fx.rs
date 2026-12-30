@@ -70,7 +70,7 @@ pub struct ItemModel {
 
 /// Half the size of a held flame's sheets, as in the world (`flame` in
 /// mesher.rs), in item space.
-const FLAME_HALF: Vec3 = Vec3::new(4.24 / 16.0, 4.0 / 16.0, 0.002);
+pub const FLAME_HALF: Vec3 = Vec3::new(4.24 / 16.0, 4.0 / 16.0, 0.002);
 
 impl ItemModel {
     /// Where its light comes from.
@@ -199,9 +199,9 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
     (centre(grip_row), centre(top))
 }
 
-/// Hides and cloth, for animals and the glider; and what torches give off.
-const EXTRA_NAMES: [&str; 22] = [
-    "smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool", "fox_hide",
+/// Hides and cloth, for animals, sails and parachutes; and fire, and what it gives off.
+const EXTRA_NAMES: [&str; 23] = [
+    "flame_0", "smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool", "fox_hide",
     "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold",
 ];
 

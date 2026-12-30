@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
-use oc_core::GameMode;
 use oc_core::entity::Animal;
+use oc_core::ride::HOLD_FUEL;
+use oc_core::{GameMode, ItemId, ItemStack, RideKind};
 use oc_protocol::{ChatKind, Role, ServerMsg, Weather};
 use oc_worldgen::biome::Kind;
 use oc_worldgen::islands::Isle;
 
+use crate::rides::Ride;
 use crate::{DAY_LENGTH_TICKS, Server};
 
 /// Largest box `/fill` will touch in one go.
@@ -367,10 +369,22 @@ impl Server {
                 }))
             }
             "summon" => {
-                let kind = Animal::ALL.into_iter().find(|a| p.literals.first() == Some(&a.name())).ok_or("no such animal")?;
                 let c = &self.clients[ci];
                 let (s, z) = (c.yaw as f64).sin_cos();
-                self.add_animal(kind, c.state.pos + DVec3::new(-s * 3.0, 0.5, -z * 3.0), false);
+                let at = c.state.pos + DVec3::new(-s * 3.0, 0.5, -z * 3.0);
+                if let Some(kind) = RideKind::ALL.into_iter().find(|r| p.literals.first() == Some(&r.def().name)) {
+                    if !kind.fits(&self.world, at) {
+                        return Err(format!("there's no room for a {} there", kind.def().name));
+                    }
+                    let mut ride = Ride::new(kind, at, c.yaw);
+                    if let Some(fuel) = ride.hold.get_mut(HOLD_FUEL) {
+                        *fuel = ItemId::by_name("coal").map(|i| ItemStack::new(i, i.def().max_stack));
+                    }
+                    self.add_ride(ride);
+                    return Ok(Some(format!("Here is a {}", kind.def().name)));
+                }
+                let kind = Animal::ALL.into_iter().find(|a| p.literals.first() == Some(&a.name())).ok_or("no such animal")?;
+                self.add_animal(kind, at, false);
                 Ok(Some(format!("Here is a {}", kind.name())))
             }
             "goto" => {

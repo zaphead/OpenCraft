@@ -13,10 +13,10 @@ use glam::{DVec3, IVec2, IVec3};
 use oc_core::entity::Animal;
 use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
-use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, ViewDistance};
+use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -62,15 +62,18 @@ pub enum ClientMsg {
     BreakBlock { seq: u32, pos: IVec3 },
     /// Uses the held block on a face of the one at `hit`, looking towards a
     /// side. Both ends work out where it goes with `oc_core::place`.
-    /// A bucket is filled from the water at `hit`, or poured out against it.
+    /// A bucket is filled from the water at `hit`, or poured out against it,
+    /// and a ride is set down.
     PlaceBlock { seq: u32, hit: IVec3, normal: IVec3, look: u8 },
     Inventory { seq: u32, action: InvAction },
     /// Works a door, gate or bellows, or tills the ground with a hoe.
     Use { seq: u32, pos: IVec3 },
-    /// Hits an animal with whatever is held.
+    /// Hits an animal with whatever is held, or takes a ride apart.
     Strike { id: EntityId },
-    /// Offers an animal what's held: food, or the shears.
+    /// Offers an animal what's held: food, or the shears. Climbs into a ride.
     Tend { id: EntityId },
+    /// Gets out of the ride you're in.
+    GetOut,
     SetViewDistance(ViewDistance),
     /// A chat line, broadcast to everyone.
     Chat(String),
@@ -146,6 +149,13 @@ pub enum ServerMsg {
     EntitySpawn { id: EntityId, kind: EntityKind, pos: DVec3, vel: DVec3 },
     /// Positions of entities that moved this tick.
     EntityMoves(Vec<(EntityId, DVec3)>),
+    /// Where rides are now, at a tick of the server's. Everyone in them goes
+    /// along.
+    RideMoves { tick: u64, moves: Vec<(EntityId, RidePose)> },
+    /// How the ride you're in is doing.
+    Riding(RideReport),
+    /// Where your things are lying, for the compass.
+    Lost(Vec<DVec3>),
     /// An entity left view or was removed; `collector` picked it up.
     EntityRemove { id: EntityId, collector: Option<PlayerId> },
     /// Another player's mining progress on a block (0..=9), or `None` when
@@ -188,6 +198,22 @@ pub enum ServerMsg {
     Disconnect { reason: String },
 }
 
+/// Where a ride is, and which way it's turned.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RidePose {
+    pub pos: DVec3,
+    pub yaw: f32,
+}
+
+/// What whoever is in a ride should know about it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RideReport {
+    /// Seconds of burning it has fuel for.
+    pub fuel: f32,
+    /// Standing on something, so it's safe to get out.
+    pub landed: bool,
+}
+
 /// How another player stands.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BodyPose {
@@ -195,18 +221,20 @@ pub struct BodyPose {
     pub yaw: f32,
     pub pitch: f32,
     pub flags: u8,
+    /// What they're in, if anything. `pos` is where that has them.
+    pub ride: Option<Seat>,
 }
 
 impl BodyPose {
     pub const ON_GROUND: u8 = 1;
     pub const FLYING: u8 = 2;
     pub const SNEAKING: u8 = 4;
-    pub const GLIDING: u8 = 8;
+    pub const PARACHUTE: u8 = 8;
     pub const IN_WATER: u8 = 16;
 
     pub fn new(s: &PlayerState, yaw: f32, pitch: f32) -> Self {
-        let flags = [(s.on_ground, Self::ON_GROUND), (s.flying, Self::FLYING), (s.sneaking, Self::SNEAKING), (s.gliding, Self::GLIDING), (s.in_water, Self::IN_WATER)];
-        Self { pos: s.pos, yaw, pitch, flags: flags.iter().filter(|f| f.0).map(|f| f.1).sum() }
+        let flags = [(s.on_ground, Self::ON_GROUND), (s.flying, Self::FLYING), (s.sneaking, Self::SNEAKING), (s.parachuting, Self::PARACHUTE), (s.in_water, Self::IN_WATER)];
+        Self { pos: s.pos, yaw, pitch, flags: flags.iter().filter(|f| f.0).map(|f| f.1).sum(), ride: s.ride }
     }
 
     /// Enough of a player's state to draw them by.
@@ -217,8 +245,9 @@ impl BodyPose {
             on_ground: has(Self::ON_GROUND),
             flying: has(Self::FLYING),
             sneaking: has(Self::SNEAKING),
-            gliding: has(Self::GLIDING),
+            parachuting: has(Self::PARACHUTE),
             in_water: has(Self::IN_WATER),
+            ride: self.ride,
             ..Default::default()
         }
     }
@@ -307,6 +336,8 @@ pub enum EntityKind {
     /// Somebody's things, or a chest that lost its footing.
     Bag { chest: bool },
     Animal { kind: Animal, young: bool, shorn: bool },
+    /// Something to ride in, with its fire lit or out.
+    Ride { kind: RideKind, yaw: f32, lit: bool },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +513,7 @@ mod tests {
             ClientMsg::Use { seq: 4, pos: IVec3::new(1, -8, 0) },
             ClientMsg::Strike { id: 8 },
             ClientMsg::Tend { id: 9 },
+            ClientMsg::GetOut,
             ClientMsg::AbortDig,
             ClientMsg::Inventory {
                 seq: 3,
@@ -525,6 +557,10 @@ mod tests {
             ServerMsg::Inventory { ack: 9, inv: Box::new(inv) },
             ServerMsg::EntitySpawn { id: 7, kind: EntityKind::Item(stack), pos: DVec3::ONE, vel: DVec3::Y },
             ServerMsg::EntityMoves(vec![(7, DVec3::new(1.0, 2.0, 3.0))]),
+            ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, lit: true }, pos: DVec3::ONE, vel: DVec3::ZERO },
+            ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25 })] },
+            ServerMsg::Riding(RideReport { fuel: 40.0, landed: true }),
+            ServerMsg::Lost(vec![DVec3::ONE]),
             ServerMsg::EntityRemove { id: 7, collector: Some(1) },
             ServerMsg::DigProgress { player: 2, pos: IVec3::ONE, stage: Some(4) },
             ServerMsg::BlockBroken { pos: IVec3::ONE, block: BlockId(2) },
@@ -540,7 +576,7 @@ mod tests {
             ServerMsg::EntitySpawn { id: 8, kind: EntityKind::Bag { chest: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::Role(Role::Owner),
             ServerMsg::View(ViewDistance { horizontal: 8, vertical: 3 }),
-            ServerMsg::BodySpawn { id: 3, name: "b".into(), held: Some(stack.item), pose: BodyPose { pos: DVec3::ONE, yaw: 1.0, pitch: 0.5, flags: 9 } },
+            ServerMsg::BodySpawn { id: 3, name: "b".into(), held: Some(stack.item), pose: BodyPose { pos: DVec3::ONE, yaw: 1.0, pitch: 0.5, flags: 9, ride: Some(Seat { ride: 5, place: 0 }) } },
             ServerMsg::BodyMoves(vec![(3, BodyPose::default())]),
             ServerMsg::BodyHeld { id: 3, held: None },
             ServerMsg::BodySwing { id: 3 },

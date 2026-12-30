@@ -257,7 +257,8 @@ static ITEMS: &[ItemDef] = &[
     tool("steel_hoe", "Steel Hoe", ToolKind::Hoe, 4),
     tool("shears", "Shears", ToolKind::Shears, 3),
     lighter("flint_and_steel", "Flint and Steel"),
-    ItemDef { max_stack: 1, ..material("glider", "Glider") },
+    ItemDef { max_stack: 1, ..material("parachute", "Parachute") },
+    ItemDef { max_stack: 1, ..material("balloon", "Balloon") },
     bucket("bucket", "Bucket", false),
     bucket("water_bucket", "Water Bucket", true),
 ];
@@ -294,7 +295,7 @@ fn tables() -> &'static Tables {
 
 /// Items that have been renamed or taken out, as for blocks. One that is gone
 /// for good needs something to stand in for it.
-const RENAMED: &[(&str, &str)] = &[("lamp", "lantern")];
+const RENAMED: &[(&str, &str)] = &[("lamp", "lantern"), ("glider", "parachute")];
 
 impl ItemId {
     pub const COUNT: usize = ITEMS.len();

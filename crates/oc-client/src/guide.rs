@@ -27,6 +27,8 @@ pub enum Place {
     Island(Kind),
     /// A column of rising air.
     Updraft,
+    /// What you carried when you died.
+    Lost,
 }
 
 impl Place {
@@ -38,6 +40,7 @@ impl Place {
             Place::Lighthouse => "Lighthouse",
             Place::Island(kind) => kind.name(),
             Place::Updraft => "Rising air",
+            Place::Lost => "Your things",
         }
     }
 
@@ -48,6 +51,7 @@ impl Place {
             Place::Orchard => &[0b0011100, 0b0111110, 0b0111110, 0b0011100, 0b0001000, 0b0001000, 0b0011100],
             Place::Lighthouse => &[0b0011100, 0b0010100, 0b0011100, 0b0011100, 0b0011100, 0b0111110, 0b0111110],
             Place::Updraft => &[0b0001000, 0b0011100, 0b0101010, 0b0001000, 0b0011100, 0b0101010, 0b0001000],
+            Place::Lost => &[0b0110110, 0b0011100, 0b0111110, 0b1111111, 0b1111111, 0b1111111, 0b0111110],
             Place::Island(_) => &[0b0000000, 0b0000000, 0b0111110, 0b1111111, 0b0111110, 0b0011100, 0b0001000],
         }
     }
@@ -109,7 +113,9 @@ impl Guide {
         }
     }
 
-    pub fn draw(&self, ui: &mut UiBatch, land: Option<&FarLand>, pos: DVec3, yaw: f32, s: f32, w: f32) {
+    /// `lost` is where your things lie.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, ui: &mut UiBatch, land: Option<&FarLand>, lost: &[DVec3], pos: DVec3, yaw: f32, s: f32, w: f32) {
         let half = 92.0 * s;
         let (cx, top) = ((w / 2.0).round(), 5.0 * s);
         // Fades towards its ends.
@@ -139,25 +145,31 @@ impl Guide {
                 _ => ui.rect(x, top + 9.0 * s, s, 3.0 * s, [220, 220, 220, (a * 110.0) as u8]),
             }
         }
-        let marks = land.map(|l| marks_near(l, pos)).unwrap_or_default();
+        let mut marks = land.map(|l| marks_near(l, pos)).unwrap_or_default();
+        marks.extend(lost.iter().map(|&pos| Mark { place: Place::Lost, pos }));
         let mut named: Option<(f32, &Mark)> = None;
         for m in &marks {
-            let home = m.place == Place::Home;
+            let always = matches!(m.place, Place::Home | Place::Lost);
             let mut turn = turn_to(yaw, pos, m.pos);
             if turn.abs() > SPAN * 0.94 {
-                if !home {
+                if !always {
                     continue;
                 }
-                // The way home always shows, at the end nearest to it.
+                // The ways home and to your things always show, at the end
+                // nearest to them.
                 turn = turn.signum() * SPAN * 0.94;
             }
             let x = at(turn).round();
             let a = match m.place {
-                Place::Home => 1.0,
+                Place::Home | Place::Lost => 1.0,
                 Place::Island(_) | Place::Updraft => fade(x) * 0.6,
                 _ => fade(x) * 0.8,
             };
-            let c = if home { gui::ACCENT } else { [225, 230, 235, 255] };
+            let c = match m.place {
+                Place::Home => gui::ACCENT,
+                Place::Lost => gui::WARN,
+                _ => [225, 230, 235, 255],
+            };
             glyph(ui, x - 3.5 * s, top + 3.0 * s, s, m.place.glyph(), [c[0], c[1], c[2], (a * 255.0) as u8]);
             if turn.abs() < 0.12 && named.is_none_or(|(t, _)| turn.abs() < t) {
                 named = Some((turn.abs(), m));
@@ -168,8 +180,8 @@ impl Guide {
             let d = DVec3::new(m.pos.x - pos.x, 0.0, m.pos.z - pos.z).length();
             let up = m.pos.y - pos.y;
             let rise = match m.place {
-                Place::Island(_) if up > 25.0 => format!(", {up:.0} up"),
-                Place::Island(_) if up < -25.0 => format!(", {:.0} down", -up),
+                Place::Island(_) | Place::Home | Place::Lost if up > 25.0 => format!(", {up:.0} up"),
+                Place::Island(_) | Place::Home | Place::Lost if up < -25.0 => format!(", {:.0} down", -up),
                 _ => String::new(),
             };
             let text = format!("{}  {:.0} m{rise}", m.place.name(), d);

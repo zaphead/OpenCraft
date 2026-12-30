@@ -133,15 +133,18 @@ impl Game {
         self.s.handle_inventory(0, self.seq, a);
     }
 
-    /// Holds these inputs for a while, as a player would.
-    fn press(&mut self, ticks: usize, forward: i8, pitch: f32, buttons: u8) {
+    /// Holds these inputs for a while, as a player would. Returns what they
+    /// were told meanwhile.
+    fn press(&mut self, ticks: usize, forward: i8, pitch: f32, buttons: u8) -> Vec<ServerMsg> {
+        let mut news = Vec::new();
         for _ in 0..ticks {
             for _ in 0..3 {
                 self.seq += 1;
                 self.c.send(ClientMsg::Input(InputCmd { seq: self.seq, forward, pitch, buttons, ..Default::default() }));
             }
-            self.tick(1);
+            news.extend(self.tick(1));
         }
+        news
     }
 
     /// Lets world time run on without living through it.
@@ -418,7 +421,7 @@ fn a_fall_on_the_islands_leaves_a_bag() {
 }
 
 #[test]
-fn falling_to_the_stony_world_loses_everything_and_a_glider_saves_you() {
+fn a_fall_to_the_stony_world_leaves_your_things_there_and_a_parachute_saves_you() {
     let mut g = Game::new();
     let below = {
         let p = g.s.clients[0].state.pos;
@@ -428,30 +431,38 @@ fn falling_to_the_stony_world_loses_everything_and_a_glider_saves_you() {
     g.hold("cobblestone", 40);
     g.go(below);
     g.s.clients[0].fall_from = 980.0;
-    g.press(60, 0, 0.0, 0);
+    let news = g.press(60, 0, 0.0, 0);
     let me = &g.s.clients[0];
     assert!(me.state.pos.y > 900.0, "still down at {}", me.state.pos);
-    assert_eq!((g.count("cobblestone"), g.s.bags.len()), (0, 0));
+    assert_eq!((g.count("cobblestone"), g.s.bags.len()), (0, 1));
+    // The compass shows where, until somebody has picked them up.
+    let lost = |news: &[ServerMsg]| news.iter().rev().find_map(|m| if let ServerMsg::Lost(l) = m { Some(l.clone()) } else { None });
+    let at = lost(&news).expect("told where")[0];
+    assert!(at.y < 500.0 && (at - below).with_y(0.0).length() < 3.0, "they're at {at}");
+    g.go(at + DVec3::new(4.0, 2.0, 0.0));
+    g.s.teleport(0, at);
+    let news = g.tick(5);
+    assert_eq!((g.count("cobblestone"), g.s.bags.len(), lost(&news)), (40, 0, Some(vec![])));
 
-    // Falling past the islands, with a glider in the pack.
+    // Falling past the islands, with a parachute in the pack.
     g.go(DVec3::new(me_at(&g).x, 850.0, me_at(&g).z));
-    g.hold("glider", 1);
+    g.hold("parachute", 1);
     g.tick(2);
-    assert!(g.s.clients[0].state.can_glide);
+    assert!(g.s.clients[0].state.has_parachute);
     g.press(20, 0, 0.0, 0);
     let falling = g.s.clients[0].state.vel.y;
-    g.press(40, 1, 0.0, buttons::JUMP);
+    g.press(60, 1, 0.0, buttons::JUMP);
     let s = g.s.clients[0].state;
-    assert!(falling < -10.0 && s.gliding && s.vel.y > -4.0, "{falling} then {}", s.vel.y);
+    assert!(falling < -10.0 && s.parachuting && s.vel.y > -4.1, "{falling} then {}", s.vel.y);
     assert!((me_at(&g).y - g.s.clients[0].fall_from).abs() < 0.5, "the fall is over");
 }
 
 #[test]
-fn a_glider_lands_you_alive_in_the_stony_world() {
+fn a_parachute_lands_you_alive_in_the_stony_world() {
     let mut g = Game::new();
     let p = me_at(&g);
     let ground = g.s.world.generator().islands().stony_height(p.x as i32, p.z as i32) as f64;
-    g.hold("glider", 1);
+    g.hold("parachute", 1);
     g.go(DVec3::new(p.x, ground + 120.0, p.z));
     g.tick(2);
     // Falling from the islands, and only opening it near the ground.
@@ -468,14 +479,14 @@ fn a_glider_lands_you_alive_in_the_stony_world() {
     let me = &g.s.clients[0];
     assert!(me.state.on_ground && me.state.pos.y < 400.0, "at {}", me.state.pos);
     assert!(me.vitals.health > 19.0, "landed with {}", me.vitals.health);
-    assert_eq!(g.count("glider"), 1);
+    assert_eq!(g.count("parachute"), 1);
 
     // Folding it away too high up is still the end of you.
     g.go(DVec3::new(p.x, ground + 12.0, p.z));
     g.s.clients[0].fall_from = 980.0;
     g.press(60, 0, 0.0, 0);
     assert!(me_at(&g).y > 900.0, "still down at {}", me_at(&g));
-    assert_eq!(g.count("glider"), 0);
+    assert_eq!(g.count("parachute"), 0);
 }
 
 fn me_at(g: &Game) -> DVec3 {
@@ -889,4 +900,183 @@ fn lights_and_the_field_guide_are_saved() {
     s.tick_once();
     let told = std::iter::from_fn(|| c.try_recv().ok().flatten()).find_map(|m| if let ServerMsg::Found(f) = m { Some(f) } else { None });
     assert_eq!(told, Some(vec![item("torch")]), "what was found is remembered, though it's gone from the pack");
+}
+
+/// Brings another player in beside the first.
+fn friend(g: &mut Game, name: &str) -> ClientEndpoint {
+    let (c, end) = local_pair();
+    g.s.handshaking.push((crate::Arrival { conn: end, guest: None }, std::time::Instant::now()));
+    c.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: name.into(), view: ViewDistance { horizontal: 2, vertical: 2 } });
+    g.tick(1);
+    let ci = g.s.clients.iter().position(|c| c.name == name).unwrap();
+    let at = me_at(g);
+    g.s.teleport(ci, at);
+    c
+}
+
+fn heard(c: &ClientEndpoint) -> Vec<ServerMsg> {
+    std::iter::from_fn(|| c.try_recv().ok().flatten()).collect()
+}
+
+/// Puts a balloon down on the ground at `c`, and says which it is.
+fn set_down_balloon(g: &mut Game, c: IVec3) -> u64 {
+    g.hold("balloon", 1);
+    g.place(c - IVec3::Y, IVec3::Y, 0);
+    g.tick(2);
+    *g.s.rides.keys().next().expect("a balloon")
+}
+
+#[test]
+fn a_balloon_gets_you_home_from_the_stony_world_with_a_pack_of_stone() {
+    let mut g = Game::new();
+    let home = me_at(&g);
+    // Over open country, off the edge of home.
+    let (x, z) = (home.x as i32 + 420, home.z as i32);
+    let ground = g.s.world.generator().islands().stony_height(x, z);
+    g.go(DVec3::new(x as f64 + 0.5, ground as f64 + 3.0, z as f64 + 0.5));
+    let c = IVec3::new(x, ground + 2, z);
+    let clear = (-4..=4).flat_map(|z| (-4..=4).flat_map(move |x| (-1..10).map(move |y| (c + IVec3::new(x, y, z), if y < 0 { STONE } else { AIR }))));
+    g.s.set_blocks(&clear.collect::<Vec<_>>());
+    g.go(c.as_dvec3() + DVec3::new(3.0, 0.0, 0.5));
+    let id = set_down_balloon(&mut g, c);
+    assert_eq!(g.count("balloon"), 0);
+    for s in &mut g.s.clients[0].inv.slots {
+        *s = Some(ItemStack::new(item("cobblestone"), 64));
+    }
+    g.c.send(ClientMsg::Tend { id });
+    g.press(2, 1, 0.0, 0);
+    let seat = g.s.clients[0].state.ride.expect("aboard");
+    assert_eq!((seat.ride, seat.place), (id, 0));
+
+    // Without coal the fire won't light.
+    g.press(1, 0, 0.0, buttons::JUMP);
+    g.press(20, 0, 0.0, 0);
+    assert!(!g.s.rides[&id].lit && g.s.rides[&id].body.on_ground);
+
+    // Twelve pieces are plenty, put in from the pack.
+    g.s.clients[0].inv.slots[0] = Some(ItemStack::new(item("coal"), 12));
+    g.act(InvAction::Open(Window::Hold(id)));
+    g.act(InvAction::Click { slot: SlotRef::Inv(0), button: Button::Left, shift: true });
+    g.act(InvAction::Close);
+    assert_eq!(g.count("coal"), 0);
+    g.press(1, 0, 0.0, buttons::JUMP);
+    g.press(20, 0, 0.0, 0);
+    assert!(g.s.rides[&id].lit && !g.s.rides[&id].body.on_ground);
+    let mut ticks = 20;
+    while me_at(&g).y < home.y + 10.0 && ticks < 20 * 260 {
+        let y = me_at(&g).y;
+        g.press(1, 0, 0.0, 0);
+        if me_at(&g).y == y {
+            // The land above isn't there yet.
+            std::thread::sleep(Duration::from_millis(2));
+        } else {
+            ticks += 1;
+        }
+    }
+    let (me, secs) = (me_at(&g), ticks / 20);
+    assert!(me.y >= home.y + 10.0, "only got to {me} in {secs} s");
+    assert!((150..240).contains(&secs), "it took {secs} s");
+    assert_eq!(g.count("cobblestone"), 35 * 64);
+    assert!(g.s.clients[0].vitals.health > 19.0);
+    let r = &g.s.rides[&id];
+    assert!(r.hold[0].is_some_and(|s| s.count >= 1), "from {ground} to {me} in {secs} s took all but {} s of it", r.fire);
+}
+
+#[test]
+fn everyone_sees_who_rides_and_only_an_empty_ride_comes_apart() {
+    let mut g = Game::new();
+    let c = g.floor();
+    let f = friend(&mut g, "f");
+    let id = set_down_balloon(&mut g, c + IVec3::X * 4);
+    let board = |g: &mut Game, ci: usize| g.s.board(ci, id);
+    board(&mut g, 0);
+    g.tick(2);
+    let news = heard(&f);
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::EntitySpawn { id: i, .. } if *i == id)));
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::BodyMoves(l) if l.iter().any(|(_, p)| p.ride.is_some_and(|s| s.ride == id)))));
+
+    // It's taken, and can't be pulled out from under anyone.
+    let fi = g.s.clients.iter().position(|c| c.name == "f").unwrap();
+    board(&mut g, fi);
+    g.s.strike_ride(fi, id);
+    assert!(g.s.clients[fi].state.ride.is_none() && g.s.rides.contains_key(&id));
+
+    // Out, onto the floor beside it.
+    g.s.get_out(0);
+    let me = me_at(&g);
+    let gone = (me - g.s.rides[&id].body.pos).with_y(0.0).length();
+    assert!((1.0..2.5).contains(&gone) && (me.y - c.y as f64).abs() < 0.01, "stood at {me}");
+    g.s.rides.get_mut(&id).unwrap().hold = vec![Some(ItemStack::new(item("coal"), 5)), Some(ItemStack::new(item("cobblestone"), 9))];
+    g.act(InvAction::Open(Window::Hold(id)));
+    assert_eq!(g.s.clients[0].inv.chest.len(), 2);
+    g.s.strike_ride(fi, id);
+    g.act(InvAction::Click { slot: SlotRef::Chest(1), button: Button::Left, shift: true });
+    assert_eq!(g.count("cobblestone"), 0, "nothing's there twice");
+    assert!(g.s.rides.is_empty());
+    assert_eq!((g.lying("balloon"), g.lying("coal"), g.lying("cobblestone")), (1, 5, 9));
+    g.tick(1);
+    assert!(heard(&f).iter().any(|m| matches!(m, ServerMsg::EntityRemove { id: i, .. } if *i == id)));
+}
+
+#[test]
+fn leaving_the_game_in_mid_air_keeps_your_seat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Game::join(server(dir.path()), None);
+    let c = g.floor();
+    let id = set_down_balloon(&mut g, c + IVec3::X * 4);
+    g.s.rides.get_mut(&id).unwrap().hold[0] = Some(ItemStack::new(item("coal"), 9));
+    g.s.board(0, id);
+    g.tick(1);
+    g.press(1, 0, 0.0, buttons::JUMP);
+    g.press(80, 0, 0.0, 0);
+    let up = g.s.rides[&id].body.pos;
+    assert!(up.y > c.y as f64 + 8.0, "climbed to {up}");
+
+    // It hangs there while its rider is away, with its fire out.
+    g.c.send(ClientMsg::Disconnect);
+    g.tick(100);
+    assert!(g.s.clients.is_empty());
+    let kept = g.s.rides[&id].body.pos;
+    assert!(kept.distance(up) < 0.5 && !g.s.rides[&id].lit);
+    g.s.save(true);
+    drop(g);
+
+    let g = Game::join(server(dir.path()), None);
+    let seat = g.s.clients[0].state.ride.expect("still aboard");
+    let r = &g.s.rides[&seat.ride];
+    assert!(r.body.pos.distance(kept) < 0.2 && me_at(&g).distance(kept) < 0.4, "at {}", me_at(&g));
+    assert_eq!(r.hold[0].map(|s| s.count), Some(8));
+
+    // On the ground they'd just have got out.
+    let mut g = g;
+    for _ in 0..1500 {
+        g.press(1, 0, 0.0, buttons::SNEAK);
+        if g.s.rides[&seat.ride].body.on_ground {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(g.s.rides[&seat.ride].body.on_ground);
+    g.s.leave_ride(0);
+    assert!(g.s.clients[0].state.ride.is_none() && g.s.rides[&seat.ride].seats == [None]);
+}
+
+#[test]
+fn a_stutter_doesnt_lose_the_tap_that_opens_a_parachute() {
+    let mut g = Game::new();
+    g.hold("parachute", 1);
+    let up = me_at(&g) + DVec3::Y * 60.0;
+    g.go(up);
+    g.press(20, 0, 0.0, 0);
+    assert!(g.s.clients[0].state.vel.y < -4.0);
+    // Half a second arrives at once, with the tap in the middle of what's
+    // too much of it.
+    for i in 0..30 {
+        g.seq += 1;
+        let buttons = if (18..21).contains(&i) { buttons::JUMP } else { 0 };
+        g.c.send(ClientMsg::Input(InputCmd { seq: g.seq, buttons, ..Default::default() }));
+    }
+    g.tick(1);
+    g.press(4, 0, 0.0, 0);
+    assert!(g.s.clients[0].state.parachuting);
 }

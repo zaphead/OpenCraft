@@ -99,7 +99,7 @@ fn write_sample_world() {
     g.act(InvAction::Click { slot: SlotRef::Inv(0), button: Button::Left, shift: true });
     g.act(InvAction::Close);
     g.s.add_animal(Animal::Sheep, c.as_dvec3() + DVec3::new(-2.5, 0.0, -4.5), false);
-    g.s.add_bag(c.as_dvec3() + DVec3::new(5.5, 0.5, 5.5), vec![ItemStack::new(item("steel"), 3)], true);
+    g.s.add_bag(c.as_dvec3() + DVec3::new(5.5, 0.5, 5.5), vec![ItemStack::new(item("steel"), 3)], true, None);
     g.hold("stone_axe", 1);
     g.s.clients[0].inv.slots[0].as_mut().unwrap().damage = 5;
     g.tick(20);

@@ -10,7 +10,7 @@ before any other world grows. Numbers are starting points to playtest.
 1. Wake on a big, gentle island. Gather wood, make tools, dig for stone. Keep
    your lights burning.
 2. Build a furnace. Farm, keep animals, cook, build a home.
-3. Find iron. Make a glider, or bridges, and reach other islands.
+3. Find iron. Make bridges, a parachute, a balloon, and reach other islands.
 4. Make steel with a bellows, and go further out where the ore is richer.
 
 ## The islands
@@ -34,18 +34,19 @@ before any other world grows. Numbers are starting points to playtest.
 - The rock, ores and floatstone inside are shared. What a kind adds is mostly
   to build and decorate with, so that materials stay few and later worlds have
   room for their own.
-- Rising air lifts a glider beside every big step up, and islets climb there
-  too, so no island is out of reach.
+- Rising air lifts a parachute beside every big step up that isn't too far
+  across, and islets climb there too, so no island is out of reach.
 - Nothing hunts you. What can go wrong is natural: falls, collapses, the dark,
   hunger and weather.
-- Falling off is the end of everything you carry. Three things soften that:
-  sneaking stops you at an edge, chests keep things safe at home, and a glider
-  opened in time saves you.
+- Falling off kills you, and what you carry waits a thousand blocks below.
+  Sneaking stops you at an edge, chests keep things safe at home, and a
+  parachute opened in time saves you.
 
 ## The stony world
 
-About 1,000 blocks below: rugged, dry rock. A fall there kills, but a glider
-can land. It is a place to fill in later, and a way back up is still to come.
+About 1,000 blocks below: rugged, dry rock. A fall there kills, but a parachute
+lands. A balloon is the first way back up: slow, at the mercy of the wind, and
+able to carry one person and a small load.
 
 ## Decisions
 
@@ -56,8 +57,9 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Copper and electricity | Later. No lodestone. |
 | Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. The glass lamp is gone until there is electricity to light it. |
 | Enemies | None. |
-| Getting about | Rope bridges, a glider, and rising air to go up. |
-| Falling to the stony world | Kills, and leaves no bag. A glider lands you alive. Dying any other way leaves a bag. |
+| Getting about | Rope bridges. A parachute to go down, and rising air to lift it. A balloon to go up. Nothing that flies wherever you like. |
+| Falling to the stony world | Kills. A parachute lands you alive. A bag with your things always waits where you died, and the compass shows it. |
+| Vehicles | One system for all of them (`oc-core/src/ride.rs`): the server moves them, whoever sits in one goes along, and a seat is kept for whoever leaves the game in mid-air. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
 | Iron | A little at home, more further out, so there is a reason to travel. |
 | Loose ground | Dirt holds a face 3 high, sand and gravel 1, stone stands and holds up what is on it. The height counts from the first firm block below. What gives way breaks into half-size pieces that spill and pile up. |

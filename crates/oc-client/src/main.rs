@@ -28,6 +28,7 @@ mod moving;
 mod others;
 mod platform;
 mod render;
+mod rides;
 mod server_window;
 mod settings;
 mod vitals_hud;
@@ -146,9 +147,12 @@ pub struct Args {
     /// Hold the walk-forward key once the world loads (for captures).
     #[arg(long, hide = true)]
     pub hold_forward: bool,
-    /// Tap jump whenever falling, to open a glider (for captures).
+    /// Tap jump whenever falling, to open a parachute (for captures).
     #[arg(long, hide = true)]
-    pub glide: bool,
+    pub parachute: bool,
+    /// Get into the nearest ride and light its fire (for captures).
+    #[arg(long, hide = true)]
+    pub ride: bool,
     /// Drop this many of the held item, one a frame, once the world loads
     /// (for captures).
     #[arg(long, hide = true, default_value_t = 0)]
@@ -334,7 +338,8 @@ fn play(args: &Args) -> Result<()> {
         open_screen: args.open_screen.clone(),
         hold_attack: args.hold_attack,
         hold_forward: args.hold_forward,
-        glide: args.glide,
+        parachute: args.parachute,
+        ride: args.ride,
         drop: args.drop,
         camera: args.camera,
         look: args.look,

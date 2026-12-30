@@ -20,6 +20,7 @@ mod old_look;
 mod land_tests;
 #[cfg(test)]
 mod play_tests;
+mod rides;
 mod rubble;
 mod share;
 #[cfg(test)]
@@ -216,6 +217,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
         animals: FxHashMap::default(),
         chests: FxHashMap::default(),
         bags: FxHashMap::default(),
+        rides: FxHashMap::default(),
         old_look,
     };
     server.load_sim()?;
@@ -297,6 +299,12 @@ struct Client {
     /// What they don't have yet of `Server::old_look`, once they've begun.
     old_looks_left: Option<Vec<u32>>,
     shown: bodies::Shown,
+    /// Their latest input, and the buttons newly pressed since a ride last
+    /// looked.
+    last_cmd: InputCmd,
+    taps: u8,
+    /// Buttons pressed in inputs that were dropped.
+    missed: u8,
 }
 
 impl Client {
@@ -355,6 +363,7 @@ struct Server {
     /// Contents of chests, by position.
     chests: FxHashMap<IVec3, Vec<oc_core::Slot>>,
     bags: FxHashMap<EntityId, vitals::Bag>,
+    rides: FxHashMap<EntityId, rides::Ride>,
     old_look: Option<old_look::OldLooks>,
 }
 
@@ -454,6 +463,7 @@ impl Server {
         self.tick_digging();
         self.check_windows();
         self.tick_sim();
+        self.tick_rides();
         self.tick_vitals();
         self.tick_items();
         self.sync_items();
@@ -576,6 +586,10 @@ impl Server {
                 (state, yaw, 0.0, Inventory::default())
             }
         };
+        let mut state = state;
+        if let Some((seat, at)) = self.kept_seat(&name) {
+            (state.ride, state.pos) = (Some(seat), at);
+        }
         let saved = self.meta.players.get(&name);
         let vitals = match saved.map(|p| p.vitals) {
             Some([health, food, air]) if health > 0.0 => Vitals { health, food, air },
@@ -616,6 +630,9 @@ impl Server {
             known_bodies: FxHashSet::default(),
             old_looks_left: None,
             shown: Default::default(),
+            last_cmd: InputCmd::default(),
+            taps: 0,
+            missed: 0,
             found: saved.iter().flat_map(|p| &p.found).filter_map(|n| ItemId::saved(n)).collect(),
         };
         client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
@@ -624,6 +641,7 @@ impl Server {
         client.send(ServerMsg::Found(client.found.iter().copied().collect()));
         tracing::info!(player = id, %name, "player joined");
         self.clients.push(client);
+        self.tell_lost(self.clients.len() - 1);
         if let Some(s) = &self.shared {
             s.door.access.has_things(&name);
         }
@@ -671,8 +689,11 @@ impl Server {
             ClientMsg::PlaceBlock { seq, hit, normal, look } => self.handle_place(ci, seq, hit, normal, look),
             ClientMsg::Inventory { seq, action } => self.handle_inventory(ci, seq, action),
             ClientMsg::Use { seq, pos } => self.handle_use(ci, seq, pos),
+            ClientMsg::Strike { id } if self.rides.contains_key(&id) => self.strike_ride(ci, id),
             ClientMsg::Strike { id } => self.strike_animal(ci, id),
+            ClientMsg::Tend { id } if self.rides.contains_key(&id) => self.board(ci, id),
             ClientMsg::Tend { id } => self.tend_animal(ci, id),
+            ClientMsg::GetOut => self.get_out(ci),
             ClientMsg::SetViewDistance(v) => {
                 let v = self.view_for(self.clients[ci].flow.is_some(), v);
                 let c = &mut self.clients[ci];
@@ -692,13 +713,20 @@ impl Server {
         if cmd.seq <= c.last_input && c.last_input != 0 {
             return; // duplicate or reordered
         }
+        let tapped = cmd.buttons & !c.last_cmd.buttons;
+        c.taps |= tapped;
         if c.input_budget < 1.0 {
             // Client is sending faster than real time; drop and let it reconcile.
+            // But a tap isn't lost: after a stutter it may be a parachute.
+            c.missed |= tapped & physics::buttons::JUMP;
+            c.last_cmd = cmd;
             c.last_input = cmd.seq;
             c.state_changed = true;
             return;
         }
         c.input_budget -= 1.0;
+        c.last_cmd = cmd;
+        cmd.buttons |= std::mem::take(&mut c.missed);
         c.yaw = cmd.yaw;
         c.pitch = cmd.pitch;
         c.last_input = cmd.seq;
@@ -772,6 +800,7 @@ impl Server {
 
     /// Moves a player; the client snaps to the new state.
     fn teleport(&mut self, ci: usize, pos: DVec3) {
+        self.unseat(ci);
         let c = &mut self.clients[ci];
         c.state.pos = pos;
         c.fall_from = pos.y;
@@ -869,6 +898,7 @@ impl Server {
                 // the inventory, or onto the ground if it's full.
                 let leftovers = self.clients[i].inv.close();
                 self.throw_items(i, leftovers);
+                self.leave_ride(i);
                 let c = self.clients.swap_remove(i);
                 tracing::info!(player = c.id, name = %c.name, "player left");
                 if let Some(d) = c.dig {

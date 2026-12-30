@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::item::{ItemId, ToolSpec};
 use crate::physics::GameMode;
 use crate::recipe;
+use crate::ride::HOLD_FUEL;
 
 pub const HOTBAR: usize = 9;
 pub const MAIN: usize = 27;
@@ -69,12 +70,14 @@ pub enum Window {
     Chest(IVec3),
     /// A furnace at a position, lent the same way.
     Furnace(IVec3),
+    /// What goes along in a ride, by its number: fuel first.
+    Hold(u64),
 }
 
 impl Window {
     pub fn grid_width(&self) -> usize {
         match self {
-            Window::None | Window::Chest(_) | Window::Furnace(_) => 0,
+            Window::None | Window::Chest(_) | Window::Furnace(_) | Window::Hold(_) => 0,
             Window::Inventory => 2,
             Window::CraftingTable(_) => 3,
         }
@@ -90,7 +93,7 @@ pub enum SlotRef {
     Grid(u8),
     /// Crafting output.
     Output,
-    /// Slot of the open chest or furnace.
+    /// Slot of the open chest, furnace or hold.
     Chest(u8),
 }
 
@@ -139,7 +142,7 @@ pub struct Inventory {
     /// The open window's crafting grid (2×2 uses the first four cells).
     pub grid: Vec<Slot>,
     pub window: Window,
-    /// Contents of the open chest or furnace (empty when none is).
+    /// Contents of the open chest, furnace or hold (empty when none is).
     pub chest: Vec<Slot>,
 }
 
@@ -235,6 +238,7 @@ impl Inventory {
                 FURNACE_FUEL => recipe::fuel(stack.item).is_some(),
                 _ => false,
             },
+            (Window::Hold(_), SlotRef::Chest(i)) if i as usize == HOLD_FUEL => recipe::fuel(stack.item).is_some(),
             _ => true,
         }
     }
@@ -602,7 +606,13 @@ impl Inventory {
                         return;
                     }
                 } else if !self.chest.is_empty() {
-                    self.slots[i] = Self::insert_slots(&mut self.chest, s);
+                    // Fuel goes to the fire first, and only fuel does.
+                    let burns = matches!(self.window, Window::Hold(_)).then(|| self.accepts(SlotRef::Chest(HOLD_FUEL as u8), &s));
+                    self.slots[i] = match burns {
+                        Some(true) => Self::insert_slots(&mut self.chest[..=HOLD_FUEL], s).and_then(|s| Self::insert_slots(&mut self.chest[HOLD_FUEL + 1..], s)),
+                        Some(false) => Self::insert_slots(&mut self.chest[HOLD_FUEL + 1..], s),
+                        None => Self::insert_slots(&mut self.chest, s),
+                    };
                     return;
                 }
                 // Hotbar <-> main.
@@ -820,6 +830,22 @@ mod tests {
         inv.apply(&InvAction::Swap { slot: SlotRef::Grid(8), hotbar: 0 }, GameMode::Survival);
         assert_eq!(inv.slots[0], Some(stack("dirt", 1)));
         assert_eq!(inv.cursor, None);
+    }
+
+    #[test]
+    fn a_hold_keeps_its_first_slot_for_fuel() {
+        let mut inv = Inventory { chest: vec![None; 3], window: Window::Hold(1), ..Default::default() };
+        inv.slots[0] = Some(stack("dirt", 3));
+        inv.slots[1] = Some(stack("coal", 64));
+        inv.slots[2] = Some(stack("coal", 5));
+        for i in 0..3 {
+            inv.apply(&InvAction::Click { slot: SlotRef::Inv(i), button: Button::Left, shift: true }, GameMode::Survival);
+        }
+        assert_eq!(inv.chest, [Some(stack("coal", 64)), Some(stack("dirt", 3)), Some(stack("coal", 5))]);
+        inv.chest[HOLD_FUEL] = None;
+        inv.cursor = Some(stack("dirt", 1));
+        click(&mut inv, SlotRef::Chest(HOLD_FUEL as u8), Button::Left);
+        assert_eq!((inv.chest[HOLD_FUEL], inv.cursor), (None, Some(stack("dirt", 1))));
     }
 
     #[test]

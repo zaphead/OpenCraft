@@ -7,9 +7,10 @@
 use std::time::{Duration, Instant};
 
 use glam::IVec3;
+use oc_core::ride::HOLD_FUEL;
 use oc_core::inventory::{Button, CHEST, FURNACE_FUEL, FURNACE_IN, FURNACE_OUT, HOTBAR, SLOTS};
 use oc_core::{GameMode, InvAction, Inventory, ItemId, ItemStack, SlotRef};
-use oc_protocol::FurnaceState;
+use oc_protocol::{EntityId, FurnaceState};
 use winit::keyboard::KeyCode;
 
 use crate::fx::ItemArt;
@@ -33,6 +34,8 @@ pub enum ScreenKind {
     Chest(IVec3),
     /// A furnace: what goes in, its fuel, and what comes out.
     Furnace(IVec3),
+    /// What goes along in a ride: its fuel, and cargo.
+    Hold(EntityId),
     /// The creative item palette.
     Creative,
     /// The field guide, which looks after itself: see `field_guide`.
@@ -118,6 +121,8 @@ struct Layout {
     flame: Option<(f32, f32)>,
     /// Second caption above the inventory rows.
     inv_label: Option<(f32, f32)>,
+    /// More captions.
+    notes: Vec<(f32, f32, &'static str)>,
     /// Total palette rows (for the scrollbar).
     palette_rows: usize,
     scrollbar: Option<Rect>,
@@ -159,6 +164,7 @@ impl InvScreen {
         let mut arrow = None;
         let mut flame = None;
         let mut inv_label = None;
+        let mut notes = Vec::new();
         let mut palette_rows = 0;
         let mut scrollbar = None;
         // Main inventory rows, then the hotbar, at a given top.
@@ -215,6 +221,17 @@ impl InvScreen {
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), "Furnace")
             }
+            ScreenKind::Hold(_) => {
+                targets.push((Target::Slot(SlotRef::Chest(HOLD_FUEL as u8)), slot_rect(7.0, 17.0)));
+                for i in 0..9 {
+                    targets.push((Target::Slot(SlotRef::Chest(i as u8 + 1)), slot_rect(7.0 + i as f32 * SLOT, 50.0)));
+                }
+                notes.push((px + u(29.0), py + u(22.0), "Fuel, like coal"));
+                notes.push((px + u(8.0), py + u(39.0), "Cargo"));
+                inv_label = Some((px + u(8.0), py + u(73.0)));
+                inventory_rows(&mut targets, 84.0);
+                (px + u(8.0), py + u(6.0), "Balloon")
+            }
             ScreenKind::Creative => {
                 let items = palette_items();
                 palette_rows = items.len().div_ceil(9);
@@ -237,7 +254,7 @@ impl InvScreen {
         if self.has_tabs() {
             targets.extend(tabs(mode, &panel, s).into_iter().map(|(t, r)| (Target::Tab(t), r)));
         }
-        Layout { panel, title, targets, arrow, flame, inv_label, palette_rows, scrollbar }
+        Layout { panel, title, targets, arrow, flame, inv_label, notes, palette_rows, scrollbar }
     }
 
     fn has_tabs(&self) -> bool {
@@ -373,6 +390,9 @@ impl InvScreen {
         ui.label(tx, ty, s, gui::TEXT, title);
         if let Some((x, y)) = layout.inv_label {
             ui.label(x, y, s, gui::MUTED, "Inventory");
+        }
+        for (x, y, note) in &layout.notes {
+            ui.label(*x, *y, s, gui::MUTED, note);
         }
         if let Some((x, y)) = layout.arrow {
             crate::field_guide::arrow(ui, x, y, s);

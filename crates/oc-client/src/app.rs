@@ -57,7 +57,8 @@ pub struct AppOptions {
     pub open_screen: Option<String>,
     pub hold_attack: bool,
     pub hold_forward: bool,
-    pub glide: bool,
+    pub parachute: bool,
+    pub ride: bool,
     pub drop: u32,
     pub camera: Option<crate::camera::CameraMode>,
     pub look: Option<(f32, f32)>,
@@ -582,7 +583,7 @@ impl App {
         // Game first, with controls only when nothing is in front of it.
         // Automated captures never grab the mouse but still play.
         let controls = self.menus.is_empty() && (self.grabbed || self.capture.is_some());
-        if self.opts.glide
+        if self.opts.parachute
             && let (Some(sess), crate::settings::Binding::Key(k)) = (&self.session, self.settings.binding(crate::settings::Action::Jump))
         {
             self.input.key(k, sess.game.falling(), false);
@@ -594,6 +595,13 @@ impl App {
                 && sess.game.open_named_screen(name)
             {
                 self.opts.open_screen = None;
+            }
+            if self.opts.ride
+                && let crate::settings::Binding::Key(k) = self.settings.binding(crate::settings::Action::Jump)
+            {
+                let aboard = sess.game.board_nearest();
+                self.input.key(k, aboard && !sess.game.fire_lit(), false);
+                self.opts.ride = !sess.game.fire_lit();
             }
             if self.opts.hold_attack {
                 self.input.mouse_held[0] = true;

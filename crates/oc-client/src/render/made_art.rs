@@ -443,7 +443,8 @@ fn door_icon(x: u32, y: u32) -> Rgba {
     if x == 3 || x == 12 || y == 0 || y == 15 { shade(FRAME, 0.9) } else { door(u, v % 16, v < 16) }
 }
 
-/// The glider's sail: cloth in broad stripes, with a seam between them.
+/// Sailcloth, for balloons and parachutes: broad stripes, with a seam
+/// between them.
 fn sail(x: u32, y: u32) -> Rgba {
     let red = (x / 8).is_multiple_of(2);
     if x % 8 == 7 {
@@ -453,11 +454,19 @@ fn sail(x: u32, y: u32) -> Rgba {
     if red { pal(&[0xA8463A, 0xB65345, 0xC46151], t) } else { pal(&[0xDCD5C4, 0xE7E1D3, 0xF1EDE2], t) }
 }
 
-fn glider(x: u32, y: u32) -> Rgba {
+fn parachute(x: u32, y: u32) -> Rgba {
     let rows = [
-        "", "       kk", "      krrk", "     krrwwk", "    krrwwrrk", "   krrwwwrrwk", "  krrwwkkwrrwk", " krrwwkhhkwrrwk", "krrwkk hh kkwrrk", "krkk   hh   kkrk", "kk    h  h    kk", "      h  h", "     h    h", "     hhhhhh", "", "",
+        "", "     kkkkkk", "   kkrrwwrrkk", "  krrrwwwwrrrk", " krrrwwwwwwrrrk", " krrrwwwwwwrrrk", " kRRkWWkkWWkRRk", " kkk kk  kk kkk", "  h   h  h   h", "   h  h  h  h", "   h   hh   h", "    h  hh  h", "     h hh h", "      hhhh", "      kbbk", "       kk",
     ];
-    picture(&rows, &[(b'r', 0xBC5748), (b'w', 0xEBE5D7), (b'k', 0x3B2A20), (b'h', 0x7D5A35)], x, y)
+    picture(&rows, &[(b'r', 0xBC5748), (b'R', 0x99443A), (b'w', 0xEBE5D7), (b'W', 0xC9C1AE), (b'k', 0x3B2A20), (b'h', 0xA08150), (b'b', 0x7D5A35)], x, y)
+}
+
+fn balloon(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "     kkkkkk", "   kkrwwrrwkk", "  krrwwrrwwrRk", "  krrwwrrwwrRk", " krrrwwrrwwrrRk", " krrrwwrrwwrrRk", "  krrwwrrwwrRk", "  kRrwwrrwwrRk", "   kRrwrrwrRk", "    kRwRRWRk", "     kkkkkk", "     h ff h", "     h    h", "     bbbbbb", "     dbdbdb", "     kkkkkk",
+    ];
+    let key = [(b'r', 0xBC5748), (b'R', 0x99443A), (b'w', 0xEBE5D7), (b'W', 0xC9C1AE), (b'k', 0x3B2A20), (b'h', 0xA08150), (b'b', 0xC39A55), (b'd', 0x9C763C), (b'f', 0xF6B04A)];
+    picture(&rows, &key, x, y)
 }
 
 const BUCKET: [&str; 16] = [
@@ -601,7 +610,8 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("chicken", chicken),
     ("cooked_chicken", cooked_chicken),
     ("door", door_icon),
-    ("glider", glider),
+    ("parachute", parachute),
+    ("balloon", balloon),
     ("bucket", bucket),
     ("water_bucket", water_bucket),
     ("sail", sail),

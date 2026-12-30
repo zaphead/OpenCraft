@@ -92,7 +92,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("iron", "", "Tools, buckets, bellows, and steel."),
     ("steel", "Leave iron in a furnace that burns coal, and keep pumping a bellows beside it.", "The best tools there are."),
     ("leather", "Cows, goats and foxes.", "Bellows."),
-    ("cloth", "", "Gliders."),
+    ("cloth", "", "Parachutes and balloons."),
     ("brick", "", "Four make a block of bricks."),
     // Food, and what it grows from.
     ("wheat_seeds", "Break tall grass. Ripe wheat gives more.", "Grows into wheat on tilled soil. Chickens eat it."),
@@ -108,7 +108,8 @@ const LORE: &[(&str, &str, &str)] = &[
     // Tools.
     ("shears", "", "Take a sheep's wool without hurting it, and leaves whole."),
     ("flint_and_steel", "", "Use it on a torch or lantern that is dim or out, and it burns like new."),
-    ("glider", "", "Jump in the air to open it. It carries you far, and lands you safely from any height."),
+    ("parachute", "", "Jump in the air to open it, from any height. It lands you gently, and rising air lifts it."),
+    ("balloon", "", "Set it down in the open and climb in. It goes up on a coal fire, and drifts with the wind."),
     ("bucket", "", "Scoops up a block's worth of water."),
     ("water_bucket", "Use a bucket on water.", "Pours out a block's worth of water."),
 ];

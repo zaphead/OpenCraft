@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use glam::{DVec3, Vec3};
 use oc_core::raycast::raycast;
 use oc_core::world::VoxelWorld;
-use oc_core::{ItemId, ItemStack};
+use oc_core::{ItemId, ItemStack, Seat};
 use oc_protocol::{BodyPose, PlayerId};
 use rustc_hash::FxHashMap;
 
@@ -76,6 +76,7 @@ fn blend(a: &BodyPose, b: &BodyPose, t: f32) -> BodyPose {
         yaw: a.yaw + turn * t,
         pitch: a.pitch + (b.pitch - a.pitch) * t,
         flags: if t < 0.5 { a.flags } else { b.flags },
+        ride: if t < 0.5 { a.ride } else { b.ride },
     }
 }
 
@@ -153,11 +154,16 @@ impl Others {
         self.all.values().map(|o| (o.name.clone(), o.now.pos, o.held)).collect()
     }
 
-    /// `digging` says who's at work on a block.
-    pub fn update(&mut self, dt: f32, digging: impl Fn(PlayerId) -> bool) {
+    /// `digging` says who's at work on a block, and `seat` where a place in a
+    /// ride is.
+    pub fn update(&mut self, dt: f32, digging: impl Fn(PlayerId) -> bool, seat: impl Fn(Seat) -> Option<DVec3>) {
         let when = Instant::now().checked_sub(BEHIND).unwrap_or_else(Instant::now);
         for (id, o) in &mut self.all {
             o.now = o.at(when);
+            // They stay put in what carries them.
+            if let Some(at) = o.now.ride.and_then(&seat) {
+                o.now.pos = at;
+            }
             o.hurt = (o.hurt - dt).max(0.0);
             let digs = digging(*id);
             if digs {
@@ -177,7 +183,7 @@ impl Others {
             // A blow reddens them.
             let light = if o.hurt > 0.0 { light & 0xF000 | 0x0F00 } else { light };
             let state = o.now.state();
-            let stack = o.held.filter(|_| !state.gliding).map(|i| ItemStack::new(i, 1));
+            let stack = o.held.filter(|_| !state.parachuting).map(|i| ItemStack::new(i, 1));
             let held = Held::of(stack.as_ref(), art);
             let pose = o.anim.pose(o.now.yaw, o.now.pitch);
             let feet = (o.now.pos - eye).as_vec3();
@@ -186,7 +192,7 @@ impl Others {
             if d2 > SHADOWS * SHADOWS || before + CASTERS > MAX_OCCLUDERS {
                 out.casters.truncate(before);
             }
-            body::push_glider(out, art, pose.body_yaw, feet, 0.0, light, pose.glide, pose.time);
+            body::push_parachute(out, art, pose.body_yaw, feet, false, light, pose.chute, pose.time);
             if stack.is_some_and(|s| s.item.shown_block() == Some(oc_core::blocks::TORCH)) {
                 torches.push(eye + hand.as_dvec3());
             }

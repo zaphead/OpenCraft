@@ -189,9 +189,13 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "summon",
             aliases: &[],
-            help: "Bring an animal",
+            help: "Bring an animal, or something to ride in",
             role: Role::Trusted,
-            root: oc_core::entity::Animal::ALL.into_iter().fold(Node::lit("summon"), |n, a| n.then(Node::lit(a.name()).exec())),
+            root: oc_core::entity::Animal::ALL
+                .into_iter()
+                .map(|a| a.name())
+                .chain(oc_core::RideKind::ALL.into_iter().map(|r| r.def().name))
+                .fold(Node::lit("summon"), |n, name| n.then(Node::lit(name).exec())),
         },
         CommandDef {
             name: "goto",

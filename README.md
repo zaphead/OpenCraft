@@ -61,12 +61,13 @@ Useful flags (`--help` for all):
 
 | | |
 |---|---|
-| WASD, Space | move (one-block ledges are stepped up; Settings → Step Up Ledges), jump, climb ropes and ladders, tap again in the air to open a glider (creative: double-tap Space or press F to fly) |
+| WASD, Space | move (one-block ledges are stepped up; Settings → Step Up Ledges), jump, climb ropes and ladders, tap again in the air to open a parachute (creative: double-tap Space or press F to fly) |
 | Left Shift / Left Ctrl | sprint / sneak (fly down) |
 | Left / right / middle click | break (hold in survival) / place or use / pick block |
 | E | inventory and 2×2 crafting (creative: item palette) |
 | G | field guide; over an item, its page |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
+| In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
 | V | toggle spectator (noclip flight) |
@@ -229,8 +230,9 @@ What is in the game today:
   past an old mill to a lighthouse, and there is an orchard. There are caves
   underneath, with coal and a little iron.
 - **Beyond**: islands without end, from a few blocks across to bigger than
-  home. Iron gets richer further out. Rope bridges reach the near ones, and a
-  glider the rest. Land shows out to 1,500 blocks, where the haze takes it.
+  home. Iron gets richer further out. Rope bridges reach the near ones, rising
+  air or a balloon the rest. Land shows out to 1,500 blocks, where the haze
+  takes it.
 - **Eight kinds of country**, each at its own height, and every kind is next to
   home. Four natural ones besides the meadow: Wildwood (old forest cut by
   gorges, low down), Amberwood (autumn woods on giant steps), Red Mesa
@@ -244,19 +246,25 @@ What is in the game today:
 - **Underground**: each kind is hollowed out in its own way, from root warrens
   and slot canyons to ice pipes and geodes. Most big islands have a great hall,
   often with a pool, and every way in from the surface leads down to it.
-- **Rising air**: columns of it stand beside low islands. Open a glider in one
-  and circle, and it lifts you high enough to reach the island above. Chains of
-  islets climb there too, with vines hanging between them.
-- **Below**: a rugged, dry, stony world. Falling there kills you, and
-  everything you carried is lost, but a glider lands you safely. There is
-  nothing to do down there yet, and no way back up but `spawn` or dying.
+- **Rising air**: columns of it stand off the edge of low islands. Jump, open a
+  parachute, steer into one and let it lift you, and from the top you drift
+  down onto the island above. Chains of islets climb there too, with vines
+  hanging between them.
+- **Below**: a rugged, dry, stony world. Falling there kills you, but a
+  parachute lands you safely, and a balloon takes you home. What you carried
+  waits where you fell, and the compass shows the way to it. There is nothing
+  to do down there yet.
 - **Four ages**: wood, stone, iron and steel, each with a pickaxe, axe, shovel
   and hoe. A furnace smelts iron. Steel is iron and coal in a coal fire kept
   hot by pumping a bellows beside the furnace.
 - **Getting about**: rope bridges lay themselves on from the end of the last
-  piece, ladders and ropes climb, and an open glider carries you about seven
-  blocks forward for each one down, unsteadily in a storm. It works all the
-  way down to the stony world.
+  piece, and ladders and ropes climb. A parachute (cloth and rope) opens at any
+  height and lets you down at about 4 blocks a second, steering only a little.
+- **The balloon** (cloth, iron, rope and a chest) carries one person and nine
+  slots of cargo. A coal fire takes it up 5 blocks a second, about 100 blocks
+  to a piece, so 11 pieces reach home from the stony world. It drifts with the
+  wind and can be nudged. Use it to get in, sneak and use it to load it, hit it
+  to take it apart. Leave the game in mid-air and it waits there with you.
 - **Fire**: what you light burns down. A torch lasts 10 minutes, a pumpkin
   lantern 20 and a lantern 40, but only while somebody is within 64 blocks. It
   dims for its last tenth and then goes out where it is. Flint and steel (flint
@@ -271,7 +279,7 @@ What is in the game today:
 - **Animals**: cows, sheep, pigs and chickens live in herds, foxes in the
   woods, goats on the heights and giant snails among the toadstools. Feed two of a kind
   what they like and they have young. Shears take a sheep's wool, which makes
-  the cloth for a glider.
+  the cloth for a parachute or a balloon.
 - **Building**: stairs and slabs in ten materials, doors, gates, fences,
   windows, lanterns. What you place or disturb needs support, and each material
   reaches only so far before it falls. Natural ground is stable until it's
@@ -281,7 +289,8 @@ What is in the game today:
   What can't stand breaks into eight half-size pieces that tumble down, shed
   dust and pile up in a slope you can walk on, dig and build over. Half a
   block's worth or more can be picked up again.
-- **Weather**: fair spells, rain and storms. Wind pushes a glider about.
+- **Weather**: fair spells, rain and storms. Wind pushes parachutes
+  and balloons about.
 - **Water** is an amount that goes where it can: breach a lake and it drains,
   dam a river and it backs up until it finds a way round, drop sand into a
   full tank and it runs over. Rivers and some lakes are fed by spring blocks,
@@ -293,8 +302,8 @@ What is in the game today:
   where it breaks. You can't swim up a waterfall.
 - **The compass**: at the top of the screen, a strip with the landmarks, islands and rising air near you,
   and an island's name as you reach it. Settings → Show Guide turns it off.
-- **Living**: health, food and air, and no enemies. If you die on an island
-  your bag waits where you fell.
+- **Living**: health, food and air, and no enemies. If you die, a bag with
+  your things waits where you fell, and the compass shows where.
 
 Not there yet: machines (on hold while the design is worked out), copper,
 electricity, anything to do in the stony world, a way to move where you wake

@@ -24,7 +24,7 @@ use rustc_hash::FxHashSet;
 
 /// Bump when generation output changes. Worlds keep the land people have been
 /// to, and new islands stay clear of it: see `oc-server`'s `land` module.
-pub const GENERATOR_VERSION: u32 = 8;
+pub const GENERATOR_VERSION: u32 = 9;
 
 pub(crate) fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
     splitmix64(hash2(seed, x, z) ^ (y as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
