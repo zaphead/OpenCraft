@@ -21,6 +21,8 @@ const SAPLING_GROWS: u64 = 300 * SECOND;
 const GRASS_SPREADS: u64 = 70 * SECOND;
 /// Tilled soil with nothing in it goes back to dirt.
 const SOIL_KEEPS: u64 = 400 * SECOND;
+/// Resin gathers again in a trunk that's been tapped.
+const RESIN_GATHERS: u64 = 600 * SECOND;
 /// How far water soaks sideways into tilled soil.
 const SOAKS: i32 = 4;
 /// Steps from leaf to leaf within which there has to be wood.
@@ -52,6 +54,7 @@ impl Server {
             }
             b if b.is_sapling() => self.grows_in(e.pos, SAPLING_GROWS),
             DIRT => self.grows_in(e.pos, GRASS_SPREADS),
+            RESIN_LOG_DRY => self.grows_in(e.pos, RESIN_GATHERS),
             // Soil is looked at often, to see whether it's damp.
             b if b.is_tilled() => {
                 if !e.old.is_tilled() {
@@ -142,6 +145,9 @@ impl Server {
                 }
                 _ if b.is_sapling() => self.grow_tree(p, b),
                 _ if b.is_tilled() => self.tend_soil(p, b),
+                RESIN_LOG_DRY => {
+                    self.set_blocks(&[(p, RESIN_LOG)]);
+                }
                 DIRT => {
                     let open = |s: &Self, q: IVec3| s.world.block(q + IVec3::Y).is_some_and(|a| !a.is_opaque() && !a.is_water());
                     let near = (-1..=1).find_map(|y| SIDES.iter().find_map(|d| self.world.block(p + *d + IVec3::Y * y).filter(|b| b.is_turf())));
@@ -221,6 +227,18 @@ impl Server {
     }
 
     /// Drops whatever a block yields.
+    /// Takes the resin out of a trunk at `p`, on the side somebody is at.
+    pub(crate) fn tap_resin(&mut self, ci: usize, p: IVec3, b: BlockId) {
+        let Some(tapped) = b.tapped() else { return };
+        self.set_blocks(&[(p, tapped)]);
+        let to = self.clients[ci].state.eye() - (p.as_dvec3() + 0.5);
+        let side = SIDES.into_iter().max_by(|a, b| a.as_dvec3().dot(to).total_cmp(&b.as_dvec3().dot(to))).expect("four sides");
+        let list = item::drops(b, None, || self.items.random() as f32);
+        for s in list.into_iter().filter(|s| s.item.def().name == "resin") {
+            self.drop_block_item(p + side, s);
+        }
+    }
+
     pub(crate) fn drop_from(&mut self, p: IVec3, b: BlockId, tool: Option<oc_core::item::ToolSpec>) {
         // One door, not one for each half.
         if b.is_door() && b.def().variant >= 8 {

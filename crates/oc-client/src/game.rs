@@ -23,6 +23,7 @@ use oc_protocol::{
     ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, RidePose, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
+use oc_worldgen::stony::Stony;
 use rustc_hash::{FxHashMap, FxHashSet};
 use winit::keyboard::KeyCode;
 
@@ -220,6 +221,8 @@ pub struct Game {
     guide: crate::guide::Guide,
     book: FieldGuide,
     ambience: crate::ambience::Ambience,
+    /// The lie of the stony world, to know what part of it you're in.
+    stony: Option<Stony>,
     /// Height still to be made up after stepping onto a ledge, so the view
     /// glides up instead of jumping.
     step_lag: f64,
@@ -288,7 +291,7 @@ pub struct Game {
 /// Water, standing or falling, or the air that takes its place: the chunk's
 /// mesh has none of it.
 fn loose_water(b: BlockId) -> bool {
-    b.is_air() || b.is_water() || b == oc_core::blocks::WATERFALL
+    b.is_air() || b == oc_core::blocks::BAD_AIR || b.is_water() || b == oc_core::blocks::WATERFALL
 }
 
 impl Game {
@@ -339,6 +342,7 @@ impl Game {
             guide: Default::default(),
             book: Default::default(),
             ambience: Default::default(),
+            stony: None,
             step_lag: 0.0,
             rides: Rides::default(),
             craft: None,
@@ -718,7 +722,7 @@ impl Game {
         }
         let turn = self.time.day_fraction(self.time_at.elapsed().as_secs_f64()) as f32 * std::f32::consts::TAU;
         let night = 1.0 - smoothstep(-0.15, 0.15, turn.sin());
-        self.ambience.update(dt, self.state.pos + DVec3::Y * 1.6, land, night, self.weather.rain, &self.world, &mut self.particles, &self.art);
+        self.ambience.update(dt, self.state.pos + DVec3::Y * 1.6, land, self.stony.as_ref(), night, self.weather.rain, &self.world, &mut self.particles, &self.art);
         self.flames.burn(dt, self.state.pos, &mut self.particles, &self.art);
         self.particles.update(dt, &self.world);
 
@@ -928,7 +932,9 @@ impl Game {
         }
         let torch = held_stack.and_then(|s| s.item.shown_block()) == Some(oc_core::blocks::TORCH);
         self.flames.held.clear();
-        if torch && view.body_visible && !spectator && !self.state.parachuting {
+        // Nothing burns in bad air.
+        let foul = oc_core::place::foul_air(&self.world, eye.floor().as_ivec3());
+        if torch && !foul && view.body_visible && !spectator && !self.state.parachuting {
             self.flames.held.push(hand);
         }
         self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
@@ -937,6 +943,7 @@ impl Game {
         let fire = self.state.ride.and_then(|s| self.rides.fire(s.ride));
         let held_light = held_stack
             .and_then(|s| s.item.shown_block())
+            .filter(|b| !(foul && b.burn().is_some()))
             .map(|b| b.def().emission)
             .filter(|e| e.iter().any(|&c| c > 0))
             .map(|emission| HeldLight { emission, pos: camera::open_point(&self.world, eye, hand) })
@@ -952,10 +959,18 @@ impl Game {
         );
         place_sky(&mut sky, cam.pos.y, self.weather);
         if !underwater {
-            let (tint, clear) = self.ambience.air();
+            let (tint, clear, dull) = self.ambience.air();
             sky.horizon *= tint;
-            sky.zenith *= tint.lerp(Vec3::ONE, 0.5);
+            sky.zenith *= tint.lerp(Vec3::ONE, 0.5 * (1.0 - dull));
             sky.fog_end *= clear;
+            sky.fog_start *= clear.min(1.0);
+            sky.overcast = sky.overcast.max(dull);
+            if self.world.block(cam.pos.floor().as_ivec3()) == Some(oc_core::blocks::BAD_AIR) {
+                // You see that you're in it.
+                sky.horizon = sky.horizon * Vec3::new(0.26, 0.20, 0.10) + Vec3::new(0.012, 0.008, 0.003);
+                sky.zenith = sky.horizon;
+                (sky.fog_start, sky.fog_end) = (3.0, 46.0);
+            }
         }
         FrameInput {
             far: self.far.as_ref().and_then(|f| f.land()).map(|l| &**l),
@@ -1011,6 +1026,7 @@ impl Game {
             match msg {
                 ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, role, old } => {
                     self.role = role;
+                    self.stony = Some(Stony::new(seed));
                     self.far = Some(FarWatch::new(seed, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
                     self.my_id = player;
                     self.joined = true;
@@ -1680,6 +1696,9 @@ impl Game {
             self.predict_edit(seq, hit.block, lit, changes);
             self.predict_inv(seq, InvOp::Damage);
             self.particles.kindle(light_of(hit.block, lit), true, &self.art);
+        } else if let Some(tapped) = hit.id.tapped() {
+            self.predict_edit(seq, hit.block, tapped, changes);
+            self.particles.chips(hit.block, hit.normal, oc_core::blocks::AMBER_LEAVES, &self.art);
         } else if let Some(turned) = hit.id.toggled() {
             self.predict_edit(seq, hit.block, turned, changes);
             // Both halves of a door go together.

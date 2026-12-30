@@ -100,6 +100,8 @@ an owner also has `save`, `backup`, `kick <player>`, `ban <name>`,
 For the islands: `goto <home|mill|lighthouse|orchard|falls|island|stony>`
 (`island` is the nearest big one you aren't on), `goto <meadow|wildwood|
 amberwood|mesa|frostpeaks|toadstool|crystal|cloud>` for the nearest of a kind,
+`goto <plains|terraces|vents|gloom|crater|cracks>` for the parts of the stony
+world,
 `weather <clear|rain|storm>` and
 `summon <cow|sheep|pig|chicken|fox|goat|snail>`.
 
@@ -252,8 +254,20 @@ What is in the game today:
   hanging between them.
 - **Below**: a rugged, dry, stony world. Falling there kills you, but a
   parachute lands you safely, and a balloon takes you home. What you carried
-  waits where you fell, and the compass shows the way to it. There is nothing
-  to do down there yet.
+  waits where you fell, and the compass shows the way to it. This is where the
+  minerals are, in six kinds of country, each with a ground, an air and a use
+  of its own: open **plains** under home with iron in rusty patches,
+  **terraces** with copper high in their cliffs, **vents** with sulfur and
+  steam you can see from far off, the foggy **gloom** under the biggest islands
+  with the richest iron, **cracks** with emberstone glowing far down, and here
+  and there a **crater** where an island came down.
+- **Ore shows itself**: it lies in big lumps that break the surface, and stains
+  the rock around it, rusty for iron and green for copper. Home has about 300
+  iron in six small patches. Ten minutes below bring more.
+- **Bad air** lies at the bottom of the deep cracks. It does you no harm, but
+  no flame burns in it, and it flows into whatever you dig beside or below it.
+- **Resin** oozes from the broad trunks in the Amberwood. Use one to take it,
+  and more has gathered ten minutes later.
 - **Four ages**: wood, stone, iron and steel, each with a pickaxe, axe, shovel
   and hoe. A furnace smelts iron. Steel is iron and coal in a coal fire kept
   hot by pumping a bellows beside the furnace.
@@ -305,9 +319,9 @@ What is in the game today:
 - **Living**: health, food and air, and no enemies. If you die, a bag with
   your things waits where you fell, and the compass shows where.
 
-Not there yet: machines (on hold while the design is worked out), copper,
-electricity, anything to do in the stony world, a way to move where you wake
-without a command, and sound. The mill's wheel turns but drives nothing.
+Not there yet: machines and electricity, and so anything to make from copper,
+sulfur, resin or emberstone, a way to move where you wake without a command,
+and sound. The mill's wheel turns but drives nothing.
 
 ## Gameplay
 
@@ -369,10 +383,11 @@ crates/
   oc-core      shared, engine-agnostic simulation
                coords, block registry, palette-compressed chunk storage,
                chunk codec, lighting, deterministic physics, raycast
-  oc-worldgen  deterministic terrain: islands, caves, trees and the stony
-               world below (islands.rs), the shape of the land
-               (islands/shape.rs), what's under it (caves.rs,
-               islands/deep.rs), kinds of country (biome.rs)
+  oc-worldgen  deterministic terrain: islands, trees and what grows
+               (islands.rs), the shape of the land (islands/shape.rs), what's
+               under it (caves.rs, islands/deep.rs), kinds of country
+               (biome.rs), the stony world below (stony.rs) and ore
+               (lodes.rs)
   oc-protocol  client/server messages, in-process transport, wire encoding
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,

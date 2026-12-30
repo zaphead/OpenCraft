@@ -4,7 +4,7 @@ use glam::IVec3;
 use oc_core::blocks::FURNACE as FURNACE_BLOCK;
 use oc_core::inventory::{FURNACE, FURNACE_FUEL, FURNACE_IN, FURNACE_OUT};
 use oc_core::world::BlockAccess;
-use oc_core::{BlockId, ItemStack, Slot, Window, recipe};
+use oc_core::{BlockId, ItemStack, Slot, Window, place, recipe};
 use oc_protocol::{ChatKind, FurnaceState, ServerMsg};
 use serde::{Deserialize, Serialize};
 
@@ -113,7 +113,11 @@ impl Server {
             // It waits while nobody is near.
             let Some(b) = self.world.block(*p).filter(|b| b.is_furnace()) else { continue };
             let before = f.slots;
-            f.step(dt);
+            if place::foul_air(&self.world, *p) {
+                f.burn = 0.0;
+            } else {
+                f.step(dt);
+            }
             if f.slots != before {
                 changed.push((*p, f.slots));
             }

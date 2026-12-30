@@ -500,6 +500,15 @@ registry! {
     /// Ground of the stony world.
     DRY_ROCK = "dry_rock", cube(faces("dry_rock_top", "dry_rock_top", "dry_rock")).mined(2.0, PICK, true);
     CRACKED_EARTH = "cracked_earth", cube(all("cracked_earth")).mined(1.0, SHOVEL, false);
+    /// Rock that ore has coloured: where there's some, there's ore near.
+    RUSTY_ROCK = "rusty_rock", cube(all("rusty_rock")).mined(2.0, PICK, true);
+    GREEN_ROCK = "green_rock", cube(all("green_rock")).mined(2.0, PICK, true);
+    COPPER_ORE = "copper_ore", cube(all("copper_ore")).mined(2.5, PICK, true).tier(2).drops(Drops::Item("raw_copper"));
+    /// What steam leaves behind.
+    SULFUR_CRUST = "sulfur_crust", cube(all("sulfur_crust")).mined(1.0, PICK, true).drops(Drops::Item("sulfur"));
+    STEAM_VENT = "steam_vent", cube(faces("steam_vent", "dry_rock_top", "sulfur_crust")).mined(2.0, PICK, true).drops(Drops::Nothing);
+    /// Hot for good. Only steel gets it out.
+    EMBERSTONE = "emberstone", cube(all("emberstone")).mined(4.0, PICK, true).tier(4).glows([11, 5, 1]);
     AZURE_CRYSTAL = "azure_crystal", crystal("azure_crystal", [2, 6, 11]);
     ROSE_CRYSTAL = "rose_crystal", crystal("rose_crystal", [11, 3, 8]);
     VERDANT_CRYSTAL = "verdant_crystal", crystal("verdant_crystal", [3, 11, 5]);
@@ -527,6 +536,9 @@ registry! {
     LOG = "log", cube(faces("log_top", "log_top", "log_side")).mined(2.0, AXE, false);
     PALE_LOG = "pale_log", cube(faces("pale_top", "pale_top", "pale_side")).mined(2.0, AXE, false);
     HARDWOOD_LOG = "hardwood_log", cube(faces("hardwood_top", "hardwood_top", "hardwood_side")).mined(3.0, AXE, false);
+    /// An amber tree's trunk where resin gathers, and one that's been emptied.
+    RESIN_LOG = "resin_log", cube(faces("log_top", "log_top", "resin_log")).mined(2.0, AXE, false).drops(Drops::Item("log"));
+    RESIN_LOG_DRY = "resin_log_dry", cube(faces("log_top", "log_top", "resin_log_dry")).mined(2.0, AXE, false).drops(Drops::Item("log")).variant(1);
     LEAVES = "leaves", leaves("leaves");
     HARDWOOD_LEAVES = "hardwood_leaves", leaves("hardwood_leaves");
     FRUIT_LEAVES = "fruit_leaves", leaves("fruit_leaves").drops(Drops::Item("fruit"));
@@ -728,8 +740,10 @@ registry! {
     WATER_WHEEL = "water_wheel", shaped("water_wheel", &WHEEL_BOXES).no_body().mined(1.0, AXE, false);
     /// Wet, cracked rock that water wells up from. Broken, it's gone for good.
     SPRING = "spring", cube(all("spring")).mined(3.0, PICK, false).drops(Drops::Nothing);
-    /// Rising air. Nothing to touch or to build around, but it lifts a glider.
+    /// Rising air. Nothing to touch or to build around, but it lifts a parachute.
     UPDRAFT = "updraft", intangible(RenderLayer::Invisible, 0, all("missing"));
+    /// Heavy air at the bottom of the deep cracks. No flame burns in it.
+    BAD_AIR = "bad_air", intangible(RenderLayer::Invisible, 0, all("missing"));
     /// Water: a full block, falling, and one to seven eighths deep.
     WATER = "water", water();
     WATERFALL = "waterfall", water();
@@ -1062,7 +1076,7 @@ impl BlockId {
 
     /// Any kind of tree trunk.
     pub fn is_log(self) -> bool {
-        matches!(self, blocks::LOG | blocks::PALE_LOG | blocks::HARDWOOD_LOG)
+        matches!(self, blocks::LOG | blocks::PALE_LOG | blocks::HARDWOOD_LOG | blocks::RESIN_LOG | blocks::RESIN_LOG_DRY)
     }
 
     /// Any kind of leaves.
@@ -1102,7 +1116,12 @@ impl BlockId {
 
     /// Does something when used.
     pub fn usable(self) -> bool {
-        self.is_door() || self.family() == blocks::GATE || self.is_bellows()
+        self.is_door() || self.family() == blocks::GATE || self.is_bellows() || self.tapped().is_some()
+    }
+
+    /// What's left once somebody has taken the resin out of it.
+    pub fn tapped(self) -> Option<BlockId> {
+        (self == blocks::RESIN_LOG).then_some(blocks::RESIN_LOG_DRY)
     }
 
     /// What a door or gate becomes when used.

@@ -112,8 +112,10 @@ pub fn grow(t: &Tree, mut put: impl FnMut(IVec3, BlockId, bool)) {
             }
         }
     }
+    // Resin gathers in most of the broad amber trunks.
+    let resin = t.kind == TreeKind::Amber && log == LOG && !(t.shape >> 24).is_multiple_of(4);
     for y in 1..=t.height {
-        put(IVec3::Y * y, log, true);
+        put(IVec3::Y * y, if resin && y == 2 { RESIN_LOG } else { log }, true);
     }
     // Boughs, and roots showing at the foot.
     if t.kind == TreeKind::GreatOak {

@@ -4,11 +4,13 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use super::gpu::Pipelines;
-use crate::far::FarLand;
+use crate::far::{FarDraft, FarLand};
 
 const RAIN_STREAKS: f32 = 16000.0;
 /// In each column of rising air.
 const DRAFT_STREAKS: u32 = 130;
+/// Over each vent; the same in distance.wgsl.
+const STEAM_PUFFS: u32 = 26;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -21,6 +23,7 @@ struct FallInstance {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct DraftInstance {
     foot: [f32; 3],
+    /// Below nothing for steam.
     tall: f32,
 }
 
@@ -29,6 +32,8 @@ struct FarThings {
     fall_count: u32,
     drafts: wgpu::Buffer,
     draft_count: u32,
+    /// How many of them, at the end, are steam.
+    steam_count: u32,
     version: u64,
 }
 
@@ -70,7 +75,9 @@ impl DistanceRenderer {
             pass.set_bind_group(1, depth, &[]);
             pass.set_pipeline(&p.drafts);
             pass.set_vertex_buffer(0, f.drafts.slice(..));
-            pass.draw(0..6 * (DRAFT_STREAKS + 1), 0..f.draft_count);
+            let air = f.draft_count - f.steam_count;
+            pass.draw(0..6 * (DRAFT_STREAKS + 1), 0..air);
+            pass.draw(0..6 * STEAM_PUFFS, air..f.draft_count);
         }
     }
 
@@ -86,12 +93,14 @@ impl DistanceRenderer {
 fn upload(device: &wgpu::Device, f: &FarLand) -> FarThings {
     let buffer = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
     let falls: Vec<FallInstance> = f.falls.iter().map(|f| FallInstance { top: f.top.to_array(), half_width: f.half_width }).collect();
-    let drafts: Vec<DraftInstance> = f.drafts.iter().map(|d| DraftInstance { foot: d.foot.to_array(), tall: d.tall }).collect();
+    let rising = |d: &FarDraft, way: f32| DraftInstance { foot: d.foot.to_array(), tall: d.tall * way };
+    let drafts: Vec<DraftInstance> = f.drafts.iter().map(|d| rising(d, 1.0)).chain(f.steam.iter().map(|d| rising(d, -1.0))).collect();
     FarThings {
         falls: buffer("far falls", bytemuck::cast_slice(&falls), wgpu::BufferUsages::VERTEX),
         fall_count: falls.len() as u32,
         drafts: buffer("rising air", bytemuck::cast_slice(&drafts), wgpu::BufferUsages::VERTEX),
         draft_count: drafts.len() as u32,
+        steam_count: f.steam.len() as u32,
         version: f.version,
     }
 }

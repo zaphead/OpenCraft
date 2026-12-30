@@ -1,4 +1,4 @@
-//! Endless islands in the sky, and the stony ground far below them.
+//! Endless islands in the sky.
 //!
 //! The sky is divided into large cells, each holding one great island.
 //! Every cell is joined to its neighbour nearer home by a string of islets,
@@ -8,7 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 use std::sync::Arc;
 
-use glam::{DVec2, DVec3, IVec2, IVec3};
+use glam::{DVec2, DVec3, IVec2, IVec3, Vec3Swizzles as _};
 use oc_core::blocks::*;
 use oc_core::water::{FALL_LENGTH, fall_length};
 use oc_core::{BlockId, BlockStorage, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, local_index, CHUNK_AREA, column_index};
@@ -21,6 +21,8 @@ use crate::giants::{GIANT_CELL, GIANT_MAX, GIANT_REACH, Giant, GiantKind};
 use crate::noise::{Simplex, hash2, lerp, smoothstep, splitmix64, unit};
 use crate::trees::{TREE_MAX_EXTRA, TREE_REACH, Tree, TreeKind, grow};
 use crate::caves::Caves;
+use crate::lodes::{self, Lode};
+use crate::stony::Stony;
 use crate::{builders, hash3};
 
 mod deep;
@@ -145,8 +147,8 @@ pub struct Isle {
     hall: Option<Hall>,
     /// How far vines hang down its sides, if any do.
     hang: i32,
-    /// How often its rock holds iron.
-    iron: f64,
+    /// Its few veins of iron.
+    lodes: Vec<Lode>,
     rivers: Vec<River>,
     lakes: Vec<Lake>,
     /// Ways down into the caves: balls of air along a slope.
@@ -272,7 +274,7 @@ pub struct Islands {
     under: Simplex,
     veins: Simplex,
     forest: Simplex,
-    stony: Simplex,
+    stony: Stony,
     pub layout: Layout,
     /// Columns of chunks that hold land from before the generator changed.
     /// Nothing is put there.
@@ -294,7 +296,7 @@ fn middle(x: i32, z: i32) -> DVec2 {
 }
 
 /// Drops a quarter of a full cache; everything in it can be made again.
-fn make_room<K: Copy + Eq + std::hash::Hash, V>(cache: &mut FxHashMap<K, V>, capacity: usize) {
+pub(crate) fn make_room<K: Copy + Eq + std::hash::Hash, V>(cache: &mut FxHashMap<K, V>, capacity: usize) {
     if cache.len() >= capacity {
         let old: Vec<K> = cache.keys().take(capacity / 4).copied().collect();
         old.iter().for_each(|k| {
@@ -304,6 +306,11 @@ fn make_room<K: Copy + Eq + std::hash::Hash, V>(cache: &mut FxHashMap<K, V>, cap
 }
 
 impl Isle {
+    #[cfg(test)]
+    pub(crate) fn lodes(&self) -> &[Lode] {
+        &self.lodes
+    }
+
     /// Surface of the pool its rivers rise from.
     fn pool(&self) -> f64 {
         self.base as f64 + FILL
@@ -383,6 +390,32 @@ impl Isle {
     }
 }
 
+fn cell_hash(seed: u64, cx: i32, cz: i32) -> u64 {
+    hash2(seed ^ 0x15_1A, cx, cz)
+}
+
+/// The middle of a cell's great island, and its radius.
+pub(crate) fn place(seed: u64, cx: i32, cz: i32) -> (DVec2, f64) {
+    let h = cell_hash(seed, cx, cz);
+    let home = (cx, cz) == (0, 0);
+    let u = |k: u64| unit(splitmix64(h ^ splitmix64(k)));
+    // One island next to home is always a giant.
+    let giant = splitmix64(seed ^ 0x61A7) % 4;
+    let beside_home = [(1, 0), (0, 1), (-1, 0), (0, -1)][giant as usize];
+    let radius = match u(1) {
+        _ if home => HOME_RADIUS,
+        _ if (cx, cz) == beside_home => 285.0,
+        // Room for the first of each kind you find to show what it is.
+        _ if cx.abs().max(cz.abs()) == 1 => 135.0 + 85.0 * u(2),
+        r if r < 0.35 => 55.0 + 50.0 * u(2),
+        r if r < 0.75 => 110.0 + 80.0 * u(2),
+        _ => 210.0 + 80.0 * u(2),
+    };
+    let room = (CELL as f64 / 2.0 - radius * 1.2 - 12.0).clamp(0.0, 150.0);
+    let center = DVec2::new(cx as f64, cz as f64) * CELL as f64;
+    (if home { center } else { center + DVec2::new(u(3) * 2.0 - 1.0, u(4) * 2.0 - 1.0) * room }, radius)
+}
+
 impl Islands {
     pub fn new(seed: u64) -> Self {
         Self::around(seed, FxHashSet::default())
@@ -400,7 +433,7 @@ impl Islands {
             under: s(5),
             veins: s(6),
             forest: s(7),
-            stony: s(8),
+            stony: Stony::new(seed),
             layout: Layout {
                 mill: IVec3::ZERO,
                 lighthouse: IVec3::ZERO,
@@ -419,32 +452,20 @@ impl Islands {
         w
     }
 
+    /// The world below them all.
+    pub fn stony(&self) -> &Stony {
+        &self.stony
+    }
+
     // -- where the islands are ---------------------------------------------------
 
     fn cell_hash(&self, cx: i32, cz: i32) -> u64 {
-        hash2(self.seed ^ 0x15_1A, cx, cz)
+        cell_hash(self.seed, cx, cz)
     }
 
     /// The middle of a cell's great island, and its radius.
     fn place(&self, cx: i32, cz: i32) -> (DVec2, f64) {
-        let h = self.cell_hash(cx, cz);
-        let home = (cx, cz) == (0, 0);
-        let u = |k: u64| unit(splitmix64(h ^ splitmix64(k)));
-        // One island next to home is always a giant.
-        let giant = splitmix64(self.seed ^ 0x61A7) % 4;
-        let beside_home = [(1, 0), (0, 1), (-1, 0), (0, -1)][giant as usize];
-        let radius = match u(1) {
-            _ if home => HOME_RADIUS,
-            _ if (cx, cz) == beside_home => 285.0,
-            // Room for the first of each kind you find to show what it is.
-            _ if cx.abs().max(cz.abs()) == 1 => 135.0 + 85.0 * u(2),
-            r if r < 0.35 => 55.0 + 50.0 * u(2),
-            r if r < 0.75 => 110.0 + 80.0 * u(2),
-            _ => 210.0 + 80.0 * u(2),
-        };
-        let room = (CELL as f64 / 2.0 - radius * 1.2 - 12.0).clamp(0.0, 150.0);
-        let center = DVec2::new(cx as f64, cz as f64) * CELL as f64;
-        (if home { center } else { center + DVec2::new(u(3) * 2.0 - 1.0, u(4) * 2.0 - 1.0) * room }, radius)
+        place(self.seed, cx, cz)
     }
 
     /// The great island of a cell, without its caves.
@@ -455,9 +476,7 @@ impl Islands {
         let (center, radius) = self.place(cx, cz);
         let kind = Kind::of_cell(self.seed, cx, cz, h);
         let (low, high) = kind.heights();
-        // Richer the farther from home.
-        let far = (center.length() / CELL as f64).min(4.0);
-        let iron = 0.022 + 0.022 * far + if kind.is_rich() { 0.04 } else { 0.0 };
+
         // The strings of islets leave along the axes, so whatever's big about
         // an island faces between them.
         let first = FRAC_PI_4 + (u(7) * 4.0).floor() * FRAC_PI_2;
@@ -483,7 +502,7 @@ impl Islands {
             home,
             great: true,
             hang: if matches!(kind, Kind::Wildwood | Kind::Toadstool) { 16 } else { 0 },
-            iron,
+            lodes: Vec::new(),
             rivers: Vec::new(),
             lakes: Vec::new(),
             mouths: Vec::new(),
@@ -557,7 +576,7 @@ impl Islands {
             sides: Vec::new(),
             hall: None,
             hang: 0,
-            iron: like.iron,
+            lodes: Vec::new(),
             rivers: Vec::new(),
             lakes: Vec::new(),
             mouths: Vec::new(),
@@ -714,6 +733,7 @@ impl Islands {
         }
         great.hall = self.find_hall(&great);
         great.mouths = self.mouths(&great);
+        great.lodes = self.find_lodes(&great);
         let mut drafts = drafts;
         let mut isles: Vec<Arc<Isle>> = std::iter::once(great).chain(strings).chain(around).map(Arc::new).collect();
         if !self.taken.is_empty() {
@@ -731,6 +751,39 @@ impl Islands {
         make_room(&mut cache, GROUP_CACHE);
         cache.insert((cx, cz), Arc::clone(&g));
         g
+    }
+
+    /// Where an island's iron is: a few small veins that show at the surface,
+    /// with rusty rock round them. The most of it is in the stony world.
+    fn find_lodes(&self, isle: &Isle) -> Vec<Lode> {
+        if isle.kind == Kind::Cloud {
+            return Vec::new();
+        }
+        let far = (isle.center.length() / CELL as f64).min(4.0);
+        let many = if isle.home { 6 } else { 1 + (isle.radius / 70.0 + far * 0.4) as usize + isle.kind.is_rich() as usize };
+        let mut out: Vec<Lode> = Vec::new();
+        for i in 0..160u64 {
+            let h = splitmix64(isle.id ^ splitmix64(0x10DE00 + i));
+            let u = |k: u64| unit(splitmix64(h ^ splitmix64(k)));
+            let p = isle.center + polar(u(1) * TAU, isle.radius * (0.2 + 0.68 * u(2)));
+            // On whole, dry ground, clear of all that was built.
+            let sound = [DVec2::ZERO, DVec2::X, DVec2::NEG_X, DVec2::Y, DVec2::NEG_Y].iter().all(|d| {
+                let q = p + *d * 5.0;
+                let (x, z) = (q.x.floor() as i32, q.y.floor() as i32);
+                self.ground_of(isle, 0, q).is_some_and(|g| g.edge > 6.0 && g.water.is_none() && !g.bank && !g.ice && g.top - g.bottom > 12 && g.kind != Kind::Cloud)
+                    && !(isle.home && (self.on_path(x, z) || self.near_ruin(x, z)))
+            });
+            if !sound || out.iter().any(|l| l.at.xz().distance(p) < isle.radius * 0.3) {
+                continue;
+            }
+            let Some(g) = self.ground_of(isle, 0, p) else { continue };
+            let size = DVec3::new(2.8, 2.2, 2.8) + 0.5 * u(3) + if isle.home { 0.0 } else { far * 0.12 };
+            out.push(Lode::iron(DVec3::new(p.x, g.top as f64 - 0.6, p.y), size, 0.62));
+            if out.len() == many {
+                break;
+            }
+        }
+        out
     }
 
     /// Every island that may reach into a square, by its corners.
@@ -967,8 +1020,7 @@ impl Islands {
 
     pub fn column_max_y(&self, col: ColumnPos) -> i32 {
         if col.1 == 0 {
-            let o = col.0 * CHUNK_SIZE;
-            return (0..CHUNK_SIZE * CHUNK_SIZE).map(|i| self.stony_height(o.x + i % CHUNK_SIZE, o.y + i / CHUNK_SIZE)).max().unwrap();
+            return self.stony.max_y(col.0);
         }
         let c = self.column(col.0);
         if c.high == i32::MIN {
@@ -1077,11 +1129,7 @@ impl Islands {
         }
         if deep {
             self.hollow_out(&mut blocks, o, &col, caves);
-            let iron = |p: IVec3| {
-                let g = col.at(p.x - o.x, p.z - o.z);
-                g.filter(|g| g.top - p.y > 7).map_or(0.0, |g| col.isles[g.isle as usize].iron * if g.top - p.y > 40 { 1.5 } else { 1.0 })
-            };
-            caves.place_ores(&mut blocks, o, iron);
+            caves.place_coal(&mut blocks, o);
             caves.place_crystals(&mut blocks, o, col.isles.iter().map(|i| i.base).max().unwrap_or(ISLAND_Y) - 26);
             self.dress(&mut blocks, o, &col, caves);
         }
@@ -1173,6 +1221,12 @@ impl Islands {
         }
         if g.kind == Kind::Cloud {
             return self.cloud(x, y, z);
+        }
+        if depth < 12
+            && g.water.is_none()
+            && let Some(b) = lodes::turn(&isle.lodes, self.seed, IVec3::new(x, y, z))
+        {
+            return b;
         }
         // Veins of floating rock hold the island up, thickest below.
         if depth > 12.min(isle.radius as i32 / 4) {
@@ -1637,54 +1691,6 @@ impl Islands {
     /// springs; for tests and measuring.
     pub fn home_lakes(&self) -> Vec<(IVec3, bool)> {
         self.great(0, 0).lakes.iter().map(|l| (whole(l.center, l.level), l.spring)).collect()
-    }
-
-    // -- the stony world -------------------------------------------------------------------
-
-    /// Height of the ground far below: worn steps, broken by long cracks.
-    pub fn stony_height(&self, x: i32, z: i32) -> i32 {
-        let (x, z) = (x as f64, z as f64);
-        let plain = self.stony.fbm2(x / 340.0, z / 340.0, 4) * 26.0;
-        let mesa = smoothstep(0.02, 0.5, self.stony.fbm2(x / 260.0 + 30.0, z / 260.0, 3)) * 64.0;
-        let raw = plain + mesa + self.stony.fbm2(x / 34.0, z / 34.0, 3) * 5.0;
-        // Terraces: long treads, steep risers.
-        const STEP: f64 = 9.0;
-        let (n, f) = ((raw / STEP).floor(), (raw / STEP).rem_euclid(1.0));
-        let worn = (n + smoothstep(0.55, 1.0, f)) * STEP + f * 1.5;
-        let crack = 1.0 - (self.stony.noise2(x / 190.0 - 70.0, z / 190.0).abs() / 0.045).min(1.0);
-        (worn - crack * crack * 34.0).floor() as i32
-    }
-
-    pub(crate) fn generate_stony(&self, pos: ChunkPos) -> BlockStorage {
-        let o = pos.origin();
-        if o.y > 160 {
-            return BlockStorage::Uniform(AIR);
-        }
-        if o.y < -160 {
-            return BlockStorage::Uniform(DEEPSTONE);
-        }
-        let mut blocks = vec![AIR; CHUNK_VOLUME];
-        for lz in 0..CHUNK_SIZE {
-            for lx in 0..CHUNK_SIZE {
-                let (x, z) = (o.x + lx, o.z + lz);
-                let top = self.stony_height(x, z);
-                let flat = (self.stony_height(x + 1, z) - top).abs().max((self.stony_height(x, z + 1) - top).abs()) <= 1;
-                let patch = self.detail.fbm2(x as f64 / 37.0, z as f64 / 37.0, 2);
-                for ly in 0..(top - o.y + 1).clamp(0, CHUNK_SIZE) {
-                    let y = o.y + ly;
-                    let depth = top - y;
-                    let h = hash3(self.seed ^ 0x57, x, y, z);
-                    blocks[local_index(lx, ly, lz)] = match depth {
-                        0..=1 if flat && patch > 0.18 => CRACKED_EARTH,
-                        0 if flat && patch < -0.4 => GRAVEL,
-                        0..=11 => DRY_ROCK,
-                        _ if y > -40 + (h % 5) as i32 => STONE,
-                        _ => DEEPSTONE,
-                    };
-                }
-            }
-        }
-        BlockStorage::from_dense(&blocks)
     }
 }
 

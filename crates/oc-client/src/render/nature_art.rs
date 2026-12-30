@@ -199,6 +199,39 @@ fn cracked_earth(x: u32, y: u32) -> Rgba {
     pal(&[0x937B60, 0xA1886B, 0xAD9477, 0xB89F82], rnd(id, 0, 363) * 0.3 + lit * 0.3 + patches(x, y, 364) * 0.35)
 }
 
+/// Rock with something from an ore run through it: bled along its beds, or
+/// in patches.
+fn stained(x: u32, y: u32, tones: &[u32; 4], salt: u32) -> Rgba {
+    pal(tones, streaks(x, y, 5, salt) * 0.6 + value_noise(x, y, 4, salt + 5) * 0.45)
+}
+
+fn rusty_rock(x: u32, y: u32) -> Rgba {
+    stained(x, y, &[0x7A5A47, 0x8E6248, 0x9D6A4A, 0xAD7850], 701)
+}
+
+fn green_rock(x: u32, y: u32) -> Rgba {
+    stained(x, y, &[0x5C7A6A, 0x668C78, 0x739C86, 0x86AC94], 711)
+}
+
+/// Dry and grainy, with brighter crystals here and there.
+fn sulfur_crust(x: u32, y: u32) -> Rgba {
+    match rnd(x, y, 721) {
+        r if r > 0.95 => hex(0xE9DC8E),
+        _ => pal(&[0xA99A55, 0xB8A85E, 0xC6B667, 0xD2C373], patches(x, y, 722)),
+    }
+}
+
+/// The mouth of a vent, round and black, with crust on its lip.
+fn steam_vent(x: u32, y: u32) -> Rgba {
+    let r = (x as f32 - 7.5).hypot(y as f32 - 7.5) + (rnd(x, y, 731) - 0.5) * 0.9;
+    match r {
+        r if r < 3.4 => hex(0x231F1C),
+        r if r < 4.7 => hex(0x4F4636),
+        r if r < 6.0 => hex(0xDCCF8A),
+        _ => sulfur_crust(x, y),
+    }
+}
+
 /// Turned over in furrows.
 fn furrows(x: u32, y: u32, tones: &[u32; 4]) -> Rgba {
     let ridge = [0.0, 0.45, 0.6, 0.25][(y % 4) as usize];
@@ -242,6 +275,28 @@ const PALE_BARK: [u32; 4] = [0xA9A596, 0xC3BFAF, 0xD5D1C3, 0xE3E0D5];
 
 fn log_side(x: u32, y: u32) -> Rgba {
     bark(x, y, &OAK_BARK, 71)
+}
+
+/// A split in the bark, with resin welling out of it or gone.
+fn split(x: u32, y: u32, full: bool) -> Rgba {
+    let rows = [
+        "", "", "", "      kk", "     kaak", "     kabk", "     kabk", "      kabk", "      kabk", "     kabck", "     kabck", "     kabck", "      kck", "      kbk", "       c", "       c",
+    ];
+    let key: &[(u8, u32)] = if full {
+        &[(b'k', 0x3B2A1C), (b'a', 0xF0C265), (b'b', 0xD9963A), (b'c', 0xB56F26)]
+    } else {
+        &[(b'k', 0x3B2A1C), (b'a', 0x4A3626), (b'b', 0x57402C), (b'c', 0x6B4A2C)]
+    };
+    let c = picture(&rows, key, x, y);
+    if c[3] > 0.0 { c } else { log_side(x, y) }
+}
+
+fn resin_log(x: u32, y: u32) -> Rgba {
+    split(x, y, true)
+}
+
+fn resin_log_dry(x: u32, y: u32) -> Rgba {
+    split(x, y, false)
 }
 
 fn log_top(x: u32, y: u32) -> Rgba {
@@ -584,6 +639,12 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("dry_rock_top", dry_rock_top),
     ("dry_rock", dry_rock),
     ("cracked_earth", cracked_earth),
+    ("rusty_rock", rusty_rock),
+    ("green_rock", green_rock),
+    ("sulfur_crust", sulfur_crust),
+    ("steam_vent", steam_vent),
+    ("resin_log", resin_log),
+    ("resin_log_dry", resin_log_dry),
     ("tilled_soil", tilled_soil),
     ("wet_soil", wet_soil),
     ("pale_planks", pale_planks),

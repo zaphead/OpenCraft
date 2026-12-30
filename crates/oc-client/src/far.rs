@@ -36,6 +36,8 @@ pub const BLUR: f32 = 0.07;
 const STEP: f64 = 24.0;
 /// How far you go before the falls and landmarks are gathered anew.
 const LAND_STEP: f64 = 160.0;
+/// How far off steam shows.
+const STEAM_RANGE: f64 = 680.0;
 /// Land already made is kept this much further out than it's needed.
 const KEEP: f32 = 64.0;
 /// Land is made this far into the loaded chunks, as a share of their reach,
@@ -90,6 +92,8 @@ pub struct FarLand {
     pub origin: DVec3,
     pub falls: Vec<FarFall>,
     pub drafts: Vec<FarDraft>,
+    /// Steam from the vents of the stony world.
+    pub steam: Vec<FarDraft>,
     pub isles: Vec<FarIsle>,
     /// The landmarks of the first island.
     pub marks: Vec<Mark>,
@@ -431,6 +435,13 @@ impl Maker {
             .drafts_in(at - range, at + range)
             .iter()
             .map(|d| FarDraft { foot: (DVec3::new(d.center.x, d.low as f64, d.center.y) - origin).as_vec3(), tall: (d.high - d.low) as f32 })
+            .collect();
+        out.steam = self
+            .islands
+            .stony()
+            .steam_in(at - STEAM_RANGE, at + STEAM_RANGE)
+            .iter()
+            .map(|p| FarDraft { foot: (*p - origin).as_vec3(), tall: 26.0 + (p.x * 7.3 + p.z * 3.1).rem_euclid(18.0) as f32 })
             .collect();
         let l = &self.islands.layout;
         let [mill, orchard, lighthouse] = self.old.home.unwrap_or([l.mill, l.orchard, l.lighthouse]);

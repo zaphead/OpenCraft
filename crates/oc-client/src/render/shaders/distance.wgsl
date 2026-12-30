@@ -56,16 +56,50 @@ struct DraftOut {
     @location(0) rel: vec3<f32>,
     @location(1) st: vec2<f32>,
     @location(2) alpha: f32,
+    @location(3) @interpolate(flat) steam: f32,
 };
+
+const STEAM_PUFFS: f32 = 26.0;
+
+// One of the puffs over a vent: it swells and thins as it climbs, and leans
+// with the wind.
+fn puff(i: u32, corner: vec2<f32>, foot: vec3<f32>, tall: f32) -> DraftOut {
+    let id = f32(i);
+    let own = hash3(vec3<f32>(id, floor(foot_seed(foot)), 4.0));
+    let up = fract(id / STEAM_PUFFS + g.fog.z * 0.055 + own * 0.03 + foot_seed(foot) * 0.17);
+    let lean = vec3<f32>(5.0, 0.0, 2.0) * up * up;
+    let sway = vec3<f32>(sin(own * 40.0 + up * 7.0), 0.0, cos(own * 23.0 + up * 6.0)) * (0.25 + up * 1.8);
+    let middle = foot + vec3<f32>(0.0, up * tall, 0.0) + lean + sway;
+    let across = normalize(vec3<f32>(-middle.z, 0.0, middle.x) + vec3<f32>(0.001, 0.0, 0.0));
+    let above = normalize(cross(across, normalize(middle + vec3<f32>(0.001))));
+    let size = 0.8 + 3.6 * up;
+    var out: DraftOut;
+    out.st = corner;
+    out.steam = 1.0;
+    out.rel = middle + (across * corner.x + above * corner.y) * size;
+    out.alpha = 0.34 * smoothstep(0.0, 0.05, up) * pow(1.0 - up, 1.3) * smoothstep(1.5, 7.0, length(middle));
+    out.clip = g.view_proj * vec4<f32>(out.rel, 1.0);
+    return out;
+}
+
+// The same for a vent wherever it's seen from.
+fn foot_seed(foot: vec3<f32>) -> f32 {
+    let at = foot - g.far_origin.xyz;
+    return fract(at.x * 0.137 + at.z * 0.291) * 17.0;
+}
 
 // One broad, faint column, then streaks winding up through it.
 @vertex
 fn vs_draft(@builtin(vertex_index) vi: u32, @location(0) foot_at: vec3<f32>, @location(1) tall: f32) -> DraftOut {
     let c = QUAD[vi % 6u];
     let foot = foot_at + g.far_origin.xyz;
-    var out: DraftOut;
-    out.st = c * 2.0 - 1.0;
     let i = vi / 6u;
+    if tall < 0.0 {
+        return puff(i, c * 2.0 - 1.0, foot, -tall);
+    }
+    var out: DraftOut;
+    out.steam = 0.0;
+    out.st = c * 2.0 - 1.0;
     if i == 0u {
         let across = normalize(vec3<f32>(-foot.z, 0.0, foot.x) + vec3<f32>(0.001, 0.0, 0.0));
         out.rel = foot + vec3<f32>(0.0, c.y * tall, 0.0) + across * out.st.x * DRAFT_RADIUS;
@@ -94,8 +128,13 @@ fn fs_draft(in: DraftOut) -> @location(0) vec4<f32> {
     if g.fog.w > 0.5 {
         discard;
     }
-    let soft = (1.0 - in.st.x * in.st.x) * (1.0 - in.st.y * in.st.y * in.st.y * in.st.y);
     let far = 1.0 - smoothstep(g.fog.x, g.fog.y, length(in.rel)) * 0.85;
+    if in.steam > 0.5 {
+        let round = max(1.0 - dot(in.st, in.st), 0.0);
+        let white = g.ambient.rgb * 1.7 + g.light_color.rgb * 0.45;
+        return vec4<f32>(white, in.alpha * round * far);
+    }
+    let soft = (1.0 - in.st.x * in.st.x) * (1.0 - in.st.y * in.st.y * in.st.y * in.st.y);
     let color = g.ambient.rgb * 1.5 + g.light_color.rgb * 0.35 + vec3<f32>(0.004);
     return vec4<f32>(color, in.alpha * soft * far);
 }

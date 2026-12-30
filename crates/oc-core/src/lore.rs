@@ -23,9 +23,15 @@ const LORE: &[(&str, &str, &str)] = &[
     ("deepstone", "Deep under the stony world, far below.", "Building. The strongest stone there is."),
     ("floatstone", "The pale rock that keeps islands up. Takes an iron pickaxe.", "Building. It needs nothing to hold it up."),
     ("dry_rock", "The stony world, far below.", "Building."),
-    ("cracked_earth", "The stony world, far below.", "Building."),
+    ("cracked_earth", "The dust plains of the stony world, far below.", "Building."),
+    ("rusty_rock", "Round iron ore. A rusty patch on the ground has iron right under it.", "Building."),
+    ("green_rock", "Round copper ore. Green streaks down a cliff lead up to it.", "Building."),
+    ("sulfur_crust", "The yellow ground round steam vents, in the stony world.", "Dig it for sulfur."),
+    ("steam_vent", "The mouths of cones in the stony world. The steam shows from far off.", "For creative builders."),
     ("coal_ore", "Dark specks in rock, in cliffs and caves.", "Dig it for coal."),
-    ("iron_ore", "Rusty specks in rock. A little at home, more on islands further out. Takes a stone pickaxe.", "Dig it for raw iron."),
+    ("iron_ore", "A little under rusty patches on the islands, and far more in the stony world below.", "Dig it for raw iron."),
+    ("copper_ore", "High in the stained terraces of the stony world, above the green streaks.", "Dig it for raw copper."),
+    ("emberstone", "The walls of the deep cracks. They glow at night. Takes a steel pickaxe.", "Hot for good. A warm light that never burns out."),
     ("spring", "", "Wells up water without end. For creative builders."),
     ("azure_crystal", "Glows blue in deep caves.", "A cool light that never burns out."),
     ("rose_crystal", "Glows pink in deep caves.", "A soft light that never burns out."),
@@ -46,6 +52,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("log", "Most trees. Bare hands will do.", "Planks. Burns in a furnace, or smelts into charcoal."),
     ("pale_log", "Blossom trees, and slim ones with pale bark.", "Pale planks. Burns in a furnace, or smelts into charcoal."),
     ("hardwood_log", "The big old trees of the Wildwood.", "Hardwood planks, which reach twice as far as others."),
+    ("resin_log", "Trunks of the Amberwood's broad trees.", "Use it to take the resin. More gathers in time."),
     ("mushroom_stem", "The giant mushrooms of the Toadstool Isles.", "Building."),
     ("red_cap", "The giant mushrooms of the Toadstool Isles.", "Throws you back up when you land on it."),
     ("violet_cap", "The giant mushrooms of the Toadstool Isles.", "Throws you back up when you land on it."),
@@ -91,6 +98,10 @@ const LORE: &[(&str, &str, &str)] = &[
     ("raw_iron", "From iron ore, dug with a stone pickaxe or better.", "Smelt it into iron."),
     ("iron", "", "Tools, buckets, bellows, and steel."),
     ("steel", "Leave iron in a furnace that burns coal, and keep pumping a bellows beside it.", "The best tools there are."),
+    ("raw_copper", "From copper ore, dug with a stone pickaxe or better.", "Smelt it into copper."),
+    ("copper", "", "Soft and red. Electricity runs through it."),
+    ("sulfur", "Dig the yellow crust round steam vents.", "Burns fiercely. Half of what goes into powder."),
+    ("resin", "Use the oozing trunks of the Amberwood's broad trees. It gathers again in time.", "Sticky, and it keeps the wet out."),
     ("leather", "Cows, goats and foxes.", "Bellows."),
     ("cloth", "", "Parachutes and balloons."),
     ("brick", "", "Four make a block of bricks."),
@@ -133,8 +144,8 @@ pub fn about(item: ItemId) -> String {
             ToolKind::Shears | ToolKind::Lighter => "",
         };
         let more = match (t.kind, t.tier) {
-            (ToolKind::Pickaxe, 1) => " Too soft for iron ore.",
-            (ToolKind::Pickaxe, 2) => " Hard enough for iron ore.",
+            (ToolKind::Pickaxe, 1) => " Too soft for iron or copper ore.",
+            (ToolKind::Pickaxe, 2) => " Hard enough for iron and copper ore.",
             (ToolKind::Pickaxe, 3) => " Hard enough for floatstone.",
             (ToolKind::Pickaxe, _) => " Nothing is too hard for it.",
             _ => "",
@@ -216,7 +227,7 @@ pub fn makes(item: ItemId) -> Vec<ItemId> {
 
 /// Things that belong only to creative builders.
 pub fn is_creative(item: ItemId) -> bool {
-    item.def().kind == ItemKind::Block && item.block().is_some_and(|b| b == crate::blocks::SPRING)
+    item.def().kind == ItemKind::Block && item.block().is_some_and(|b| matches!(b, crate::blocks::SPRING | crate::blocks::STEAM_VENT))
 }
 
 #[cfg(test)]

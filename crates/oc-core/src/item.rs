@@ -104,8 +104,14 @@ static ITEMS: &[ItemDef] = &[
     block("floatstone", "Floatstone"),
     block("dry_rock", "Dry Rock"),
     block("cracked_earth", "Cracked Earth"),
+    block("rusty_rock", "Rusty Rock"),
+    block("green_rock", "Green Rock"),
+    block("sulfur_crust", "Sulfur Crust"),
+    block("steam_vent", "Steam Vent"),
     block("coal_ore", "Coal Ore"),
     block("iron_ore", "Iron Ore"),
+    block("copper_ore", "Copper Ore"),
+    block("emberstone", "Emberstone"),
     block("spring", "Spring"),
     block("azure_crystal", "Azure Crystal"),
     block("rose_crystal", "Rose Crystal"),
@@ -126,6 +132,7 @@ static ITEMS: &[ItemDef] = &[
     block("log", "Log"),
     block("pale_log", "Pale Log"),
     block("hardwood_log", "Hardwood Log"),
+    block("resin_log", "Resin Log"),
     block("leaves", "Leaves"),
     block("hardwood_leaves", "Hardwood Leaves"),
     block("fruit_leaves", "Fruit Leaves"),
@@ -217,6 +224,10 @@ static ITEMS: &[ItemDef] = &[
     material("raw_iron", "Raw Iron"),
     material("iron", "Iron"),
     material("steel", "Steel"),
+    material("raw_copper", "Raw Copper"),
+    material("copper", "Copper"),
+    material("sulfur", "Sulfur"),
+    material("resin", "Resin"),
     material("leather", "Leather"),
     material("cloth", "Cloth"),
     material("brick", "Brick"),
@@ -410,6 +421,8 @@ pub fn drops(block: BlockId, tool: Option<ToolSpec>, mut roll: impl FnMut() -> f
                 out[0] = some("flint", 1);
             }
         }
+        // Cut down with the resin still in it.
+        blocks::RESIN_LOG => out.push(some("resin", 1 + (roll() * 2.0) as u8)),
         blocks::WHEAT_3 => {
             out[0].count += (roll() * 3.0) as u8;
             out.push(some("wheat", 1));

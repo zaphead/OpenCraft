@@ -11,7 +11,6 @@ use rustc_hash::FxHashMap;
 
 use super::{Ground, Islands, Isle, TREE_CELL};
 use crate::giants::{GIANT_CELL, GIANT_MAX, GIANT_REACH};
-use crate::hash3;
 use crate::noise::{hash2, unit};
 use crate::trees::{TREE_REACH, grow};
 
@@ -36,7 +35,7 @@ pub struct Sketch {
 }
 
 impl Sketch {
-    pub(super) fn new(low: i32, high: i32) -> Self {
+    pub(crate) fn new(low: i32, high: i32) -> Self {
         Self { low, blocks: vec![AIR; (high - low + 1).max(0) as usize * AREA] }
     }
 
@@ -49,7 +48,7 @@ impl Sketch {
         out
     }
 
-    pub(super) fn put(&mut self, x: i32, y: i32, z: i32, b: BlockId) {
+    pub(crate) fn put(&mut self, x: i32, y: i32, z: i32, b: BlockId) {
         if let Some(i) = self.index(x, y, z) {
             self.blocks[i] = b;
         }
@@ -60,7 +59,7 @@ impl Sketch {
     }
 
     /// Cells count from -1 across, and in the world's own numbers upwards.
-    fn index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+    pub(crate) fn index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
         let across = 0..SKETCH_SIDE;
         let inside = across.contains(&(x + 1)) && across.contains(&(z + 1)) && (0..self.layers()).contains(&(y - self.low));
         inside.then(|| (y - self.low) as usize * AREA + ((z + 1) * SKETCH_SIDE + x + 1) as usize)
@@ -72,7 +71,7 @@ impl Sketch {
 }
 
 /// The layer of cells whose top is nearest the top of block `y`.
-fn top_cell(y: i32, cell: i32) -> i32 {
+pub(crate) fn top_cell(y: i32, cell: i32) -> i32 {
     (y + 1 + cell / 2).div_euclid(cell) - 1
 }
 
@@ -91,7 +90,7 @@ impl Islands {
     /// there's anything in it.
     pub fn sketch_span(&self, land: Layer, lo: DVec2, hi: DVec2) -> Option<(i32, i32)> {
         if land == Layer::Stony {
-            return Some((-90, 110));
+            return Some(crate::stony::SPAN);
         }
         let isles = self.isles_in(lo, hi);
         let low = isles.iter().map(|i| i.base - i.depth() as i32 - 40).min()?;
@@ -102,7 +101,7 @@ impl Islands {
     /// Draws a square of the world `CHUNK_SIZE` cells of `cell` blocks wide.
     pub fn sketch(&self, land: Layer, at: IVec2, cell: i32) -> Option<Sketch> {
         match land {
-            Layer::Stony => Some(self.sketch_stony(at, cell)),
+            Layer::Stony => Some(self.stony.sketch(at, cell)),
             Layer::Islands => self.sketch_islands(at, cell),
         }
     }
@@ -244,44 +243,6 @@ impl Islands {
             }
             // Walls are a block thick.
             out.extend(found.into_iter().filter(|(_, (n, _))| *n * 4 >= cell * cell).map(|(p, (_, b))| (p, b)));
-        }
-        out
-    }
-
-    fn sketch_stony(&self, at: IVec2, cell: i32) -> Sketch {
-        let o = at * CHUNK_SIZE * cell;
-        let spot = |v: i32, o: i32| o + v * cell + cell / 2;
-        let mut tops = Vec::with_capacity(AREA);
-        for z in -1..=CHUNK_SIZE {
-            for x in -1..=CHUNK_SIZE {
-                tops.push(self.stony_height(spot(x, o.x), spot(z, o.y)));
-            }
-        }
-        let low = top_cell(*tops.iter().min().unwrap(), cell) - 1;
-        let high = top_cell(*tops.iter().max().unwrap(), cell);
-        let mut out = Sketch::new(low, high + 1);
-        for z in -1..=CHUNK_SIZE {
-            for x in -1..=CHUNK_SIZE {
-                let i = ((z + 1) * SKETCH_SIDE + x + 1) as usize;
-                let (wx, wz, top) = (spot(x, o.x), spot(z, o.y), tops[i]);
-                let level = |j: usize| tops.get(j).is_none_or(|t| (t - top).abs() <= cell);
-                let flat = level(i + 1) && level(i + SKETCH_SIDE as usize);
-                let patch = self.detail.fbm2(wx as f64 / 37.0, wz as f64 / 37.0, 2);
-                let highest = top_cell(top, cell);
-                for y in low..=highest {
-                    let block = (y * cell + cell / 2).min(top);
-                    let depth = if y == highest { 0 } else { top - block };
-                    let b = match depth {
-                        0..=1 if flat && patch > 0.18 => CRACKED_EARTH,
-                        0 if flat && patch < -0.4 => GRAVEL,
-                        0..=11 => DRY_ROCK,
-                        _ if block > -40 + (hash3(self.seed ^ 0x57, wx, block, wz) % 5) as i32 => STONE,
-                        _ => DEEPSTONE,
-                    };
-                    let i = out.index(x, y, z).expect("within its span");
-                    out.blocks[i] = b;
-                }
-            }
         }
         out
     }

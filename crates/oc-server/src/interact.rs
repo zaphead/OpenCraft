@@ -331,14 +331,24 @@ impl Server {
         }
     }
 
-    /// What the miller left behind, for whoever opens the chest first.
+    /// What the miller left behind, or whoever lived in a tower that fell,
+    /// for whoever opens the chest first.
     fn fill_loot(&mut self, pos: IVec3) {
-        if self.sim.looted || pos != self.world.land.places.chest {
+        let left: &[(usize, &str, u8)] = if pos == self.world.land.places.chest {
+            if std::mem::replace(&mut self.sim.looted, true) {
+                return;
+            }
+            &[(2, "bread", 3), (6, "wheat_seeds", 6), (10, "rope", 8), (13, "iron", 2), (16, "carrot", 4), (22, "torch", 6)]
+        } else if self.world.generator().islands().stony().is_old_chest(pos) {
+            if !self.sim.emptied.insert(pos) {
+                return;
+            }
+            &[(1, "copper", 6), (5, "cloth", 4), (9, "emberstone", 1), (12, "steel", 3), (17, "sulfur", 5), (20, "rope", 6), (24, "coal", 12)]
+        } else {
             return;
-        }
-        self.sim.looted = true;
+        };
         let slots = self.chests.entry(pos).or_insert_with(|| vec![None; CHEST]);
-        for (at, name, n) in [(2, "bread", 3), (6, "wheat_seeds", 6), (10, "rope", 8), (13, "iron", 2), (16, "carrot", 4), (22, "torch", 6)] {
+        for &(at, name, n) in left {
             slots[at] = ItemId::by_name(name).map(|i| ItemStack::new(i, n));
         }
     }
@@ -356,7 +366,7 @@ impl Server {
         }
     }
 
-    /// Doors, gates, bellows, the hoe, and flint and steel.
+    /// Doors, gates, bellows, trunks with resin, the hoe, and flint and steel.
     pub(crate) fn handle_use(&mut self, ci: usize, seq: u32, pos: IVec3) {
         self.note_seq(ci, seq);
         let mode = self.clients[ci].state.mode;
@@ -370,6 +380,8 @@ impl Server {
             self.pump(ci, pos, b);
         } else if held == Some(ToolKind::Lighter) && self.relight(ci, pos) {
             self.clients[ci].inv.damage_held(mode);
+        } else if b.tapped().is_some() {
+            self.tap_resin(ci, pos, b);
         } else if let Some(turned) = b.toggled() {
             let mut cells = vec![(pos, turned)];
             if let Some((off, _)) = b.other_half()

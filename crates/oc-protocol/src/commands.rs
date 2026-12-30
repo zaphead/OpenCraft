@@ -202,7 +202,7 @@ fn build() -> Vec<CommandDef> {
             aliases: &[],
             help: "Teleport to somewhere worth seeing",
             role: Role::Trusted,
-            root: ["home", "mill", "lighthouse", "orchard", "falls", "island", "stony", "meadow", "wildwood", "amberwood", "mesa", "frostpeaks", "toadstool", "crystal", "cloud"]
+            root: ["home", "mill", "lighthouse", "orchard", "falls", "island", "stony", "plains", "terraces", "vents", "gloom", "crater", "cracks", "meadow", "wildwood", "amberwood", "mesa", "frostpeaks", "toadstool", "crystal", "cloud"]
                 .into_iter()
                 .fold(Node::lit("goto"), |n, p| n.then(Node::lit(p).exec())),
         },

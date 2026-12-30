@@ -42,6 +42,22 @@ fn iron_ore(x: u32, y: u32) -> Rgba {
     ore(x, y, stone(x, y), 365, &[0x94694F, 0xB88A6C, 0xD9B196])
 }
 
+/// Red metal, gone green round its edges.
+fn copper_ore(x: u32, y: u32) -> Rgba {
+    ore(x, y, stone(x, y), 371, &[0x4F8570, 0xB8643C, 0xE0905E])
+}
+
+/// Dark rock with fire in its cracks.
+fn emberstone(x: u32, y: u32) -> Rgba {
+    let (id, mid, _) = cells(x, y, 3, 741);
+    match mid {
+        m if m < 0.10 => hex(if rnd(x, y, 742) > 0.6 { 0xC9793A } else { 0xA9552A }),
+        m if m < 0.22 => hex(0x7E3A22),
+        m if m < 0.32 => hex(0x59302A),
+        _ => pal(&[0x35292A, 0x423132, 0x50393A], rnd(id, 0, 743) * 0.4 + patches(x, y, 744) * 0.6),
+    }
+}
+
 fn waterfall(x: u32, y: u32) -> Rgba {
     // Long streaks that tile downwards; the shader makes them fall.
     let streak = value_noise(x, y / 8, 2, 431) * 0.6 + rnd(x, y / 4, 432) * 0.4;
@@ -245,6 +261,30 @@ fn slope(x: u32, y: u32) -> f32 {
 
 fn raw_iron(x: u32, y: u32) -> Rgba {
     lump(x, y, 5.4, 4.8, 0.4, 515, |x, y| shade(mix(IRON, [0.72, 0.52, 0.42], rnd(x, y, 516) * 0.7), lit(x, y)))
+}
+
+fn raw_copper(x: u32, y: u32) -> Rgba {
+    lump(x, y, 5.4, 4.8, 0.4, 751, |x, y| shade(if rnd(x, y, 752) > 0.78 { [0.42, 0.62, 0.52] } else { [0.78, 0.45, 0.29] }, lit(x, y)))
+}
+
+fn copper(x: u32, y: u32) -> Rgba {
+    ingot(x, y, [0xF0B48C, 0xD4895C, 0xA8623E, 0x4C2A1C])
+}
+
+/// A few crystals grown together.
+fn sulfur(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "", "       kk", "      kaak", "      kabk", "   kk kabkkk", "  kaakabbkaak", "  kabkabbkabk", "  kabbabbabbk", "  kabbabcabck", "   kabbbcbck", "   kabbccbck", "    kbbccck", "     kkkkk", "", "",
+    ];
+    picture(&rows, &[(b'k', 0x5E5222), (b'a', 0xF5EBA0), (b'b', 0xDFCB62), (b'c', 0xB59E40)], x, y)
+}
+
+/// A drop of it, with the light coming through.
+fn resin(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "", "       k", "      kbk", "      kbk", "     kabbk", "    kaabbbk", "    kabbbbk", "   kabbbbbck", "   kabbbbcck", "   kbbbbcdck", "   kbbccdack", "    kbccack", "     kkkkk", "", "",
+    ];
+    picture(&rows, &[(b'k', 0x5A3312), (b'a', 0xFBE3A0), (b'b', 0xE9A644), (b'c', 0xC47A28), (b'd', 0xE9A644)], x, y)
 }
 
 fn charcoal(x: u32, y: u32) -> Rgba {
@@ -566,6 +606,12 @@ fn dark(x: u32, y: u32) -> Rgba {
 
 pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("iron_ore", iron_ore),
+    ("copper_ore", copper_ore),
+    ("emberstone", emberstone),
+    ("raw_copper", raw_copper),
+    ("copper", copper),
+    ("sulfur", sulfur),
+    ("resin", resin),
     ("flint", flint),
     ("waterfall", waterfall),
     ("stone_bricks", stone_bricks),

@@ -968,7 +968,7 @@ impl Waters {
                         b => b,
                     };
                     let plant = b.def().shape == Shape::Cross && b != REEDS || b == LILY_PAD;
-                    if new == b || !(b.is_air() || b == UPDRAFT || b.is_water() || plant && !new.is_air()) {
+                    if new == b || !(b.is_air() || matches!(b, UPDRAFT | BAD_AIR) || b.is_water() || plant && !new.is_air()) {
                         continue;
                     }
                     if plant {

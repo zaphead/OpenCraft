@@ -11,7 +11,7 @@ before any other world grows. Numbers are starting points to playtest.
    your lights burning.
 2. Build a furnace. Farm, keep animals, cook, build a home.
 3. Find iron. Make bridges, a parachute, a balloon, and reach other islands.
-4. Make steel with a bellows, and go further out where the ore is richer.
+4. Make steel with a bellows, and go down to the stony world, where the ore is.
 
 ## The islands
 
@@ -48,20 +48,33 @@ About 1,000 blocks below: rugged, dry rock. A fall there kills, but a parachute
 lands. A balloon is the first way back up: slow, at the mercy of the wind, and
 able to carry one person and a small load.
 
+- It is where the minerals are. Home has enough iron to get started, and it is
+  plainly easier to go down for more.
+- Six kinds of country, one under each great island: plains (iron), terraces
+  (copper), vents (sulfur), gloom (rich iron, under the biggest islands),
+  cracks (emberstone) and craters where an island fell. Every kind lies within
+  reach of home in every world, and home is over the plains.
+- The land tells you what is where. Ore stains the rock around it, copper runs
+  down its cliffs, steam stands over vents, and cracks glow at night.
+- What each place asks of you is natural too: fog and dark in the gloom,
+  climbing in the terraces, and bad air in the cracks that puts out flames but
+  never hurts you, so bring a light that isn't one.
+- Coal lies under all of it, so nobody is stranded without fuel for a balloon.
+
 ## Decisions
 
 | Question | Decision |
 | --- | --- |
 | Which ages? | Wood, stone, iron, steel. The feel is before modern industry. |
-| Machines | On hold until there is a clear idea of what they should be. |
-| Copper and electricity | Later. No lodestone. |
+| Machines | Small and few, for one person's workshop, not a factory. |
+| Copper and electricity | Copper is there to be dug. Electricity comes next. No lodestone. |
 | Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. The glass lamp is gone until there is electricity to light it. |
 | Enemies | None. |
 | Getting about | Rope bridges. A parachute to go down, and rising air to lift it. A balloon to go up. Nothing that flies wherever you like. |
 | Falling to the stony world | Kills. A parachute lands you alive. A bag with your things always waits where you died, and the compass shows it. |
 | Vehicles | One system for all of them (`oc-core/src/ride.rs`): the server moves them, whoever sits in one goes along, and a seat is kept for whoever leaves the game in mid-air. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
-| Iron | A little at home, more further out, so there is a reason to travel. |
+| Iron | About 300 at home, in six rusty patches that are easy to spot. Far more in the stony world: ten minutes there beat everything home has. |
 | Loose ground | Dirt holds a face 3 high, sand and gravel 1, stone stands and holds up what is on it. The height counts from the first firm block below. What gives way breaks into half-size pieces that spill and pile up. |
 | What gets checked for support? | Only blocks players placed or disturbed. Natural ground is stable. |
 | One world or two? | One continuous world. The islands sit around y 1000, the stone near y 0. |
@@ -76,4 +89,4 @@ able to carry one person and a small load.
 
 ## Later
 
-Machines, copper, electricity, the stony world, and one day outer space.
+Machines, electricity, and one day outer space.

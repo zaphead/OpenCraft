@@ -39,7 +39,7 @@ impl BlockId {
             SAND | RED_SAND | GRAVEL => loose(1.6, 1),
             CLAY | CRACKED_EARTH => loose(1.7, 4),
             // Wood reaches furthest.
-            LOG | PALE_LOG | PLANKS | PALE_PLANKS | PLANK_SLAB | PALE_SLAB | PLANK_STAIRS | PALE_STAIRS | CRAFTING_TABLE => m(0.6, 4, 4, 40.0),
+            LOG | PALE_LOG | RESIN_LOG | PLANKS | PALE_PLANKS | PLANK_SLAB | PALE_SLAB | PLANK_STAIRS | PALE_STAIRS | CRAFTING_TABLE => m(0.6, 4, 4, 40.0),
             HARDWOOD_LOG | HARDWOOD_PLANKS | HARDWOOD_SLAB | HARDWOOD_STAIRS => m(0.8, 8, 8, 80.0),
             CHEST => m(0.3, 4, 4, 20.0),
             // Hung from its two ends.
@@ -54,7 +54,8 @@ impl BlockId {
             // Stone: poor flat, good as an arch, strong upright.
             RED_ROCK | OCHRE_ROCK | MARBLE | RED_BRICKS | MARBLE_BRICKS | RED_BRICK_SLAB | MARBLE_BRICK_SLAB | RED_BRICK_STAIRS
             | MARBLE_BRICK_STAIRS | STONE | COBBLESTONE | MOSSY_STONE | STONE_BRICKS | BRICKS | OLD_BRICK | COBBLESTONE_SLAB | STONE_BRICK_SLAB | BRICK_SLAB
-            | OLD_BRICK_SLAB | COBBLESTONE_STAIRS | STONE_BRICK_STAIRS | BRICK_STAIRS | OLD_BRICK_STAIRS | COAL_ORE | IRON_ORE | FURNACE | SPRING => {
+            | OLD_BRICK_SLAB | COBBLESTONE_STAIRS | STONE_BRICK_STAIRS | BRICK_STAIRS | OLD_BRICK_STAIRS | COAL_ORE | IRON_ORE | COPPER_ORE | EMBERSTONE | RUSTY_ROCK
+            | GREEN_ROCK | SULFUR_CRUST | STEAM_VENT | FURNACE | SPRING => {
                 m(2.5, 2, 10, 150.0)
             }
             DEEPSTONE | DRY_ROCK => m(3.0, 2, 10, 220.0),

@@ -11,6 +11,7 @@ use oc_core::{GameMode, ItemId, ItemStack, RideKind};
 use oc_protocol::{ChatKind, Role, ServerMsg, Weather};
 use oc_worldgen::biome::Kind;
 use oc_worldgen::islands::Isle;
+use oc_worldgen::stony::Area;
 
 use crate::rides::Ride;
 use crate::{DAY_LENGTH_TICKS, Server};
@@ -79,7 +80,9 @@ impl Server {
             kind if Kind::ALL.iter().any(|k| k.word() == kind) => {
                 stand(&nearest(great(2600.0), &|i| !i.home && i.kind.is_some_and(|k| k.word() == kind))?)
             }
-            "stony" => Some(DVec3::new(me.x, islands.stony_height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),
+            // The nearest part of the stony world of one sort.
+            area if Area::named(area).is_some() => islands.stony().find(Area::named(area)?, here),
+            "stony" => Some(DVec3::new(me.x, islands.stony().height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),
             _ => None,
         }
     }

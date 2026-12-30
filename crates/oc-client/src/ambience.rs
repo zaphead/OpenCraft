@@ -1,12 +1,14 @@
-//! Small life around you, by the kind of island you're on: falling leaves,
-//! butterflies, fireflies, spores, flurries, dust. And the tint of its air.
+//! Small life around you, by the kind of island you're on or the part of the
+//! stony world you're in: falling leaves, butterflies, fireflies, spores,
+//! flurries, dust, embers. And the tint of its air.
 
 use std::f64::consts::TAU;
 
-use glam::{DVec3, Vec3};
+use glam::{DVec2, DVec3, Vec3};
 use oc_core::blocks::*;
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_worldgen::islands::Kind;
+use oc_worldgen::stony::{Area, Stony};
 
 use crate::far::FarLand;
 use crate::fx::{Drift, ItemArt, Particles, light_at};
@@ -22,6 +24,22 @@ struct Butterfly {
     wings: &'static str,
     clock: f32,
     turn: f32,
+}
+
+/// Below this you're in the air of the stony world.
+const STONY_AIR: f64 = 240.0;
+
+/// The same for a part of the stony world, and how dull the sun is there.
+fn low_air(area: Area) -> (Vec3, f32, f32) {
+    match area {
+        // Far and clear.
+        Area::Plains => (Vec3::new(1.04, 1.0, 0.94), 1.35, 0.0),
+        Area::Terraces => (Vec3::new(1.05, 1.0, 0.92), 1.05, 0.0),
+        Area::Vents => (Vec3::new(1.05, 1.02, 0.80), 0.55, 0.1),
+        Area::Gloom => (Vec3::new(0.32, 0.36, 0.40), 0.17, 0.85),
+        Area::Crater => (Vec3::new(1.0, 1.0, 0.96), 1.0, 0.0),
+        Area::Cracks => (Vec3::new(1.10, 0.96, 0.84), 0.85, 0.1),
+    }
 }
 
 /// The tint of the air over an island, and how far you see through it.
@@ -51,6 +69,8 @@ pub fn kind_around(land: &FarLand, pos: DVec3) -> Option<Kind> {
 pub struct Ambience {
     tint: Vec3,
     clear: f32,
+    /// How much cloud or fog dulls the sun, 0..1.
+    dull: f32,
     butterflies: Vec<Butterfly>,
     /// Fractions of a thing still owed, for each of what drifts about.
     owed: f32,
@@ -58,23 +78,38 @@ pub struct Ambience {
 
 impl Default for Ambience {
     fn default() -> Self {
-        Self { tint: Vec3::ONE, clear: 1.0, butterflies: Vec::new(), owed: 0.0 }
+        Self { tint: Vec3::ONE, clear: 1.0, dull: 0.0, butterflies: Vec::new(), owed: 0.0 }
     }
 }
 
 impl Ambience {
-    /// What to multiply the haze's colour and reach by.
-    pub fn air(&self) -> (Vec3, f32) {
-        (self.tint, self.clear)
+    /// What to multiply the haze's colour and reach by, and how dull it
+    /// makes the sun.
+    pub fn air(&self) -> (Vec3, f32, f32) {
+        (self.tint, self.clear, self.dull)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn update(&mut self, dt: f32, eye: DVec3, land: Option<&FarLand>, night: f32, rain: f32, world: &VoxelWorld, particles: &mut Particles, art: &ItemArt) {
+    pub fn update(&mut self, dt: f32, eye: DVec3, land: Option<&FarLand>, below: Option<&Stony>, night: f32, rain: f32, world: &VoxelWorld, particles: &mut Particles, art: &ItemArt) {
         let kind = land.and_then(|l| kind_around(l, eye));
-        let (tint, clear) = air(kind);
+        let (mut tint, mut clear) = air(kind);
+        let mut dull = 0.0;
+        let low = below.filter(|_| eye.y < STONY_AIR).map(|s| s.shares(DVec2::new(eye.x, eye.z)));
+        if let Some(shares) = &low {
+            // It changes as the ground does, and the fog lies low.
+            let deep = ((STONY_AIR - eye.y) / 130.0).min(1.0) as f32;
+            (tint, clear) = (Vec3::ZERO, 0.0);
+            for (area, share) in Area::ALL.into_iter().zip(shares) {
+                let (t, c, d) = low_air(area);
+                let share = *share as f32;
+                (tint, clear, dull) = (tint + t * share, clear + c * share, dull + d * share * deep);
+            }
+            (tint, clear) = (Vec3::ONE.lerp(tint, deep), 1.0 + (clear - 1.0) * deep);
+        }
         let ease = 1.0 - (-dt * 0.4).exp();
         self.tint += (tint - self.tint) * ease;
         self.clear += (clear - self.clear) * ease;
+        self.dull += (dull - self.dull) * ease;
         self.butterflies(dt, eye, kind, night < 0.3 && rain < 0.1, world, particles);
 
         // Leaves let go of the trees near you.
@@ -94,10 +129,18 @@ impl Ambience {
             }
         }
 
-        let Some(kind) = kind else { return };
         let day = 1.0 - night;
         // What drifts, how many a second, and what it looks like.
-        let (what, rate, layer) = match kind {
+        let here = low.map(|s| Area::ALL.into_iter().zip(s).max_by(|a, b| a.1.total_cmp(&b.1)).expect("six areas").0);
+        let (what, rate, layer) = match (here, kind) {
+            (Some(Area::Plains | Area::Crater), _) => (Drift::Dust, 26.0, art.faces(CRACKED_EARTH)[0]),
+            (Some(Area::Terraces), _) => (Drift::Dust, 10.0, art.faces(DRY_ROCK)[0]),
+            (Some(Area::Vents), _) => (Drift::Wisp, 9.0, art.extra("spray")),
+            (Some(Area::Gloom), _) => (Drift::Spore, 8.0, art.faces(VERDANT_CRYSTAL)[0]),
+            (Some(Area::Cracks), _) if eye.y < 8.0 => (Drift::Ember, 9.0, art.extra("spark")),
+            (Some(Area::Cracks), _) => (Drift::Dust, 10.0, art.faces(DRY_ROCK)[0]),
+            (None, None) => return,
+            (None, Some(kind)) => match kind {
             Kind::Frostpeaks => (Drift::Flake, 55.0, art.faces(SNOW)[0]),
             Kind::Toadstool => (Drift::Spore, 9.0, art.faces(GLOWCAP)[0]),
             Kind::Crystal => (Drift::Glint, 5.0, art.faces(DAWN_QUARTZ)[0]),
@@ -105,6 +148,7 @@ impl Ambience {
             Kind::Cloud => (Drift::Wisp, 7.0, art.extra("spray")),
             Kind::Meadow | Kind::Wildwood | Kind::Amberwood if night > 0.6 && rain < 0.1 => (Drift::Firefly, 11.0, art.extra("spark")),
             _ => return,
+            },
         };
         self.owed += rate * dt;
         while self.owed >= 1.0 {
@@ -112,11 +156,11 @@ impl Ambience {
             let size = if what == Drift::Flake { DVec3::new(18.0, 9.0, 18.0) } else { DVec3::new(13.0, 4.0, 13.0) };
             let p = particles.near(eye + DVec3::Y * if what == Drift::Flake { 4.0 } else { 0.0 }, size);
             let c = p.floor().as_ivec3();
-            let open = world.block(c) == Some(AIR);
+            let open = world.block(c).is_some_and(|b| matches!(b, AIR | BAD_AIR));
             // Over land, and out in the open for what falls from the sky.
             let over = (1..9).any(|d| world.block(c - glam::IVec3::Y * d).is_some_and(|b| b.def().solid));
             let sky = world.light(c).is_some_and(|l| oc_core::light_sky(l) >= 14);
-            if open && (over || what == Drift::Flake) && (sky || matches!(what, Drift::Spore | Drift::Firefly)) {
+            if open && (over || what == Drift::Flake) && (sky || matches!(what, Drift::Spore | Drift::Firefly | Drift::Ember)) {
                 particles.drift(p, what, layer);
             }
         }
@@ -213,7 +257,7 @@ mod tests {
         let land = FarLand { isles: vec![isle], ..Default::default() };
         let (mut a, mut p) = (Ambience::default(), Particles::default());
         for _ in 0..(secs * 60.0) as usize {
-            a.update(1.0 / 60.0, DVec3::new(0.5, 1.6, 0.5), Some(&land), night, 0.0, world, &mut p, &ItemArt::default());
+            a.update(1.0 / 60.0, DVec3::new(0.5, 1.6, 0.5), Some(&land), None, night, 0.0, world, &mut p, &ItemArt::default());
             p.update(1.0 / 60.0, world);
         }
         (p.len(), a.butterflies.len())

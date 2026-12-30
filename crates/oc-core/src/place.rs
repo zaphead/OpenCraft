@@ -82,6 +82,11 @@ pub fn overlaps(state: &PlayerState, p: IVec3, b: BlockId) -> bool {
     })
 }
 
+/// Whether the air at `p`, or right beside it, puts flames out.
+pub fn foul_air(world: &impl BlockAccess, p: IVec3) -> bool {
+    std::iter::once(IVec3::ZERO).chain(crate::FACE_DIRS).any(|d| world.block(p + d) == Some(blocks::BAD_AIR))
+}
+
 /// What a hoe makes of the ground at `p`.
 pub fn tilled(world: &impl BlockAccess, p: IVec3) -> Option<BlockId> {
     let ground = world.block(p).is_some_and(|b| b.is_turf() || b == blocks::DIRT);

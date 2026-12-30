@@ -11,7 +11,9 @@ mod builders;
 mod caves;
 mod giants;
 pub mod islands;
+mod lodes;
 pub mod noise;
+pub mod stony;
 pub mod trees;
 
 use glam::{DVec3, IVec2, IVec3};
@@ -24,7 +26,7 @@ use rustc_hash::FxHashSet;
 
 /// Bump when generation output changes. Worlds keep the land people have been
 /// to, and new islands stay clear of it: see `oc-server`'s `land` module.
-pub const GENERATOR_VERSION: u32 = 9;
+pub const GENERATOR_VERSION: u32 = 10;
 
 pub(crate) fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
     splitmix64(hash2(seed, x, z) ^ (y as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -62,7 +64,7 @@ impl Generator {
     }
 
     pub fn generate(&self, pos: ChunkPos) -> BlockStorage {
-        if pos.origin().y >= UPPER_LAYER_Y { self.islands.generate(pos, &self.caves) } else { self.islands.generate_stony(pos) }
+        if pos.origin().y >= UPPER_LAYER_Y { self.islands.generate(pos, &self.caves) } else { self.islands.stony().generate(pos, &self.caves) }
     }
 
     /// Where a new player wakes: on grass, beside the home island's river.

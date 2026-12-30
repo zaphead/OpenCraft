@@ -1,12 +1,17 @@
 //! Torches and lanterns burn down, dim, and go out where they stand.
 //!
 //! Only the ones people put up while playing do: lights in ruins, and what
-//! creative builders place, burn for good.
+//! creative builders place, burn for good. But in bad air, down in the deep
+//! cracks of the stony world, every flame goes out at once.
 
 use glam::{DVec3, IVec3};
 use oc_core::world::BlockAccess;
-use oc_core::{BlockId, Burn, GameMode, blocks::AIR};
+use oc_core::blocks::{AIR, BAD_AIR};
+use oc_core::place::foul_air;
+use oc_core::{BlockId, Burn, FACE_DIRS, GameMode};
+use oc_protocol::ChatKind;
 
+use crate::sim::Edit;
 use crate::{Server, TICK_RATE};
 
 /// How near somebody has to be for a light to burn down, in blocks.
@@ -31,6 +36,27 @@ impl Server {
             Some(secs) => self.sim.fires.insert(p, secs),
             None => self.sim.fires.remove(&p),
         };
+    }
+
+    /// Bad air fills whatever is dug open beside or below it, and puts out
+    /// any flame it gets to. It's too heavy to rise.
+    pub(crate) fn note_air(&mut self, edits: &[Edit]) {
+        let mut changed = Vec::new();
+        for e in edits {
+            let now = self.world.block(e.pos);
+            let into = |d: &IVec3| d.y >= 0 && self.world.block(e.pos + *d) == Some(BAD_AIR);
+            if now == Some(AIR) && FACE_DIRS.iter().any(into) {
+                changed.push((e.pos, BAD_AIR));
+            }
+            let lit = |p: &IVec3| self.world.block(*p).is_some_and(|b| b.burn().is_some_and(|b| b != Burn::Out)) && foul_air(&self.world, *p);
+            let near = std::iter::once(IVec3::ZERO).chain(FACE_DIRS).map(|d| e.pos + d);
+            let out: Vec<IVec3> = near.filter(lit).collect();
+            for p in out {
+                self.sim.fires.remove(&p);
+                changed.push((p, self.world.block(p).unwrap_or(AIR).burning(Burn::Out)));
+            }
+        }
+        self.set_blocks(&changed);
     }
 
     pub(crate) fn tick_fires(&mut self) {
@@ -59,8 +85,13 @@ impl Server {
         self.set_blocks(&changed);
     }
 
-    /// Strikes a light at `p`. False if there's nothing there to light.
+    /// Strikes a light at `p`. False if there's nothing there to light, or
+    /// it wouldn't burn.
     pub(crate) fn relight(&mut self, ci: usize, p: IVec3) -> bool {
+        if foul_air(&self.world, p) {
+            self.reply(ci, ChatKind::Info, "No flame burns in this bad air");
+            return false;
+        }
         let Some(lit) = self.world.block(p).unwrap_or(AIR).relit() else { return false };
         self.set_blocks(&[(p, lit)]);
         self.note_light(ci, p, lit);

@@ -562,11 +562,15 @@ pub enum Drift {
     Sand,
     Wisp,
     Firefly,
+    /// Rising from the deep cracks.
+    Ember,
+    /// Fine dust on the wind of the plains.
+    Dust,
 }
 
 impl Drift {
     fn glows(self) -> bool {
-        matches!(self, Drift::Spore | Drift::Glint | Drift::Firefly)
+        matches!(self, Drift::Spore | Drift::Glint | Drift::Firefly | Drift::Ember)
     }
 }
 
@@ -695,6 +699,8 @@ impl Particles {
                     Drift::Sand => sway * 0.2 + Vec3::new(2.6, 0.05, 0.9),
                     Drift::Wisp => sway * 0.1 + Vec3::new(0.7, 0.05, 0.25),
                     Drift::Firefly => sway * 0.5 + Vec3::Y * (t * 0.6).sin() * 0.3,
+                    Drift::Ember => sway * 0.35 + Vec3::Y * 0.9,
+                    Drift::Dust => sway * 0.3 + Vec3::new(1.9, 0.02, 0.7),
                 };
             }
             p.vel.y -= fall * dt;
@@ -726,7 +732,7 @@ impl Particles {
                 Kind::Drift(d) => {
                     let ends = (p.age * 2.0).min(1.0) * ((p.life - p.age) / 0.6).clamp(0.0, 1.0);
                     // Fireflies and crystal dust come and go.
-                    let blink = if matches!(d, Drift::Firefly | Drift::Glint) { ((p.age * 2.2 + p.life * 9.0).sin() * 1.6 + 0.7).clamp(0.0, 1.0) } else { 1.0 };
+                    let blink = if matches!(d, Drift::Firefly | Drift::Glint | Drift::Ember) { ((p.age * 2.2 + p.life * 9.0).sin() * 1.6 + 0.7).clamp(0.0, 1.0) } else { 1.0 };
                     // Nothing right in your face.
                     let off = ((p.pos.distance(eye) as f32 - 1.0) / 3.5).clamp(0.0, 1.0);
                     ends * blink * off
@@ -771,6 +777,8 @@ impl Particles {
             Drift::Sand => (0.02, 3.5),
             Drift::Wisp => (0.035, 5.0),
             Drift::Firefly => (0.034, 8.0),
+            Drift::Ember => (0.022, 6.0),
+            Drift::Dust => (0.017, 4.5),
         };
         let p = Particle {
             pos,

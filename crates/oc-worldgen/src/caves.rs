@@ -233,10 +233,9 @@ impl Caves {
         out
     }
 
-    /// Veins: a blob around a random point in some cells. Each voxel only
-    /// consults its own cell, so veins are seamless across chunks. `iron`
-    /// says how rich in iron the ground is at a block, if any.
-    pub fn place_ores(&self, blocks: &mut [BlockId], origin: IVec3, iron: impl Fn(IVec3) -> f64) {
+    /// Coal: a blob around a random point in some cells. Each voxel only
+    /// consults its own cell, so blobs are seamless across chunks.
+    pub fn place_coal(&self, blocks: &mut [BlockId], origin: IVec3) {
         for (i, b) in blocks.iter_mut().enumerate() {
             if *b != STONE {
                 continue;
@@ -244,20 +243,15 @@ impl Caves {
             let p = origin + IVec3::from(oc_core::local_xyz(i));
             let cell = p.div_euclid(IVec3::splat(ORE_CELL));
             let h = hash3(self.seed ^ 0xC0A1, cell.x, cell.y, cell.z);
-            let share = unit(h);
-            let ore = if share < 0.17 {
-                COAL_ORE
-            } else if share > 0.75 && 1.0 - share < iron(p) {
-                IRON_ORE
-            } else {
+            if unit(h) >= 0.17 {
                 continue;
-            };
+            }
             let k = splitmix64(h);
             let c = cell * ORE_CELL + IVec3::new(1 + (k >> 8 & 0xFFFF) as i32 % 4, 1 + (k >> 16 & 0xFFFF) as i32 % 4, 1 + (k >> 24 & 0xFFFF) as i32 % 4);
             let r2 = 1.2 + unit(splitmix64(k)) * 1.6;
             let jitter = unit(hash3(self.seed ^ 0xC0A2, p.x, p.y, p.z)) * 0.9;
             if (p - c).as_dvec3().length_squared() + jitter <= r2 {
-                *b = ore;
+                *b = COAL_ORE;
             }
         }
     }

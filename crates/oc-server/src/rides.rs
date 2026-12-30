@@ -4,6 +4,7 @@
 use glam::DVec3;
 use oc_core::inventory::Slot;
 use oc_core::physics::{Aabb, any_solid, buttons};
+use oc_core::place::foul_air;
 use oc_core::ride::{BalloonHelm, HOLD_FUEL, RideBody, burn_secs, step_balloon};
 use oc_core::world::BlockAccess;
 use oc_core::{ChunkPos, GameMode, ItemStack, RideKind, Seat, Window};
@@ -289,7 +290,11 @@ impl Server {
                     helm.wish = cmd.wish();
                     // What's lit burns, and nothing else does.
                     let spent = if was_lit { dt } else { 0.0 };
-                    r.lit = r.lit && !helm.venting && (c.state.mode == GameMode::Creative || r.burn(spent));
+                    let foul = foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3());
+                    if foul && r.lit {
+                        c.send(ServerMsg::Chat { kind: ChatKind::Info, text: "No fire burns in this bad air".into() });
+                    }
+                    r.lit = r.lit && !foul && !helm.venting && (c.state.mode == GameMode::Creative || r.burn(spent));
                 }
                 None => r.lit = false,
             }

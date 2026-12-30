@@ -9,6 +9,7 @@ use oc_core::physics::{InputCmd, buttons};
 use oc_core::world::BlockAccess;
 use oc_core::{BlockId, GameMode, InvAction, ItemId, ItemStack, SlotRef, ViewDistance, Window, blocks::*};
 use oc_worldgen::biome::Kind;
+use oc_worldgen::stony::Area;
 use oc_protocol::{ClientEndpoint, ClientMsg, Connection, PROTOCOL_VERSION, ServerMsg, Weather, local_pair};
 
 use crate::{Server, ServerConfig};
@@ -425,7 +426,7 @@ fn a_fall_to_the_stony_world_leaves_your_things_there_and_a_parachute_saves_you(
     let mut g = Game::new();
     let below = {
         let p = g.s.clients[0].state.pos;
-        let y = g.s.world.generator().islands().stony_height(p.x as i32, p.z as i32) as f64;
+        let y = g.s.world.generator().islands().stony().height(p.x as i32, p.z as i32) as f64;
         DVec3::new(p.x, y + 12.0, p.z)
     };
     g.hold("cobblestone", 40);
@@ -461,7 +462,7 @@ fn a_fall_to_the_stony_world_leaves_your_things_there_and_a_parachute_saves_you(
 fn a_parachute_lands_you_alive_in_the_stony_world() {
     let mut g = Game::new();
     let p = me_at(&g);
-    let ground = g.s.world.generator().islands().stony_height(p.x as i32, p.z as i32) as f64;
+    let ground = g.s.world.generator().islands().stony().height(p.x as i32, p.z as i32) as f64;
     g.hold("parachute", 1);
     g.go(DVec3::new(p.x, ground + 120.0, p.z));
     g.tick(2);
@@ -932,7 +933,7 @@ fn a_balloon_gets_you_home_from_the_stony_world_with_a_pack_of_stone() {
     let home = me_at(&g);
     // Over open country, off the edge of home.
     let (x, z) = (home.x as i32 + 420, home.z as i32);
-    let ground = g.s.world.generator().islands().stony_height(x, z);
+    let ground = g.s.world.generator().islands().stony().height(x, z);
     g.go(DVec3::new(x as f64 + 0.5, ground as f64 + 3.0, z as f64 + 0.5));
     let c = IVec3::new(x, ground + 2, z);
     let clear = (-4..=4).flat_map(|z| (-4..=4).flat_map(move |x| (-1..10).map(move |y| (c + IVec3::new(x, y, z), if y < 0 { STONE } else { AIR }))));
@@ -1079,4 +1080,107 @@ fn a_stutter_doesnt_lose_the_tap_that_opens_a_parachute() {
     g.tick(1);
     g.press(4, 0, 0.0, 0);
     assert!(g.s.clients[0].state.parachuting);
+}
+
+/// Bad air fills a room in the rock at `c`, five cells wide and three high.
+fn foul_room(g: &mut Game, c: IVec3) {
+    let cells = (-3..=3).flat_map(|x| (-3..=3).flat_map(move |z| (-1..=4).map(move |y| IVec3::new(x, y, z))));
+    let inside = |d: &IVec3| d.x.abs() < 3 && d.z.abs() < 3 && (0..3).contains(&d.y);
+    let list: Vec<(IVec3, BlockId)> = cells.map(|d| (c + d, if inside(&d) { BAD_AIR } else { STONE })).collect();
+    g.s.set_blocks(&list);
+    g.s.teleport(0, c.as_dvec3() + DVec3::new(0.5, 0.0, 0.5));
+    g.tick(3);
+}
+
+#[test]
+fn no_flame_lasts_in_bad_air_and_it_fills_what_you_dig() {
+    let mut g = Game::new();
+    let c = g.floor() + IVec3::Y * 40;
+    foul_room(&mut g, c);
+    // A torch goes out as it's put up, and won't be lit again.
+    let torch = c + IVec3::new(2, 0, 0);
+    g.hold("torch", 3);
+    g.place(torch - IVec3::Y, IVec3::Y, 0);
+    g.tick(3);
+    assert_eq!((g.block(torch), g.s.sim.fires.contains_key(&torch)), (TORCH_OUT, false));
+    g.hold("flint_and_steel", 1);
+    g.seq += 1;
+    g.s.handle_use(0, g.seq, torch);
+    let news = g.tick(3);
+    assert_eq!(g.block(torch), TORCH_OUT);
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::Chat { text, .. } if text.contains("bad air"))));
+    // Creative builders' lights go out too, lanterns as well.
+    g.s.set_blocks(&[(c + IVec3::new(-2, 0, 2), LANTERN)]);
+    g.tick(3);
+    assert_eq!(g.block(c + IVec3::new(-2, 0, 2)), LANTERN_OUT);
+
+    // It flows into what's dug beside and below, but never up.
+    let (side, under, over) = (c + IVec3::new(3, 0, 1), c + IVec3::new(0, -1, 0), c + IVec3::new(0, 3, 0));
+    g.s.set_blocks(&[(side, AIR), (under, AIR), (over, AIR)]);
+    g.tick(3);
+    assert_eq!([side, under, over].map(|p| g.block(p)), [BAD_AIR, BAD_AIR, AIR]);
+    // And nothing burns in a furnace there.
+    let f = c + IVec3::new(-2, 0, -2);
+    g.s.set_blocks(&[(f, FURNACE)]);
+    let slots = &mut g.s.sim.furnaces.entry(f).or_default().slots;
+    slots[FURNACE_IN] = Some(ItemStack::new(item("raw_iron"), 1));
+    slots[FURNACE_FUEL] = Some(ItemStack::new(item("coal"), 1));
+    g.tick(40);
+    assert_eq!((g.block(f), g.s.sim.furnaces[&f].slots[FURNACE_FUEL].map(|s| s.count)), (FURNACE, Some(1)));
+    // It does nobody any harm.
+    let before = g.s.clients[0].vitals.health;
+    g.press(100, 0, 0.0, 0);
+    assert_eq!(g.s.clients[0].vitals.health, before);
+}
+
+#[test]
+fn resin_is_taken_from_a_trunk_and_gathers_again() {
+    let mut g = Game::new();
+    let c = g.floor();
+    let trunk = c + IVec3::new(2, 1, 0);
+    g.s.set_blocks(&[(trunk - IVec3::Y, LOG), (trunk, RESIN_LOG)]);
+    g.hold("cobblestone", 1);
+    let other = friend(&mut g, "other");
+    g.s.teleport(1, c.as_dvec3() + DVec3::new(-1.5, 0.0, 0.5));
+    g.tick(60);
+    heard(&other);
+    let tap = |g: &mut Game| {
+        g.seq += 1;
+        g.s.handle_use(0, g.seq, trunk);
+        g.tick(1);
+    };
+    tap(&mut g);
+    let got = |g: &Game| g.lying("resin") + g.count("resin");
+    let first = got(&g);
+    assert!((1..=2).contains(&first) && g.block(trunk) == RESIN_LOG_DRY, "{first} resin");
+    assert!(heard(&other).iter().any(|m| matches!(m, ServerMsg::BlockUpdates(u) if u.contains(&(trunk, RESIN_LOG_DRY)))), "a friend sees it's empty");
+    tap(&mut g);
+    assert_eq!(got(&g), first, "there's no more in it");
+    g.skip(590);
+    assert_eq!(g.block(trunk), RESIN_LOG_DRY);
+    g.skip(20);
+    assert_eq!(g.block(trunk), RESIN_LOG);
+}
+
+#[test]
+fn a_fallen_towers_chest_is_filled_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Game::join(server(dir.path()), None);
+    let generator = g.s.world.generator();
+    let islands = generator.islands();
+    let at = islands.stony().find(Area::Crater, glam::DVec2::ZERO).unwrap();
+    let chest = islands.stony().old_chest(glam::DVec2::new(at.x, at.z)).unwrap();
+    g.go(chest.as_dvec3() + DVec3::new(-1.5, 0.0, 0.5));
+    assert!(g.block(chest).is_chest(), "{}", g.block(chest).def().name);
+    let open = |g: &mut Game| {
+        g.act(InvAction::Open(Window::Chest(chest)));
+        g.s.clients[0].inv.chest.iter().flatten().map(|s| s.count as u32).sum::<u32>()
+    };
+    assert!(open(&mut g) > 20);
+    g.s.chests.remove(&chest);
+    g.s.save(true);
+    drop(g);
+    let mut g = Game::join(server(dir.path()), None);
+    g.go(chest.as_dvec3() + DVec3::new(-1.5, 0.0, 0.5));
+    assert_eq!(open(&mut g), 0, "nobody fills it again");
 }

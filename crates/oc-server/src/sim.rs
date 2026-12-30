@@ -28,7 +28,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 3;
+const SIM_VERSION: u8 = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -70,6 +70,8 @@ pub(crate) struct Sim {
     pub settled: FxHashSet<(i32, i32)>,
     /// The miller's chest has been opened.
     pub looted: bool,
+    /// So have these, in fallen towers of the stony world.
+    pub emptied: FxHashSet<IVec3>,
     /// Lights that burn down, and the seconds each has left.
     pub fires: FxHashMap<IVec3, u32>,
 }
@@ -105,6 +107,8 @@ struct Later {
     /// ride in.
     owners: Vec<Option<String>>,
     rides: Vec<SavedRide>,
+    /// Version 4: chests in fallen towers that have been opened.
+    emptied: Vec<IVec3>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,7 +140,7 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         bail!("it's of version {version}, which this version of the game doesn't know");
     }
     let (saved, mut rest) = postcard::take_from_bytes(body)?;
-    let later = Later { fires: next(&mut rest, version >= 2)?, owners: next(&mut rest, version >= 3)?, rides: next(&mut rest, version >= 3)? };
+    let later = Later { fires: next(&mut rest, version >= 2)?, owners: next(&mut rest, version >= 3)?, rides: next(&mut rest, version >= 3)?, emptied: next(&mut rest, version >= 4)? };
     if !rest.is_empty() {
         bail!("there's more in it than there should be");
     }
@@ -168,6 +172,7 @@ impl Server {
             settled: s.settled.into_iter().collect(),
             sky: s.sky,
             looted: s.looted,
+            emptied: later.emptied.into_iter().collect(),
             fires: later.fires.into_iter().collect(),
             ..Default::default()
         };
@@ -208,6 +213,7 @@ impl Server {
             fires: sim.fires.iter().map(|(p, s)| (*p, *s)).collect(),
             owners: self.bags.values().map(|b| b.owner.clone()).collect(),
             rides: self.rides.values().map(Ride::save).collect(),
+            emptied: sim.emptied.iter().copied().collect(),
         };
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
         // A struct is its fields one after another, so this can be read back
@@ -233,6 +239,7 @@ impl Server {
             }
             self.disturb_water(&edits);
             self.note_edits(&edits);
+            self.note_air(&edits);
         }
         self.tick_weather();
         self.tick_water();
