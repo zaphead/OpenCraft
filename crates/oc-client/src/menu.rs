@@ -13,6 +13,7 @@ use oc_update::{Manifest, Status, Updater};
 use crate::gui::{self, Gui, Rect, TextEdit};
 use crate::hosting::Hosting;
 use crate::join;
+use crate::render::ui::{icon, wrap_text};
 use crate::server_window;
 use crate::settings::{
     self, Action, Binding, FOV_RANGE, MAX_GUI_SCALE, Paths, SENSITIVITY_RANGE, Settings, VIEW_RANGE,
@@ -27,7 +28,6 @@ use crate::settings::{
 pub struct WorldInfo {
     pub name: String,
     pub dir: PathBuf,
-    pub seed: u64,
     pub last_played: SystemTime,
     pub size_bytes: u64,
     /// Made by a newer version of the game, or one too old: it can't be opened.
@@ -48,9 +48,8 @@ pub fn list_worlds(dir: &Path) -> Vec<WorldInfo> {
                 return None;
             }
             let last_played = std::fs::metadata(dir.join("level.json")).ok()?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let meta = oc_server::storage::read_level_meta(&dir).ok();
-            let (seed, foreign) = (meta.as_ref().map_or(0, |m| m.seed), meta.is_none());
-            Some(WorldInfo { name, size_bytes: dir_size(&dir), dir, seed, last_played, foreign })
+            let foreign = oc_server::storage::read_level_meta(&dir).is_err();
+            Some(WorldInfo { name, size_bytes: dir_size(&dir), dir, last_played, foreign })
         })
         .collect();
     out.sort_by(|a, b| b.last_played.cmp(&a.last_played).then_with(|| a.name.cmp(&b.name)));
@@ -78,19 +77,19 @@ fn dir_size(dir: &Path) -> u64 {
 pub fn validate_world_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("Give the world a name".into());
+        return Err("Enter a name".into());
     }
     if name.starts_with('.') {
-        return Err("Names can't start with a dot".into());
+        return Err("Names can't start with a period".into());
     }
     if let Some(c) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || " -_()'!".contains(*c))) {
-        return Err(format!("'{c}' isn't allowed in world names"));
+        return Err(format!("Names can't include '{c}'"));
     }
     // Windows keeps these for itself, and worlds may move there.
     let up = name.to_ascii_uppercase();
     let port = |p: &str| up.strip_prefix(p).is_some_and(|n| n.len() == 1 && ("1"..="9").contains(&n));
     if ["CON", "PRN", "AUX", "NUL"].contains(&up.as_str()) || port("COM") || port("LPT") {
-        return Err(format!("'{name}' can't be the name of a world"));
+        return Err(format!("'{name}' can't be used as a name"));
     }
     Ok(name.to_string())
 }
@@ -125,10 +124,10 @@ pub fn parse_seed(text: &str) -> Option<u64> {
 }
 
 pub fn relative_time(t: SystemTime) -> String {
-    let Ok(age) = SystemTime::now().duration_since(t) else { return "just now".into() };
+    let Ok(age) = SystemTime::now().duration_since(t) else { return "Just now".into() };
     let s = age.as_secs();
     match s {
-        0..=59 => "just now".into(),
+        0..=59 => "Just now".into(),
         60..=3599 => plural(s / 60, "minute"),
         3600..=86_399 => plural(s / 3600, "hour"),
         86_400..=2_591_999 => plural(s / 86_400, "day"),
@@ -348,16 +347,14 @@ pub fn heading(g: &mut Gui, text: &str, y: f32) {
 fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
     let cx = g.w / 2.0;
-    let logo_y = (g.h * 0.2).max(16.0 * s);
+    let logo_y = (g.h * 0.2).max(16.0 * s).round();
     g.logo(cx, logo_y, "OPENCRAFT", 6.0);
-    g.label_centered(cx, logo_y + 64.0 * s, "a voxel sandbox", gui::MUTED, 1.0);
 
-    let y = (logo_y + 96.0 * s).max(g.h * 0.45);
+    let y = (logo_y + 80.0 * s).max(g.h * 0.44).round();
     let mut row = 0;
     let mut action = MenuAction::None;
     if let Some(last) = last {
-        let label = format!("Continue: {}", last.name);
-        if g.button("continue", column(g, y, row), &label) {
+        if g.main_button("continue", column(g, y, row), &format!("Continue {}", last.name), true) {
             action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival, serve: false });
         }
         row += 1;
@@ -374,37 +371,35 @@ fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAc
     if g.button("settings", l, "Settings") {
         action = MenuAction::Push(Screen::settings(ctx.settings));
     }
-    if g.button("quit", r, "Quit Game") {
+    if g.button("quit", r, "Quit") {
         action = MenuAction::QuitGame;
     }
     let news = match ctx.updater.status() {
         Status::Quiet => None,
-        Status::Available | Status::Failed(_) => Some("Update Available".to_string()),
-        Status::Downloading(done) => Some(format!("Downloading Update: {:.0}%", done * 100.0)),
-        Status::Ready => Some("Restart to Update".into()),
+        Status::Available | Status::Failed(_) => Some("Update available".to_string()),
+        Status::Downloading(done) => Some(format!("Downloading update {:.0}%", done * 100.0)),
+        Status::Ready => Some("Restart to update".into()),
     };
     if let Some(news) = news {
-        let at = column(g, y + 8.0 * s, row + 1);
-        if g.button("update", at, &news) {
+        let at = column(g, y + 6.0 * s, row + 1);
+        if g.button("update", at, &format!("{} {news}", icon::DOWN)) {
             action = MenuAction::Push(Screen::Update);
         }
-        // A spot of colour, so that it's seen without getting in the way.
-        g.batch.rect(at.x + 7.0 * s, at.y + 8.0 * s, 4.0 * s, 4.0 * s, gui::ACCENT);
     }
-    g.label(4.0 * s, g.h - 12.0 * s, &format!("OpenCraft {}", oc_update::VERSION), gui::MUTED, 1.0);
+    g.label(5.0 * s, g.h - 12.0 * s, oc_update::VERSION, gui::TEXT, 1.0);
     action
 }
 
 fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
-    heading(g, if w.host { "Host a World" } else { "Select World" }, 16.0 * s);
+    heading(g, if w.host { "Host a World" } else { "Worlds" }, 16.0 * s);
     let list = Rect::new(g.w / 2.0 - 160.0 * s, 40.0 * s, 320.0 * s, g.h - 40.0 * s - 64.0 * s);
     g.panel(list);
     let row_h = 30.0 * s;
     let mut action = MenuAction::None;
 
     if w.worlds.is_empty() {
-        g.label_centered(g.w / 2.0, list.y + list.h / 2.0 - 4.0 * s, "No worlds yet. Create one to start.", gui::MUTED, 1.0);
+        g.label_centered(g.w / 2.0, list.y + list.h / 2.0 - 4.0 * s, "No worlds yet", gui::MUTED, 1.0);
     } else {
         let content = w.worlds.len() as f32 * row_h;
         let max_scroll = (content - list.h + 4.0 * s).max(0.0);
@@ -422,9 +417,9 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
             g.label(r.x + 4.0 * s, r.y + 5.0 * s, &name, gui::TEXT, 1.0);
             let when = relative_time(world.last_played);
             let (detail, color) = if world.foreign {
-                ("From another version: won't open".to_string(), gui::WARN)
+                ("Made with a different version. Can't be opened.".to_string(), gui::WARN)
             } else {
-                (format!("{when}  -  {}  -  seed {}", human_bytes(world.size_bytes), world.seed), gui::MUTED)
+                (format!("{when}, {}", human_bytes(world.size_bytes)), gui::MUTED)
             };
             let detail = g.fit(&detail, 1.0, r.w - 8.0 * s);
             g.label(r.x + 4.0 * s, r.y + 16.0 * s, &detail, color, 1.0);
@@ -443,16 +438,16 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
     let wide = Rect::new(g.w / 2.0 - 160.0 * s, y, 320.0 * s, BUTTON_H * s);
     let (l, r) = wide.split_h(GAP * s);
     let chosen = w.selected.and_then(|i| w.worlds.get(i)).cloned();
-    if g.button_ex("play", l, if w.host { "Host Selected World" } else { "Play Selected World" }, chosen.as_ref().is_some_and(|w| !w.foreign))
+    if g.main_button("play", l, if w.host { "Host" } else { "Play" }, chosen.as_ref().is_some_and(|w| !w.foreign))
         && let Some(world) = &chosen {
             action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival, serve: w.host });
         }
-    if g.button("create", r, "Create New World") {
+    if g.button("create", r, "New World") {
         action = MenuAction::Push(Screen::CreateWorld(CreateWorldScreen::new(ctx.paths, w.host)));
     }
     let row2 = Rect::new(wide.x, y + (BUTTON_H + GAP) * s, wide.w, BUTTON_H * s);
     let (l, r) = row2.split_h(GAP * s);
-    if g.button_ex("delete", l, "Delete", chosen.is_some())
+    if g.button_ex("delete", l, "Delete...", chosen.is_some())
         && let Some(world) = chosen {
             action = MenuAction::Push(Screen::ConfirmDelete(world));
         }
@@ -468,68 +463,57 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
         g.state.focus("world-name");
         c.focused = true;
     }
-    heading(g, "Create New World", 16.0 * s);
+    heading(g, "New World", 16.0 * s);
     const W: f32 = 240.0;
     let x = g.w / 2.0 - W * s / 2.0;
     let mut y = (g.h * 0.28).max(48.0 * s);
-    g.label(x, y, "World name", gui::MUTED, 1.0);
+    g.label(x, y, "Name", gui::TEXT, 1.0);
     y += 11.0 * s;
     let name_resp = g.text_field("world-name", Rect::new(x, y, W * s, BUTTON_H * s), &mut c.name, "New World");
     y += (BUTTON_H + 4.0) * s;
-    let preview = match validate_world_name(&c.name.text) {
+    match validate_world_name(&c.name.text) {
         Ok(n) if ctx.paths.worlds().join(&n).exists() => {
-            c.error = Some("A world with that name already exists".into());
-            String::new()
+            c.error = Some("You already have a world with that name".into());
         }
-        Ok(n) => {
+        Ok(_) => {
             if name_resp.changed {
                 c.error = None;
             }
-            format!("Saved in worlds/{n}")
         }
         Err(e) => {
             if name_resp.changed {
                 c.error = Some(e);
             }
-            String::new()
         }
-    };
-    g.label(x, y, &preview, [110, 116, 128, 255], 1.0);
-    y += 20.0 * s;
-    g.label(x, y, "Seed (blank for random)", gui::MUTED, 1.0);
-    y += 11.0 * s;
-    let seed_resp = g.text_field("world-seed", Rect::new(x, y, W * s, BUTTON_H * s), &mut c.seed, "random");
-    y += (BUTTON_H + 4.0) * s;
-    if let Some(seed) = parse_seed(&c.seed.text).filter(|_| c.seed.text.trim().parse::<i64>().is_err()) {
-        g.label(x, y, &format!("Text seed = {seed}"), [110, 116, 128, 255], 1.0);
     }
-    y += 12.0 * s;
-    let mode_label = match c.mode {
-        GameMode::Creative => "Game Mode: Creative",
-        _ => "Game Mode: Survival",
+    y += 8.0 * s;
+    g.label(x, y, "Seed", gui::TEXT, 1.0);
+    y += 11.0 * s;
+    let seed_resp = g.text_field("world-seed", Rect::new(x, y, W * s, BUTTON_H * s), &mut c.seed, "Random");
+    y += (BUTTON_H + 4.0) * s;
+    y += 8.0 * s;
+    let (mode, blurb) = match c.mode {
+        GameMode::Creative => ("Creative", "Unlimited blocks, and you can fly"),
+        _ => ("Survival", "Gather, craft, and stay alive"),
     };
-    if g.button("world-mode", Rect::new(x, y, W * s, BUTTON_H * s), mode_label) {
+    if g.choice("world-mode", Rect::new(x, y, W * s, BUTTON_H * s), "Mode", mode) {
         c.mode = if c.mode == GameMode::Survival { GameMode::Creative } else { GameMode::Survival };
     }
-    y += (BUTTON_H + 2.0) * s;
-    let blurb = match c.mode {
-        GameMode::Creative => "Unlimited blocks, instant breaking, flight",
-        _ => "Gather, craft, eat and build",
-    };
-    g.label(x, y, blurb, [110, 116, 128, 255], 1.0);
+    y += (BUTTON_H + 4.0) * s;
+    g.label(x, y, blurb, gui::TEXT, 1.0);
     y += 14.0 * s;
     if let Some(e) = &c.error {
         g.label_centered(g.w / 2.0, y, e, gui::ERROR, 1.0);
     }
     y += 16.0 * s;
     let (l, r) = Rect::new(x, y, W * s, BUTTON_H * s).split_h(GAP * s);
-    let create = g.button("create-world", l, "Create World") || name_resp.submitted || seed_resp.submitted;
+    let create = g.main_button("create-world", l, "Create", true) || name_resp.submitted || seed_resp.submitted;
     if g.button("cancel", r, "Cancel") {
         return MenuAction::Pop;
     }
     if create {
         match validate_world_name(&c.name.text) {
-            Ok(name) if ctx.paths.worlds().join(&name).exists() => c.error = Some("A world with that name already exists".into()),
+            Ok(name) if ctx.paths.worlds().join(&name).exists() => c.error = Some("You already have a world with that name".into()),
             Ok(name) => {
                 g.state.clear_focus();
                 return MenuAction::Play(PlayRequest {
@@ -550,9 +534,8 @@ fn confirm_delete(w: &WorldInfo, g: &mut Gui, ctx: &mut MenuContext) -> MenuActi
     let s = g.s;
     let cy = g.h * 0.35;
     heading(g, &format!("Delete \"{}\"?", w.name), cy);
-    g.label_centered(g.w / 2.0, cy + 26.0 * s, "This permanently deletes the world and everything built in it.", gui::TEXT, 1.0);
-    g.label_centered(g.w / 2.0, cy + 38.0 * s, "It can't be undone.", gui::WARN, 1.0);
-    let (l, r) = column(g, cy + 60.0 * s, 0).split_h(GAP * s);
+    g.label_centered(g.w / 2.0, cy + 26.0 * s, "The world and everything in it will be gone for good.", gui::TEXT, 1.0);
+    let (l, r) = column(g, cy + 48.0 * s, 0).split_h(GAP * s);
     if g.button("confirm-delete", l, "Delete") {
         return match std::fs::remove_dir_all(&w.dir) {
             Ok(()) => {
@@ -562,7 +545,7 @@ fn confirm_delete(w: &WorldInfo, g: &mut Gui, ctx: &mut MenuContext) -> MenuActi
                 MenuAction::Replace(Screen::Worlds(WorldsScreen::new(ctx.paths)))
             }
             Err(e) => MenuAction::Replace(Screen::Message {
-                title: "Couldn't delete world".into(),
+                title: "Couldn't delete the world".into(),
                 body: format!("{}: {e}", w.dir.display()),
             }),
         };
@@ -596,7 +579,7 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
 
     // Field of view / brightness.
     let mut t = inv_range(st.fov, FOV_RANGE);
-    if g.slider("fov", cell(x0, y), &format!("FOV: {:.0}", st.fov), &mut t) {
+    if g.slider("fov", cell(x0, y), "Field of view", &format!("{:.0}", st.fov), &mut t) {
         st.fov = lerp_range(t, FOV_RANGE).round();
         changed = true;
     }
@@ -606,7 +589,7 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
         b => format!("+{:.0}%", b * 100.0),
     };
     let mut t = st.brightness;
-    if g.slider("brightness", cell(x1, y), &format!("Brightness: {bright}"), &mut t) {
+    if g.slider("brightness", cell(x1, y), "Brightness", &bright, &mut t) {
         st.brightness = (t * 100.0).round() / 100.0;
         changed = true;
     }
@@ -615,13 +598,13 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
     // View distances.
     let r = (VIEW_RANGE.0 as f32, VIEW_RANGE.1 as f32);
     let mut t = inv_range(st.view_distance as f32, r);
-    if g.slider("view", cell(x0, y), &format!("View Distance: {}", st.view_distance), &mut t) {
+    if g.slider("view", cell(x0, y), "View distance", &st.view_distance.to_string(), &mut t) {
         st.view_distance = lerp_range(t, r).round() as u8;
         changed = true;
     }
     let r = (VIEW_VERTICAL_RANGE.0 as f32, VIEW_VERTICAL_RANGE.1 as f32);
     let mut t = inv_range(st.view_vertical as f32, r);
-    if g.slider("view-v", cell(x1, y), &format!("Vertical View: {}", st.view_vertical), &mut t) {
+    if g.slider("view-v", cell(x1, y), "Vertical distance", &st.view_vertical.to_string(), &mut t) {
         st.view_vertical = lerp_range(t, r).round() as u8;
         changed = true;
     }
@@ -629,15 +612,15 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
 
     // Mouse.
     let mut t = inv_range(st.mouse_sensitivity, SENSITIVITY_RANGE);
-    if g.slider("sens", cell(x0, y), &format!("Sensitivity: {:.0}%", st.mouse_sensitivity * 100.0), &mut t) {
+    if g.slider("sens", cell(x0, y), "Mouse sensitivity", &format!("{:.0}%", st.mouse_sensitivity * 100.0), &mut t) {
         st.mouse_sensitivity = (lerp_range(t, SENSITIVITY_RANGE) * 20.0).round() / 20.0;
         changed = true;
     }
-    changed |= g.toggle("invert", cell(x1, y), "Invert Mouse", &mut st.invert_y);
+    changed |= g.toggle("invert", cell(x1, y), "Invert mouse", &mut st.invert_y);
     y += row_h;
 
     // Display.
-    if g.button("frame-rate", cell(x0, y), &format!("Frame Rate: {}", st.frame_rate_label())) {
+    if g.choice("frame-rate", cell(x0, y), "Frame rate", &st.frame_rate_label()) {
         st.cycle_frame_rate();
         changed = true;
     }
@@ -645,32 +628,37 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
     y += row_h;
 
     let scale_label = if st.gui_scale == 0 {
-        format!("GUI Scale: Auto ({})", g.s as u32)
+        format!("Auto ({})", g.s as u32)
     } else {
-        format!("GUI Scale: {}", st.gui_scale)
+        st.gui_scale.to_string()
     };
-    if g.button("gui-scale", cell(x0, y), &scale_label) {
+    if g.choice("gui-scale", cell(x0, y), "GUI scale", &scale_label) {
         st.gui_scale = (st.gui_scale + 1) % (MAX_GUI_SCALE + 1);
         changed = true;
     }
     changed |= g.toggle("fps", cell(x1, y), "Show FPS", &mut st.show_fps);
     y += row_h;
-    changed |= g.toggle("step", cell(x0, y), "Step Up Ledges", &mut st.auto_step);
-    changed |= g.toggle("guide", cell(x1, y), "Show Guide", &mut st.show_guide);
+    changed |= g.toggle("step", cell(x0, y), "Step up ledges", &mut st.auto_step);
+    changed |= g.toggle("guide", cell(x1, y), "Compass", &mut st.show_guide);
     y += row_h;
 
-    let mut action = MenuAction::None;
-    if g.button("lighting", cell(x0, y), &format!("Lighting: {}...", st.lighting.preset.label())) {
-        action = MenuAction::Push(Screen::Lighting);
+    let mut t = st.ui_volume;
+    if g.slider("ui-volume", cell(x0, y), "UI sounds", &if t <= 0.0 { "Off".into() } else { format!("{:.0}%", t * 100.0) }, &mut t) {
+        st.ui_volume = (t * 20.0).round() / 20.0;
+        changed = true;
     }
-    if g.button("controls", cell(x1, y), "Controls...") {
-        action = MenuAction::Push(Screen::controls());
+    let mut action = MenuAction::None;
+    if g.choice("lighting", cell(x1, y), "Lighting...", st.lighting.preset.label()) {
+        action = MenuAction::Push(Screen::Lighting);
     }
     y += row_h;
 
     // Name.
-    g.label(x0, y + 6.0 * s, "Name", gui::MUTED, 1.0);
-    let field = Rect::new(x0 + 40.0 * s, y, col_w - 40.0 * s, BUTTON_H * s);
+    g.label(x0 + 2.0 * s, y + 6.0 * s, "Name", gui::TEXT, 1.0);
+    if g.button("controls", cell(x1, y), "Controls...") {
+        action = MenuAction::Push(Screen::controls());
+    }
+    let field = Rect::new(x0 + 34.0 * s, y, col_w - 34.0 * s, BUTTON_H * s);
     let resp = g.text_field("player-name", field, &mut sc.name, "Player");
     if resp.changed {
         let clean = settings::sanitize_name(&sc.name.text);
@@ -684,10 +672,10 @@ fn settings_screen(sc: &mut SettingsScreen, g: &mut Gui, ctx: &mut MenuContext) 
     }
     y += row_h;
     if ctx.in_game {
-        g.label_centered(g.w / 2.0, y + 2.0 * s, "Name changes apply when you next join a world.", [110, 116, 128, 255], 1.0);
+        g.label(x0 + 2.0 * s, y, "A new name shows the next time you join.", gui::TEXT, 1.0);
     }
-    y += 14.0 * s;
-    if g.button("done", column(g, y, 0), "Done") {
+    y += 12.0 * s;
+    if g.main_button("done", column(g, y, 0), "Done", true) {
         action = MenuAction::Pop;
     }
     ctx.settings_changed |= changed;
@@ -713,23 +701,22 @@ fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let mut hint: Option<&str> = None;
 
     let wide = Rect::new(x0, y, col_w * 2.0 + gap, BUTTON_H * s);
-    if g.button("preset", wide, &format!("Quality: {}", cfg.preset.label())) {
+    if g.choice("preset", wide, "Quality", cfg.preset.label()) {
         cfg = LightingConfig::preset(cfg.preset.next());
     }
     if g.hovered(wide) {
-        hint = Some("Click to switch. Changing any option below makes it Custom.");
+        hint = Some(cfg.preset.blurb());
     }
     y += row_h;
-    g.label_centered(g.w / 2.0, y + 2.0 * s, cfg.preset.blurb(), gui::MUTED, 1.0);
-    y += 16.0 * s;
+    y += 4.0 * s;
 
     // (label, help, value) for each toggle, two per row.
     let mut changed = false;
     let items: [(&str, &str, &mut bool); 4] = [
-        ("Glow", "Bright lights bleed a soft bloom. Cheap.", &mut cfg.bloom),
-        ("Eye Adaptation", "Exposure follows the scene: caves open up, daylight dazzles. Cheap.", &mut cfg.auto_exposure),
-        ("Distant Grass", "Grass and flowers show twice as far off. Moderate.", &mut cfg.far_plants),
-        ("Sharper Shadows", "Trace light for every pixel, not one in four. Expensive.", &mut cfg.full_res),
+        ("Glow", "A soft glow around bright lights. Low cost.", &mut cfg.bloom),
+        ("Eye adaptation", "Your eyes adjust to dark caves and bright days. Low cost.", &mut cfg.auto_exposure),
+        ("Distant grass", "Draws grass and flowers twice as far away. Medium cost.", &mut cfg.far_plants),
+        ("Sharper shadows", "Full-resolution shadows. High cost.", &mut cfg.full_res),
     ];
     for (i, (label, help, value)) in items.into_iter().enumerate() {
         let r = cell(if i % 2 == 0 { x0 } else { x1 }, y + (i / 2) as f32 * row_h);
@@ -739,15 +726,15 @@ fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
         }
     }
     let r = Rect::new(x0, y + 2.0 * row_h, col_w * 2.0 + gap, BUTTON_H * s);
-    if g.button("shafts", r, &format!("Light Rays: {}", cfg.shafts.label())) {
+    if g.choice("shafts", r, "Light rays", cfg.shafts.label()) {
         cfg.shafts = cfg.shafts.next();
         changed = true;
     }
     if g.hovered(r) {
         hint = Some(match cfg.shafts {
-            Shafts::Off => "Sunbeams through leaves and openings, and haze in fog. Off.",
-            Shafts::Low => "Sunbeams and haze, 8 samples per ray. Moderate.",
-            Shafts::High => "Sunbeams and haze, 16 samples per ray. Expensive.",
+            Shafts::Off => "Sunbeams through leaves and mist. Off.",
+            Shafts::Low => "Sunbeams through leaves and mist. Medium cost.",
+            Shafts::High => "Smoother sunbeams. High cost.",
         });
     }
     y += 3.0 * row_h + 4.0 * s;
@@ -755,7 +742,7 @@ fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
         cfg = cfg.detect_preset();
     }
 
-    let note = hint.unwrap_or("Hover an option to see what it does. F3 shows each pass's GPU time.");
+    let note = hint.unwrap_or("");
     g.label_centered(g.w / 2.0, y, note, gui::TEXT, 1.0);
     y += 18.0 * s;
 
@@ -763,7 +750,7 @@ fn lighting(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
         st.lighting = cfg;
         ctx.settings_changed = true;
     }
-    if g.button("lighting-done", column(g, y, 0), "Done") {
+    if g.main_button("lighting-done", column(g, y, 0), "Done", true) {
         return MenuAction::Pop;
     }
     MenuAction::None
@@ -784,7 +771,7 @@ fn controls(c: &mut ControlsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuA
                 c.waiting = None;
             } else if let Some(k) = key {
                 if settings::is_reserved(k) {
-                    c.note = Some(format!("{} is reserved", settings::key_name(k)));
+                    c.note = Some(format!("{} can't be used", settings::key_name(k)));
                 } else {
                     chosen = Some(Binding::Key(k));
                 }
@@ -805,37 +792,39 @@ fn controls(c: &mut ControlsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuA
     let list = Rect::new(g.w / 2.0 - 170.0 * s, 32.0 * s, 340.0 * s, g.h - 32.0 * s - 46.0 * s);
     g.panel(list);
     let row_h = (BUTTON_H + 2.0) * s;
-    let content = Action::ALL.len() as f32 * row_h + 4.0 * s;
+    let head_h = 18.0 * s;
+    let content = Action::ALL.iter().map(|a| row_h + a.heading().map_or(0.0, |_| head_h)).sum::<f32>() + 4.0 * s;
     let max_scroll = (content - list.h).max(0.0);
     if g.hovered(list) && g.input.scroll != 0.0 {
         c.scroll = (c.scroll - g.input.scroll * row_h).clamp(0.0, max_scroll);
     }
     if max_scroll > 0.0 {
-        let track = Rect::new(list.x + list.w - 4.0 * s, list.y + 2.0 * s, 2.0 * s, list.h - 4.0 * s);
-        let thumb_h = (track.h * list.h / content).max(10.0 * s);
-        let thumb_y = track.y + (track.h - thumb_h) * (c.scroll / max_scroll);
-        g.batch.rect(track.x, track.y, track.w, track.h, [255, 255, 255, 20]);
-        g.batch.rect(track.x, thumb_y, track.w, thumb_h, [200, 210, 230, 160]);
+        let bar = Rect::new(list.x + list.w - 6.0 * s, list.y + 3.0 * s, 3.0 * s, list.h - 6.0 * s);
+        gui::scroll_bar(g.batch, bar, s, c.scroll / max_scroll, list.h / content);
     }
     let conflicts = st.conflicts();
-    for (i, action) in Action::ALL.iter().enumerate() {
-        let y = list.y + 2.0 * s + i as f32 * row_h - c.scroll;
-        if y < list.y || y + row_h > list.y + list.h + s {
+    let mut y = list.y + 2.0 * s - c.scroll;
+    let seen = |y: f32, h: f32| y >= list.y && y + h <= list.y + list.h + s;
+    for action in Action::ALL {
+        if let Some(head) = action.heading() {
+            if seen(y, head_h) {
+                g.label(list.x + 8.0 * s, y + 7.0 * s, head, gui::ACCENT, 1.0);
+            }
+            y += head_h;
+        }
+        let row = y;
+        y += row_h;
+        if !seen(row, row_h) {
             continue;
         }
-        g.label(list.x + 8.0 * s, y + 6.0 * s, action.label(), gui::TEXT, 1.0);
-        let r = Rect::new(list.x + list.w - 124.0 * s, y, 112.0 * s, BUTTON_H * s);
-        let label = if c.waiting == Some(*action) {
-            "> press a key <".to_string()
-        } else {
-            let mut l = st.binding(*action).label();
-            if conflicts.contains(action) {
-                l.push_str(" (!)");
-            }
-            l
-        };
+        g.label(list.x + 8.0 * s, row + 6.0 * s, action.label(), gui::TEXT, 1.0);
+        let r = Rect::new(list.x + list.w - 112.0 * s, row, 100.0 * s, BUTTON_H * s);
+        let label = if c.waiting == Some(action) { "...".to_string() } else { st.binding(action).label() };
+        if conflicts.contains(&action) {
+            g.label(r.x - 12.0 * s, row + 6.0 * s, &String::from(icon::WARN), gui::WARN, 1.0);
+        }
         if g.button(&format!("bind-{action:?}"), r, &label) && c.waiting.is_none() {
-            c.waiting = Some(*action);
+            c.waiting = Some(action);
             c.armed = false;
             c.note = None;
         }
@@ -844,20 +833,20 @@ fn controls(c: &mut ControlsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuA
     let y = g.h - 40.0 * s;
     let note = match &c.note {
         Some(n) => n.clone(),
-        None if !conflicts.is_empty() => "(!) bound to more than one action".into(),
-        None if c.waiting.is_some() => "Press a key or mouse button. Esc cancels.".into(),
+        None if c.waiting.is_some() => "Press a key or mouse button, or Esc to cancel".into(),
+        None if !conflicts.is_empty() => format!("{} Used more than once", icon::WARN),
         None => String::new(),
     };
     g.label_centered(g.w / 2.0, y - 11.0 * s, &note, gui::WARN, 1.0);
     let (l, r) = column(g, y, 0).split_h(GAP * s);
-    if g.button("reset-keys", l, "Reset Keys") {
+    if g.button("reset-keys", l, "Reset All") {
         for a in Action::ALL {
             st.bindings.insert(a, a.default_binding());
         }
         c.waiting = None;
         ctx.settings_changed = true;
     }
-    if g.button("controls-done", r, "Done") && c.waiting.is_none() {
+    if g.main_button("controls-done", r, "Done", true) && c.waiting.is_none() {
         return MenuAction::Pop;
     }
     MenuAction::None
@@ -866,39 +855,24 @@ fn controls(c: &mut ControlsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuA
 fn pause(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
     let y = g.h * 0.3;
-    heading(g, "Game Menu", y - 28.0 * s);
+    heading(g, "Paused", y - 28.0 * s);
     let mut action = MenuAction::None;
     let leave = match (&ctx.hosting, ctx.remote) {
-        (Some(_), _) => "Back to the Server",
-        (None, true) => "Leave the Server",
-        (None, false) => "Save and Quit to Title",
+        (Some(_), _) => "Back to Server",
+        (None, true) => "Leave Server",
+        (None, false) => "Save and Quit",
     };
-    if g.button("resume", column(g, y, 0), "Back to Game") {
+    if g.main_button("resume", column(g, y, 0), "Resume", true) {
         action = MenuAction::Resume;
     }
     if g.button("pause-settings", column(g, y, 1), "Settings") {
         action = MenuAction::Push(Screen::settings(ctx.settings));
     }
-    if g.button("quit-title", column(g, y, 2), leave) {
-        action = MenuAction::QuitToTitle;
+    if g.button("pause-controls", column(g, y, 2), "Controls") {
+        action = MenuAction::Push(Screen::controls());
     }
-    let st = &*ctx.settings;
-    let key = |a: Action| st.binding(a).label();
-    let tips = [
-        format!("{}: chat    {}: commands (Tab completes)", key(Action::Chat), key(Action::Command)),
-        format!(
-            "{}: spectator    {}: fly    {}: hide HUD    {}: debug",
-            key(Action::ToggleSpectator),
-            key(Action::ToggleFly),
-            key(Action::ToggleHud),
-            key(Action::ToggleDebug)
-        ),
-    ];
-    let tips_y = y + (3.0 * (BUTTON_H + GAP) + 8.0) * s;
-    let tips_w = tips.iter().map(|t| g.text_w(t, 1.0)).fold(0.0, f32::max) + 12.0 * s;
-    g.panel(Rect::new(g.w / 2.0 - tips_w / 2.0, tips_y - 4.0 * s, tips_w, 30.0 * s));
-    for (i, t) in tips.iter().enumerate() {
-        g.label_centered(g.w / 2.0, tips_y + i as f32 * 11.0 * s, t, gui::MUTED, 1.0);
+    if g.button("quit-title", column(g, y, 3), leave) {
+        action = MenuAction::QuitToTitle;
     }
     action
 }
@@ -907,9 +881,8 @@ fn message(title: &str, body: &str, g: &mut Gui) -> MenuAction {
     let s = g.s;
     let y = g.h * 0.32;
     heading(g, title, y);
-    let cols = ((g.w * 0.8) / (8.0 * s)) as usize;
     let mut line_y = y + 28.0 * s;
-    for line in wrap_text(body, cols.max(20)) {
+    for line in wrap_text(body, (g.w * 0.7 / s).min(360.0)) {
         g.label_centered(g.w / 2.0, line_y, &line, gui::TEXT, 1.0);
         line_y += 11.0 * s;
     }
@@ -924,7 +897,7 @@ fn message(title: &str, body: &str, g: &mut Gui) -> MenuAction {
 fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
     let Some(news) = ctx.updater.news() else {
-        heading(g, "Looking for a new version", g.h * 0.32);
+        heading(g, "Checking for updates...", g.h * 0.32);
         return if g.button("update-back", column(g, g.h * 0.32 + 40.0 * s, 0), "Back") { MenuAction::Pop } else { MenuAction::None };
     };
     let status = ctx.updater.status();
@@ -932,12 +905,11 @@ fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let mut y = g.h * 0.16;
     heading(g, &format!("OpenCraft {}", news.version), y);
     y += 24.0 * s;
-    g.label_centered(cx, y, &format!("You have {}. This one is {} to download.", oc_update::VERSION, human_bytes(news.size)), gui::MUTED, 1.0);
+    g.label_centered(cx, y, &format!("You have {}. Download size: {}.", oc_update::VERSION, human_bytes(news.size)), gui::TEXT, 1.0);
     y += 18.0 * s;
 
     let w = (320.0 * s).min(g.w - 16.0 * s);
-    let cols = ((w - 28.0 * s) / (8.0 * s)) as usize;
-    let lines = note_lines(&news, cols.max(16), 10);
+    let lines = note_lines(&news, w / s - 28.0, 10);
     if !lines.is_empty() {
         let panel = Rect::new(cx - w / 2.0, y, w, (lines.len() as f32 * 11.0 + 9.0) * s);
         g.panel(panel);
@@ -952,7 +924,7 @@ fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     }
 
     let warn = |g: &mut Gui, y: &mut f32, text: &str, color| {
-        for line in wrap_text(text, ((g.w * 0.8) / (8.0 * s)) as usize) {
+        for line in wrap_text(text, (g.w * 0.7 / s).min(360.0)) {
             g.label_centered(cx, *y, &line, color, 1.0);
             *y += 11.0 * s;
         }
@@ -961,10 +933,10 @@ fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     // It brings older worlds up to date, but only from so far back.
     let loses_worlds = news.world_format > oc_server::storage::LEVEL_FORMAT;
     if loses_worlds {
-        warn(g, &mut y, "The worlds you have now won't open in this version. They stay on your disk.", gui::WARN);
+        warn(g, &mut y, "Your current worlds won't open in this version. They'll stay on your disk.", gui::WARN);
     }
     if let Status::Failed(why) = &status {
-        warn(g, &mut y, &format!("That didn't work: {why}. You still have version {}.", oc_update::VERSION), gui::ERROR);
+        warn(g, &mut y, &format!("The update failed: {why}. You're still on {}.", oc_update::VERSION), gui::ERROR);
     }
     let stuck = ctx.updater.stuck();
     if let Some(why) = stuck {
@@ -973,12 +945,10 @@ fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
 
     if let Status::Downloading(done) = status {
         let bar = column(g, y, 0);
-        g.panel(bar);
-        let edge = 2.0 * s;
-        g.batch.rect(bar.x + edge, bar.y + edge, (bar.w - 2.0 * edge) * done, bar.h - 2.0 * edge, [62, 104, 160, 245]);
+        gui::bar(g.batch, bar, s, done, [78, 128, 120, 255]);
         let label = if done >= 1.0 { "Checking...".to_string() } else { format!("{:.0}%", done * 100.0) };
-        g.label_centered(cx, bar.y + (bar.h - g.line_h()) / 2.0, &label, gui::TEXT, 1.0);
-        if g.button("update-hide", column(g, y, 1), "Keep Playing Meanwhile") {
+        g.label_centered(cx, bar.y + 6.0 * s, &label, gui::TEXT, 1.0);
+        if g.button("update-hide", column(g, y, 1), "Keep Playing") {
             return MenuAction::Pop;
         }
         return MenuAction::None;
@@ -989,7 +959,7 @@ fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
         Status::Failed(_) => "Try Again",
         _ => "Update",
     };
-    if g.button_ex("update-go", l, label, stuck.is_none()) {
+    if g.main_button("update-go", l, label, stuck.is_none()) {
         if status == Status::Ready {
             return MenuAction::InstallUpdate;
         }
@@ -1002,11 +972,11 @@ fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
 }
 
 /// The notes broken into lines, and whether each begins one.
-fn note_lines(news: &Manifest, cols: usize, most: usize) -> Vec<(bool, String)> {
+fn note_lines(news: &Manifest, wide: f32, most: usize) -> Vec<(bool, String)> {
     let plain = |n: &String| n.chars().filter(|c| (' '..='~').contains(c)).collect::<String>();
     let mut out: Vec<(bool, String)> = Vec::new();
     for note in news.notes.iter().map(plain) {
-        let lines = wrap_text(&note, cols);
+        let lines = wrap_text(&note, wide);
         if out.len() + lines.len() > most {
             break;
         }
@@ -1015,45 +985,9 @@ fn note_lines(news: &Manifest, cols: usize, most: usize) -> Vec<(bool, String)> 
     out
 }
 
-pub fn wrap_text(text: &str, cols: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for para in text.lines() {
-        let (mut line, mut long) = (String::new(), 0);
-        for word in para.split_whitespace() {
-            let len = word.chars().count();
-            if long > 0 && long + 1 + len > cols {
-                out.push(std::mem::take(&mut line));
-                long = 0;
-            }
-            if long > 0 {
-                line.push(' ');
-                long += 1;
-            }
-            // A word too long for a line, such as a file's path, takes several.
-            for c in word.chars() {
-                if long >= cols.max(1) {
-                    out.push(std::mem::take(&mut line));
-                    long = 0;
-                }
-                line.push(c);
-                long += 1;
-            }
-        }
-        out.push(line);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn long_words_go_over_several_lines() {
-        assert_eq!(wrap_text("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrap_text("at /a/long/path ok", 6), ["at", "/a/lon", "g/path", "ok"]);
-        assert_eq!(wrap_text("héééé\n\nx", 3), ["héé", "éé", "", "x"]);
-    }
 
     #[test]
     fn world_names_are_validated() {
@@ -1089,7 +1023,7 @@ mod tests {
     #[test]
     fn relative_times_read_naturally() {
         let now = SystemTime::now();
-        assert_eq!(relative_time(now), "just now");
+        assert_eq!(relative_time(now), "Just now");
         assert_eq!(relative_time(now - std::time::Duration::from_secs(90)), "1 minute ago");
         assert_eq!(relative_time(now - std::time::Duration::from_secs(3 * 86_400)), "3 days ago");
     }

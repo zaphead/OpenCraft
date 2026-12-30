@@ -67,6 +67,7 @@ Useful flags (`--help` for all):
 | E | inventory and 2×2 crafting (creative: item palette) |
 | C | hold to look closer, anywhere |
 | G | field guide; over an item, its page |
+| H | shows the controls for what you're doing, and hides them again |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
 | At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold C or right click to zoom in, hold sneak to look round without turning it, = and - zoom the map in and out, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
@@ -261,7 +262,7 @@ What is in the game today:
   hanging between them.
 - **Below**: a rugged, dry, stony world. Falling there kills you, but a
   parachute lands you safely, and a balloon takes you home. What you carried
-  waits where you fell, and the compass shows the way to it. This is where the
+  waits where you fell. This is where the
   minerals are, in six kinds of country, each with a ground, an air and a use
   of its own: open **plains** under home with iron in rusty patches,
   **terraces** with copper high in their cliffs, **vents** with sulfur and
@@ -408,12 +409,13 @@ What is in the game today:
   soak away. It's drawn as
   one surface that glides from level to level and bends over edges, white only
   where it breaks. You can't swim up a waterfall.
-- **The compass**: at the top of the screen, a strip with the landmarks, islands and rising air near you,
-  and an island's name as you reach it. Settings → Show Guide turns it off.
+- **The compass**: a small strip at the top of the screen. Settings → Compass
+  turns it off.
 - **Living**: health, food and air, and no enemies. If you die, a bag with
-  your things waits where you fell, and the compass shows where.
+  your things waits where you fell.
 
-Not there yet: a way to move where you wake without a command, and sound.
+Not there yet: a way to move where you wake without a command, and
+sounds beyond the menus.
 
 ## Gameplay
 
@@ -491,7 +493,8 @@ crates/
                menus (menu.rs on the gui.rs widgets), console, settings,
                hosting a world (hosting.rs, server_window.rs, headless.rs),
                joining one (join.rs), other players (others.rs),
-               player body and animation (body/), cameras (camera.rs)
+               player body and animation (body/), cameras (camera.rs),
+               the sounds of menus, made in code (sound.rs)
 ```
 
 The singleplayer client starts an `oc-server` in-process and talks to it over

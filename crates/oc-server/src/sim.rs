@@ -151,11 +151,11 @@ fn next<T: DeserializeOwned + Default>(body: &mut &[u8], had: bool) -> Result<T>
 /// Reads the file, whichever version wrote it.
 fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
     let (version, body) = match bytes.strip_prefix(SIM_MAGIC) {
-        Some(rest) => rest.split_first().map(|(v, body)| (*v, body)).context("it's cut short")?,
+        Some(rest) => rest.split_first().map(|(v, body)| (*v, body)).context("it's incomplete")?,
         None => (1, bytes),
     };
     if !(1..=SIM_VERSION).contains(&version) {
-        bail!("it's of version {version}, which this version of the game doesn't know");
+        bail!("it's version {version}, which this version of the game can't read");
     }
     let (saved, mut rest) = postcard::take_from_bytes(body)?;
     let mut later = Later {
@@ -185,7 +185,7 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         later.more.iter_mut().for_each(More::by_gravity);
     }
     if !rest.is_empty() {
-        bail!("there's more in it than there should be");
+        bail!("it has extra data at the end");
     }
     Ok((saved, later))
 }
@@ -205,7 +205,7 @@ impl Server {
         let (s, later) = read(&bytes).with_context(|| format!("reading {SIM_FILE}"))?;
         let map: Vec<Option<ItemId>> = s.items.iter().map(|n| ItemId::saved(n)).collect();
         if let Some(i) = map.iter().position(Option::is_none) {
-            bail!("this world has things this version of the game doesn't know ({})", s.items[i]);
+            bail!("this world has things this version of the game doesn't support ({})", s.items[i]);
         }
         let slot = |s: Slot| s.and_then(|s| renamed(&map, s));
         self.sim = Sim {
@@ -217,7 +217,7 @@ impl Server {
             looted: s.looted,
             emptied: later.emptied.into_iter().collect(),
             fires: later.fires.into_iter().collect(),
-            power: Power::load(later.power, later.holds.into_iter().filter_map(|(p, s)| Some((p, renamed(&map, s)?)))).context("this world has electric parts this version of the game doesn't know")?,
+            power: Power::load(later.power, later.holds.into_iter().filter_map(|(p, s)| Some((p, renamed(&map, s)?)))).context("this world has electric parts this version of the game doesn't support")?,
             beacons: later.beacons.into_iter().collect(),
             ..Default::default()
         };
@@ -231,7 +231,7 @@ impl Server {
         for ((r, more), locked) in later.rides.into_iter().zip(more).zip(locked) {
             let what = r.kind.clone();
             let Some(mut ride) = Ride::load(SavedRide { hold: r.hold.into_iter().map(slot).collect(), ..r }, more) else {
-                bail!("this world has things this version of the game doesn't know ({what})");
+                bail!("this world has things this version of the game doesn't support ({what})");
             };
             ride.locked = locked;
             self.add_ride(ride);

@@ -223,7 +223,7 @@ impl Others {
             let tw = UiBatch::text_width(&o.name, s);
             let fade = (((NAMES - far) / 10.0) as f32).clamp(0.0, 1.0);
             let (x, y) = ((x - tw / 2.0).round(), (y - 10.0 * s).round());
-            ui.rect(x - 2.0 * s, y - 2.0 * s, tw + 4.0 * s, 12.0 * s, [0, 0, 0, (90.0 * fade) as u8]);
+            gui::plate(ui, gui::Rect::new(x - 4.0 * s, y - 3.0 * s, tw + 8.0 * s, 14.0 * s), s, 0.7 * fade);
             let [r, g, b, _] = gui::TEXT;
             ui.text(x, y, s, [r, g, b, (235.0 * fade) as u8], &o.name);
         }

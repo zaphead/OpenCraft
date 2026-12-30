@@ -27,6 +27,7 @@ use crate::fx::ItemArt;
 use crate::render::{Camera, FrameInput, ModelBatch, Renderer, textures};
 use crate::server_window::{BackupsScreen, ServerScreen};
 use crate::settings::{Action, Paths, Settings};
+use crate::sound::{self, Sfx};
 use crate::workers::Workers;
 use oc_update::{Status, Updater};
 
@@ -70,6 +71,7 @@ pub struct AppOptions {
     pub data_dir: Option<PathBuf>,
     /// Update without being asked.
     pub update_now: bool,
+    pub cursor: Option<(f32, f32)>,
     pub debug_overlay: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
@@ -226,13 +228,17 @@ impl App {
         let gpu = GpuInfo { present_mode: format!("{:?}", renderer.present_mode()), adapter: renderer.adapter_summary() };
         self.pacing.refresh = refresh_period(&window);
         self.gfx = Some(Gfx { window, renderer, gpu, table, art });
+        if self.capture.is_none() {
+            sound::set_volume(self.settings.ui_volume);
+            sound::start();
+        }
         self.updater.check();
 
         match self.launch.take().unwrap_or(Launch::Title) {
             Launch::Title => {
                 self.menus = vec![self.home()];
                 if let Some(version) = self.updater.undone() {
-                    let body = format!("Version {version} didn't start, so you're back on {}. Nothing is lost.", oc_update::VERSION);
+                    let body = format!("Version {version} didn't start, so you're back on {}. Your worlds are safe.", oc_update::VERSION);
                     self.menus.push(Screen::Message { title: "Update undone".into(), body });
                 }
             }
@@ -385,6 +391,7 @@ impl App {
     /// Pushes settings to the renderer, window and game.
     fn apply_settings(&mut self) {
         self.settings.sanitize();
+        sound::set_volume(self.settings.ui_volume);
         if let Some(gfx) = &mut self.gfx {
             gfx.renderer.set_vsync(self.settings.vsync);
             gfx.renderer.set_lighting(self.settings.lighting);
@@ -439,15 +446,25 @@ impl App {
             && s.game.screen_open()
             && self.menus.is_empty()
         {
+            sound::play(Sfx::Close);
             s.game.close_screen();
             return;
         }
         match self.menus.last() {
             Some(top) if top.captures_escape() => {}
-            Some(Screen::Pause) => self.menus.clear(),
-            Some(top) if top.escapable() => self.pop_menu(),
+            Some(Screen::Pause) => {
+                sound::play(Sfx::Close);
+                self.menus.clear();
+            }
+            Some(top) if top.escapable() => {
+                sound::play(Sfx::Close);
+                self.pop_menu();
+            }
             Some(_) => {}
-            None if self.session.is_some() => self.menus.push(Screen::Pause),
+            None if self.session.is_some() => {
+                sound::play(Sfx::Open);
+                self.menus.push(Screen::Pause);
+            }
             None => {}
         }
     }
@@ -572,8 +589,11 @@ impl App {
         let smooth = self.settings.vsync && self.settings.max_fps == 0 && self.settings.smooth_fps && !(self.occluded && self.capture.is_none());
         self.pacing.frame(smooth, interval);
         let (w, h) = self.gfx.as_ref().map(|g| g.renderer.size()).unwrap_or((1, 1));
-        let s = self.settings.resolved_gui_scale(h);
+        let s = self.settings.resolved_gui_scale((w, h));
         let (wf, hf) = (w as f32, h as f32);
+        if let Some((x, y)) = self.opts.cursor {
+            self.input.cursor = (x * wf, y * hf);
+        }
 
         self.handle_escape();
         let rebinding = self.menus.last().is_some_and(|m| m.captures_escape());
@@ -659,7 +679,11 @@ impl App {
                 let stamp = chrono_stamp();
                 let path = self.opts.paths.screenshots().join(format!("opencraft-{stamp}.png"));
                 gfx.renderer.request_screenshot(path.clone());
-                sess.game.toast(format!("Saved screenshot {}", path.file_name().unwrap_or_default().to_string_lossy()));
+                sess.game.toast("Screenshot saved");
+            }
+            if let Some(h) = sess.game.hinted() {
+                self.settings.hinted.clone_from(h);
+                self.settings_dirty = true;
             }
             sess.game.build_hud(&mut self.ui, s, wf, hf, &gfx.gpu, self.input.cursor);
         }
@@ -667,7 +691,7 @@ impl App {
         // Menus on top.
         if let Some(top) = self.menus.last_mut() {
             if self.session.is_some() {
-                self.ui.rect(0.0, 0.0, wf, hf, [4, 6, 10, 150]);
+                self.ui.rect(0.0, 0.0, wf, hf, [16, 13, 18, 170]);
             } else {
                 title_backdrop(&mut self.ui, wf, hf);
             }
@@ -824,7 +848,7 @@ impl App {
 }
 
 fn couldnt_open(e: &anyhow::Error) -> Screen {
-    Screen::Message { title: "Couldn't open world".into(), body: format!("{e:#}") }
+    Screen::Message { title: "Couldn't open the world".into(), body: format!("{e:#}") }
 }
 
 /// Darkens the sky behind title menus, heavier towards the bottom.

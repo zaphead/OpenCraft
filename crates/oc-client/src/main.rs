@@ -9,6 +9,8 @@ mod ambience;
 mod app;
 mod body;
 mod camera;
+mod cannon_panel;
+mod card;
 mod chart;
 mod console;
 mod creatures;
@@ -18,6 +20,7 @@ mod fx;
 mod game;
 mod gui;
 mod guide;
+mod help;
 mod gunner;
 mod headless;
 mod hosting;
@@ -34,6 +37,7 @@ mod rides;
 mod server_window;
 mod settings;
 mod sight;
+mod sound;
 mod vitals_hud;
 mod waters;
 mod wires;
@@ -171,6 +175,10 @@ pub struct Args {
     /// (for captures).
     #[arg(long, hide = true, default_value_t = 0)]
     pub drop: u32,
+    /// Where the mouse is, in parts of the window's width and height, as
+    /// "0.5,0.5" (for captures).
+    #[arg(long, hide = true, value_parser = parse_look, allow_hyphen_values = true)]
+    pub cursor: Option<(f32, f32)>,
     /// Show the debug overlay (F3) from the start.
     #[arg(long, hide = true)]
     pub debug_overlay: bool,
@@ -363,6 +371,7 @@ fn play(args: &Args) -> Result<()> {
         look: args.look,
         data_dir: args.data_dir.clone(),
         update_now: args.update_now,
+        cursor: args.cursor,
         debug_overlay: args.debug_overlay,
         exec: args.exec.clone(),
         exec_late: args.exec_late.iter().filter_map(|s| s.split_once(':')).filter_map(|(t, c)| Some((t.parse().ok()?, c.to_string()))).collect(),

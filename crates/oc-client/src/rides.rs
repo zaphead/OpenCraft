@@ -4,10 +4,9 @@
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_4;
 
-use glam::{Affine3A, DQuat, DVec3, Quat, Vec3};
+use glam::{Affine3A, DQuat, DVec3, IVec3, Quat, Vec3};
 use oc_core::cannon::{HANGS, PERCH, PIVOT, pivot};
 use oc_core::ride::BALLOON_CLIMB;
-use oc_core::lift;
 use oc_core::power::{self, watts};
 use oc_core::skiff;
 use oc_core::world::{BlockAccess, VoxelWorld};
@@ -17,8 +16,10 @@ use rustc_hash::FxHashMap;
 
 use crate::creatures::enters;
 use crate::body::{Lines, SHOULDERS, hang, push_parachute};
+use crate::card::{Bit, Card, metres, text};
 use crate::fx::{FLAME_HALF, ItemArt, Particles, light_at};
-use crate::gui::{self, Color};
+use crate::gui;
+use crate::render::ui::icon;
 use crate::render::{BOX_EMISSIVE, BOX_ITEM, BOX_PART, BoxInstance, Caster, MAX_OCCLUDERS, ModelBatch};
 
 const TICKS: f64 = oc_server::TICK_RATE as f64;
@@ -273,11 +274,6 @@ impl Rides {
         self.all.iter().min_by(|a, b| a.1.now.pos.distance(to).total_cmp(&b.1.now.pos.distance(to))).map(|(id, _)| *id)
     }
 
-    /// Which way a lift would go if it were sent off now: up, or not.
-    pub fn sends_up(&self, id: EntityId) -> bool {
-        self.all.get(&id).is_some_and(|r| r.winch.is_some_and(|w| r.now.pos.y < (w - lift::HANGS) as f64 - 0.01))
-    }
-
     /// The nearest along a ray, but for the one you're in, and how far off
     /// it is.
     pub fn aimed_at(&self, from: DVec3, dir: DVec3, reach: f64, mine: Option<EntityId>) -> Option<(EntityId, f64)> {
@@ -299,102 +295,88 @@ impl Rides {
         self.all.get(&id).filter(|r| r.lit).and_then(Ride::flame)
     }
 
-    /// What to say to whoever is in a balloon: how it's doing, and how to
-    /// work it. `keys` names the keys to light the fire, let air out, open
-    /// the hold and get out.
-    pub fn say(&self, id: EntityId, endless: bool, keys: &[String; 4]) -> Option<[(Color, String); 2]> {
+    /// How the ride you're in is doing, seen along `yaw`. A cannon and a
+    /// shot out of one have their own.
+    pub fn card(&self, id: EntityId, endless: bool, yaw: f32) -> Option<Card> {
         let r = self.all.get(&id)?;
-        let Some(RideReport::Balloon { fuel, landed }) = self.report else { return None };
-        let going = match r.climb {
-            _ if landed => "on the ground".into(),
-            c if c > 0.3 => format!("climbing {c:.0} blocks a second"),
-            c if c < -0.3 => format!("sinking {:.0} blocks a second", -c),
-            _ => "holding still".into(),
-        };
-        let mut now = format!("Fire {}, {going}", if r.lit { "lit" } else { "out" });
-        if !endless {
-            now += &match fuel as f64 * BALLOON_CLIMB {
-                f if f < 1.0 => ", no fuel".into(),
-                f => format!(", fuel to climb {:.0} blocks", (f / 10.0).ceil() * 10.0),
-            };
+        let mut card = Card::default();
+        match self.report? {
+            RideReport::Balloon { fuel, landed } => {
+                let mut line = vec![text(if r.lit { gui::WARN } else { gui::FAINT }, icon::FLAME)];
+                if !endless {
+                    let f = (fuel as f64 * BALLOON_CLIMB / 10.0).ceil() * 10.0;
+                    line.push(if f <= 0.0 { text(gui::WARN, "No fuel") } else { text(if f <= 40.0 { gui::WARN } else { gui::TEXT }, metres(f)) });
+                }
+                line.extend(climbing(if landed { 0.0 } else { r.climb }));
+                card.line(line);
+            }
+            RideReport::Lift { to, level, held } => {
+                let left = to as f64 - r.now.pos.y;
+                let way = if left > 0.0 { icon::UP } else { icon::DOWN };
+                let mut line = vec![text(gui::ACCENT, way), text(gui::TEXT, metres(left.abs().ceil()))];
+                match held {
+                    Some(LiftHeld::NoPower) => line.extend([text(gui::WARN, icon::UNPLUG), text(gui::WARN, "No power")]),
+                    Some(LiftHeld::Blocked) => line.extend([text(gui::WARN, icon::WARN), text(gui::WARN, "Blocked")]),
+                    None => {
+                        line.push(text(gui::MUTED, format!("{:.0} m/s", r.climb.abs())));
+                        if level < 0.995 {
+                            line.push(text(gui::WARN, format!("{} {:.0}%", icon::BOLT, (level * 100.0).floor())));
+                        }
+                    }
+                }
+                card.line(line);
+            }
+            RideReport::Skiff { has, draws, down, over, dock, level } => self.skiff_card(&mut card, r.now.pos, endless, yaw, (has, draws, down, over, dock, level)),
+            RideReport::Cannon { .. } | RideReport::Shot { .. } => return None,
         }
-        let [light, vent, hold, out] = keys;
-        let light = format!("{light}: fire {}", if r.lit { "out" } else { "on" });
-        Some([(gui::TEXT, now), (gui::MUTED, format!("{light}   {vent}: sink   {hold}: cargo   {out}: get out"))])
+        Some(card)
     }
 
-    /// What to say to whoever is on a lift that's on its way: how it's
-    /// doing, and with `keys` as above, how to work it.
-    pub fn say_lift(&self, id: EntityId, keys: &[String; 4]) -> Option<Vec<(Color, String)>> {
-        let r = self.all.get(&id)?;
-        let Some(RideReport::Lift { to, level, held }) = self.report else { return None };
-        let left = to as f64 - r.now.pos.y;
-        let way = format!("{:.0} blocks to go", left.abs().ceil());
-        let mut lines = vec![match held {
-            Some(LiftHeld::NoPower) => (gui::WARN, format!("No power: it holds here, {way}")),
-            Some(LiftHeld::Blocked) => (gui::WARN, format!("Something is in its shaft: it holds here, {way}")),
-            None => (gui::TEXT, format!("Going {}, {way}, {:.0} blocks a second", if left > 0.0 { "up" } else { "down" }, r.climb.abs())),
-        }];
-        if held.is_none() && level < 0.995 {
-            lines.push((gui::WARN, format!("At {:.0}% power", (level * 100.0).floor())));
-        }
-        let [up, down, hold, out] = keys;
-        lines.push((gui::MUTED, format!("{up}: go up   {down}: go down   {hold}: cargo   {out}: get off")));
-        Some(lines)
-    }
-
-    /// What to say to whoever is on a skiff that looks along `yaw`. `keys`
-    /// names the keys to steer, go up, go down and get out; without `helm`
-    /// they're only along for the ride.
-    pub fn say_skiff(&self, id: EntityId, endless: bool, yaw: f32, helm: bool, keys: &[String; 4]) -> Option<Vec<(Color, String)>> {
-        let at = self.all.get(&id)?.now.pos;
-        let Some(RideReport::Skiff { has, draws, down, over, dock, level }) = self.report else { return None };
-        let mut lines = Vec::new();
+    fn skiff_card(&self, card: &mut Card, at: DVec3, endless: bool, yaw: f32, (has, draws, down, over, dock, level): (f32, f32, bool, bool, Option<IVec3>, Option<f32>)) {
         let flat = !endless && has <= 0.0;
-        let most = skiff::holds();
+        let share = has / skiff::holds();
         let goes_in = power::rating("skiff_dock").map_or(0.0, |r| r.watts) * level.unwrap_or(0.0);
-        if flat && !down {
-            lines.push((gui::WARN, "Flat: it sinks gently, and still steers a little".into()));
-        } else if !endless {
-            let blocks = (skiff::range(has) / 10.0).floor() * 10.0;
-            let has = if flat { "Flat".into() } else { format!("{:.0} of {most:.0} Wh, for {blocks:.0} blocks", has.floor()) };
-            let more = match level {
-                _ if !down && draws > 0.0 => format!(", draws {}", watts((draws / 10.0).round() * 10.0)),
-                Some(_) if self.full() => ": full".into(),
-                Some(_) if goes_in < 0.5 => ". There's no power on its dock".into(),
-                Some(_) => format!(", {} going in", watts(goes_in)),
-                None if flat => ": it charges on a skiff dock with a wire to it".into(),
-                None => String::new(),
-            };
-            lines.push((if flat { gui::WARN } else { gui::TEXT }, has + &more));
+        let mut line = Vec::new();
+        if !endless {
+            line.push(Bit::Battery(share, if share < 0.15 { gui::WARN } else { gui::GOOD }));
+            line.push(if flat { text(gui::WARN, "Flat") } else { text(gui::TEXT, metres((skiff::range(has) / 10.0).floor() * 10.0)) });
+            match level {
+                _ if !down && draws > 0.0 => line.push(text(gui::MUTED, watts((draws / 10.0).round() * 10.0))),
+                Some(_) if self.full() => line.push(text(gui::GOOD, "Full")),
+                Some(_) if goes_in < 0.5 => line.push(text(gui::WARN, format!("{} No power", icon::UNPLUG))),
+                Some(_) => line.push(text(gui::GOOD, format!("{} {}", icon::UP, watts(goes_in)))),
+                None => {}
+            }
         }
         if let Some(to) = dock.map(|p| p.as_dvec3() + DVec3::new(0.5, 0.25, 0.5)).filter(|to| level.is_none() && to.distance(at) > 24.0) {
             let way = to - at;
             let far = (way.with_y(0.0).length() / 10.0).round() * 10.0;
             let side = turn((-way.x).atan2(-way.z) as f32 - yaw);
             let side = match side.abs() {
-                a if a < FRAC_PI_4 => "ahead",
-                a if a > 3.0 * FRAC_PI_4 => "behind you",
-                _ if side > 0.0 => "to the left",
-                _ => "to the right",
+                a if a < FRAC_PI_4 => icon::UP,
+                a if a > 3.0 * FRAC_PI_4 => icon::DOWN,
+                _ if side > 0.0 => icon::LEFT,
+                _ => icon::RIGHT,
             };
             let needs = skiff::takes(at, to);
             // From below there's no climbing back up to it.
             let reach = has >= needs && (skiff::flies_at(at.y) || to.y < at.y + skiff::HOVER);
-            lines.push(match () {
-                _ if endless || reach && has > needs * 1.25 + 40.0 => (gui::MUTED, format!("Its dock is {far:.0} blocks {side}")),
-                _ if reach => (gui::WARN, format!("Turn back now to reach its dock, {far:.0} blocks {side}")),
-                _ => (gui::WARN, format!("Its dock is out of reach, {far:.0} blocks {side}")),
-            });
+            let (c, more) = match () {
+                _ if endless || reach && has > needs * 1.25 + 40.0 => (gui::TEXT, None),
+                _ if reach => (gui::WARN, Some("Turn back")),
+                _ => (gui::ERROR, Some("Out of range")),
+            };
+            line.push(text(c, format!("{side} Dock {}", metres(far))));
+            line.extend(more.map(|m| text(c, m)));
+        }
+        if !line.is_empty() {
+            card.line(line);
         }
         if !down && !flat && !skiff::flies_at(at.y) {
-            lines.push((gui::WARN, "Down here it hovers, but can't climb".into()));
+            card.line([text(gui::WARN, icon::WARN), text(gui::WARN, "Too low to climb")]);
         } else if !over && !flat && !skiff::flies_at(at.y - LOW) {
-            lines.push((gui::WARN, "Any lower, and it can't climb again".into()));
+            card.line([text(gui::WARN, icon::WARN), text(gui::WARN, "Don't go any lower")]);
         }
-        let [steer, up, down, out] = keys;
-        lines.push((gui::MUTED, if helm { format!("{steer}: fly   {up}: up   {down}: down   {out}: get out") } else { format!("{out}: get out") }));
-        Some(lines)
     }
 
     /// Whether the skiff you're in can't take any more.
@@ -718,6 +700,16 @@ pub fn push_mark(out: &mut ModelBatch, art: &ItemArt, at: Vec3) {
     }
 }
 
+/// Going up or down, and how fast.
+fn climbing(speed: f64) -> Option<Bit> {
+    let way = match speed {
+        c if c > 0.3 => icon::UP,
+        c if c < -0.3 => icon::DOWN,
+        _ => return None,
+    };
+    Some(text(gui::ACCENT, format!("{way} {:.0} m/s", speed.abs().max(1.0))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,7 +781,6 @@ mod tests {
     fn what_stands_on_a_lift_goes_along_with_it_as_shown() {
         let mut r = one();
         r.spawn(7, RideKind::Lift, pose(100.0), true, false, Some(104));
-        assert!(!r.sends_up(7));
         r.load(7, vec![(1, DVec3::new(0.5, 0.25, 0.0)), (30, DVec3::X)]);
         for tick in 1..=60 {
             r.moved(tick, vec![(7, pose(100.0 - tick as f64 * 1.75))]);
@@ -798,10 +789,10 @@ mod tests {
             assert_eq!(r.all[&1].now.pos, at + DVec3::new(0.5, 0.25, 0.0), "even another ride");
             assert_eq!(r.carried().find(|(id, _)| *id == 30).unwrap().1, at + DVec3::X);
         }
-        assert!(r.all[&7].now.pos.y < 20.0 && r.sends_up(7));
+        assert!(r.all[&7].now.pos.y < 20.0);
         r.report = Some(RideReport::Lift { to: -40, level: 0.5, held: None });
-        let words: Vec<String> = r.say_lift(7, &["A", "B", "C", "D"].map(String::from)).unwrap().into_iter().map(|l| l.1).collect();
-        assert!(words[0].starts_with("Going down, ") && words[0].ends_with(" blocks a second") && words[1] == "At 50% power", "{words:?}");
+        let words = r.card(7, false, 0.0).unwrap().words();
+        assert!(words[0].contains(" m ") && words[0].ends_with(" m/s 50%"), "{words:?}");
         r.load(7, Vec::new());
         assert_eq!(r.carried().count(), 0);
     }
@@ -863,15 +854,22 @@ mod tests {
         let mut say = |y: f64, has: f32, dock, over, yaw| {
             r.all.get_mut(&3).unwrap().now = pose(y);
             r.report = Some(RideReport::Skiff { has, draws: 400.0, down: false, over, dock, level: None });
-            r.say_skiff(3, false, yaw, true, &["W", "A", "B", "C"].map(String::from)).unwrap().into_iter().map(|l| l.1).collect::<Vec<_>>().join("|")
+            let card = r.card(3, false, yaw).unwrap();
+            let side = card.lines[0].iter().find_map(|b| match b {
+                Bit::Text(_, t) if t.contains("Dock") => t.chars().next(),
+                _ => None,
+            });
+            (card.words().join("|"), side)
         };
-        assert!(say(1000.0, 640.5, dock(600), true, 0.0).starts_with("640 of 1000 Wh, for 1280 blocks, draws 400 W|Its dock is 600 blocks to the right|W: fly"));
-        assert!(say(1000.0, 320.0, dock(600), true, std::f32::consts::FRAC_PI_2).contains("Turn back now to reach its dock, 600 blocks behind you"));
-        assert!(say(1000.0, 200.0, dock(-600), true, std::f32::consts::FRAC_PI_2).contains("out of reach, 600 blocks ahead"));
-        assert!(say(400.0, 900.0, dock(100), false, 0.0).contains("out of reach"), "it can't climb from there");
-        assert!(say(400.0, 900.0, None, true, 0.0).contains("can't climb") && say(550.0, 900.0, None, false, 0.0).contains("Any lower"));
-        assert!(!say(550.0, 900.0, None, true, 0.0).contains("lower"), "over ground it can't sink");
-        assert!(say(1000.0, 0.0, None, false, 0.0).starts_with("Flat: it sinks"));
+        use std::f32::consts::FRAC_PI_2;
+        assert_eq!(say(1000.0, 640.5, dock(600), true, 0.0), ("1,280 m 400 W Dock 600 m".into(), Some(icon::RIGHT)));
+        assert_eq!(say(1000.0, 320.0, dock(600), true, FRAC_PI_2), ("640 m 400 W Dock 600 m Turn back".into(), Some(icon::DOWN)));
+        let (words, side) = say(1000.0, 200.0, dock(-600), true, FRAC_PI_2);
+        assert!(words.contains("Out of range") && side == Some(icon::UP), "{words}");
+        assert!(say(400.0, 900.0, dock(100), false, 0.0).0.contains("Out of range"), "it can't climb from there");
+        assert!(say(400.0, 900.0, None, true, 0.0).0.contains("Too low") && say(550.0, 900.0, None, false, 0.0).0.contains("any lower"));
+        assert!(!say(550.0, 900.0, None, true, 0.0).0.contains("lower"), "over ground it can't sink");
+        assert!(say(1000.0, 0.0, None, false, 0.0).0.starts_with("Flat"));
     }
 
     #[test]

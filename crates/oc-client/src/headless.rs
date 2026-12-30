@@ -20,12 +20,12 @@ pub fn run(req: &PlayRequest, threads: usize, updater: &Updater) -> Result<()> {
     println!("Serving \"{}\" with OpenCraft {}.", h.name, oc_update::VERSION);
     println!("Invite: {invite}");
     if !everywhere {
-        println!("It only works in this network until you set an address (in the server's window, or \"address\" in its server/server.json).");
+        println!("The invite only works on your own network. To let anyone else join, add your public address in the server window, or as \"address\" in server/server.json.");
     }
     if let Some(why) = &h.shut {
         println!("{why}");
     }
-    println!("Type a command, such as \"help\" or \"list\", or \"stop\".");
+    println!("Type \"help\" for commands, or \"stop\" to shut down.");
 
     let (tx, typed) = crossbeam_channel::unbounded();
     std::thread::spawn(move || {
@@ -56,9 +56,9 @@ pub fn run(req: &PlayRequest, threads: usize, updater: &Updater) -> Result<()> {
         h.tend(updater);
         if updater.status() == Status::Ready && !told {
             told = true;
-            println!("It's ready: open this server in its window to change to it.");
+            println!("The update is ready. Open this server in its window to install it.");
         }
     }
-    println!("Stopping, and saving the world.");
+    println!("Saving the world and shutting down.");
     Ok(())
 }

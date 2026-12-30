@@ -93,7 +93,7 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "help",
             aliases: &["?"],
-            help: "List commands, or explain one",
+            help: "List commands or explain one",
             role: Role::Player,
             root: Node::lit("help").exec().then(Node::arg("command", Word).exec()),
         },
@@ -116,14 +116,14 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "setspawn",
             aliases: &[],
-            help: "Set the world spawn to where you stand",
+            help: "Set the world spawn to your position",
             role: Role::Owner,
             root: Node::lit("setspawn").exec(),
         },
         CommandDef {
             name: "time",
             aliases: &[],
-            help: "Query or change the time of day",
+            help: "Show or change the time of day",
             role: Role::Trusted,
             root: Node::lit("time")
                 .then(
@@ -189,7 +189,7 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "summon",
             aliases: &[],
-            help: "Bring an animal, or something to ride in",
+            help: "Summon an animal or vehicle",
             role: Role::Trusted,
             root: oc_core::entity::Animal::ALL
                 .into_iter()
@@ -200,7 +200,7 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "aim",
             aliases: &[],
-            help: "Set the cannon you're at, in degrees and percent of its power",
+            help: "Aim the cannon you're at",
             role: Role::Trusted,
             root: Node::lit("aim").then(Node::arg("turn", Int { min: 0, max: 359 }).then(
                 Node::arg("tilt", Int { min: 10, max: 90 }).then(Node::arg("power", Int { min: 0, max: oc_core::cannon::FULL as i64 }).exec()),
@@ -209,7 +209,7 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "goto",
             aliases: &[],
-            help: "Teleport to somewhere worth seeing",
+            help: "Teleport to a landmark or biome",
             role: Role::Trusted,
             root: ["home", "mill", "lighthouse", "orchard", "falls", "island", "stony", "plains", "terraces", "vents", "gloom", "crater", "cracks", "meadow", "wildwood", "amberwood", "mesa", "frostpeaks", "toadstool", "crystal", "cloud"]
                 .into_iter()
@@ -219,24 +219,24 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "say",
             aliases: &[],
-            help: "Broadcast a message",
+            help: "Send a message to everyone",
             role: Role::Trusted,
             root: Node::lit("say").then(Node::arg("message", Greedy).exec()),
         },
-        CommandDef { name: "list", aliases: &[], help: "List connected players", role: Role::Player, root: Node::lit("list").exec() },
+        CommandDef { name: "list", aliases: &[], help: "List online players", role: Role::Player, root: Node::lit("list").exec() },
         CommandDef { name: "save", aliases: &[], help: "Save the world now", role: Role::Owner, root: Node::lit("save").exec() },
-        CommandDef { name: "backup", aliases: &[], help: "Set a copy of the world aside", role: Role::Owner, root: Node::lit("backup").exec() },
+        CommandDef { name: "backup", aliases: &[], help: "Back up the world", role: Role::Owner, root: Node::lit("backup").exec() },
         CommandDef {
             name: "kick",
             aliases: &[],
-            help: "Send a player away; they can come back",
+            help: "Remove a player. They can rejoin.",
             role: Role::Owner,
             root: Node::lit("kick").then(Node::arg("player", Player).exec()),
         },
         CommandDef {
             name: "ban",
             aliases: &[],
-            help: "Send a player away for good",
+            help: "Ban a player",
             role: Role::Owner,
             root: Node::lit("ban").then(Node::arg("player", Player).exec()),
         },
@@ -250,14 +250,14 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "allow",
             aliases: &[],
-            help: "Let somebody in who isn't on the list",
+            help: "Let a new player join",
             role: Role::Owner,
             root: Node::lit("allow").then(Node::arg("name", Word).exec()),
         },
         CommandDef {
             name: "role",
             aliases: &[],
-            help: "Say what a player may do",
+            help: "Change what a player can do",
             role: Role::Owner,
             root: Role::ALL
                 .into_iter()

@@ -28,10 +28,10 @@ pub enum NoEntry {
 impl fmt::Display for NoEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NoEntry::Unreachable(why) => write!(f, "The server didn't answer ({why}). Is it running, and is its port open?"),
-            NoEntry::WrongKey => write!(f, "That server didn't recognise the invite. Ask for a new one."),
-            NoEntry::Version { theirs, server_is_older: true } => write!(f, "The server still has OpenCraft {theirs}, which is older than yours. It has to be updated first."),
-            NoEntry::Version { theirs, .. } => write!(f, "The server has OpenCraft {theirs}, which is newer than yours. Update your game to join."),
+            NoEntry::Unreachable(why) => write!(f, "The server didn't respond ({why}). Make sure it's running and its port is open."),
+            NoEntry::WrongKey => write!(f, "The server didn't recognize this invite. Ask for a new one."),
+            NoEntry::Version { theirs, server_is_older: true } => write!(f, "The server is on an older version ({theirs}). It needs to update before you can join."),
+            NoEntry::Version { theirs, .. } => write!(f, "The server is on a newer version ({theirs}). Update your game to join."),
             NoEntry::Refused(r) => r.fmt(f),
         }
     }
@@ -87,7 +87,7 @@ pub fn visit(invite: &Invite, me: &KeyPair, name: &str, version: &str, password:
         .name("net-read".into())
         .spawn(move || {
             let e = listen(&theirs2, &tx2, &mut rx);
-            theirs2.send(ServerMsg::Disconnect { reason: format!("The connection to the server was lost ({e}).") });
+            theirs2.send(ServerMsg::Disconnect { reason: format!("Lost connection to the server ({e}).") });
             tx2.close();
         })
         .and_then(|_| std::thread::Builder::new().name("net-write".into()).spawn(move || talk(&theirs, &tx)));

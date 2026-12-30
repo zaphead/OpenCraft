@@ -127,7 +127,7 @@ impl Server {
         }
         let block = current.unwrap();
         if block == blocks::LIFT_WINCH && self.winch_in_use(pos) {
-            self.tell(ci, "Not while somebody hangs from it");
+            self.tell(ci, "Someone is hanging from it");
             self.reject_edit(ci, seq, pos);
             return;
         }

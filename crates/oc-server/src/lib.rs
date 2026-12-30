@@ -585,7 +585,7 @@ impl Server {
         if let Some(g) = &guest
             && let Some(old) = self.clients.iter_mut().find(|c| c.name == name && c.key == Some(g.key))
         {
-            old.send(ServerMsg::Disconnect { reason: "You joined from somewhere else.".into() });
+            old.send(ServerMsg::Disconnect { reason: "You joined from another device.".into() });
             old.disconnected = true;
             self.drop_disconnected();
         }

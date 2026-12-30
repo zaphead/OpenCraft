@@ -9,7 +9,8 @@ use oc_server::access::Refusal;
 use serde::{Deserialize, Serialize};
 
 use crate::gui::{self, Gui, Rect, TextEdit};
-use crate::menu::{self, BUTTON_H, GAP, MenuAction, MenuContext, Screen, column, heading, wrap_text};
+use crate::menu::{self, BUTTON_H, GAP, MenuAction, MenuContext, Screen, column, heading};
+use crate::render::ui::wrap_text;
 use crate::settings::Paths;
 
 /// A server you've been to, or mean to.
@@ -83,14 +84,14 @@ impl ServersScreen {
 
 pub fn servers(sc: &mut ServersScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
-    heading(g, "Play With Others", 16.0 * s);
+    heading(g, "Multiplayer", 16.0 * s);
     let list = Rect::new(g.w / 2.0 - 160.0 * s, 40.0 * s, 320.0 * s, g.h - 40.0 * s - 64.0 * s);
     g.panel(list);
     let mut action = MenuAction::None;
     if sc.all.is_empty() {
-        let y = list.y + list.h / 2.0 - 14.0 * s;
-        for (i, line) in ["No servers yet.", "Join one with an invite from a friend,", "or host a world of your own."].iter().enumerate() {
-            g.label_centered(g.w / 2.0, y + i as f32 * 12.0 * s, line, gui::MUTED, 1.0);
+        let y = list.y + list.h / 2.0 - 10.0 * s;
+        for (i, line) in ["No servers yet", "Paste an invite from a friend, or host your own world."].iter().enumerate() {
+            g.label_centered(g.w / 2.0, y + i as f32 * 12.0 * s, line, gui::TEXT, 1.0);
         }
     }
     let row_h = 30.0 * s;
@@ -121,18 +122,18 @@ pub fn servers(sc: &mut ServersScreen, g: &mut Gui, ctx: &mut MenuContext) -> Me
     let chosen = sc.all.get(sc.selected).cloned();
     let wide = Rect::new(list.x, g.h - 56.0 * s, list.w, BUTTON_H * s);
     let (l, r) = wide.split_h(GAP * s);
-    if g.button_ex("join", l, "Join", chosen.is_some())
+    if g.main_button("join", l, "Join", chosen.is_some())
         && let Some(k) = &chosen
     {
         action = MenuAction::Join(k.clone());
     }
-    if g.button("add-server", r, "Enter an Invite...") {
+    if g.button("add-server", r, "Add Server...") {
         action = MenuAction::Push(Screen::AddServer(AddScreen::new(g)));
     }
     let below = Rect { y: wide.y + (BUTTON_H + GAP) * s, ..wide };
     let (l, r) = below.split_h(GAP * s);
     let (forget_it, host) = l.split_h(GAP * s);
-    if g.button_ex("forget-server", forget_it, "Forget", chosen.is_some())
+    if g.button_ex("forget-server", forget_it, "Remove", chosen.is_some())
         && let Some(k) = &chosen
     {
         forget(&ctx.paths.servers(), k);
@@ -167,26 +168,26 @@ impl AddScreen {
 
 pub fn add_server(sc: &mut AddScreen, g: &mut Gui) -> MenuAction {
     let s = g.s;
-    heading(g, "Join a Server", 16.0 * s);
+    heading(g, "Add Server", 16.0 * s);
     let w = (400.0 * s).min(g.w - 16.0 * s);
     let x = g.w / 2.0 - w / 2.0;
     let mut y = g.h * 0.34;
-    g.label(x, y, "Invite, as the server's owner sent it", gui::MUTED, 1.0);
+    g.label(x, y, "Invite", gui::TEXT, 1.0);
     y += 12.0 * s;
-    let typed = g.text_field("invite", Rect::new(x, y, w, BUTTON_H * s), &mut sc.invite, "address:port/key");
+    let typed = g.text_field("invite", Rect::new(x, y, w, BUTTON_H * s), &mut sc.invite, "Paste it here");
     if typed.changed {
         sc.error = None;
     }
     y += (BUTTON_H + 8.0) * s;
     if let Some(e) = &sc.error {
-        for line in wrap_text(e, (w / (8.0 * s)) as usize) {
+        for line in wrap_text(e, w / s) {
             g.label(x, y, &line, gui::ERROR, 1.0);
             y += 11.0 * s;
         }
     }
     y += 8.0 * s;
     let (l, r) = column(g, y, 0).split_h(GAP * s);
-    let join = g.button("join-invite", l, "Join");
+    let join = g.main_button("join-invite", l, "Join", true);
     if g.button("cancel-invite", r, "Cancel") {
         return MenuAction::Pop;
     }
@@ -207,7 +208,6 @@ pub fn add_server(sc: &mut AddScreen, g: &mut Gui) -> MenuAction {
 pub struct Joining {
     server: Known,
     answer: Receiver<Result<Joined, NoEntry>>,
-    since: Instant,
 }
 
 impl Joining {
@@ -221,19 +221,17 @@ impl Joining {
                 let _ = tx.send(oc_net::visit(&invite, &me, &name, oc_update::VERSION, password.as_deref()));
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { server, answer, since: Instant::now() })
+        Ok(Self { server, answer })
     }
 }
 
 pub fn joining(sc: &mut Joining, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
     let y = g.h * 0.36;
-    heading(g, "Joining", y);
+    heading(g, "Joining...", y);
     let shown = g.fit(&sc.server.shown(), 1.0, g.w * 0.8);
-    g.label_centered(g.w / 2.0, y + 24.0 * s, &shown, gui::MUTED, 1.0);
-    let dots = ".".repeat(1 + (sc.since.elapsed().as_millis() / 400 % 3) as usize);
-    g.label_centered(g.w / 2.0, y + 38.0 * s, &dots, gui::TEXT, 1.0);
-    if g.button("stop-joining", column(g, y + 58.0 * s, 0), "Cancel") {
+    g.label_centered(g.w / 2.0, y + 24.0 * s, &shown, gui::TEXT, 1.0);
+    if g.button("stop-joining", column(g, y + 46.0 * s, 0), "Cancel") {
         return MenuAction::Pop;
     }
     match sc.answer.try_recv() {
@@ -273,17 +271,17 @@ pub fn password(sc: &mut PasswordScreen, g: &mut Gui) -> MenuAction {
     heading(g, "Password", y);
     y += 26.0 * s;
     let shown = g.fit(&sc.server.shown(), 1.0, g.w * 0.8);
-    g.label_centered(g.w / 2.0, y, &format!("{shown} has a password"), gui::MUTED, 1.0);
+    g.label_centered(g.w / 2.0, y, &shown, gui::TEXT, 1.0);
     y += 18.0 * s;
     let typed = g.text_field("server-password", column(g, y, 0), &mut sc.password, "Password");
     sc.wrong &= !typed.changed;
     y += (BUTTON_H + 6.0) * s;
     if sc.wrong {
-        g.label_centered(g.w / 2.0, y, "That isn't the password", gui::ERROR, 1.0);
+        g.label_centered(g.w / 2.0, y, "Wrong password", gui::ERROR, 1.0);
     }
     y += 16.0 * s;
     let (l, r) = column(g, y, 0).split_h(GAP * s);
-    let join = g.button_ex("password-join", l, "Join", !sc.password.text.is_empty());
+    let join = g.main_button("password-join", l, "Join", !sc.password.text.is_empty());
     if g.button("password-cancel", r, "Cancel") {
         return MenuAction::Pop;
     }

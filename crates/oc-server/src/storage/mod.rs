@@ -156,7 +156,7 @@ pub fn read_level_meta(dir: &Path) -> Result<LevelMeta> {
         bail!("this world was last played in a newer version of the game");
     }
     if format < OLDEST_FORMAT {
-        bail!("this world was made by a version of the game too old to read");
+        bail!("this world is from a version of the game that's too old to open");
     }
     serde_json::from_slice(&text).context("parsing level.json")
 }
@@ -484,7 +484,7 @@ impl WorldStorage {
 
         let mut meta = if known { read_level_meta(dir)? } else { new_meta() };
         let numbers = Numbering::new(&meta.block_names)
-            .map_err(|name| anyhow!("this world has blocks this version of the game doesn't know ({name})"))?;
+            .map_err(|name| anyhow!("this world has blocks this version of the game doesn't support ({name})"))?;
         if known && meta.format < LEVEL_FORMAT {
             back_up(dir, &format!("format-{}", meta.format)).context("backing the world up before updating it")?;
             convert(&mut meta);

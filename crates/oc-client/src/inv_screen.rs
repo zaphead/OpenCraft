@@ -14,17 +14,19 @@ use oc_core::{GameMode, InvAction, Inventory, ItemId, ItemStack, RideKind, SlotR
 use oc_protocol::{EntityId, FurnaceState};
 use winit::keyboard::KeyCode;
 
+use crate::card::{Card, text};
 use crate::fx::ItemArt;
 use crate::gui::{self, Rect};
 use crate::input::Input;
-use crate::render::ui::UiBatch;
+use crate::render::ui::{UiBatch, icon};
+use crate::sound::{self, Sfx};
 use crate::settings::{Action, Settings};
 
 const SLOT: f32 = 18.0;
 const PANEL_W: f32 = 9.0 * SLOT + 14.0;
 const PALETTE_ROWS: usize = 5;
 /// How much taller a cannon's screen is than a chest's.
-const TALLER: f32 = 33.0;
+const TALLER: f32 = 24.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,19 +59,20 @@ impl ScreenKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tab {
     pub kind: ScreenKind,
-    label: &'static str,
+    icon: char,
+    pub name: &'static str,
 }
 
 /// The tabs over a panel. Creative players have the palette besides.
 pub fn tabs(mode: GameMode, panel: &Rect, s: f32) -> Vec<(Tab, Rect)> {
-    let all = [(ScreenKind::Creative, "Items"), (ScreenKind::Inventory, "Pack"), (ScreenKind::Guide, "Guide")];
+    let all = [(ScreenKind::Creative, icon::CARGO, "Items"), (ScreenKind::Inventory, icon::BAG, "Inventory"), (ScreenKind::Guide, icon::GUIDE, "Field guide")];
     let mut x = panel.x;
-    let shown = all.into_iter().filter(|(k, _)| *k != ScreenKind::Creative || mode == GameMode::Creative);
+    let shown = all.into_iter().filter(|(k, ..)| *k != ScreenKind::Creative || mode == GameMode::Creative);
     shown
-        .map(|(kind, label)| {
-            let r = Rect::new(x, panel.y - 15.0 * s, UiBatch::text_width(label, s) + 14.0 * s, 14.0 * s);
+        .map(|(kind, icon, name)| {
+            let r = Rect::new(x, panel.y - 17.0 * s, 24.0 * s, 17.0 * s);
             x += r.w + 2.0 * s;
-            (Tab { kind, label }, r)
+            (Tab { kind, icon, name }, r)
         })
         .collect()
 }
@@ -77,25 +80,22 @@ pub fn tabs(mode: GameMode, panel: &Rect, s: f32) -> Vec<(Tab, Rect)> {
 pub fn draw_tabs(ui: &mut UiBatch, open: ScreenKind, mode: GameMode, panel: &Rect, s: f32) {
     for (tab, r) in tabs(mode, panel, s) {
         let active = tab.kind == open;
-        ui.rect(r.x, r.y, r.w, r.h, if active { [58, 64, 78, 250] } else { [30, 34, 44, 230] });
-        ui.label(r.x + 7.0 * s, r.y + 3.0 * s, s, if active { gui::TEXT } else { gui::MUTED }, tab.label);
+        // The open one is a part of the board under it.
+        let r = if active { r } else { Rect::new(r.x, r.y + 2.0 * s, r.w, r.h - 3.0 * s) };
+        gui::tab(ui, r, s, active);
+        ui.label((r.x + (r.w - 7.0 * s) / 2.0).round(), r.y + 5.0 * s, s, if active { gui::ACCENT } else { gui::MUTED }, &String::from(tab.icon));
     }
 }
 
 /// Dims the world, and draws a screen's panel over it.
 pub fn back_drop(ui: &mut UiBatch, p: &Rect, s: f32, w: f32, h: f32) {
-    ui.rect(0.0, 0.0, w, h, [4, 6, 10, 150]);
-    ui.rect(p.x - s, p.y - s, p.w + 2.0 * s, p.h + 2.0 * s, [12, 14, 20, 255]);
-    ui.gradient(p.x, p.y, p.w, p.h, [58, 64, 78, 250], [42, 46, 58, 250]);
-    ui.rect(p.x, p.y, p.w, s, [255, 255, 255, 30]);
+    ui.rect(0.0, 0.0, w, h, [16, 13, 18, 150]);
+    gui::board(ui, *p, s);
 }
 
 /// A bar beside `shown` of `total` rows, scrolled down by `scroll`.
-pub fn scrollbar(ui: &mut UiBatch, r: &Rect, scroll: usize, shown: usize, total: usize) {
-    ui.rect(r.x, r.y, r.w, r.h, [20, 22, 30, 255]);
-    let th = r.h * shown as f32 / total as f32;
-    let ty = r.y + (r.h - th) * scroll as f32 / total.saturating_sub(shown).max(1) as f32;
-    ui.rect(r.x, ty, r.w, th, [150, 160, 180, 255]);
+pub fn scrollbar(ui: &mut UiBatch, r: &Rect, s: f32, scroll: usize, shown: usize, total: usize) {
+    gui::scroll_bar(ui, *r, s, scroll as f32 / total.saturating_sub(shown).max(1) as f32, shown as f32 / total as f32);
 }
 
 /// What a screen asks the game to do.
@@ -123,10 +123,8 @@ struct Layout {
     arrow: Option<(f32, f32)>,
     /// The flame between a furnace's fuel and what's cooking.
     flame: Option<(f32, f32)>,
-    /// Second caption above the inventory rows.
-    inv_label: Option<(f32, f32)>,
-    /// More captions.
-    notes: Vec<(f32, f32, &'static str)>,
+    /// What goes in slots of their own, shown faintly while they're empty.
+    ghosts: Vec<(SlotRef, &'static str)>,
     /// Total palette rows (for the scrollbar).
     palette_rows: usize,
     scrollbar: Option<Rect>,
@@ -144,6 +142,8 @@ pub struct InvScreen {
     last_click: Option<(SlotRef, Instant)>,
     /// First visible palette row.
     scroll: usize,
+    /// What the mouse was over.
+    over: Option<Target>,
 }
 
 fn palette_items() -> Vec<ItemId> {
@@ -152,7 +152,7 @@ fn palette_items() -> Vec<ItemId> {
 
 impl InvScreen {
     pub fn new(kind: ScreenKind) -> Self {
-        Self { kind, drag: None, last_click: None, scroll: 0 }
+        Self { kind, drag: None, last_click: None, scroll: 0, over: None }
     }
 
     fn layout(&self, s: f32, w: f32, h: f32, mode: GameMode) -> Layout {
@@ -168,8 +168,7 @@ impl InvScreen {
         let mut targets = Vec::new();
         let mut arrow = None;
         let mut flame = None;
-        let mut inv_label = None;
-        let mut notes = Vec::new();
+        let mut ghosts = Vec::new();
         let mut palette_rows = 0;
         let mut scrollbar = None;
         // Main inventory rows, then the hotbar, at a given top.
@@ -192,7 +191,6 @@ impl InvScreen {
                 }
                 targets.push((Target::Slot(SlotRef::Output), slot_rect(146.0, 29.0)));
                 arrow = Some((px + u(127.0), py + u(34.0)));
-                inv_label = Some((px + u(8.0), py + u(73.0)));
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(7.0), "Crafting")
             }
@@ -203,16 +201,14 @@ impl InvScreen {
                 }
                 targets.push((Target::Slot(SlotRef::Output), slot_rect(124.0, 35.0)));
                 arrow = Some((px + u(97.0), py + u(40.0)));
-                inv_label = Some((px + u(8.0), py + u(73.0)));
                 inventory_rows(&mut targets, 84.0);
-                (px + u(8.0), py + u(6.0), "Crafting Table")
+                (px + u(8.0), py + u(6.0), "Crafting")
             }
             ScreenKind::Chest(_) => {
                 for i in 0..CHEST {
                     let (cx, cy) = ((i % 9) as f32, (i / 9) as f32);
                     targets.push((Target::Slot(SlotRef::Chest(i as u8)), slot_rect(7.0 + cx * SLOT, 17.0 + cy * SLOT)));
                 }
-                inv_label = Some((px + u(8.0), py + u(73.0)));
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), "Chest")
             }
@@ -224,9 +220,9 @@ impl InvScreen {
                     }
                     targets.push((Target::Slot(SlotRef::Chest(i as u8)), slot_rect(x, y)));
                 }
+                ghosts.push((SlotRef::Chest(FURNACE_FUEL as u8), "coal"));
                 arrow = Some((px + u(87.0), py + u(38.0)));
                 flame = Some((px + u(61.0), py + u(34.0)));
-                inv_label = Some((px + u(8.0), py + u(73.0)));
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), if electric { "Electric Furnace" } else { "Furnace" })
             }
@@ -234,31 +230,27 @@ impl InvScreen {
                 let (first, down) = if kind.is_cannon() { (CARGO, TALLER) } else { (0, 0.0) };
                 if kind.is_cannon() {
                     // An electric one takes no powder.
-                    let bag = if kind == RideKind::Cannon { 79.0 } else { 7.0 };
+                    let bag = if kind == RideKind::Cannon { 29.0 } else { 7.0 };
                     if kind == RideKind::Cannon {
                         targets.push((Target::Slot(SlotRef::Chest(POWDER as u8)), slot_rect(7.0, 17.0)));
-                        notes.push((px + u(29.0), py + u(22.0), "Powder"));
+                        ghosts.push((SlotRef::Chest(POWDER as u8), "powder"));
                     }
                     targets.push((Target::Slot(SlotRef::Chest(BAG as u8)), slot_rect(bag, 17.0)));
-                    notes.push((px + u(bag + 22.0), py + u(22.0), "Bag"));
-                    notes.push((px + u(8.0), py + u(39.0), "Goes in the bag"));
+                    ghosts.push((SlotRef::Chest(BAG as u8), "cargo_bag"));
                 }
                 for i in 0..CHEST {
                     let (cx, cy) = ((i % 9) as f32, (i / 9) as f32);
                     targets.push((Target::Slot(SlotRef::Chest((first + i) as u8)), slot_rect(7.0 + cx * SLOT, 17.0 + down + cy * SLOT)));
                 }
-                inv_label = Some((px + u(8.0), py + u(73.0 + down)));
                 inventory_rows(&mut targets, 84.0 + down);
                 (px + u(8.0), py + u(6.0), kind.def().display)
             }
             ScreenKind::Hold(_, kind) => {
                 targets.push((Target::Slot(SlotRef::Chest(HOLD_FUEL as u8)), slot_rect(7.0, 17.0)));
+                ghosts.push((SlotRef::Chest(HOLD_FUEL as u8), "coal"));
                 for i in 0..9 {
-                    targets.push((Target::Slot(SlotRef::Chest(i as u8 + 1)), slot_rect(7.0 + i as f32 * SLOT, 50.0)));
+                    targets.push((Target::Slot(SlotRef::Chest(i as u8 + 1)), slot_rect(7.0 + i as f32 * SLOT, 44.0)));
                 }
-                notes.push((px + u(29.0), py + u(22.0), "Fuel, like coal"));
-                notes.push((px + u(8.0), py + u(39.0), "Cargo"));
-                inv_label = Some((px + u(8.0), py + u(73.0)));
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), kind.def().display)
             }
@@ -284,7 +276,7 @@ impl InvScreen {
         if self.has_tabs() {
             targets.extend(tabs(mode, &panel, s).into_iter().map(|(t, r)| (Target::Tab(t), r)));
         }
-        Layout { panel, title, targets, arrow, flame, inv_label, notes, palette_rows, scrollbar }
+        Layout { panel, title, targets, arrow, flame, ghosts, palette_rows, scrollbar }
     }
 
     fn has_tabs(&self) -> bool {
@@ -305,6 +297,12 @@ impl InvScreen {
         let mut out = Vec::new();
         let layout = self.layout(s, w, h, mode);
         let hover = Self::hovered(&layout, input.cursor);
+        if hover != self.over {
+            self.over = hover;
+            if hover.is_some() {
+                sound::play(Sfx::Hover);
+            }
+        }
         let click = |slot, button, shift| ScreenOut::Inv(InvAction::Click { slot, button, shift });
 
         if input.action_pressed(st, Action::Inventory) && self.drag.is_none() {
@@ -318,7 +316,10 @@ impl InvScreen {
         if self.kind == ScreenKind::Creative && input.scroll != 0.0 {
             let max = layout.palette_rows.saturating_sub(PALETTE_ROWS);
             let step = if input.scroll > 0.0 { -1 } else { 1 };
-            self.scroll = (self.scroll as i32 + step).clamp(0, max as i32) as usize;
+            let to = (self.scroll as i32 + step).clamp(0, max as i32) as usize;
+            if to != std::mem::replace(&mut self.scroll, to) {
+                sound::play(Sfx::Tick);
+            }
         }
         // Number keys swap the hovered slot with a hotbar slot; the drop
         // key throws from it.
@@ -418,27 +419,19 @@ impl InvScreen {
         }
         let (tx, ty, title) = layout.title;
         ui.label(tx, ty, s, gui::TEXT, title);
-        if let Some((x, y)) = layout.inv_label {
-            ui.label(x, y, s, gui::MUTED, "Inventory");
-        }
-        for (x, y, note) in &layout.notes {
-            ui.label(*x, *y, s, gui::MUTED, note);
-        }
         if let Some((x, y)) = layout.arrow {
             crate::field_guide::arrow(ui, x, y, s);
         }
         if let (Some((x, y)), Some((ax, ay))) = (layout.flame, layout.arrow) {
             // How far along it is, under the arrow.
-            ui.rect(ax, ay + 14.0 * s, 16.0 * s, 2.0 * s, [20, 22, 30, 255]);
-            ui.rect(ax, ay + 14.0 * s, (16.0 * furnace.done.clamp(0.0, 1.0) * s).round(), 2.0 * s, gui::ACCENT);
+            gui::bar(ui, Rect::new(ax - s, ay + 13.0 * s, 20.0 * s, 4.0 * s), s, furnace.done, gui::ACCENT);
             if matches!(self.kind, ScreenKind::ElectricFurnace(_)) {
-                // How much of its power it gets, in a bar and in words.
+                // How much of its power it gets.
                 let level = furnace.fire.clamp(0.0, 1.0);
-                let c = if level >= 0.995 { gui::ACCENT } else { gui::WARN };
-                ui.rect(x - 4.0 * s, y + 4.0 * s, 18.0 * s, 3.0 * s, [20, 22, 30, 255]);
-                ui.rect(x - 4.0 * s, y + 4.0 * s, (18.0 * level * s).round(), 3.0 * s, c);
-                let words = if level < 0.005 { "No power".into() } else { format!("{:.0}% power", (level * 100.0).floor()) };
-                ui.label(x - 4.0 * s, y + 22.0 * s, s * 0.75, if level >= 0.995 { gui::MUTED } else { gui::WARN }, &words);
+                let c = if level >= 0.995 { gui::GOOD } else { gui::WARN };
+                let i = if level < 0.005 { icon::UNPLUG } else { icon::BOLT };
+                ui.label(x + 2.0 * s, y + 4.0 * s, s, c, &String::from(i));
+                gui::bar(ui, Rect::new(x - 4.0 * s, y + 18.0 * s, 18.0 * s, 4.0 * s), s, level, c);
             } else {
                 // The fire burns down, and goes from orange to white when blown hot.
                 let rows = [1u8, 3, 3, 5, 7, 7, 9, 9, 9, 7];
@@ -446,14 +439,18 @@ impl InvScreen {
                 for (i, w) in rows.iter().enumerate() {
                     let lit = rows.len() - i <= left;
                     let c = match (lit, furnace.hot) {
-                        (false, _) => [34, 37, 48, 255],
+                        (false, _) => [40, 36, 43, 255],
                         (true, true) => [255, 244, 214, 255],
                         (true, false) => [248, (206 - i * 9) as u8, 74, 255],
                     };
                     ui.rect(x + (5.0 - *w as f32 / 2.0) * s, y + (4.0 + i as f32) * s, *w as f32 * s, s, c);
                 }
                 if furnace.wants_heat && !furnace.hot {
-                    ui.label(x + 32.0 * s, y + 24.0 * s, s * 0.75, gui::WARN, "Hotter: pump a bellows beside it");
+                    // It takes a bellows, which steel is made with.
+                    if let Some(b) = ItemId::by_name("bellows") {
+                        ui.label(x + 27.0 * s, y + 25.0 * s, s, gui::WARN, &String::from(icon::WARN));
+                        art.icon(ui, x + 37.0 * s, y + 21.0 * s, 14.0 * s, b, 255);
+                    }
                 }
             }
         }
@@ -462,13 +459,10 @@ impl InvScreen {
         for (target, r) in &layout.targets {
             match target {
                 Target::Tab(_) => continue,
-                Target::Slot(slot) if self.is_output(*slot) => {
-                    // The output slot is a little larger and framed.
-                    ui.rect(r.x - 3.0 * s, r.y - 3.0 * s, r.w + 6.0 * s, r.h + 6.0 * s, [24, 26, 34, 255]);
-                }
-                _ => {}
+                // What comes out has a little more room.
+                Target::Slot(slot) if self.is_output(*slot) => gui::well(ui, Rect::new(r.x - 3.0 * s, r.y - 3.0 * s, r.w + 5.0 * s, r.h + 5.0 * s), s),
+                _ => slot_frame(ui, r, s),
             }
-            slot_frame(ui, r, s);
             let stack = match target {
                 Target::Slot(slot) => slot_stack(inv, *slot),
                 Target::Palette(item) => Some(ItemStack::new(*item, 1)),
@@ -476,19 +470,25 @@ impl InvScreen {
             };
             if let Some(st) = stack {
                 art.stack(ui, r.x + s, r.y + s, r.w - 2.0 * s, s, &st);
+            } else if let Some(i) = layout.ghosts.iter().find(|g| *target == Target::Slot(g.0)).and_then(|g| ItemId::by_name(g.1)) {
+                art.icon(ui, r.x + s, r.y + s, r.w - 2.0 * s, i, 60);
             }
             let highlighted = Some(*target) == hover || matches!(target, Target::Slot(sr) if dragging.contains(sr));
             if highlighted {
-                ui.rect(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s, [255, 255, 255, 70]);
+                ui.rect(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s, [255, 244, 226, 60]);
             }
         }
         if let Some(sb) = layout.scrollbar {
-            scrollbar(ui, &sb, self.scroll, PALETTE_ROWS, layout.palette_rows);
+            scrollbar(ui, &sb, s, self.scroll, PALETTE_ROWS, layout.palette_rows);
         }
 
         // Tooltip for the hovered stack, when not carrying anything.
         if let (None, Some(st)) = (inv.cursor, hover_stack(inv, hover)) {
-            tooltip_text(ui, &crate::field_guide::blurb(&st), cursor, s, w, h);
+            tooltip(ui, &crate::field_guide::blurb(&st), cursor, s, w, h);
+        } else if let Some(Target::Tab(t)) = hover {
+            let mut card = Card::default();
+            card.line([text(gui::TEXT, t.name)]);
+            tooltip(ui, &card, cursor, s, w, h);
         }
         // The carried stack follows the mouse.
         if let Some(c) = inv.cursor {
@@ -518,22 +518,18 @@ fn slot_stack(inv: &Inventory, slot: SlotRef) -> Option<ItemStack> {
 
 /// A recessed slot.
 pub fn slot_frame(ui: &mut UiBatch, r: &Rect, s: f32) {
-    ui.rect(r.x, r.y, r.w, r.h, [26, 28, 36, 255]);
-    ui.rect(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s, [72, 78, 94, 255]);
-    ui.rect(r.x + s, r.y + r.h - 2.0 * s, r.w - 2.0 * s, s, [96, 104, 122, 255]);
+    gui::well(ui, Rect::new(r.x, r.y, r.w - s, r.h - s), s);
 }
 
-/// Lines of text beside the mouse.
-pub fn tooltip_text(ui: &mut UiBatch, lines: &[(gui::Color, String)], cursor: (f32, f32), s: f32, w: f32, h: f32) {
-    let width = lines.iter().map(|(_, l)| UiBatch::text_width(l, s)).fold(0.0, f32::max) + 8.0 * s;
-    let height = lines.len() as f32 * 10.0 * s + 4.0 * s;
-    let x = (cursor.0 + 10.0 * s).min(w - width - 2.0 * s).max(0.0);
-    let y = (cursor.1 - 14.0 * s).min(h - height - 2.0 * s).max(0.0);
-    ui.rect(x, y, width, height, [16, 10, 24, 240]);
-    ui.outline(x, y, width, height, s, [90, 60, 160, 255]);
-    for (i, (color, l)) in lines.iter().enumerate() {
-        ui.label(x + 4.0 * s, y + 3.0 * s + i as f32 * 10.0 * s, s, *color, l);
-    }
+/// A small card beside the mouse.
+pub fn tooltip(ui: &mut UiBatch, card: &Card, cursor: (f32, f32), s: f32, w: f32, h: f32) {
+    let (wide, high) = card.size(s);
+    let x = (cursor.0 + 10.0 * s).min(w - wide - 3.0 * s).max(0.0).round();
+    let y = (cursor.1 - 14.0 * s).min(h - high - 3.0 * s).max(0.0).round();
+    let r = Rect::new(x, y, wide, high);
+    gui::soft(ui, Rect::new(x - s, y - s, wide + 2.0 * s, high + 2.0 * s), s, gui::MUTED);
+    gui::soft(ui, r, s, [36, 32, 39, 255]);
+    card.draw(ui, x, y, s, false);
 }
 
 #[cfg(test)]

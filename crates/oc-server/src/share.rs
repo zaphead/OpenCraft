@@ -274,10 +274,10 @@ impl Server {
         self.storage.back_up_dated(move |done| {
             board.backing_up.store(false, Ordering::Release);
             match done {
-                Ok(name) => board.tell(ChatKind::Info, &format!("Backed the world up: {name}")),
+                Ok(name) => board.tell(ChatKind::Info, &format!("Backup saved: {name}")),
                 Err(e) => {
                     tracing::error!("backing the world up: {e:#}");
-                    board.tell(ChatKind::Error, &format!("Couldn't back the world up: {e:#}"));
+                    board.tell(ChatKind::Error, &format!("Backup failed: {e:#}"));
                 }
             }
         });

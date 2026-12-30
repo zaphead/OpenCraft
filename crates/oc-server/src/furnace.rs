@@ -192,7 +192,7 @@ impl Server {
         self.sim.bellows.insert(p, self.tick + SQUEEZE);
         let beside: Vec<IVec3> = SIDES.iter().map(|d| p + *d).filter(|q| self.world.block(*q).is_some_and(|b| b.is_furnace())).collect();
         if beside.is_empty() {
-            self.reply(ci, ChatKind::Info, "The bellows blow at nothing. Put them right beside a furnace.");
+            self.reply(ci, ChatKind::Info, "Bellows need to be next to a furnace");
         }
         for q in beside {
             let f = self.sim.furnaces.entry(q).or_default();

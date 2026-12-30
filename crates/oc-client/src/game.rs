@@ -1,7 +1,7 @@
 //! Client game state: the replicated world, chunk pipeline, player
 //! prediction/reconciliation, predicted block edits and HUD.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use glam::{DVec3, IVec2, IVec3, Vec3};
 use oc_core::block::{Shape, side_from_yaw};
 use oc_core::blocks::*;
-use oc_core::cannon::{Aim, FULL, Path, takes_charge, takes_powder};
+use oc_core::cannon::{Aim, Path};
 use oc_core::entity::Animal;
 use oc_core::light::LightChanges;
 use oc_core::physics::{self, InputCmd, PlayerState, buttons};
@@ -17,11 +17,11 @@ use oc_core::raycast::{RayHit, raycast};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{
     BlockId, Burn, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, RideKind, ToolKind, ViewDistance, Window, codec, item, light,
-    place, power, split_block,
+    place, split_block,
 };
 use oc_protocol::commands::SuggestContext;
 use oc_protocol::{
-    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, Load, PROTOCOL_VERSION, PlayerId, RidePose, RideReport, Role, ServerMsg, Weather, WorldTime,
+    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, RidePose, RideReport, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
 use oc_worldgen::stony::Stony;
@@ -29,11 +29,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use winit::keyboard::KeyCode;
 
 use crate::console::{Console, ConsoleLayout, Submit};
-use crate::gui::{self, Clipboard};
+use crate::cannon_panel::Gauges;
+use crate::card::{Bit, Card, text};
+use crate::gui::{self, Clipboard, Rect};
+use crate::help::Topic;
 use crate::input::Input;
 use crate::settings::{Action, Settings};
 use crate::mesher::{MeshInput, neighbor_slot, unpack_emitter};
-use crate::render::ui::UiBatch;
+use crate::render::ui::{UiBatch, icon};
 use crate::mesher::MeshData;
 use crate::body::{self, Animator, Held};
 use crate::camera::{self, CameraMode, CameraRig};
@@ -47,6 +50,7 @@ use crate::others::Others;
 use crate::rides::Rides;
 use crate::gunner::{Gunner, Work, closer};
 use crate::sight::Sight;
+use crate::sound::{self, Sfx};
 use crate::creatures::Creatures;
 use crate::waters::Waters;
 use crate::wires::Wires;
@@ -117,7 +121,8 @@ const ZOOM: f64 = 4.0;
 /// Radians of turn per pixel of mouse motion at 100% sensitivity.
 const BASE_SENSITIVITY: f32 = 0.0025;
 /// How long you're reminded how to work what you've got into.
-const LEARNING: Duration = Duration::from_secs(20);
+const LEARNING: Duration = Duration::from_secs(12);
+const HINTS: u8 = 3;
 /// How long what stops a lift is marked.
 const IN_THE_WAY: Duration = Duration::from_secs(30);
 const TOAST_TIME: Duration = Duration::from_millis(2200);
@@ -243,7 +248,6 @@ pub struct Game {
     /// The furnace that's open.
     furnace: FurnaceState,
     moving: Moving,
-    guide: crate::guide::Guide,
     book: FieldGuide,
     ambience: crate::ambience::Ambience,
     /// The lie of the stony world, to know what part of it you're in.
@@ -257,10 +261,13 @@ pub struct Game {
     wires: Wires,
     /// The ride under the crosshair.
     craft: Option<EntityId>,
-    /// When you got into the ride you're in, and when you last asked to get
-    /// out of it in mid-air.
-    aboard: Option<Instant>,
+    /// When you last asked to get out of a ride in mid-air.
     leaving: Option<Instant>,
+    show_help: bool,
+    /// What you're doing that has controls of its own, since when, and
+    /// whether help is offered with it. And whether that's to be saved.
+    doing: (Option<&'static str>, Instant, bool),
+    hinted: bool,
     /// A cannon's sight, once you've been at one, and what it needs to know
     /// of the world. And how you work the cannon you're at.
     sight: Option<Sight>,
@@ -270,8 +277,6 @@ pub struct Game {
     gunner: Option<Gunner>,
     /// How far you have zoomed in, 0 to 1.
     zoom: f64,
-    /// Where your things lie.
-    lost: Vec<DVec3>,
     /// The land beyond the loaded chunks.
     far: Option<FarWatch>,
     /// How much of the view has been meshed, for far land to stand in for the
@@ -377,7 +382,6 @@ impl Game {
             weather: Weather::default(),
             furnace: FurnaceState::default(),
             moving: Moving::default(),
-            guide: Default::default(),
             book: Default::default(),
             ambience: Default::default(),
             stony: None,
@@ -392,9 +396,10 @@ impl Game {
             zoom: 0.0,
             wires: Wires::default(),
             craft: None,
-            aboard: None,
             leaving: None,
-            lost: Vec::new(),
+            show_help: false,
+            doing: (None, Instant::now(), false),
+            hinted: false,
             far: None,
             ready: Ready::default(),
             last_break: None,
@@ -591,6 +596,9 @@ impl Game {
                 }
             }
         }
+        if self.screen.is_none() {
+            sound::play(Sfx::Open);
+        }
         self.screen = Some(InvScreen::new(kind));
     }
 
@@ -601,6 +609,7 @@ impl Game {
         match name {
             "inventory" => self.open_screen(ScreenKind::Inventory),
             "creative" => self.open_screen(ScreenKind::Creative),
+            "help" => self.show_help = true,
             name if name == "guide" || name.starts_with("guide:") => {
                 if let Some(i) = name.strip_prefix("guide:").and_then(ItemId::by_name) {
                     self.book.open(i);
@@ -629,6 +638,17 @@ impl Game {
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
+        sound::play(Sfx::Notice);
+        self.say(text);
+    }
+
+    /// Says why something can't be done.
+    fn deny(&mut self, text: impl Into<String>) {
+        sound::play(Sfx::Deny);
+        self.say(text);
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
         self.toasts.push_back((text.into(), Instant::now()));
         while self.toasts.len() > 3 {
             self.toasts.pop_front();
@@ -731,18 +751,39 @@ impl Game {
             };
             for o in outs {
                 match o {
-                    ScreenOut::Inv(a) => self.inv_do(a),
-                    ScreenOut::Close => self.close_screen(),
-                    ScreenOut::Switch(kind) => self.open_screen(kind),
+                    ScreenOut::Inv(a) => {
+                        let had = self.inv.clone();
+                        self.inv_do(a.clone());
+                        heard(&a, &had, &self.inv);
+                    }
+                    ScreenOut::Close => {
+                        sound::play(Sfx::Close);
+                        self.close_screen();
+                    }
+                    ScreenOut::Switch(kind) => {
+                        sound::play(Sfx::Page);
+                        self.open_screen(kind);
+                    }
                     ScreenOut::LookUp(item) => {
                         if let Some(i) = item {
                             self.book.open(i);
                         }
+                        sound::play(Sfx::Page);
                         self.open_screen(ScreenKind::Guide);
                     }
                 }
             }
         }
+        if (controls || screen_input && self.screen.is_some()) && !console_was_open && input.action_pressed(&self.settings, Action::Help) {
+            self.show_help = !self.show_help;
+            sound::play(Sfx::Page);
+            // They know now.
+            if let Some(name) = self.doing.0.filter(|_| self.show_help) {
+                self.settings.hinted.insert(name.into(), HINTS);
+                self.hinted = true;
+            }
+        }
+        self.offer_help();
         let controls = controls && !console_was_open && self.screen.is_none();
         self.show_players = controls && input.action_held(&self.settings, Action::PlayerList);
         if controls {
@@ -806,9 +847,6 @@ impl Game {
             });
         }
         let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
-        if let Some(land) = land.filter(|_| !self.state.is_spectator()) {
-            self.guide.update(land, self.state.pos);
-        }
         let turn = self.time.day_fraction(self.time_at.elapsed().as_secs_f64()) as f32 * std::f32::consts::TAU;
         let night = 1.0 - smoothstep(-0.15, 0.15, turn.sin());
         self.ambience.update(dt, self.state.pos + DVec3::Y * 1.6, land, self.stony.as_ref(), night, self.weather.rain, &self.world, &mut self.particles, &self.art);
@@ -913,112 +951,102 @@ impl Game {
         }
     }
 
-    /// What there is to say about the ride you're in, from the top down.
-    /// `new`: how to work it, too.
-    fn ride_lines(&self, id: EntityId, new: bool) -> Vec<(gui::Color, String)> {
-        let keys = [Action::Jump, Action::Sneak, Action::Inventory, Action::GetOut].map(|a| self.settings.binding(a).label());
+    /// How the ride you're in is doing.
+    fn ride_card(&self, id: EntityId) -> Option<Card> {
         let endless = self.state.mode == GameMode::Creative;
-        let [jump, _, load, out] = &keys;
-        // Falls don't hurt whoever can fly.
-        let safe = endless || self.state.has_parachute;
-        match self.rides.report {
-            Some(RideReport::Cannon { aim, load: has, bag, locked }) => {
-                let lit = self.rides.lit(id);
-                let aim = self.gun().map_or(aim, |g| g.1);
-                let on = if self.gunner.as_ref().is_some_and(|g| g.locked().is_some()) { "   On the beacon" } else { "" };
-                let mut lines = vec![(gui::ACCENT, crate::sight::settings(aim) + on)];
-                // This stays, for it isn't only of use at first.
-                let lock = self.settings.binding(Action::LockCannon).label();
-                lines.push(if locked { (gui::ACCENT, format!("Locked   {lock}: unlock")) } else { (gui::TEXT, format!("{lock}: lock it like this")) });
-                if let (Some((.., path)), Some(sight)) = (self.gun(), &self.sight) {
-                    lines.push(sight.say(path, if bag { "a bag" } else { "you" }));
-                }
-                let dir = Camera { pos: DVec3::ZERO, yaw: self.yaw, pitch: self.pitch, fov_y: 1.0 }.forward();
-                if on.is_empty() && self.sight.as_ref().is_some_and(|s| s.shut(dir)) {
-                    lines.push((gui::WARN, "Something is in the way of that beacon, or it's too far off".into()));
-                }
-                match has {
-                    _ if endless => {}
-                    Load::Powder(n) if n < takes_powder(aim.power) => lines.push((gui::WARN, format!("Needs {} powder, and has {n}", takes_powder(aim.power)))),
-                    Load::Powder(_) => {}
-                    Load::Charge { has, level } => {
-                        let (needs, holds) = (takes_charge(aim.power), oc_core::cannon::holds());
-                        let enough = has >= needs;
-                        let goes_in = power::rating("electric_cannon").map_or(0.0, |r| r.watts) * level.unwrap_or(0.0);
-                        let more = match level {
-                            _ if has >= holds => String::new(),
-                            None => ". Run a wire up to it".into(),
-                            Some(_) if goes_in < 0.5 => ". There's no power on its wire".into(),
-                            Some(_) => format!(", {} going in", power::watts(goes_in)),
-                        };
-                        let what = if enough { format!("Has {:.0} of {holds:.0} Wh", has.floor()) } else { format!("Needs {:.0} Wh, and has {:.0}", needs.ceil(), has.floor()) };
-                        lines.push((if enough { gui::MUTED } else { gui::WARN }, what + &more));
-                    }
-                }
-                if !bag && !safe {
-                    lines.push((gui::WARN, "You have no parachute".into()));
-                }
-                if new {
-                    let aims = [Action::Forward, Action::Left, Action::Back, Action::Right].map(|a| self.settings.binding(a).label()).join(" ");
-                    let fuse = if lit { "stop" } else { "fire" };
-                    let [zoom, round] = [Action::Zoom, Action::Sneak].map(|a| self.settings.binding(a).label());
-                    lines.push((gui::MUTED, format!("Mouse: aim   Wheel or 0-9: power   {aims}: move the ring   {zoom}: zoom")));
-                    lines.push((gui::MUTED, format!("{round}: look round   {jump}: {fuse}   {load}: load   {out}: get out")));
-                }
-                lines
-            }
-            Some(RideReport::Shot { over }) => match over {
-                _ if self.state.has_parachute => vec![(gui::ACCENT, format!("{jump}: open your parachute"))],
-                _ if !safe => vec![(gui::WARN, "You have no parachute".into())],
-                true => vec![(gui::TEXT, "On your way down".into())],
-                false => vec![(gui::TEXT, "On your way up".into())],
+        let Some(RideReport::Shot { .. }) = self.rides.report else { return self.rides.card(id, endless, self.yaw) };
+        let mut card = Card::default();
+        if self.state.has_parachute {
+            card.line([Bit::Key(gui::key_text(self.settings.binding(Action::Jump))), text(gui::ACCENT, icon::CHUTE)]);
+        } else if !endless {
+            card.line([text(gui::ERROR, icon::CHUTE), text(gui::ERROR, "No parachute")]);
+        } else {
+            return None;
+        }
+        Some(card)
+    }
+
+    /// The gauges of the cannon you're at.
+    fn gauges(&self) -> Option<Gauges> {
+        let (Some((id, aim, path)), Some(RideReport::Cannon { load, bag, locked, .. })) = (self.gun(), self.rides.report) else { return None };
+        let endless = self.state.mode == GameMode::Creative;
+        let dir = Camera { pos: DVec3::ZERO, yaw: self.yaw, pitch: self.pitch, fov_y: 1.0 }.forward();
+        let on = self.gunner.as_ref().is_some_and(|g| g.locked().is_some());
+        let shut = self.sight.as_ref().is_some_and(|s| s.shut(dir));
+        Some(Gauges {
+            aim,
+            load,
+            endless,
+            bag,
+            lit: self.rides.lit(id),
+            locked,
+            lock_key: gui::key_text(self.settings.binding(Action::LockCannon)),
+            beacon: if on { Some(true) } else { shut.then_some(false) },
+            // Falls don't hurt whoever can fly.
+            no_chute: !bag && !endless && !self.state.has_parachute,
+            outcome: self.sight.as_ref().and_then(|s| s.outcome(path)),
+        })
+    }
+
+    /// What you're doing, as far as its controls go.
+    fn topic(&self) -> Topic {
+        let kind = |id| self.rides.kind(id);
+        match (&self.screen, self.state.ride) {
+            (Some(_), _) => Topic::Inventory,
+            _ if self.state.is_spectator() => Topic::Spectating,
+            (_, Some(seat)) => match kind(seat.ride) {
+                Some(RideKind::Cannon | RideKind::ElectricCannon) => Topic::AtCannon,
+                Some(RideKind::Shot) => Topic::Shot,
+                Some(RideKind::Lift) => Topic::OnLift,
+                Some(RideKind::Skiff) if seat.place == 0 => Topic::OnSkiff,
+                Some(RideKind::Skiff) => Topic::Passenger,
+                _ => Topic::InBalloon,
             },
-            Some(RideReport::Lift { .. }) => self.rides.say_lift(id, &keys).unwrap_or_default(),
-            Some(RideReport::Skiff { .. }) => {
-                let steer = [Action::Forward, Action::Left, Action::Back, Action::Right].map(|a| self.settings.binding(a).label()).join(" ");
-                let [up, down, _, out] = keys;
-                let helm = self.state.ride.is_some_and(|s| s.place == 0);
-                let mut lines = self.rides.say_skiff(id, endless, self.yaw, helm, &[steer, up, down, out]).unwrap_or_default();
-                if !new {
-                    lines.pop();
-                }
-                lines
-            }
-            _ => self.rides.say(id, endless, &keys).into_iter().flatten().take(1 + new as usize).collect(),
+            _ => match self.craft.and_then(kind) {
+                Some(RideKind::Cannon | RideKind::ElectricCannon) => Topic::Cannon,
+                Some(RideKind::Lift) => Topic::Lift,
+                Some(RideKind::Skiff) => Topic::Skiff,
+                Some(RideKind::Balloon) => Topic::Balloon,
+                Some(RideKind::Bag) => Topic::Bag,
+                _ => Topic::Walking,
+            },
         }
     }
 
-    /// Draws how much power the cannon you're at is set to, over its other
-    /// lines: a bar, red as far as it hasn't got that much in it.
-    fn draw_power(&self, ui: &mut UiBatch, (x, y): (f32, f32), s: f32) {
-        let (Some((_, aim, _)), Some(RideReport::Cannon { load, .. })) = (self.gun(), self.rides.report) else { return };
-        let enough = |p: u8| match load {
-            _ if self.state.mode == GameMode::Creative => true,
-            Load::Powder(n) => takes_powder(p) <= n,
-            Load::Charge { has, .. } => takes_charge(p) <= has,
-        };
-        let has = (0..=FULL).rev().find(|p| enough(*p)).unwrap_or(0);
-        let word = format!("Power {:>3}%", aim.power);
-        let (long, gap) = ((FULL as f32 * s).round(), 6.0 * s);
-        let tw = UiBatch::text_width(&word, s) + gap;
-        let x = (x - (tw + long) / 2.0).round();
-        ui.rect(x - 4.0 * s, y - 2.0 * s, tw + long + 8.0 * s, 12.0 * s, [0, 0, 0, 100]);
-        ui.label(x, y, s, if aim.power > has { gui::WARN } else { gui::ACCENT }, &word);
-        let (x, high) = (x + tw, (5.0 * s).round());
-        let y = (y + 1.5 * s).round();
-        let mut bar = |from: u8, to: u8, c: gui::Color| {
-            if to > from {
-                let (a, b) = ((from as f32 * s).round(), (to as f32 * s).round());
-                ui.rect(x + a, y, b - a, high, c);
-            }
-        };
-        bar(0, FULL, [255, 255, 255, 28]);
-        bar(0, has, [255, 255, 255, 50]);
-        bar(0, aim.power.min(has), gui::ACCENT);
-        bar(has, aim.power, gui::ERROR);
-        // A notch for each number key.
-        for tenth in 1..10 {
-            ui.rect((x + tenth as f32 * 10.0 * s).round(), y, (s * 0.5).round().max(1.0), high, [0, 0, 0, 120]);
+    /// Offers help with something new, the first few times.
+    fn offer_help(&mut self) {
+        let what = self.topic().hint();
+        if what != self.doing.0 {
+            self.doing = (what, Instant::now(), false);
+        }
+        let (Some(name), since, false) = self.doing else { return };
+        // Not for just walking or looking past it.
+        if since.elapsed() < Duration::from_secs(1) || self.show_help || self.screen.is_some() {
+            return;
+        }
+        let n = self.settings.hinted.entry(name.into()).or_default();
+        if *n < HINTS {
+            *n += 1;
+            self.doing.2 = true;
+            self.hinted = true;
+        }
+    }
+
+    /// How often help was offered with what, if that has changed.
+    pub fn hinted(&mut self) -> Option<&BTreeMap<String, u8>> {
+        std::mem::take(&mut self.hinted).then_some(&self.settings.hinted)
+    }
+
+    /// The controls of what you're doing, or how to see them.
+    fn draw_help(&self, ui: &mut UiBatch, s: f32, h: f32) {
+        let key = gui::key_text(self.settings.binding(Action::Help));
+        if self.show_help {
+            let card = self.topic().card(&self.settings);
+            card.draw(ui, 6.0 * s, ((h - card.size(s).1) / 2.0).round(), s, false);
+        } else if self.doing.2 && self.screen.is_none() && self.doing.1.elapsed() < LEARNING {
+            let mut card = Card::default();
+            card.line([Bit::Key(key), text(gui::TEXT, "Controls")]);
+            card.draw(ui, 6.0 * s, ((h - card.size(s).1) / 2.0).round(), s, false);
         }
     }
 
@@ -1033,7 +1061,7 @@ impl Game {
         if !self.rides.landed() && self.leaving.is_none_or(|t| t.elapsed() > TOAST_TIME) {
             self.leaving = Some(Instant::now());
             let key = self.settings.binding(Action::GetOut).label();
-            self.toast(format!("You're in the air! Press {key} again to jump out"));
+            self.deny(format!("You're in the air. Press {key} again to jump."));
             return;
         }
         self.leaving = None;
@@ -1055,7 +1083,7 @@ impl Game {
     fn check_fuel(&mut self) {
         if self.state.ride.is_some() && self.state.mode == GameMode::Survival && self.rides.spent() {
             let key = self.settings.binding(Action::Inventory).label();
-            self.toast(format!("There's nothing to burn: press {key} and put in some coal"));
+            self.deny(format!("No fuel. Press {key} to add some."));
         }
     }
 
@@ -1103,6 +1131,7 @@ impl Game {
                     && let Some(sight) = &mut self.sight
                 {
                     sight.zoom(out);
+                    sound::play(Sfx::Tick);
                 }
             }
         }
@@ -1114,10 +1143,19 @@ impl Game {
             Some(g) if g.id == id => g,
             g => g.insert(Gunner::new(id, told)),
         };
-        if let Some(aim) = g.update(dt as f64, work, told, still, up, self.sight.as_ref().map_or(&[], Sight::locks)) {
+        let (was, on) = (g.aim().power, g.locked());
+        let sent = g.update(dt as f64, work, told, still, up, self.sight.as_ref().map_or(&[], Sight::locks));
+        let power = g.aim().power;
+        if g.locked().is_some() && g.locked() != on {
+            sound::play(Sfx::Snap);
+        } else if power != was && controls {
+            sound::play_at(Sfx::Tick, 0.8 + power as f32 / 200.0);
+        }
+        if let Some(aim) = sent {
             self.conn.send(ClientMsg::Aim(aim));
         }
         if controls && input.action_pressed(&self.settings, Action::LockCannon) {
+            sound::play(if locked { Sfx::Unlock } else { Sfx::Lock });
             self.conn.send(ClientMsg::LockAim(!locked));
         }
         (self.yaw, self.pitch) = g.view();
@@ -1329,7 +1367,7 @@ impl Game {
                 Ok(Some(m)) => m,
                 Ok(None) => break,
                 Err(_) => {
-                    self.disconnected.get_or_insert_with(|| "connection to server lost".into());
+                    self.disconnected.get_or_insert_with(|| "Lost connection to the server.".into());
                     break;
                 }
             };
@@ -1408,19 +1446,20 @@ impl Game {
                         && fuel <= 0.0
                         && self.state.mode == GameMode::Survival
                     {
-                        self.toast("That was the last of the fuel");
+                        self.deny("Out of fuel");
                     }
                     if let (Some(RideReport::Skiff { has: had, .. }), RideReport::Skiff { has, down: false, .. }) = (had, now)
                         && had > 0.0
                         && has <= 0.0
                         && self.state.mode == GameMode::Survival
                     {
-                        self.toast("The battery is flat");
+                        self.deny("Battery empty");
                     }
                 }
                 ServerMsg::Bang { pos, along, electric } => self.particles.bang(pos, along, electric, &self.art),
                 ServerMsg::Beacons(surveys) => self.open_sight().told(surveys),
-                ServerMsg::Lost(places) => self.lost = places,
+                // For when the compass shows the way to things again.
+                ServerMsg::Lost(_) => {}
                 ServerMsg::EntityMoves(moves) => {
                     for (id, pos) in moves {
                         self.items.moved(id, pos);
@@ -1452,7 +1491,7 @@ impl Game {
                 ServerMsg::Furnace(f) => self.furnace = f,
                 ServerMsg::Found(items) => {
                     if self.book.learn(items) {
-                        self.toast(format!("Press {} to read about what you find", self.settings.binding(Action::Guide).label()));
+                        self.toast(format!("Press {} to open the field guide", self.settings.binding(Action::Guide).label()));
                     }
                 }
                 ServerMsg::Vitals(v) => self.you.set_vitals(v),
@@ -1472,9 +1511,9 @@ impl Game {
                 ServerMsg::Role(role) => {
                     if self.joined && role != self.role {
                         self.toast(match role {
-                            Role::Player => "You can no longer use most commands",
+                            Role::Player => "You can't use most commands anymore",
                             Role::Trusted => "You can use commands now",
-                            Role::Owner => "You're an owner of this server now",
+                            Role::Owner => "You're now an owner of this server",
                         });
                     }
                     self.role = role;
@@ -1694,7 +1733,7 @@ impl Game {
     /// acknowledged input and replay everything sent since.
     fn reconcile(&mut self, ack: u32, server: PlayerState, teleport: bool) {
         if server.ride != self.state.ride {
-            (self.aboard, self.leaving) = (server.ride.map(|_| Instant::now()), None);
+            self.leaving = None;
             // News of the one you're in may well come before you're in it.
             if server.ride.is_none() {
                 self.rides.report = None;
@@ -1821,6 +1860,7 @@ impl Game {
         }
         if selected != self.inv.selected as i32 {
             self.stop_digging();
+            sound::play(Sfx::Tick);
             self.inv_do(InvAction::Select(selected as u8));
         }
     }
@@ -1842,7 +1882,7 @@ impl Game {
         if self.state.mode == GameMode::Survival && hit.id.def().hardness > 0.0 && self.inv.held_tool().is_some() {
             self.predict_inv(seq, InvOp::Damage);
             if let Some(s) = self.inv.held().filter(|s| s.is_flat()) {
-                self.toast(format!("Your {} is flat", s.item.def().display.to_lowercase()));
+                self.deny(format!("Your {} is out of charge", s.item.def().display.to_lowercase()));
             }
         }
         self.particles.burst(hit.block, hit.id, &self.art);
@@ -1911,7 +1951,7 @@ impl Game {
                 self.inv_do(InvAction::Eat);
                 self.anim.swing();
             } else {
-                self.toast("You're full");
+                self.deny("You're full");
             }
             return;
         }
@@ -1991,7 +2031,7 @@ impl Game {
         let seq = self.next_seq();
         match self.wires.use_on(hit.block, seq) {
             Some((from, to)) => drop(self.conn.send(ClientMsg::Hang { seq, from, to })),
-            None if self.wires.hanging.is_some() => self.toast("Now use it on another insulator"),
+            None if self.wires.hanging.is_some() => self.toast("Now pick another insulator"),
             None => {}
         }
         self.anim.swing();
@@ -2033,15 +2073,15 @@ impl Game {
         let Some(hit) = self.target else { return };
         if kind.spot(&self.world, hit.block, hit.normal).is_none() {
             if kind == RideKind::Lift {
-                self.toast(match hit.id {
-                    LIFT_WINCH => "No room: it needs 3 by 3 blocks under the winch, and 4 down",
-                    _ => "It hangs from a lift winch: use it on one",
+                self.deny(match hit.id {
+                    LIFT_WINCH => "Needs a clear 3x3 space under the winch, 4 deep",
+                    _ => "Hang this from a lift winch",
                 });
                 return;
             }
             let (lo, hi) = kind.around(DVec3::ZERO);
             let (wide, high) = ((hi.x - lo.x).ceil(), hi.y.ceil());
-            self.toast(format!("No room: {} needs {wide:.0} blocks each way and {high:.0} up", kind.a()));
+            self.deny(format!("Not enough room. Needs {wide:.0}x{wide:.0}, {high:.0} high."));
             return;
         }
         let seq = self.next_seq();
@@ -2148,7 +2188,7 @@ impl Game {
         if let Some((_, full)) = self.pending_bucket.take_if(|b| b.0 <= seq)
             && !ok
         {
-            self.toast(if full { "There's no room for it here" } else { "Not enough water to fill it" });
+            self.deny(if full { "No room for water here" } else { "Not enough water here" });
         }
         while self.pending_edits.front().is_some_and(|e| e.seq <= seq) {
             let e = self.pending_edits.pop_front().unwrap();
@@ -2255,9 +2295,9 @@ impl Game {
             self.others.names(ui, &shot.view.camera, &self.world, (s, w, h));
         }
         let spectator = self.state.is_spectator();
-        if !spectator && !self.console.open {
+        if !spectator && !self.console.open && self.screen.is_none() {
             // The front view looks back at you: there's nothing to aim at.
-            if self.screen.is_none() && self.rig.mode != CameraMode::Front {
+            if self.rig.mode != CameraMode::Front {
                 // Crosshair.
                 let (cx, cy) = ((w / 2.0).round(), (h / 2.0).round());
                 let len = 5.0 * s;
@@ -2268,95 +2308,51 @@ impl Game {
                 ui.rect(cx - t / 2.0, cy - len, t, 2.0 * len, [240, 240, 240, 230]);
             }
 
-            // What can be done with the ride in view.
-            let mut below = 0;
-            if self.screen.is_none()
-                && let Some(kind) = self.craft.and_then(|id| self.rides.kind(id))
+            // How anything electric in view is doing, beside the crosshair.
+            if self.rig.mode != CameraMode::Front
+                && self.gunner.is_none()
+                && let Some(card) = self.electric().and_then(|(_, id)| self.wires.card(id))
             {
-                let key = |a: Action| self.settings.binding(a).label();
-                let use_ = key(Action::Use);
-                let sneak = key(Action::Sneak);
-                let mut lines = match kind {
-                    RideKind::Bag => vec![format!("{use_}: open the bag")],
-                    RideKind::Cannon | RideKind::ElectricCannon => {
-                        let id = self.craft.unwrap_or_default();
-                        let fire = match self.rides.lit(id) {
-                            true => format!("{}: put it out", key(Action::FireBag)),
-                            false => format!("{}: fire the bag in it", key(Action::FireBag)),
-                        };
-                        let fire = self.rides.has_bag(id).then_some(fire);
-                        [Some(format!("{use_}: work the cannon")), fire, Some(format!("{sneak} + {use_}: load it"))].into_iter().flatten().collect()
-                    }
-                    RideKind::Lift => {
-                        let way = if self.craft.is_some_and(|id| self.rides.sends_up(id)) { "up" } else { "down" };
-                        vec![format!("{use_}: send it {way}"), format!("{sneak} + {use_}: cargo")]
-                    }
-                    RideKind::Skiff => vec![format!("{use_}: get on")],
-                    _ => vec![format!("{use_}: get into the {}", kind.def().name), format!("{sneak} + {use_}: cargo")],
-                };
-                lines.push(match kind {
-                    RideKind::Skiff => format!("{}: take it apart, and lose its charge", key(Action::Attack)),
-                    _ => format!("{}: take it apart", key(Action::Attack)),
-                });
-                below = lines.len() - 1;
-                for (i, text) in lines.iter().enumerate() {
-                    let tw = UiBatch::text_width(text, s);
-                    ui.label(((w - tw) / 2.0).round(), h / 2.0 + (14.0 + 11.0 * i as f32) * s, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
-                }
+                card.draw(ui, (w / 2.0).round() + 12.0 * s, (h / 2.0).round() + 8.0 * s, s, false);
             }
 
-            // And how anything electric in view is doing.
-            if self.screen.is_none()
-                && self.rig.mode != CameraMode::Front
-                && let Some(lines) = self.electric().and_then(|(_, id)| self.wires.say(id))
-            {
-                crate::wires::panel(ui, &lines, self.wires.level(), below, s, w, h);
-            }
-
-            // Hotbar.
             let slot = 20.0 * s;
-            let pad = 2.0 * s;
             let n = oc_core::inventory::HOTBAR;
             let total = slot * n as f32;
             let x0 = ((w - total) / 2.0).round();
-            let y0 = h - slot - 4.0 * s;
-            ui.rect(x0 - pad, y0 - pad, total + 2.0 * pad, slot + 2.0 * pad, [0, 0, 0, 130]);
-            let selected = self.inv.selected as usize;
-            for i in 0..n {
-                let x = x0 + i as f32 * slot;
-                ui.outline(x, y0, slot, slot, s.max(1.0), [255, 255, 255, 24]);
-                if let Some(stack) = &self.inv.slots[i] {
-                    self.art.stack(ui, x + 2.0 * s, y0 + 2.0 * s, slot - 4.0 * s, s, stack);
+            let y0 = h - slot - 5.0 * s;
+            let gauges = self.gauges();
+            // Hotbar. At a cannon its keys do something else.
+            if gauges.is_none() {
+                gui::board(ui, Rect::new(x0 - 2.0 * s, y0 - 2.0 * s, total + 4.0 * s, slot + 4.0 * s), s);
+                for i in 0..n {
+                    let r = Rect::new(x0 + i as f32 * slot, y0, slot, slot);
+                    gui::well(ui, r.inset(s), s);
+                    if let Some(stack) = &self.inv.slots[i] {
+                        self.art.stack(ui, r.x + 2.0 * s, r.y + 2.0 * s, slot - 4.0 * s, s, stack);
+                    }
                 }
-                if i == selected {
-                    ui.outline(x - s, y0 - s, slot + 2.0 * s, slot + 2.0 * s, s.max(2.0), [255, 255, 255, 255]);
+                // A frame round the one in your hand.
+                let r = Rect::new(x0 + self.inv.selected as f32 * slot, y0, slot, slot);
+                ui.outline(r.x - 2.0 * s, r.y - 2.0 * s, r.w + 4.0 * s, r.h + 4.0 * s, s, [24, 21, 26, 255]);
+                ui.outline(r.x - s, r.y - s, r.w + 2.0 * s, r.h + 2.0 * s, 2.0 * s, gui::TEXT);
+                if self.state.mode == GameMode::Survival {
+                    crate::vitals_hud::bars(ui, &self.you.vitals, x0, y0 - 3.0 * s, total, s, self.started.elapsed().as_secs_f32());
                 }
             }
-            if self.state.mode == GameMode::Survival {
-                crate::vitals_hud::bars(ui, &self.you.vitals, x0, y0 - pad, total, s, self.started.elapsed().as_secs_f32());
-            }
-            // How the ride you're in is doing, and for a while how to work it.
-            if let (None, Some(seat)) = (&self.screen, self.state.ride) {
-                let gunner = self.gunner.as_ref();
-                let new = self.rides.report.is_none() || (self.rides.landed() && gunner.is_none()) || gunner.is_some_and(Gunner::looks_round) || self.aboard.is_some_and(|t| t.elapsed() < LEARNING);
-                let mut lines = self.ride_lines(seat.ride, new);
-                self.draw_power(ui, (w / 2.0, y0 - (36.0 + 12.0 * lines.len() as f32) * s), s);
-                // From the bottom up, so that they stay where they are.
-                lines.reverse();
-                for (i, (colour, text)) in lines.iter().enumerate() {
-                    let tw = UiBatch::text_width(text, s);
-                    let y = y0 - (36.0 + 12.0 * i as f32) * s;
-                    ui.rect((w - tw) / 2.0 - 4.0 * s, y - 2.0 * s, tw + 8.0 * s, 12.0 * s, [0, 0, 0, 100]);
-                    ui.label((w - tw) / 2.0, y, s, *colour, text);
-                }
+            if let Some(g) = &gauges {
                 if let (Some((_, _, path)), Some(sight), Some(shot)) = (self.gun(), &self.sight, &self.shot) {
                     let locked = self.gunner.as_ref().and_then(Gunner::locked);
                     sight.draw(ui, path, locked, &shot.view.camera, (s, w, h));
-                    sight.draw_map(ui, path, locked, &[Action::ZoomIn, Action::ZoomOut].map(|a| self.settings.binding(a).label()), (s, w, h));
+                    sight.draw_map(ui, path, locked, (s, w, h));
                 }
+                g.draw(ui, &self.art, h - 5.0 * s, self.started.elapsed().as_secs_f32(), s, w);
+            } else if let Some(card) = self.state.ride.and_then(|seat| self.ride_card(seat.ride)) {
+                let (cw, ch) = card.size(s);
+                card.draw(ui, ((w - cw) / 2.0).round(), y0 - 24.0 * s - ch, s, true);
             }
             // The held item's name, briefly, after switching.
-            if self.screen.is_none()
+            if self.state.ride.is_none()
                 && let (Some(at), Some(held)) = (self.held_changed, self.inv.held())
             {
                 let age = at.elapsed();
@@ -2364,35 +2360,35 @@ impl Game {
                     let fade = ((HELD_NAME_TIME - age).as_secs_f32() / 0.5).min(1.0);
                     let name = held.item.def().display;
                     let nw = UiBatch::text_width(name, s);
-                    ui.label((w - nw) / 2.0, y0 - 24.0 * s, s, [255, 255, 255, (fade * 230.0) as u8], name);
+                    ui.label(((w - nw) / 2.0).round(), y0 - 25.0 * s, s, [255, 252, 244, (fade * 240.0) as u8], name);
                 }
             }
-            if self.state.mode == GameMode::Creative && self.screen.is_none() {
-                ui.label(x0, y0 - 11.0 * s, s * 0.75, [200, 220, 255, 150], "CREATIVE");
-            }
-        } else if spectator && !self.console.open {
+        } else if spectator && !self.console.open && self.screen.is_none() {
             let mult = physics::SPECTATOR_SPEEDS[self.spectator_level as usize];
-            let text = format!("SPECTATOR  -  speed {mult}x (scroll)");
-            let tw = UiBatch::text_width(&text, s);
-            ui.label((w - tw) / 2.0, h - 16.0 * s, s, [200, 220, 255, 220], &text);
+            let mut card = Card::default();
+            card.line([text(gui::MUTED, "Spectating"), text(gui::ACCENT, icon::WHEEL), text(gui::TEXT, format!("{mult}x"))]);
+            let (cw, ch) = card.size(s);
+            card.draw(ui, ((w - cw) / 2.0).round(), h - ch - 5.0 * s, s, true);
         }
         if self.settings.show_guide && self.screen.is_none() {
-            let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
-            self.guide.draw(ui, land, &self.lost, self.state.pos, self.yaw, s, w);
+            crate::guide::compass(ui, self.yaw, s, w);
         }
         crate::vitals_hud::overlays(ui, &self.you, s, w, h);
+        if self.screen.is_some() {
+            self.console.draw(ui, &layout, cursor);
+        }
         if let Some(screen) = &self.screen {
             if screen.kind == ScreenKind::Guide {
-                self.book.draw(ui, self.state.mode, &self.art, cursor, self.started.elapsed().as_secs_f32(), s, w, h);
+                self.book.draw(ui, &self.settings, self.state.mode, &self.art, cursor, self.started.elapsed().as_secs_f32(), s, w, h);
             } else {
                 screen.draw(ui, &self.inv, &self.furnace, self.state.mode, &self.art, cursor, s, w, h);
             }
         }
 
         if !self.terrain_ready() {
-            let text = "Loading terrain...";
+            let text = "Loading...";
             let tw = UiBatch::text_width(text, s);
-            ui.label((w - tw) / 2.0, h / 2.0 + 16.0 * s, s, gui::MUTED, text);
+            ui.label(((w - tw) / 2.0).round(), (h / 2.0).round() + 16.0 * s, s, gui::MUTED, text);
         }
 
         if self.show_debug {
@@ -2410,41 +2406,36 @@ impl Game {
             let alpha = (1.0 - ((age - TOAST_TIME.as_secs_f32() + 0.4) / 0.4).max(0.0)).clamp(0.0, 1.0);
             let a = (alpha * 255.0) as u8;
             let tw = UiBatch::text_width(text, s);
-            let y = h * 0.22 + i as f32 * 14.0 * s;
-            ui.rect((w - tw) / 2.0 - 4.0 * s, y - 2.0 * s, tw + 8.0 * s, 12.0 * s, [0, 0, 0, a / 2]);
-            ui.label((w - tw) / 2.0, y, s, [255, 255, 255, a], text);
+            // It drops in from above.
+            let drop = (1.0 - (age / 0.12).min(1.0)) * 6.0 * s;
+            let (x, y) = (((w - tw) / 2.0).round(), (h * 0.2 - drop).round() + i as f32 * 17.0 * s);
+            gui::plate(ui, Rect::new(x - 6.0 * s, y - 4.0 * s, tw + 12.0 * s, 15.0 * s), s, alpha);
+            ui.label(x, y, s, [gui::TEXT[0], gui::TEXT[1], gui::TEXT[2], a], text);
         }
 
         if self.show_players {
             let names: Vec<String> = if self.players.is_empty() { vec![self.settings.player_name.clone()] } else { self.players.clone() };
-            let title = format!("Players online: {}", names.len());
-            let width = names.iter().chain(std::iter::once(&title)).map(|n| UiBatch::text_width(n, s)).fold(0.0, f32::max) + 16.0 * s;
-            let x = (w - width) / 2.0;
-            let y = 12.0 * s;
-            ui.rect(x, y, width, (names.len() as f32 + 1.5) * 11.0 * s, [0, 0, 0, 150]);
-            ui.label(x + 8.0 * s, y + 3.0 * s, s, gui::ACCENT, &title);
-            for (i, n) in names.iter().enumerate() {
-                ui.label(x + 8.0 * s, y + (i as f32 + 1.3) * 11.0 * s, s, gui::TEXT, n);
-            }
+            let mut card = Card::default();
+            card.line([text(gui::ACCENT, icon::PERSON), text(gui::ACCENT, names.len().to_string())]);
+            names.iter().for_each(|n| card.line([text(gui::TEXT, n.as_str())]));
+            card.draw(ui, ((w - card.size(s).0) / 2.0).round(), 24.0 * s, s, false);
         }
+        self.draw_help(ui, s, h);
 
-        self.console.draw(ui, &layout, cursor);
+        if self.screen.is_none() {
+            self.console.draw(ui, &layout, cursor);
+        }
     }
 
     fn draw_loading(&self, ui: &mut UiBatch, s: f32, w: f32, h: f32) {
-        ui.gradient(0.0, 0.0, w, h, [16, 22, 36, 255], [6, 8, 12, 255]);
-        let msg = if self.joined { "Loading terrain" } else { "Joining world" };
+        ui.gradient(0.0, 0.0, w, h, [44, 39, 47, 255], [22, 19, 24, 255]);
+        let msg = if self.joined { "Loading world" } else { "Joining" };
         let tw = UiBatch::text_width(msg, s * 2.0);
-        ui.label((w - tw) / 2.0, h / 2.0 - 20.0 * s, s * 2.0, [236, 238, 242, 255], msg);
+        ui.label(((w - tw) / 2.0).round(), (h / 2.0).round() - 22.0 * s, s * 2.0, gui::TEXT, msg);
         let (got, expected) = self.loading_progress();
         let t = if self.joined { got as f32 / expected.max(1) as f32 } else { 0.0 };
         let bw = 160.0 * s;
-        let (bx, by) = ((w - bw) / 2.0, h / 2.0 + 4.0 * s);
-        ui.rect(bx, by, bw, 4.0 * s, [40, 44, 54, 255]);
-        ui.rect(bx, by, bw * t.clamp(0.0, 1.0), 4.0 * s, gui::ACCENT);
-        let sub = format!("{got} / {expected} chunks");
-        let sw = UiBatch::text_width(&sub, s);
-        ui.label((w - sw) / 2.0, by + 10.0 * s, s, gui::MUTED, &sub);
+        gui::bar(ui, Rect::new(((w - bw) / 2.0).round(), (h / 2.0).round() + 4.0 * s, bw, 7.0 * s), s, t, gui::ACCENT);
     }
 
     fn debug_lines(&self, gpu: &GpuInfo) -> Vec<String> {
@@ -2713,6 +2704,19 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// The sound of doing something with the slots of a screen.
+fn heard(a: &InvAction, had: &Inventory, has: &Inventory) {
+    let held = |i: &Inventory| i.cursor.map_or(0, |c| c.count);
+    sound::play(match a {
+        InvAction::Click { slot: oc_core::SlotRef::Output, .. } => {
+            if had.output().is_some() && had != has { Sfx::Craft } else { return }
+        }
+        _ if had == has => return,
+        _ if held(has) > held(had) => Sfx::Take,
+        _ => Sfx::Put,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     //! Drives the real client logic against an in-process server, headless.
@@ -2911,7 +2915,7 @@ mod tests {
             owner.frame();
             guest.game.update(0.01, &guest.input, true, true, &mut Clipboard::default(), (2.0, 1600.0, 900.0), &mut NullSink);
         }
-        assert!(guest.game.disconnected.unwrap().contains("sent away"));
+        assert!(guest.game.disconnected.unwrap().contains("kicked"));
     }
 
     #[test]
@@ -2997,7 +3001,7 @@ mod tests {
         h.click(1);
         assert_eq!(h.game.wires.hanging, Some(b), "it goes on from there");
         h.settle();
-        h.run_until("what the lamp's on", 3.0, |g| g.wires.say(INSULATOR).is_some_and(|l| l.iter().any(|l| l.1.starts_with("Batteries: flat"))));
+        h.run_until("what the lamp's on", 3.0, |g| g.wires.card(INSULATOR).is_some_and(|c| c.words().iter().any(|l| l == "0 Wh")));
         // With something else in hand you let go of it.
         h.game.inv_do(InvAction::CreativePick { item: ItemId::by_name("stone").unwrap() });
         h.run_until("letting go", 1.0, |g| g.wires.hanging.is_none());
@@ -3020,19 +3024,19 @@ mod tests {
             h.frame();
             assert_eq!(h.game.target.map(|t| t.block), Some(at));
         };
-        let says = |g: &Game, what: &str| g.target.and_then(|t| g.wires.say(t.id)).is_some_and(|l| l.iter().any(|l| l.1.contains(what)));
+        let says = |g: &Game, what: &str| g.target.and_then(|t| g.wires.card(t.id)).is_some_and(|c| c.words().iter().any(|l| l.contains(what)));
         look(&mut h, fire);
-        h.run_until("what it wants", 3.0, |g| says(g, "use emberstone on it"));
+        h.run_until("what it wants", 3.0, |g| says(g, "Needs emberstone"));
         h.game.inv_do(InvAction::Swap { slot: oc_core::SlotRef::Inv(1), hotbar: 0 });
         h.click(1);
-        h.run_until("the fuel", 3.0, |g| says(g, "10 kWh left"));
+        h.run_until("the fuel", 3.0, |g| says(g, "10 kWh"));
         h.game.run_command("gamemode survival");
         h.game.inv_do(InvAction::Swap { slot: oc_core::SlotRef::Inv(1), hotbar: 0 });
         h.run_until("the drill in hand", 3.0, |g| g.state.mode == GameMode::Survival && g.inv.held_tool().is_some_and(|t| t.kind == ToolKind::Drill));
         look(&mut h, charger);
         h.click(1);
         h.run_until("the drill laid in", 3.0, |g| g.inv.count(ItemId::by_name("drill").unwrap()) == 0 && g.world.block(charger).is_some_and(|b| b.charging().is_some()));
-        h.run_until("what's in it", 3.0, |g| says(g, "Drill: full"));
+        h.run_until("what's in it", 3.0, |g| says(g, "Drill Full"));
         h.click(1);
         h.run_until("the drill again", 3.0, |g| g.inv.count(ItemId::by_name("drill").unwrap()) == 1);
 
@@ -3046,8 +3050,7 @@ mod tests {
         h.run_until("the cannon", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
         let id = h.game.rides.nearest(h.game.state.pos).unwrap();
         h.run_until("getting in", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id }); false });
-        let lines = |g: &Game| g.ride_lines(id, false).into_iter().map(|l| l.1).collect::<Vec<_>>();
-        h.run_until("how full it is", 3.0, |g| lines(g).contains(&"Has 200 of 200 Wh".to_string()));
+        h.run_until("how full it is", 3.0, |g| g.gauges().is_some_and(|c| matches!(c.load, oc_protocol::Load::Charge { has, .. } if has >= oc_core::cannon::holds())));
     }
 
     #[test]
@@ -3065,12 +3068,12 @@ mod tests {
         // Looked at, it tells of the dock under it, which can't be seen.
         let to = at + DVec3::Y * 0.3 - h.game.state.eye();
         (h.game.yaw, h.game.pitch) = ((-to.x).atan2(-to.z) as f32, (to.y / to.with_y(0.0).length()).atan() as f32);
-        h.run_until("how full it is", 5.0, |g| g.craft == Some(id) && g.electric().and_then(|(_, b)| g.wires.say(b)).is_some_and(|l| l[0].1 == "Hover Skiff: full"));
+        h.run_until("how full it is", 5.0, |g| g.craft == Some(id) && g.electric().and_then(|(_, b)| g.wires.card(b)).is_some_and(|c| c.words()[0] == "Hover Skiff Full"));
         h.click(1);
         h.run_until("getting on", 5.0, |g| g.state.ride.is_some());
         h.game.run_command("gamemode survival");
-        let says = |g: &Game| g.ride_lines(id, false).into_iter().map(|l| l.1).collect::<Vec<_>>().join("|");
-        h.run_until("what it has", 5.0, |g| says(g) == "1000 of 1000 Wh, for 2000 blocks: full");
+        let says = |g: &Game| g.ride_card(id).map_or(String::new(), |c| c.words().join("|"));
+        h.run_until("what it has", 5.0, |g| says(g) == "2,000 m Full");
         // Up and away from it, looking back at where it was.
         (h.game.yaw, h.game.pitch) = (0.0, 0.0);
         h.input.key(KeyCode::Space, true, false);
@@ -3080,7 +3083,7 @@ mod tests {
         h.input.key(KeyCode::KeyW, true, false);
         h.run_until("some way off", 10.0, |g| g.state.pos.z < at.z - 40.0);
         let now = says(&h.game);
-        assert!(now.contains(" Wh, for 19") && now.contains("|Its dock is ") && now.contains(" blocks behind you"), "{now}");
+        assert!(now.starts_with("1,9") && now.contains(" W Dock "), "{now}");
         // Getting off up here takes asking twice.
         h.game.get_out();
         assert!(h.game.state.ride.is_some() && h.game.leaving.is_some());

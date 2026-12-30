@@ -84,7 +84,7 @@ pub fn list(world: &Path) -> Vec<String> {
 /// Puts a world back to how it was. How it is now is kept beside the backups,
 /// as "before" and the time. Who may join stays as it is.
 ///
-/// If it's cut short, doing it again puts everything right.
+/// If it's incomplete, doing it again puts everything right.
 pub fn restore(world: &Path, name: &str) -> Result<()> {
     let _lock = super::lock(world)?;
     let from = world.join("backups").join(name);

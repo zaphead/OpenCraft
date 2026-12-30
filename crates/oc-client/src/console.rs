@@ -10,7 +10,8 @@ use winit::keyboard::KeyCode;
 
 use crate::gui::{self, Clipboard, Color, Rect, TextEdit};
 use crate::input::Input;
-use crate::render::ui::{GLYPH, UiBatch};
+use crate::render::ui::{GLYPH, UiBatch, wrap_text};
+use crate::sound::{self, Sfx};
 
 const MAX_LINE: usize = 256;
 const MAX_LOG: usize = 200;
@@ -89,7 +90,11 @@ impl Console {
     }
 
     pub fn push(&mut self, kind: ChatKind, text: impl Into<String>) {
-        self.log.push_back(ChatLine { kind, text: text.into(), at: Instant::now() });
+        let mut text = text.into();
+        if kind == ChatKind::Error {
+            capitalise(&mut text);
+        }
+        self.log.push_back(ChatLine { kind, text, at: Instant::now() });
         while self.log.len() > MAX_LOG {
             self.log.pop_front();
         }
@@ -196,7 +201,10 @@ impl Console {
         }
 
         let before = (self.edit.text.clone(), self.edit.caret());
-        if self.edit.handle(input, clipboard) || before.1 != self.edit.caret() {
+        if self.edit.handle(input, clipboard) {
+            sound::play(Sfx::Type);
+        }
+        if before.0 != self.edit.text || before.1 != self.edit.caret() {
             self.cycle = None;
             self.history_pos = None;
             self.refresh(ctx);
@@ -238,11 +246,11 @@ impl Console {
 
     pub fn draw(&self, batch: &mut UiBatch, layout: &ConsoleLayout, cursor: (f32, f32)) {
         let s = layout.s;
-        let glyph = GLYPH * s;
-        let line_h = glyph + 2.0 * s;
+        let line_h = (GLYPH + 2.0) * s;
+        let wide = |t: &str| UiBatch::text_width(t, s);
 
         // Chat log.
-        let max_cols = ((layout.log_w - 4.0 * s) / glyph).max(10.0) as usize;
+        let room = layout.log_w / s - 8.0;
         let mut rows: Vec<(Color, String, f32)> = Vec::new();
         let now = Instant::now();
         let take = if self.open { layout.open_lines } else { 10 };
@@ -258,10 +266,10 @@ impl Console {
             };
             let color = match line.kind {
                 ChatKind::Chat => gui::TEXT,
-                ChatKind::Info => [176, 204, 255, 255],
+                ChatKind::Info => gui::ACCENT,
                 ChatKind::Error => gui::ERROR,
             };
-            for row in wrap(&line.text, max_cols).into_iter().rev() {
+            for row in wrap_text(&line.text, room).into_iter().rev() {
                 rows.push((color, row, alpha));
             }
             if rows.len() >= take {
@@ -278,12 +286,12 @@ impl Console {
         } else {
             usize::from(self.suggestions.error.is_some() || self.suggestions.hint.is_some())
         };
-        let log_bottom = layout.input.y - 4.0 * s - popup_rows as f32 * line_h;
+        let log_bottom = if self.open { layout.input.y - 4.0 * s - popup_rows as f32 * line_h } else { layout.input.y - 24.0 * s };
         for (i, (color, text, alpha)) in rows.iter().enumerate() {
             let y = log_bottom - (i + 1) as f32 * line_h;
             let a = (*alpha * 255.0) as u8;
-            batch.rect(layout.input.x, y, layout.log_w, line_h, [0, 0, 0, (a as f32 * 0.45) as u8]);
-            batch.label(layout.input.x + 2.0 * s, y + s, s, [color[0], color[1], color[2], a], text);
+            batch.rect(layout.input.x, y, if self.open { layout.log_w } else { wide(text) + 8.0 * s }, line_h, [22, 19, 24, (a as f32 * 0.55) as u8]);
+            batch.label(layout.input.x + 4.0 * s, y + s, s, [color[0], color[1], color[2], a], text);
         }
         if !self.open {
             return;
@@ -291,25 +299,22 @@ impl Console {
 
         // Input line.
         let r = layout.input;
-        batch.rect(r.x, r.y, r.w, r.h, [0, 0, 0, 170]);
-        let tx = r.x + 3.0 * s;
-        let ty = r.y + (r.h - glyph) / 2.0;
-        let cols = ((r.w - 6.0 * s) / glyph) as usize;
-        let first = self.edit.caret().saturating_sub(cols.saturating_sub(2));
-        let shown = &self.edit.text[first..self.edit.text.len().min(first + cols)];
+        batch.rect(r.x, r.y, r.w, r.h, [22, 19, 24, 210]);
+        let tx = r.x + 4.0 * s;
+        let ty = r.y + 3.0 * s;
+        let (first, shown) = self.edit.window(r.w / s - 8.0);
+        let upto = |i: usize| tx + self.edit.width(first, i) * s;
         batch.text(tx, ty, s, gui::TEXT, shown);
         // Ghost completion of the selected suggestion.
         if let Some(item) = self.suggestions.items.get(self.selected)
             && self.cycle.is_none() {
                 let partial = &self.edit.text[item.from.min(self.edit.text.len())..];
                 if let Some(rest) = item.text.strip_prefix(partial) {
-                    let gx = tx + (self.edit.text.len() - first) as f32 * glyph;
-                    batch.text(gx, ty, s, [120, 124, 134, 255], rest);
+                    batch.text(upto(self.edit.text.len()), ty, s, gui::FAINT, rest);
                 }
             }
         if (self.opened_at.elapsed().as_millis() / 530).is_multiple_of(2) {
-            let cx = tx + (self.edit.caret() - first) as f32 * glyph;
-            batch.rect(cx, ty - s, s.max(1.0), glyph + 2.0 * s, gui::WHITE);
+            batch.rect(upto(self.edit.caret()), ty - s, s.max(1.0), 10.0 * s, gui::WHITE);
         }
 
         // Suggestions, or the usage hint / error.
@@ -318,35 +323,36 @@ impl Console {
             let (first_visible, count) = self.suggestion_window();
             let shown: Vec<(usize, &Suggestion)> = items.iter().enumerate().skip(first_visible).take(count).collect();
             let from = items[0].from;
-            let x = tx + (from.saturating_sub(first)) as f32 * glyph - 2.0 * s;
-            let text_cols = shown.iter().map(|(_, i)| i.text.len()).max().unwrap_or(0);
-            let detail_cols = shown.iter().filter_map(|(_, i)| i.detail.as_ref().map(|d| d.len())).max().unwrap_or(0);
-            let w = (text_cols as f32 + if detail_cols > 0 { detail_cols as f32 + 3.0 } else { 0.0 }) * glyph + 4.0 * s;
+            let x = upto(from.max(first)) - 3.0 * s;
+            let texts = shown.iter().map(|(_, i)| wide(&i.text)).fold(0.0, f32::max);
+            let details = shown.iter().filter_map(|(_, i)| i.detail.as_ref().map(|d| wide(d))).fold(0.0, f32::max);
+            let w = texts + if details > 0.0 { details + 12.0 * s } else { 0.0 } + 6.0 * s;
             let x = x.min(r.x + r.w - w).max(r.x);
             // Top-down, like any dropdown: Down moves the highlight down.
             for (j, (i, item)) in shown.iter().enumerate() {
                 let rect = layout.suggestion_rect(ConsoleLayout::item_row(j, count), x, w);
                 let selected = *i == self.selected;
                 let hover = rect.contains(cursor);
-                batch.rect(rect.x, rect.y, rect.w, rect.h, if selected { [40, 56, 84, 235] } else if hover { [30, 34, 44, 235] } else { [8, 9, 12, 225] });
-                let color = if selected { [255, 236, 140, 255] } else { [210, 214, 222, 255] };
-                batch.text(rect.x + 2.0 * s, rect.y + s, s, color, &item.text);
+                batch.rect(rect.x, rect.y, rect.w, rect.h, if selected { [66, 84, 84, 245] } else if hover { [58, 52, 61, 245] } else { [32, 28, 35, 240] });
+                let color = if selected { gui::WHITE } else { gui::TEXT };
+                batch.text(rect.x + 3.0 * s, rect.y + s, s, color, &item.text);
                 if let Some(d) = &item.detail {
-                    batch.text(rect.x + 2.0 * s + (text_cols as f32 + 3.0) * glyph, rect.y + s, s, gui::MUTED, d);
+                    batch.text(rect.x + texts + 15.0 * s, rect.y + s, s, gui::MUTED, d);
                 }
             }
             if items.len() > VISIBLE_SUGGESTIONS {
                 let rect = layout.suggestion_rect(count, x, w);
-                batch.text(rect.x + 2.0 * s, rect.y + s, s, gui::MUTED, &format!("{} of {}", self.selected + 1, items.len()));
+                batch.text(rect.x + 3.0 * s, rect.y + s, s, gui::MUTED, &format!("{} / {}", self.selected + 1, items.len()));
             }
-        } else if let Some(err) = &self.suggestions.error {
-            let rect = layout.suggestion_rect(0, r.x, (err.len() as f32 + 1.0) * glyph);
-            batch.rect(rect.x, rect.y, rect.w, rect.h, [30, 8, 8, 225]);
-            batch.text(rect.x + 2.0 * s, rect.y + s, s, gui::ERROR, err);
+        } else if let Some(mut err) = self.suggestions.error.clone() {
+            capitalise(&mut err);
+            let rect = layout.suggestion_rect(0, r.x, wide(&err) + 6.0 * s);
+            batch.rect(rect.x, rect.y, rect.w, rect.h, [52, 26, 28, 240]);
+            batch.text(rect.x + 3.0 * s, rect.y + s, s, gui::ERROR, &err);
         } else if let Some(hint) = &self.suggestions.hint {
-            let rect = layout.suggestion_rect(0, r.x, (hint.len() as f32 + 1.0) * glyph);
-            batch.rect(rect.x, rect.y, rect.w, rect.h, [8, 9, 12, 225]);
-            batch.text(rect.x + 2.0 * s, rect.y + s, s, gui::MUTED, hint);
+            let rect = layout.suggestion_rect(0, r.x, wide(hint) + 6.0 * s);
+            batch.rect(rect.x, rect.y, rect.w, rect.h, [32, 28, 35, 240]);
+            batch.text(rect.x + 3.0 * s, rect.y + s, s, gui::MUTED, hint);
         }
     }
 }
@@ -362,8 +368,8 @@ pub struct ConsoleLayout {
 impl ConsoleLayout {
     pub fn new(scale: f32, w: f32, h: f32) -> Self {
         let s = scale;
-        let input = Rect::new(2.0 * s, h - 14.0 * s, w - 4.0 * s, 12.0 * s);
-        let log_w = (w - 4.0 * s).min(360.0 * s);
+        let input = Rect::new(2.0 * s, h - 16.0 * s, w - 4.0 * s, 14.0 * s);
+        let log_w = (w - 4.0 * s).min(270.0 * s);
         let line_h = (GLYPH + 2.0) * s;
         let open_lines = (((h * 0.55) / line_h) as usize).clamp(5, 24);
         Self { s, input, log_w, open_lines }
@@ -389,31 +395,11 @@ impl ConsoleLayout {
     }
 }
 
-/// Word-wraps `text` to `cols` columns.
-fn wrap(text: &str, cols: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut line = String::new();
-    for word in text.split(' ') {
-        let mut word = word;
-        while word.len() > cols {
-            if !line.is_empty() {
-                out.push(std::mem::take(&mut line));
-            }
-            out.push(word[..cols].to_string());
-            word = &word[cols..];
-        }
-        if !line.is_empty() && line.len() + 1 + word.len() > cols {
-            out.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
+/// Errors come as the ends of sentences, but stand alone here.
+fn capitalise(text: &mut str) {
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_uppercase();
     }
-    if !line.is_empty() || out.is_empty() {
-        out.push(line);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -498,12 +484,5 @@ mod tests {
         // Clicking a row maps through the scrolled window.
         let p = (layout.input.x + 4.0, next.y + next.h * 0.5);
         assert_eq!(layout.suggestion_at(p, (5, 8)), Some(6));
-    }
-
-    #[test]
-    fn wraps_long_lines() {
-        assert_eq!(wrap("aa bb cc", 5), ["aa bb", "cc"]);
-        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
-        assert_eq!(wrap("", 4), [""]);
     }
 }

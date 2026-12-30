@@ -83,7 +83,7 @@ stay: it takes a lot of building and a kilowatt, and carries everything.
 | Haze | In the stony world it lies to the sides and thins overhead, so the islands show. The gloom is murky all round. |
 | The lift | Fast if you have the power: 35 blocks a second, and slower by as much as the grid falls short. It gathers and loses speed gently. It never drops or leaves anybody, and it doesn't set off unless its whole shaft is clear. |
 | The hover skiff | Small, for two, and only as good as the power at home. A charge gets it to the next great island and back, not further. It hovers by itself and never drops anybody: flat, it sinks gently. It can go into a pack, but its charge can't. |
-| Falling to the stony world | Kills. A parachute lands you alive. A bag with your things always waits where you died, and the compass shows it. |
+| Falling to the stony world | Kills. A parachute lands you alive. A bag with your things always waits where you died. |
 | Vehicles | One system for all of them (`oc-core/src/ride.rs`): the server moves them, whoever sits in one goes along, and a seat is kept for whoever leaves the game in mid-air. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. Later, an electric furnace does it alone. |
 | Iron | About 300 at home, in six rusty patches that are easy to spot. Far more in the stony world: ten minutes there beat everything home has. |
@@ -95,6 +95,7 @@ stay: it takes a lot of building and a kilowatt, and carries everything.
 | How do things fall? | Visibly, taking real time. Loose ground lands in pieces, collapsing buildings break into items. |
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
 | How do you know what to do? | You explore. The field guide keeps a page on everything you've held: what it's for, where it comes from and what it makes, so one thing leads to the next. No goals or achievements for now. |
+| How much is on screen? | Little. A number, a bar or an icon rather than a sentence. Controls stay off the screen: H shows them, and the field guide has them all. The compass only shows directions. |
 | Texture style | Plain 16-pixel art, a few flat tones each, painted in code. Nothing copied from another game. |
 | Old worlds | They survive updates. Islands you have been near stay exactly as they were, close up and from afar; ones you never came close to may change with a new version. |
 | Playing together | Somebody hosts a world on their own computer, from the same app. Friends join with an invite, and a password if there is one. New players start in survival without commands. Names belong to whoever used them first. |

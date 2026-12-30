@@ -53,12 +53,12 @@ pub fn say_started(app: &Path, cache: &Path, version: &str) {
 
 /// The helper's whole life: `args` as given by `hand_over`.
 pub fn finish(args: &[String]) -> Result<()> {
-    let [app, version, cache, pid, pass @ ..] = args else { bail!("not enough to finish an update with") };
+    let [app, version, cache, pid, pass @ ..] = args else { bail!("some update details are missing") };
     let (app, cache) = (Path::new(app), Path::new(cache));
     // The old one saves and quits first.
     if !system::quits(pid, Duration::from_secs(60))? {
         swap_back(app)?;
-        bail!("the old version never quit");
+        bail!("the old version didn't close");
     }
     let _ = std::fs::remove_file(started_file(cache));
     let mut new = system::open(app, pass, true)?;

@@ -807,7 +807,7 @@ impl Server {
         if mode == GameMode::Spectator || from == to || !holds || !ties(from) || !ties(to) || !self.in_reach(ci, to, crate::interact::REACH) {
             return Err("");
         }
-        let cost = wire::span_cost(from, to).ok_or("That's too far for one wire: put another insulator between")?;
+        let cost = wire::span_cost(from, to).ok_or("Too far. Add an insulator in between.")?;
         if self.sim.power.hung.get(&from).is_some_and(|l| l.contains(&to)) {
             self.sim.power.unlink(from, to);
             if mode == GameMode::Survival {
@@ -817,10 +817,10 @@ impl Server {
             return Ok(());
         }
         if !self.clear_between(from, to) {
-            return Err("Something is in the way of that wire");
+            return Err("Something is blocking the wire");
         }
         if mode == GameMode::Survival && !self.clients[ci].inv.take(item, cost) {
-            return Err("That takes more wire than you have");
+            return Err("Not enough wire");
         }
         self.sim.power.link(from, to);
         self.world.claim(from);

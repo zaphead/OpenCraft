@@ -145,11 +145,6 @@ impl Gunner {
         self.lock = None;
     }
 
-    /// Whether you look round without it.
-    pub fn looks_round(&self) -> bool {
-        self.round
-    }
-
     /// The beacon it's drawn to.
     pub fn locked(&self) -> Option<IVec3> {
         self.lock.map(|l| l.beacon)

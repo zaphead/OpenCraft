@@ -382,11 +382,14 @@ impl ItemArt {
             ui.rect(bx, by, (bw * left).max(s), s, color);
         }
         if stack.count > 1 {
-            // Small digits tucked into the corner, so neighbours don't touch.
-            let ts = (s * 0.75).max(1.0);
             let text = stack.count.to_string();
-            let tw = UiBatch::text_width(&text, ts);
-            ui.label(x + size - tw + ts * 0.5, y + size - 6.5 * ts, ts, [255, 255, 255, 255], &text);
+            let tw = UiBatch::text_width(&text, s);
+            // A dark edge all round, so that it stands out from anything.
+            let (tx, ty) = (x + size - tw + s, y + size - 6.0 * s);
+            for (dx, dy) in [(-s, 0.0), (s, 0.0), (0.0, -s), (0.0, s), (s, s)] {
+                ui.text(tx + dx, ty + dy, s, [24, 21, 26, 230], &text);
+            }
+            ui.text(tx, ty, s, crate::gui::WHITE, &text);
         }
     }
 }

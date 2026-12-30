@@ -85,7 +85,7 @@ impl Server {
     pub(crate) fn use_lift(&mut self, ci: usize, p: IVec3) {
         let winch = self.world.block(p) == Some(LIFT_WINCH);
         let Some(id) = self.lift_by(p).filter(|i| !winch || self.rides[i].lift().is_some_and(|l| l.winch == p)) else {
-            self.tell(ci, if winch { "There's no platform on it yet" } else { "There's no lift above this landing" });
+            self.tell(ci, if winch { "Needs a platform" } else { "No lift above this landing" });
             return;
         };
         let cable = ItemId::by_name("cable");
@@ -109,7 +109,7 @@ impl Server {
             self.clients[ci].inv.take(held.item, n as u32);
             self.clients[ci].inv_dirty = true;
         }
-        self.tell(ci, if n == 0 { format!("It's full: {long} blocks of cable") } else { format!("There's cable for {long} blocks on it now") });
+        self.tell(ci, if n == 0 { format!("Cable is full: reaches {long} blocks") } else { format!("Cable reaches {long} blocks") });
     }
 
     /// Somebody beside a platform, or on it, sends it to its other end.
@@ -131,7 +131,7 @@ impl Server {
         // Those on it have the say.
         let taken = l.to.is_some() && !there && r.seats.iter().flatten().any(|s| *s != who);
         if l.to.is_some() && (there || taken) {
-            self.tell(ci, if there { "It's on its way" } else { "Somebody is riding it" });
+            self.tell(ci, if there { "Lift is on its way" } else { "Someone is riding it" });
             return;
         }
         r.trip.asked = Some((up, who));
@@ -195,7 +195,7 @@ impl Server {
         if let Some(p) = first.filter(|p| stops || p.y as f64 >= y) {
             let what = self.world.block(p).and_then(|b| ItemId::for_block(b.family())).map_or("something", |i| i.def().display);
             if let Some(ci) = ci {
-                self.tell(ci, format!("It won't run: its shaft is blocked {} blocks below the winch, by this: {what}", l.winch.y - p.y));
+                self.tell(ci, format!("Shaft blocked by {what}, {} blocks below the winch", l.winch.y - p.y));
                 self.clients[ci].send(ServerMsg::InTheWay(p));
             }
             return;
@@ -204,17 +204,17 @@ impl Server {
         if to as f64 == y {
             if let Some(ci) = ci {
                 let why = match (up, l.cable, shaft) {
-                    (true, ..) => "It's all the way up",
-                    (_, 0, _) => "There's no cable on its winch: use some on it",
-                    (.., Shaft::CableEnd(_)) => "It's at the end of its cable",
-                    _ => "It's all the way down",
+                    (true, ..) => "Already at the top",
+                    (_, 0, _) => "No cable. Use some on the winch.",
+                    (.., Shaft::CableEnd(_)) => "Out of cable. Add more to go lower.",
+                    _ => "Already at the bottom",
                 };
                 self.tell(ci, why);
             }
             return;
         }
         if let (Some(ci), Shaft::CableEnd(_), false) = (ci, shaft, up) {
-            self.tell(ci, format!("Its cable ends in mid-air, after {} blocks", l.winch.y - to));
+            self.tell(ci, format!("Not enough cable to reach the ground. It'll stop {} blocks down.", l.winch.y - to));
         }
         let parked = l.to.is_none();
         r.more = More::Lift(Lift { to: Some(to), ..l });

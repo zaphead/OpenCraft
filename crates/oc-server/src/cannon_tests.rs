@@ -418,7 +418,7 @@ fn a_cannon_with_a_bag_in_it_is_fired_from_beside_it() {
     let told = |news: &[ServerMsg], what: &str| news.iter().any(|m| matches!(m, ServerMsg::Chat { text, .. } if text.contains(what)));
     // Nobody is fired who isn't in it.
     let (lit, news) = light(&mut g);
-    assert!(!lit && told(&news, "no cargo bag"), "{news:?}");
+    assert!(!lit && told(&news, "No cargo bag"), "{news:?}");
     load(&mut g, id, BAG, "cargo_bag", 1);
     let shown = |news: &[ServerMsg]| news.iter().any(|m| matches!(m, ServerMsg::EntitySpawn { id: i, kind: oc_protocol::EntityKind::Ride { bag: true, .. }, .. } if *i == id));
     assert!(shown(&g.tick(1)), "nobody sees that there's a bag in it");
@@ -444,7 +444,7 @@ fn a_cannon_with_a_bag_in_it_is_fired_from_beside_it() {
     assert!(light(&mut g).0);
     g.s.rides.get_mut(&id).unwrap().hold[BAG] = None;
     let (_, news) = until(&mut g, "it to go out", 600, |g| !g.s.rides[&id].lit);
-    assert!(told(&news, "fizzles") || told(&g.tick(1), "fizzles"));
+    assert!(told(&news, "Launch failed") || told(&g.tick(1), "Launch failed"));
     assert_eq!(g.s.rides[&id].hold[POWDER].map(|s| s.count), Some(11));
     // Not under somebody who sits there.
     load(&mut g, id, BAG, "cargo_bag", 1);
@@ -453,7 +453,7 @@ fn a_cannon_with_a_bag_in_it_is_fired_from_beside_it() {
     g.s.clients[fi].state.pos = g.s.rides[&id].body.pos + DVec3::X * 2.0;
     g.s.board(fi, id);
     let (lit, news) = light(&mut g);
-    assert!(!lit && told(&news, "f is working it"), "{news:?}");
+    assert!(!lit && told(&news, "f is using it"), "{news:?}");
     drop(f);
 }
 

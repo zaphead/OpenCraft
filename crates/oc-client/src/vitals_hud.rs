@@ -6,7 +6,7 @@ use std::time::Instant;
 use oc_protocol::Vitals;
 
 use crate::gui;
-use crate::render::ui::UiBatch;
+use crate::render::ui::{UiBatch, icon};
 
 const HURT_SECS: f32 = 0.45;
 const DEATH_SECS: f32 = 6.0;
@@ -30,46 +30,24 @@ impl Condition {
     }
 }
 
-/// 7×7 pixel marks: a heart, an apple and a bubble.
-const HEART: [u8; 7] = [0b0110110, 0b1111111, 0b1111111, 0b1111111, 0b0111110, 0b0011100, 0b0001000];
-const APPLE: [u8; 7] = [0b0000100, 0b0001000, 0b0110110, 0b1111111, 0b1111111, 0b0111110, 0b0110110];
-const BUBBLE: [u8; 7] = [0b0011100, 0b0100010, 0b1001001, 0b1000101, 0b1000001, 0b0100010, 0b0011100];
-
-fn mark(ui: &mut UiBatch, x: f32, y: f32, px: f32, rows: &[u8; 7], color: [u8; 4]) {
-    for (j, row) in rows.iter().enumerate() {
-        for i in 0..7 {
-            if row >> (6 - i) & 1 == 1 {
-                ui.rect(x + i as f32 * px, y + j as f32 * px, px, px, color);
-            }
-        }
-    }
-}
-
 /// Bars sitting on `bottom`: health left, food right, air above food while
 /// it's running out.
 pub fn bars(ui: &mut UiBatch, v: &Vitals, x: f32, bottom: f32, width: f32, s: f32, secs: f32) {
     let w = width * 0.46;
     let low = |f: f32| if f <= 5.0 { 0.65 + 0.35 * (secs * 7.0).sin() } else { 1.0 };
-    let mut bar = |x: f32, y: f32, value: f32, rows: &[u8; 7], color: [u8; 3]| {
+    let mut bar = |x: f32, y: f32, value: f32, mark: char, color: [u8; 3]| {
         let k = low(value);
         let c = color.map(|c| (c as f32 * k) as u8);
         let left = x + 9.0 * s;
         let len = w - 9.0 * s;
-        mark(ui, x - s, y - s, s, rows, [0, 0, 0, 110]);
-        mark(ui, x, y - 1.0 * s, s, rows, [c[0], c[1], c[2], 255]);
-        ui.rect(left - s, y, len + 2.0 * s, 5.0 * s, [0, 0, 0, 150]);
-        let fill = (len * (value / Vitals::MAX).clamp(0.0, 1.0)).round();
-        ui.rect(left, y + s, fill, 3.0 * s, [c[0], c[1], c[2], 255]);
-        ui.rect(left, y + s, fill, s, [255, 255, 255, 60]);
-        for i in 1..10 {
-            ui.rect(left + (len * i as f32 / 10.0).round(), y + s, s * 0.5, 3.0 * s, [0, 0, 0, 90]);
-        }
+        ui.label(x, y - s, s, [c[0], c[1], c[2], 255], &String::from(mark));
+        gui::bar(ui, gui::Rect::new(left - s, y, len + 2.0 * s, 5.0 * s), s, value / Vitals::MAX, [c[0], c[1], c[2], 255]);
     };
     let y = bottom - 8.0 * s;
-    bar(x, y, v.health, &HEART, [226, 62, 56]);
-    bar(x + width - w, y, v.food, &APPLE, [232, 160, 56]);
+    bar(x, y, v.health, icon::HEART, [226, 62, 56]);
+    bar(x + width - w, y, v.food, icon::APPLE, [232, 160, 56]);
     if v.air < Vitals::MAX - 0.01 {
-        bar(x + width - w, y - 9.0 * s, v.air, &BUBBLE, [92, 190, 240]);
+        bar(x + width - w, y - 9.0 * s, v.air, icon::BUBBLE, [92, 190, 240]);
     }
 }
 
@@ -93,9 +71,9 @@ pub fn overlays(ui: &mut UiBatch, you: &Condition, s: f32, w: f32, h: f32) {
             let tw = UiBatch::text_width(reason, s * 2.0);
             ui.label((w - tw) / 2.0, h * 0.38, s * 2.0, [255, 232, 220, a(255.0)], reason);
             let sub = if reason.contains("stony world") {
-                "You wake at home. What you carried is gone."
+                "Your things are gone."
             } else {
-                "You wake at home. What you carried is where you fell."
+                "Your things are where you died."
             };
             let sw = UiBatch::text_width(sub, s);
             let m = gui::MUTED;

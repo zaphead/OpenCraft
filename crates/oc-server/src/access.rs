@@ -99,13 +99,13 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::Password { wrong: false } => write!(f, "This server has a password."),
-            Refusal::Password { wrong: true } => write!(f, "That isn't the password."),
+            Refusal::Password { wrong: false } => write!(f, "This server needs a password."),
+            Refusal::Password { wrong: true } => write!(f, "Wrong password."),
             Refusal::Wait { minutes } => write!(f, "Too many wrong passwords. Try again in {minutes} minutes."),
             Refusal::Banned => write!(f, "You're banned from this server."),
-            Refusal::NameTaken => write!(f, "Somebody else here has your name. Change yours in Settings and try again."),
-            Refusal::BadName => write!(f, "Your name can have up to 16 letters, digits, dashes and underscores. Change it in Settings."),
-            Refusal::Asked => write!(f, "The owner has to let you in. They've been told that you're asking: try again once they have."),
+            Refusal::NameTaken => write!(f, "Someone on this server already has your name. Change yours in Settings and try again."),
+            Refusal::BadName => write!(f, "Names can have up to 16 letters, numbers, dashes and underscores. Change yours in Settings."),
+            Refusal::Asked => write!(f, "The owner needs to approve you first. We've let them know, so try again in a bit."),
             Refusal::Full => write!(f, "The server is full."),
         }
     }
@@ -246,12 +246,12 @@ impl Access {
     /// Lets in somebody who is asking, or whoever first comes by that name.
     pub fn allow(&self, name: &str) -> Result<String, String> {
         if !fits(name) {
-            return Err(format!("'{name}' can't be a player's name"));
+            return Err(format!("'{name}' isn't a valid player name"));
         }
         let mut inner = self.inner.lock();
         let asked = inner.asking.iter().position(|a| a.name.eq_ignore_ascii_case(name)).map(|i| inner.asking.remove(i));
         if inner.rules.find(name).is_some() {
-            return Err(format!("{name} may already join"));
+            return Err(format!("{name} is already allowed"));
         }
         let name = asked.as_ref().map_or(name, |a| &a.name).to_string();
         inner.rules.people.insert(name.clone(), Person { key: asked.map(|a| a.key), ..Default::default() });
@@ -278,12 +278,12 @@ impl Access {
         let known = self.change(|r| r.find(name).inspect(|n| {
             r.people.remove(n);
         }));
-        known.inspect(|n| self.has_things(n)).ok_or_else(|| format!("nobody called {name} has been here"))
+        known.inspect(|n| self.has_things(n)).ok_or_else(|| format!("no player named {name} has been here"))
     }
 
     fn edit(&self, name: &str, f: impl FnOnce(&mut Person)) -> Result<String, String> {
         self.change(|r| {
-            let name = r.find(name).ok_or_else(|| format!("nobody called {name} has been here"))?;
+            let name = r.find(name).ok_or_else(|| format!("no player named {name} has been here"))?;
             f(r.people.get_mut(&name).unwrap());
             Ok(name)
         })

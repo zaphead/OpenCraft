@@ -133,7 +133,7 @@ impl Server {
     }
 
     fn player_named(&self, name: &str) -> Result<usize, String> {
-        self.clients.iter().position(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no player named '{name}'"))
+        self.clients.iter().position(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no player named {name}"))
     }
 
     /// `by` is `None` for whoever runs the server, who may do anything that
@@ -143,8 +143,8 @@ impl Server {
         let needs = commands::find(p.command).map_or(Role::Owner, |d| d.role);
         if role < needs {
             return Err(match needs {
-                Role::Owner => format!("only an owner may use /{}", p.command),
-                _ => format!("you'd have to be trusted here to use /{}", p.command),
+                Role::Owner => format!("only owners can use /{}", p.command),
+                _ => format!("only trusted players can use /{}", p.command),
             });
         }
         if let Some(done) = self.look_after_players(p) {
@@ -178,11 +178,11 @@ impl Server {
             ("gamemode", Some(name)) => {
                 let ci = self.player_named(name)?;
                 if by != Some(ci) && role < Role::Owner {
-                    return Err("only an owner may change how others play".into());
+                    return Err("only owners can change other players' mode".into());
                 }
                 let mode = mode_of(p);
                 self.set_mode(ci, mode);
-                return Ok(Some(format!("{} now plays in {}", self.clients[ci].name, mode.name())));
+                return Ok(Some(format!("{} is now in {} mode", self.clients[ci].name, mode.name())));
             }
             _ => {}
         }
@@ -191,7 +191,7 @@ impl Server {
             Some(ci) => ci,
             // These never look at who gave them.
             None if world_wide => usize::MAX,
-            None => return Err(format!("/{} is for somebody who's in the world", p.command)),
+            None => return Err(format!("/{} only works for a player in the world", p.command)),
         };
         self.play(ci, p)
     }
@@ -202,31 +202,31 @@ impl Server {
         if !["kick", "ban", "unban", "allow", "role", "backup"].contains(&p.command) {
             return None;
         }
-        let Some(s) = &self.shared else { return Some(Err("nobody else can join this world".into())) };
+        let Some(s) = &self.shared else { return Some(Err("this world isn't open to others".into())) };
         let access = Arc::clone(&s.door.access);
         Some(match p.command {
-            "kick" if self.send_away(name, "You were sent away. You can join again.") => Ok(Some(format!("{name} was sent away"))),
-            "kick" => Err(format!("no player named '{name}'")),
+            "kick" if self.send_away(name, "You were kicked. You can rejoin.") => Ok(Some(format!("{name} was kicked"))),
+            "kick" => Err(format!("no player named {name}")),
             "ban" => access.set_banned(name, true).map(|name| {
                 self.send_away(&name, "You were banned from this server.");
-                Some(format!("{name} is banned"))
+                Some(format!("{name} was banned"))
             }),
-            "unban" => access.set_banned(name, false).map(|name| Some(format!("{name} may come back"))),
-            "allow" => access.allow(name).map(|name| Some(format!("{name} may join"))),
+            "unban" => access.set_banned(name, false).map(|name| Some(format!("{name} was unbanned"))),
+            "allow" => access.allow(name).map(|name| Some(format!("{name} can join now"))),
             "role" => {
                 let role = Role::ALL.into_iter().find(|r| p.is(&[r.name()])).unwrap_or_default();
                 access.set_role(name, role).map(|name| {
                     self.give_roles();
                     Some(match role {
-                        Role::Owner => format!("{name} is an owner now"),
-                        Role::Trusted => format!("{name} is trusted now"),
-                        Role::Player => format!("{name} plays without commands now"),
+                        Role::Owner => format!("{name} is now an owner"),
+                        Role::Trusted => format!("{name} is now trusted"),
+                        Role::Player => format!("{name} is now a regular player"),
                     })
                 })
             }
             _ => {
                 self.back_up_now();
-                Ok(Some("Backing the world up".into()))
+                Ok(Some("Backing up...".into()))
             }
         })
     }
@@ -366,9 +366,9 @@ impl Server {
                     _ => self.sim.sky.clear(t),
                 }
                 Ok(Some(match kind {
-                    "rain" => "It starts to rain".into(),
-                    "storm" => "A storm blows up".into(),
-                    _ => "The sky clears".to_string(),
+                    "rain" => "Weather set to rain".into(),
+                    "storm" => "Weather set to storm".into(),
+                    _ => "Weather set to clear".to_string(),
                 }))
             }
             "summon" => {
@@ -377,7 +377,7 @@ impl Server {
                 let at = c.state.pos + DVec3::new(-s * 3.0, 0.5, -z * 3.0);
                 if let Some(kind) = RideKind::ALL.into_iter().filter(|r| r.stands_alone()).find(|r| p.literals.first() == Some(&r.def().name)) {
                     if !kind.fits(&self.world, at) {
-                        return Err(format!("there's no room for {} there", kind.a()));
+                        return Err(format!("not enough room for {}", kind.a()));
                     }
                     let mut ride = Ride::new(kind, at, c.yaw);
                     let burns = match kind {
@@ -396,26 +396,26 @@ impl Server {
                         *first = ItemId::by_name(burns).map(|i| ItemStack::new(i, i.def().max_stack));
                     }
                     self.add_ride(ride);
-                    return Ok(Some(format!("Here is {}", kind.a())));
+                    return Ok(Some(format!("Summoned {}", kind.a())));
                 }
                 let kind = Animal::ALL.into_iter().find(|a| p.literals.first() == Some(&a.name())).ok_or("no such animal")?;
                 self.add_animal(kind, at, false);
-                Ok(Some(format!("Here is a {}", kind.name())))
+                Ok(Some(format!("Summoned {}", kind.name())))
             }
             "aim" => {
                 let [turn, tilt, power] = ["turn", "tilt", "power"].map(|n| p.int(n).unwrap_or(0) as u16);
                 let aim = Aim { turn: turn * NOTCHES, tilt: (tilt * NOTCHES) as i16, power: power as u8 };
                 let Some(aim) = self.set_aim(ci, aim) else {
-                    return Err("you aren't at a cannon, or it's locked, or its fuse is lit".into());
+                    return Err("you need to be at a cannon that isn't locked or lit".into());
                 };
                 let way = if aim.hangs() { "down" } else { "up" };
-                Ok(Some(format!("Aimed {turn} degrees round and {tilt} {way}, at {power}% power")))
+                Ok(Some(format!("Aimed at {turn} degrees, {tilt} {way}, {power}% power")))
             }
             "goto" => {
                 let place = p.literals.first().copied().unwrap_or("home");
-                let dest = self.place_named(ci, place).ok_or("there's nothing like that nearby")?;
+                let dest = self.place_named(ci, place).ok_or("couldn't find one nearby")?;
                 self.teleport(ci, dest);
-                Ok(Some(format!("Teleported to the {place}")))
+                Ok(Some(format!("Teleported to {place}")))
             }
             "seed" => Ok(Some(format!("Seed: {}", self.meta.seed))),
             "save" => {

@@ -57,7 +57,7 @@ pub fn check(new: &Path, version: &str, running: &Path) -> Result<()> {
     run("/usr/bin/codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), new.as_ref()]).context("the app is damaged")?;
     if let Some(team) = team(running) {
         let from_us = format!("-R=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
-        run("/usr/bin/codesign", &["--verify".as_ref(), from_us.as_ref(), new.as_ref()]).context("the app isn't from the makers of this one")?;
+        run("/usr/bin/codesign", &["--verify".as_ref(), from_us.as_ref(), new.as_ref()]).context("the app isn't signed by the same developer")?;
     }
     Ok(())
 }

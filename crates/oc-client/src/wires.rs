@@ -1,14 +1,15 @@
 //! Hung wires, and what you're told of whatever electric thing you point at.
 
 use glam::{DVec3, IVec3, Vec3};
-use oc_core::blocks::{GENERATOR, INSULATOR, WATER_WHEEL, WINDMILL, SKIFF_DOCK};
+use oc_core::blocks::{INSULATOR, WATER_WHEEL, WINDMILL, SKIFF_DOCK};
 use oc_core::power::{GridReading, Idle, PartReading, Reading, watt_hours, watts};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{BlockId, ItemId, wire};
 
 use crate::fx::{ItemArt, light_at};
-use crate::gui::{self, Color};
-use crate::render::ui::UiBatch;
+use crate::card::{Bit, Card, text};
+use crate::gui;
+use crate::render::ui::icon;
 use crate::render::{BOX_BLOCK, BoxInstance, ModelBatch, ModelInstance};
 
 /// Wires further off than this aren't drawn.
@@ -116,21 +117,20 @@ impl Wires {
         }
     }
 
-    /// What to say of the thing pointed at, under the crosshair.
-    pub fn say(&self, block: BlockId) -> Option<Vec<(Color, String)>> {
+    /// How the thing pointed at is doing, and the grid it's on.
+    pub fn card(&self, block: BlockId) -> Option<Card> {
         let r = self.reading.as_ref()?;
         let name = ItemId::for_block(block.family()).map_or("", |i| i.def().display);
-        let mut lines = vec![(gui::TEXT, part_words(name, r.part, block.family()))];
+        let mut card = Card::default();
+        // A battery by itself is all there is in its grid.
+        let alone = matches!((r.part, &r.grid), (PartReading::Battery(wh), Some(g)) if (g.stored - wh).abs() < 0.5);
+        card.line(if alone { vec![text(gui::TEXT, name)] } else { part(name, r.part, block.family()) });
         match (&r.grid, turns(block)) {
             (_, true) => {}
-            (None, _) => lines.push((gui::MUTED, "Not wired to anything".into())),
-            (Some(g), _) => lines.extend(grid_words(g)),
+            (None, _) => card.line([text(gui::WARN, icon::UNPLUG), text(gui::MUTED, "Not connected")]),
+            (Some(g), _) => grid(&mut card, g),
         }
-        Some(lines)
-    }
-
-    pub fn level(&self) -> Option<f32> {
-        self.reading.as_ref()?.grid.filter(|g| g.demand > 0.0).map(|g| g.level)
+        Some(card)
     }
 }
 
@@ -139,93 +139,74 @@ fn turns(b: BlockId) -> bool {
     matches!(b, WATER_WHEEL | WINDMILL)
 }
 
-fn part_words(name: &str, part: PartReading, block: BlockId) -> String {
-    let turned = block == GENERATOR;
+fn part(name: &str, part: PartReading, block: BlockId) -> Vec<Bit> {
+    let what = |n: &str| text(gui::TEXT, n);
+    let value = |v: String| text(gui::ACCENT, v);
+    let todo = |w: &str| text(gui::WARN, w);
+    let on = |on: bool| if on { text(gui::GOOD, "On") } else { text(gui::MUTED, "Off") };
     match part {
-        PartReading::Wire => name.into(),
-        PartReading::Idle(why) => format!(
-            "{name}: {}",
-            match why {
-                Idle::Alone => "nothing turns it",
-                Idle::Still => "its wheel stands still",
-                Idle::Dry => "too little water runs past",
-                Idle::NoRoom if turned => "its windmill's sails are blocked",
-                Idle::NoRoom => "something blocks its sails",
-                Idle::NoSky if turned => "its windmill isn't under the open sky",
-                Idle::NoSky => "it isn't under the open sky",
-                Idle::Dark => "nothing till the sun is up",
-                Idle::NoFuel => "use emberstone on it",
-            }
-        ),
-        PartReading::Source { makes, most } => format!("{name}: {} of {}", watts(makes), watts(most)),
-        PartReading::Fuel { makes, left } if makes < 0.5 => format!("{name}: {} left, not needed now", watt_hours(left)),
-        PartReading::Fuel { makes, left } => format!("{name}: {}, {} left", watts(makes), watt_hours(left)),
-        PartReading::Charger { tool: None, .. } if block == SKIFF_DOCK => format!("{name}: set a hover skiff down on it"),
-        PartReading::Charger { tool: None, .. } => format!("{name}: use a drill or a saw on it"),
-        PartReading::Charger { draws, tool: Some((i, share)) } => {
-            let tool = i.def().display;
-            if share >= 1.0 { format!("{tool}: full") } else { format!("{tool}: {:.0}% full, draws {}", (share * 100.0).floor(), watts(draws)) }
+        PartReading::Wire => vec![what(name)],
+        PartReading::Idle(why) => {
+            let (i, why) = match why {
+                Idle::Alone => (icon::WARN, "Nothing turning it"),
+                Idle::Still => (icon::WARN, "Not turning"),
+                Idle::Dry => (icon::DROP, "Not enough water"),
+                Idle::NoRoom => (icon::WIND, "Blades blocked"),
+                Idle::NoSky => (icon::WIND, "Needs open sky"),
+                Idle::Dark => (icon::MOON, "No sunlight"),
+                Idle::NoFuel => (icon::FLAME, "Needs emberstone"),
+            };
+            vec![what(name), text(gui::WARN, i), todo(why)]
         }
-        PartReading::Device(w) if w < 0.05 => format!("{name}: draws nothing now"),
-        PartReading::Device(w) => format!("{name}: draws {}", watts(w)),
-        PartReading::Winch { cable: None, .. } => format!("{name}: hang a platform on it"),
-        PartReading::Winch { cable: Some(0), .. } => format!("{name}: use cable on it to let it down"),
-        PartReading::Winch { draws, cable: Some(long) } if draws < 0.5 => format!("{name}: {long} blocks of cable, draws nothing now"),
-        PartReading::Winch { draws, cable: Some(long) } => format!("{name}: {long} blocks of cable, draws {}", watts(draws)),
-        PartReading::Battery(wh) => format!("{name}: {}", watt_hours(wh)),
-        PartReading::Switch(on) | PartReading::Sensor(on) => format!("{name}: {}", if on { "on" } else { "off" }),
-        PartReading::Timer(on, hours) => format!("{name}: {}, now {}", hours.words(), if on { "on" } else { "off" }),
+        PartReading::Source { makes, most } => vec![what(name), Bit::Bar(24.0, makes / most.max(1.0), gui::ACCENT), value(watts(makes))],
+        PartReading::Fuel { makes, left } => {
+            let mut l = vec![what(name), text(gui::WARN, icon::FLAME), text(gui::TEXT, watt_hours(left))];
+            l.extend((makes >= 0.5).then(|| value(watts(makes))));
+            l
+        }
+        PartReading::Charger { tool: None, .. } => vec![what(name), text(gui::MUTED, if block == SKIFF_DOCK { "No skiff" } else { "Empty" })],
+        PartReading::Charger { draws, tool: Some((i, share)) } => {
+            let mut l = vec![what(i.def().display), Bit::Battery(share, if share >= 1.0 { gui::GOOD } else { gui::ACCENT })];
+            l.push(if share >= 1.0 { text(gui::GOOD, "Full") } else { value(format!("{:.0}%", (share * 100.0).floor())) });
+            l.extend((share < 1.0).then(|| text(gui::MUTED, watts(draws))));
+            l
+        }
+        PartReading::Device(w) if w < 0.05 => vec![what(name), text(gui::MUTED, "Idle")],
+        PartReading::Device(w) => vec![what(name), value(watts(w))],
+        PartReading::Winch { cable: None, .. } => vec![what(name), todo("Needs a platform")],
+        PartReading::Winch { cable: Some(0), .. } => vec![what(name), todo("Needs cable")],
+        PartReading::Winch { draws, cable: Some(long) } => {
+            let mut l = vec![what(name), text(gui::MUTED, format!("{long} m of cable"))];
+            l.extend((draws >= 0.5).then(|| value(watts(draws))));
+            l
+        }
+        PartReading::Battery(wh) => vec![what(name), value(watt_hours(wh))],
+        PartReading::Switch(o) | PartReading::Sensor(o) => vec![what(name), on(o)],
+        PartReading::Timer(o, hours) => vec![what(name), text(gui::MUTED, hours.words()), on(o)],
     }
 }
 
-/// A grid in a few words: what it has, what it needs, and what comes of it.
-fn grid_words(g: &GridReading) -> Vec<(Color, String)> {
-    let needs = watts(g.demand);
-    let mut lines = vec![(
-        gui::MUTED,
-        match (g.supply > 0.5, g.burnt > 0.5) {
-            (true, true) => format!("Makes {}, and {} from emberstone; needs {needs}", watts(g.supply), watts(g.burnt)),
-            (false, true) => format!("Makes {} from emberstone, needs {needs}", watts(g.burnt)),
-            _ => format!("Makes {}, needs {needs}", watts(g.supply)),
-        },
-    )];
+/// What a grid has against what it needs, and what's in its batteries.
+fn grid(card: &mut Card, g: &GridReading) {
     let short = g.level < 0.995 && g.demand > 0.0;
-    if g.capacity > 0.0 {
-        let flow = match g.charging {
-            c if c > 0.5 => format!(", {} going in", watts(c)),
-            c if c < -0.5 && short => format!(", {} coming out, their most", watts(-c)),
-            c if c < -0.5 => format!(", {} coming out", watts(-c)),
-            _ => String::new(),
-        };
-        let stored = if g.stored < 0.5 { "flat".into() } else { format!("{} of {}", watt_hours(g.stored), watt_hours(g.capacity)) };
-        lines.push((gui::MUTED, format!("Batteries: {stored}{flow}")));
-    }
+    let c = if short { gui::WARN } else { gui::GOOD };
+    let made = watts(g.supply + g.burnt);
+    let mut line = vec![text(c, icon::BOLT)];
     if g.demand > 0.0 {
-        lines.push(if short {
-            let gap = watts(g.demand * (1.0 - g.level));
-            (gui::WARN, format!("{gap} short, so everything runs at {:.0}%", (g.level * 100.0).floor()))
-        } else {
-            (gui::TEXT, "Everything runs at 100%".into())
-        });
+        line.extend([Bit::Bar(40.0, g.level, c), text(gui::TEXT, format!("{made} / {}", watts(g.demand)))]);
+        line.extend(short.then(|| text(gui::WARN, format!("{:.0}%", (g.level * 100.0).floor()))));
+    } else {
+        line.push(text(gui::TEXT, made));
     }
-    lines
-}
-
-/// The readout, under the crosshair.
-/// `below` that many lines on what's in view.
-pub fn panel(ui: &mut UiBatch, lines: &[(Color, String)], level: Option<f32>, below: usize, s: f32, w: f32, h: f32) {
-    let wide = lines.iter().map(|l| UiBatch::text_width(&l.1, s)).fold(0.0, f32::max) + 12.0 * s;
-    let high = (lines.len() as f32 * 11.0 + 6.0 + if level.is_some() { 5.0 } else { 0.0 }) * s;
-    let (x, y) = (((w - wide) / 2.0).round(), (h / 2.0 + (18.0 + 11.0 * below as f32) * s).round());
-    ui.rect(x, y, wide, high, [0, 0, 0, 120]);
-    for (i, (c, text)) in lines.iter().enumerate() {
-        let tw = UiBatch::text_width(text, s);
-        ui.label(((w - tw) / 2.0).round(), y + (4.0 + 11.0 * i as f32) * s, s, *c, text);
-    }
-    if let Some(l) = level {
-        let (bx, by, bw) = (x + 6.0 * s, y + high - 6.0 * s, wide - 12.0 * s);
-        ui.rect(bx, by, bw, 2.0 * s, [255, 255, 255, 40]);
-        ui.rect(bx, by, bw * l.clamp(0.0, 1.0), 2.0 * s, if l >= 0.995 { gui::ACCENT } else { gui::WARN });
+    card.line(line);
+    if g.capacity > 0.0 {
+        let left = g.stored / g.capacity;
+        let mut line = vec![Bit::Battery(left, if left < 0.15 { gui::WARN } else { gui::GOOD }), text(gui::TEXT, watt_hours(g.stored))];
+        if g.charging.abs() > 0.5 {
+            let (i, c) = if g.charging > 0.0 { (icon::UP, gui::GOOD) } else { (icon::DOWN, gui::WARN) };
+            line.push(text(c, format!("{i} {}", watts(g.charging.abs()))));
+        }
+        card.line(line);
     }
 }
 
@@ -279,24 +260,23 @@ mod tests {
     }
 
     #[test]
-    fn the_readout_explains_a_grid_that_falls_short() {
+    fn the_readout_shows_a_grid_that_falls_short() {
         let mut w = Wires::default();
         assert!(w.point(Some((IVec3::ONE, oc_core::blocks::PUMP))) && !w.point(Some((IVec3::ONE, oc_core::blocks::PUMP))));
         let grid = GridReading { supply: 100.0, burnt: 0.0, demand: 110.0, level: 100.0 / 110.0, stored: 0.0, capacity: 600.0, charging: 0.0 };
         w.told(Reading { pos: IVec3::ZERO, part: PartReading::Wire, grid: None });
-        assert!(w.say(oc_core::blocks::PUMP).is_none(), "that was about something else");
-        w.told(Reading { pos: IVec3::ONE, part: PartReading::Device(45.45), grid: Some(grid) });
-        let text: Vec<String> = w.say(oc_core::blocks::PUMP).unwrap().into_iter().map(|l| l.1).collect();
-        assert_eq!(text, ["Pump: draws 45 W", "Makes 100 W, needs 110 W", "Batteries: flat", "10 W short, so everything runs at 90%"]);
-        // A lift on a small battery, and with a generator there as well.
-        let mut say = |grid| {
-            w.told(Reading { pos: IVec3::ONE, part: PartReading::Device(0.0), grid: Some(grid) });
-            w.say(oc_core::blocks::PUMP).unwrap().into_iter().skip(1).map(|l| l.1).collect::<Vec<_>>()
+        assert!(w.card(oc_core::blocks::PUMP).is_none(), "that was about something else");
+        let mut say = |part, grid| {
+            w.told(Reading { pos: IVec3::ONE, part, grid });
+            w.card(oc_core::blocks::PUMP).unwrap().words()
         };
+        assert_eq!(say(PartReading::Device(45.45), Some(grid)), ["Pump 45 W", "100 W / 110 W 90%", "0 Wh"]);
+        assert_eq!(say(PartReading::Device(0.0), None), ["Pump Idle", "Not connected"]);
+        // A lift on a small battery, and with a generator there as well.
         let small = GridReading { supply: 100.0, demand: 1000.0, level: 0.3, stored: 412.0, charging: -200.0, ..grid };
-        assert_eq!(say(small), ["Makes 100 W, needs 1 kW", "Batteries: 412 Wh of 600 Wh, 200 W coming out, their most", "700 W short, so everything runs at 30%"]);
+        assert_eq!(say(PartReading::Device(300.0), Some(small)), ["Pump 300 W", "100 W / 1 kW 30%", "412 Wh 200 W"]);
         let hot = GridReading { burnt: 900.0, level: 1.0, charging: 0.0, stored: 6200.0, capacity: 6600.0, ..small };
-        assert_eq!(say(hot), ["Makes 100 W, and 900 W from emberstone; needs 1 kW", "Batteries: 6.2 kWh of 6.6 kWh", "Everything runs at 100%"]);
-        assert!(w.point(None) && w.say(oc_core::blocks::PUMP).is_none());
+        assert_eq!(say(PartReading::Device(1000.0), Some(hot)), ["Pump 1 kW", "1 kW / 1 kW", "6.2 kWh"]);
+        assert!(w.point(None) && w.card(oc_core::blocks::PUMP).is_none());
     }
 }

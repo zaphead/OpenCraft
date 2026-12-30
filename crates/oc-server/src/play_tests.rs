@@ -1108,7 +1108,7 @@ fn no_flame_lasts_in_bad_air_and_it_fills_what_you_dig() {
     g.s.handle_use(0, g.seq, torch);
     let news = g.tick(3);
     assert_eq!(g.block(torch), TORCH_OUT);
-    assert!(news.iter().any(|m| matches!(m, ServerMsg::Chat { text, .. } if text.contains("bad air"))));
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::Chat { text, .. } if text.contains("too bad for a fire"))));
     // Creative builders' lights go out too, lanterns as well.
     g.s.set_blocks(&[(c + IVec3::new(-2, 0, 2), LANTERN)]);
     g.tick(3);

@@ -21,7 +21,6 @@ use oc_worldgen::islands::{ISLAND_Y, Islands, Kind};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::guide::{Mark, Place};
 use crate::mesher::{self, BlockTable, MeshData};
 
 /// How far off land is made. The haze has taken it by then.
@@ -72,8 +71,6 @@ pub struct FarIsle {
     pub middle: DVec3,
     pub radius: f64,
     pub kind: Kind,
-    /// Not just an islet.
-    pub great: bool,
 }
 
 /// Rising air.
@@ -95,8 +92,6 @@ pub struct FarLand {
     /// Steam from the vents of the stony world.
     pub steam: Vec<FarDraft>,
     pub isles: Vec<FarIsle>,
-    /// The landmarks of the first island.
-    pub marks: Vec<Mark>,
 }
 
 /// A chunk of far land.
@@ -424,11 +419,11 @@ impl Maker {
                 self.islands.falls(&isle).map(|(c, w)| FarFall { top: (c - origin).as_vec3(), half_width: w as f32 }),
             );
             let middle = DVec3::new(isle.center.x, isle.base as f64, isle.center.y);
-            out.isles.push(FarIsle { middle, radius: isle.radius, kind: isle.kind, great: isle.great });
+            out.isles.push(FarIsle { middle, radius: isle.radius, kind: isle.kind });
         }
         for isle in &self.old.isles {
             let kind = Kind::named(&isle.kind).filter(|_| (isle.middle - origin).with_y(0.0).length() - isle.radius < range);
-            out.isles.extend(kind.map(|kind| FarIsle { middle: isle.middle, radius: isle.radius, kind, great: isle.great }));
+            out.isles.extend(kind.map(|kind| FarIsle { middle: isle.middle, radius: isle.radius, kind }));
         }
         out.drafts = self
             .islands
@@ -443,12 +438,6 @@ impl Maker {
             .iter()
             .map(|p| FarDraft { foot: (*p - origin).as_vec3(), tall: 26.0 + (p.x * 7.3 + p.z * 3.1).rem_euclid(18.0) as f32 })
             .collect();
-        let l = &self.islands.layout;
-        let [mill, orchard, lighthouse] = self.old.home.unwrap_or([l.mill, l.orchard, l.lighthouse]);
-        out.marks = [(Place::Mill, mill), (Place::Orchard, orchard), (Place::Lighthouse, lighthouse)]
-            .map(|(place, at)| Mark { place, pos: at.as_dvec3() + 0.5 })
-            .to_vec();
-        out.marks.push(Mark { place: Place::Home, pos: DVec3::new(0.0, ISLAND_Y as f64, 0.0) });
         out
     }
 }

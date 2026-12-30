@@ -76,7 +76,7 @@ impl Host {
             s.listen(64)?;
             Ok(s.into())
         };
-        let v4 = listen(false, port).with_context(|| format!("port {port} can't be used: is another server running?"))?;
+        let v4 = listen(false, port).with_context(|| format!("port {port} is already in use. Is another server running?"))?;
         let port = v4.local_addr()?.port();
         // Not every computer has the newer kind of address.
         let v6 = listen(true, port).inspect_err(|e| tracing::warn!("no IPv6: {e}")).ok();

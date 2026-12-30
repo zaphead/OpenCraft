@@ -11,6 +11,7 @@ use oc_protocol::{NOTHING, SURVEY, Survey};
 use oc_worldgen::islands::sketch::Layer;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::card::metres;
 use crate::gui::{self, Color};
 use crate::render::ui::UiBatch;
 
@@ -250,12 +251,12 @@ impl Chart {
     }
 
     /// Draws the map at the right of the screen, with a shot that ends after
-    /// `step`, and its ring in `ring`. `keys` zoom it in and out.
-    pub fn show(&self, ui: &mut UiBatch, (path, step): (Path, u32), ring: Color, surveys: &[Survey], keys: &[String; 2], (s, w, h): (f32, f32, f32)) {
+    /// `step`, and its ring in `ring`.
+    pub fn show(&self, ui: &mut UiBatch, (path, step): (Path, u32), ring: Color, surveys: &[Survey], (s, w, h): (f32, f32, f32)) {
         let (Some((_, at)), Some((land, cell, first))) = (self.at, self.shows) else { return };
         let side = (FRAME * s).round();
         let (x0, y0) = ((w - side - 10.0 * s).round(), ((h - side) / 2.0).round());
-        ui.rect(x0 - 2.0 * s, y0 - 2.0 * s, side + 4.0 * s, side + 4.0 * s, [0, 0, 0, 150]);
+        gui::board(ui, gui::Rect::new(x0 - 3.0 * s, y0 - 3.0 * s, side + 6.0 * s, side + 6.0 * s), s);
         let corner = at - self.across / 2.0;
         let on = |p: DVec2| ((p - (first * CHUNK_SIZE * cell).as_dvec2()) / (SIDE * cell) as f64).as_vec2().to_array();
         ui.chart(x0, y0, side, side, on(corner), on(corner + self.across));
@@ -294,12 +295,16 @@ impl Chart {
         for (dx, dy, wide, high) in [(0, -4, 5, 1), (0, 4, 5, 1), (-4, 0, 1, 5), (4, 0, 1, 5), (-3, -3, 1, 1), (3, -3, 1, 1), (-3, 3, 1, 1), (3, 3, 1, 1), (0, 0, 1, 1)] {
             put((x + dx as f32 * dot, y + dy as f32 * dot), wide as f32, high as f32, ring);
         }
-        ui.label(x0 + (side - 8.0 * s) / 2.0, y0 + 2.0 * s, s, gui::MUTED, "N");
-        let small = s * 0.75;
-        let y = y0 + side + 5.0 * s;
-        let across = format!("{} blocks", CELLS[self.zoom] * ACROSS);
-        ui.label(x0, y, small, gui::MUTED, &format!("{} {}: zoom", keys[0], keys[1]));
-        ui.label(x0 + side - UiBatch::text_width(&across, small), y, small, gui::MUTED, &across);
+        ui.label((x0 + (side - 5.0 * s) / 2.0).round(), y0 + 2.0 * s, s, gui::WARN, "N");
+        // A ruler: a quarter of the way across.
+        let far = CELLS[self.zoom] * ACROSS / 4;
+        let (long, y) = ((side * far as f32 / self.across as f32).round(), y0 + side - 5.0 * s);
+        for (off, c) in [(s, [0, 0, 0, 160]), (0.0, gui::WHITE)] {
+            for (dx, dy, wide, high) in [(0.0, 0.0, long, s), (0.0, -2.0 * s, s, 2.0 * s), (long - s, -2.0 * s, s, 2.0 * s)] {
+                ui.rect(x0 + 4.0 * s + dx + off, y + dy + off, wide, high, c);
+            }
+        }
+        ui.label(x0 + 4.0 * s, y - 11.0 * s, s, gui::WHITE, &metres(far as f64));
     }
 }
 

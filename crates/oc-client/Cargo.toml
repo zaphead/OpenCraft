@@ -28,12 +28,12 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 png.workspace = true
-font8x8.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 arboard = { version = "3", default-features = false }
+cpal = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

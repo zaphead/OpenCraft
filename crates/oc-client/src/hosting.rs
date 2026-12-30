@@ -105,7 +105,7 @@ impl Hosting {
         // The world opens in this version: there's no going back now.
         let _ = std::fs::remove_file(note(&req.dir));
         if let Some(v) = undone {
-            me.tell(&format!("Version {v} didn't work here, so this is {VERSION} again, with the world as it was before"));
+            me.tell(&format!("Version {v} didn't start, so the server is back on {VERSION}. The world was restored."));
         }
         Ok(me)
     }
@@ -119,9 +119,9 @@ impl Hosting {
             Ok(h) => (self.host, self.shut) = (Some(h), None),
             Err(e) => {
                 tracing::error!("opening to players: {e:#}");
-                self.shut = Some(format!("Nobody can join: {}", e.root_cause()));
+                self.shut = Some(format!("No one can join: {}", e.root_cause()));
                 if e.to_string().contains("port") {
-                    self.shut = Some(format!("Nobody can join: port {port} is taken. Is another server running? If not, choose another port."));
+                    self.shut = Some(format!("Port {port} is already in use, so no one can join. Pick another one."));
                 }
             }
         }
@@ -167,7 +167,7 @@ impl Hosting {
         let Some(news) = updater.news() else { return false };
         let by_itself = self.door.access.rules().update_when_empty && updater.stuck().is_none();
         if self.told_of.as_ref() != Some(&news.version) {
-            let what = if by_itself { "The server will change to it once nobody is on" } else { "Update whenever it suits you" };
+            let what = if by_itself { "The server will update when it's empty" } else { "Update when you're ready" };
             self.tell(&format!("OpenCraft {} is out. {what}.", news.version));
             self.told_of = Some(news.version);
         }
@@ -190,12 +190,12 @@ impl Hosting {
 
     /// Puts the world back to a backup and opens it again.
     pub fn go_back(mut self, backup: &str) -> Result<Self> {
-        self.stop("The server is going back to a backup. Try again in a minute.");
+        self.stop("The server is restoring a backup. Try again in a minute.");
         let done = backups::restore(&self.dir, backup);
         let me = Self::open(&self.again(), self.threads)?;
         match done {
-            Ok(()) => me.tell(&format!("The world is as it was in the backup {backup}. How it was until now is kept beside the backups.")),
-            Err(e) => me.tell(&format!("Couldn't go back to the backup: {e:#}")),
+            Ok(()) => me.tell(&format!("Restored {backup}. The previous world was saved next to the backups.")),
+            Err(e) => me.tell(&format!("Couldn't restore the backup: {e:#}")),
         }
         Ok(me)
     }
@@ -266,7 +266,7 @@ mod tests {
         let before = std::fs::read(&level).unwrap();
         std::fs::write(&level, "{ \"format\": 1000 }").unwrap();
         let h = open(&req);
-        assert!(said(&h).contains("99.0.0 didn't work"), "{}", said(&h));
+        assert!(said(&h).contains("99.0.0 didn't start"), "{}", said(&h));
         drop(h);
         assert_eq!(oc_server::storage::read_level_meta(&req.dir).unwrap().seed, 7);
         assert!(!before.is_empty() && !note(&req.dir).exists());
@@ -293,7 +293,7 @@ mod tests {
         drop(open(&req));
         let name = backups::back_up(&req.dir).unwrap();
         let h = open(&req).go_back(&name).unwrap();
-        assert!(said(&h).contains("as it was"), "{}", said(&h));
+        assert!(said(&h).contains("Restored"), "{}", said(&h));
         let h = h.go_back("no such thing").unwrap();
         assert!(said(&h).contains("Couldn't"), "{}", said(&h));
     }

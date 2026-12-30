@@ -39,12 +39,12 @@ impl FromStr for Invite {
 
     fn from_str(s: &str) -> Result<Self, String> {
         let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        let (place, key) = s.rsplit_once('/').ok_or("That isn't a whole invite: the part after the slash is missing")?;
+        let (place, key) = s.rsplit_once('/').ok_or("This invite is incomplete. Copy the whole thing and try again.")?;
         let mut bits = 0u32;
         let mut n = 0;
         let mut bytes = Vec::new();
         for c in key.bytes() {
-            let d = DIGITS.iter().position(|d| *d == c).ok_or("That isn't an invite: the part after the slash has something odd in it")?;
+            let d = DIGITS.iter().position(|d| *d == c).ok_or("This doesn't look like a valid invite. Copy it again and retry.")?;
             bits = bits << 6 | d as u32;
             n += 6;
             if n >= 8 {
@@ -52,14 +52,14 @@ impl FromStr for Invite {
                 bytes.push((bits >> n) as u8);
             }
         }
-        let key: Key = bytes.try_into().map_err(|_| "That isn't a whole invite: some of its end is missing")?;
+        let key: Key = bytes.try_into().map_err(|_| "This invite is incomplete. Copy the whole thing and try again.")?;
         let (host, port) = match place.strip_prefix('[').and_then(|p| p.split_once(']')) {
             Some((host, rest)) => (host, rest.strip_prefix(':')),
             None => place.split_once(':').map_or((place, None), |(h, p)| (h, Some(p))),
         };
-        let port = port.map_or(Ok(DEFAULT_PORT), |p| p.parse().map_err(|_| "The port in that invite isn't a number"))?;
+        let port = port.map_or(Ok(DEFAULT_PORT), |p| p.parse().map_err(|_| "This invite has an invalid port."))?;
         if host.is_empty() {
-            return Err("That invite doesn't say where the server is".into());
+            return Err("This invite is missing the server's address.".into());
         }
         Ok(Self { host: host.to_string(), port, key })
     }

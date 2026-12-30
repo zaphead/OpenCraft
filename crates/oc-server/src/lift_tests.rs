@@ -265,11 +265,11 @@ fn it_wont_run_with_something_in_its_shaft_and_shows_where() {
         }
         news
     };
-    assert!(told(&ask(&mut g), "no cable") && !body(&g, id).2);
+    assert!(told(&ask(&mut g), "No cable") && !body(&g, id).2);
     // Two pieces reach 32 blocks below the winch, into thin air.
     g.hold("cable", 2);
     g.s.handle_use(0, 1, winch);
-    assert!(told(&ask(&mut g), "ends in mid-air"));
+    assert!(told(&ask(&mut g), "Not enough cable"));
     ride(&mut g, id);
     assert_eq!(body(&g, id).0 as i32, winch.y - 32);
     g.s.handle_use(0, 1, winch);
@@ -279,7 +279,7 @@ fn it_wont_run_with_something_in_its_shaft_and_shows_where() {
     let block = IVec3::new(winch.x + 1, winch.y - 40, winch.z - 1);
     g.s.set_blocks(&[(block, LOG)]);
     let news = ask(&mut g);
-    assert!(told(&news, "blocked 40 blocks below the winch, by this: Log"), "{news:?}");
+    assert!(told(&news, "blocked by Log, 40 blocks below the winch"), "{news:?}");
     assert!(news.iter().any(|m| matches!(m, ServerMsg::InTheWay(p) if *p == block)));
     assert_eq!(body(&g, id), (y as f64, 0.0, false));
     // Taken away, it runs; put back while it's under way, it stops short,
@@ -360,7 +360,7 @@ fn it_comes_when_called_and_goes_back_into_a_pack() {
         g.mode(GameMode::Survival);
         g.press(1, 0, 0.0, 0)
     };
-    assert!(told(&news, "somebody on it") && told(&news, "hangs from it") && g.s.rides.contains_key(&id), "{:?}", said(&news));
+    assert!(told(&news, "still on it") && told(&news, "hanging from it") && g.s.rides.contains_key(&id), "{:?}", said(&news));
     // From beside it, it comes apart into all that went into it.
     g.go(winch.as_dvec3() + DVec3::new(3.5, -4.0, 0.5));
     g.s.strike_ride(0, id);

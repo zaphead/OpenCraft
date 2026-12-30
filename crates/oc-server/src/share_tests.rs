@@ -114,7 +114,7 @@ fn owners_send_people_away() {
     w.tick(1);
     ann.says(&mut w, "kick bob");
     assert_eq!(w.names(), ["Ann"]);
-    assert!(bob.goodbye().unwrap().contains("join again"));
+    assert!(bob.goodbye().unwrap().contains("rejoin"));
     let mut bob = w.join("Bob", [2; 32]);
     ann.says(&mut w, "ban Bob");
     assert!(bob.goodbye().unwrap().contains("banned"));
@@ -216,13 +216,13 @@ fn backups_are_whole_worlds() {
     let said = loop {
         w.tick(1);
         let news = w.door.board.news(0).1;
-        if let Some(n) = news.iter().find(|n| n.1.contains("acked")) {
+        if let Some(n) = news.iter().find(|n| n.1.contains("Backup")) {
             break n.clone();
         }
         assert!(Instant::now() < until, "no word of it");
         std::thread::sleep(Duration::from_millis(5));
     };
-    let name = said.1.strip_prefix("Backed the world up: ").expect("it worked");
+    let name = said.1.strip_prefix("Backup saved: ").expect("it worked");
     let copy = w.dir.path().join("Home/backups").join(name);
     let meta = crate::storage::read_level_meta(&copy).unwrap();
     assert!(meta.players.contains_key("Ann"));

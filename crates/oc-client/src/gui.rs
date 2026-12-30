@@ -1,6 +1,10 @@
 //! A small immediate-mode widget toolkit on top of [`UiBatch`]: buttons,
 //! sliders, text fields and labels, laid out in GUI units (one unit is
 //! `scale` physical pixels; the font is 8 units tall).
+//!
+//! Everything looks like a thing you could touch: buttons and keys stand up
+//! on a lip and go down when pressed, slots and grooves are sunk, and boards
+//! have an edge that catches the light.
 
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -8,16 +12,32 @@ use std::time::Instant;
 use winit::keyboard::KeyCode;
 
 use crate::input::Input;
-use crate::render::ui::{GLYPH, UiBatch};
+use crate::render::ui::{UiBatch, icon};
+use crate::settings::Binding;
+use crate::sound::{Sfx, play, play_at};
 
 pub type Color = [u8; 4];
 
-pub const WHITE: Color = [255, 255, 255, 255];
-pub const TEXT: Color = [236, 238, 242, 255];
-pub const MUTED: Color = [188, 196, 210, 255];
-pub const ACCENT: Color = [110, 170, 255, 255];
-pub const WARN: Color = [255, 196, 90, 255];
-pub const ERROR: Color = [255, 110, 100, 255];
+pub const WHITE: Color = [255, 252, 244, 255];
+pub const TEXT: Color = [240, 233, 218, 255];
+pub const MUTED: Color = [176, 167, 156, 255];
+pub const FAINT: Color = [122, 114, 110, 255];
+pub const ACCENT: Color = [134, 200, 190, 255];
+pub const GOOD: Color = [156, 204, 124, 255];
+pub const WARN: Color = [244, 192, 98, 255];
+pub const ERROR: Color = [236, 116, 98, 255];
+/// The dark line round things, and the bottom of what's sunk.
+const INK: Color = [24, 21, 26, 255];
+const WELL: Color = [38, 34, 41, 255];
+/// The front of a button, and the lip it stands on.
+const FACE: Color = [94, 86, 96, 255];
+const LIP: Color = [54, 48, 58, 255];
+/// Behind anything that lies over the world.
+pub const SHADE: Color = [22, 19, 24, 150];
+
+fn mix(c: Color, to: Color, t: f32) -> Color {
+    std::array::from_fn(|i| if i == 3 { c[3] } else { (c[i] as f32 + (to[i] as f32 - c[i] as f32) * t).round() as u8 })
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Rect {
@@ -37,11 +57,122 @@ impl Rect {
     pub fn center_x(&self) -> f32 {
         self.x + self.w / 2.0
     }
+    /// Smaller by `by` all round.
+    pub fn inset(&self, by: f32) -> Self {
+        Self::new(self.x + by, self.y + by, self.w - 2.0 * by, self.h - 2.0 * by)
+    }
     /// Splits horizontally into two halves with `gap` between.
     pub fn split_h(&self, gap: f32) -> (Rect, Rect) {
         let w = (self.w - gap) / 2.0;
         (Rect::new(self.x, self.y, w, self.h), Rect::new(self.x + w + gap, self.y, w, self.h))
     }
+}
+
+// ----------------------------------------------------------------------------
+// Surfaces
+// ----------------------------------------------------------------------------
+
+/// A rectangle with its corners taken off.
+pub fn soft(ui: &mut UiBatch, r: Rect, s: f32, c: Color) {
+    ui.rect(r.x + s, r.y, r.w - 2.0 * s, s, c);
+    ui.rect(r.x, r.y + s, r.w, r.h - 2.0 * s, c);
+    ui.rect(r.x + s, r.y + r.h - s, r.w - 2.0 * s, s, c);
+}
+
+/// A dark patch to read things on, over the world. `fade` goes from 0 to 1.
+pub fn plate(ui: &mut UiBatch, r: Rect, s: f32, fade: f32) {
+    soft(ui, r, s, [SHADE[0], SHADE[1], SHADE[2], (SHADE[3] as f32 * fade) as u8]);
+}
+
+/// A solid board that things lie on.
+pub fn board(ui: &mut UiBatch, r: Rect, s: f32) {
+    soft(ui, Rect::new(r.x - s, r.y + s, r.w + 2.0 * s, r.h + 2.0 * s), s, [0, 0, 0, 70]);
+    soft(ui, Rect::new(r.x - s, r.y - s, r.w + 2.0 * s, r.h + 2.0 * s), s, INK);
+    ui.gradient(r.x, r.y, r.w, r.h, [80, 73, 82, 255], [62, 56, 65, 255]);
+    ui.rect(r.x, r.y, r.w, s, [255, 240, 220, 46]);
+    ui.rect(r.x, r.y + r.h - s, r.w, s, [0, 0, 0, 60]);
+}
+
+/// A tab that stands up from the top of a board.
+pub fn tab(ui: &mut UiBatch, r: Rect, s: f32, active: bool) {
+    let c = if active { [80, 73, 82, 255] } else { [52, 47, 55, 255] };
+    ui.rect(r.x + s, r.y, r.w - 2.0 * s, s, INK);
+    ui.rect(r.x, r.y + s, r.w, r.h - s, INK);
+    ui.rect(r.x + s, r.y + s, r.w - 2.0 * s, r.h - s, c);
+    ui.rect(r.x + s, r.y + s, r.w - 2.0 * s, s, [255, 240, 220, if active { 46 } else { 20 }]);
+}
+
+/// A button too small for a label of its own.
+pub fn small_button(ui: &mut UiBatch, r: Rect, s: f32, over: bool) {
+    raised(ui, r, s, if over { [112, 102, 114, 255] } else { [84, 76, 86, 255] }, INK, 0.0);
+}
+
+/// Something sunk into a board.
+pub fn well(ui: &mut UiBatch, r: Rect, s: f32) {
+    ui.rect(r.x, r.y, r.w, r.h, WELL);
+    ui.rect(r.x, r.y, r.w, s, INK);
+    ui.rect(r.x, r.y + s, s, r.h - s, INK);
+    ui.rect(r.x + s, r.y + r.h - s, r.w - s, s, [255, 240, 220, 30]);
+}
+
+/// Something raised that can be pressed: `down` is how far it's gone in, in
+/// units, of the two it stands up by. Returns where its front is.
+fn raised(ui: &mut UiBatch, r: Rect, s: f32, face: Color, edge: Color, down: f32) -> Rect {
+    let lip = 2.0;
+    soft(ui, r, s, edge);
+    let front = Rect::new(r.x + s, r.y + (1.0 + down) * s, r.w - 2.0 * s, r.h - (2.0 + lip) * s);
+    let under = (lip - down).max(0.0);
+    ui.rect(front.x, front.y + front.h, front.w, under * s, mix(face, INK, 0.5));
+    ui.gradient(front.x, front.y, front.w, front.h, mix(face, WHITE, 0.08), face);
+    ui.rect(front.x, front.y, front.w, s, [255, 244, 226, if down > 0.0 { 26 } else { 62 }]);
+    front
+}
+
+/// A bar filled to `t`, sunk into what's behind it.
+pub fn bar(ui: &mut UiBatch, r: Rect, s: f32, t: f32, c: Color) {
+    ui.rect(r.x, r.y, r.w, r.h, [0, 0, 0, 130]);
+    let long = ((r.w - 2.0 * s) * t.clamp(0.0, 1.0)).round();
+    ui.rect(r.x + s, r.y + s, long, r.h - 2.0 * s, c);
+    ui.rect(r.x + s, r.y + s, long, s, [255, 255, 255, 50]);
+}
+
+/// The bar beside a list: how far down it is, and how much of it shows.
+pub fn scroll_bar(ui: &mut UiBatch, r: Rect, s: f32, at: f32, shown: f32) {
+    ui.rect(r.x, r.y, r.w, r.h, INK);
+    let high = (r.h * shown).max(8.0 * s).round();
+    let y = (r.y + (r.h - high) * at.clamp(0.0, 1.0)).round();
+    ui.rect(r.x, y, r.w, high, [150, 140, 134, 255]);
+    ui.rect(r.x, y, r.w, s, [255, 244, 226, 70]);
+}
+
+/// What's drawn on a key, or a picture of a mouse.
+pub fn key_text(b: Binding) -> String {
+    match b {
+        Binding::Mouse(0) => icon::CLICK.into(),
+        Binding::Mouse(1) => icon::USE.into(),
+        Binding::Mouse(2) => icon::PICK.into(),
+        b => b.short(),
+    }
+}
+
+/// How tall a key is drawn.
+pub const KEY_H: f32 = 13.0;
+
+pub fn key_width(text: &str, s: f32) -> f32 {
+    if text.chars().all(|c| c as u32 >= icon::FIRST) { UiBatch::text_width(text, s) + 2.0 * s } else { (UiBatch::text_width(text, s) + 8.0 * s).max(12.0 * s) }
+}
+
+/// Draws a key of the keyboard, or a mouse as it is. Returns how wide it is.
+pub fn key(ui: &mut UiBatch, x: f32, y: f32, s: f32, text: &str) -> f32 {
+    let w = key_width(text, s);
+    let tw = UiBatch::text_width(text, s);
+    if text.chars().all(|c| c as u32 >= icon::FIRST) {
+        ui.label(x + s, y + 2.0 * s, s, TEXT, text);
+    } else {
+        let front = raised(ui, Rect::new(x, y, w, KEY_H * s), s, [226, 217, 200, 255], INK, 0.0);
+        ui.text((front.x + (front.w - tw) / 2.0).round(), front.y + s, s, [58, 50, 58, 255], text);
+    }
+    w
 }
 
 // ----------------------------------------------------------------------------
@@ -69,6 +200,20 @@ impl TextEdit {
 
     pub fn set(&mut self, text: &str) {
         *self = Self::new(text, self.max);
+    }
+
+    /// What of it to show in so much room, at scale 1, for the caret to be in
+    /// sight, and where that begins.
+    pub fn window(&self, wide: f32) -> (usize, &str) {
+        let first = (0..=self.caret).find(|i| self.width(*i, self.caret) <= wide).unwrap_or(self.caret);
+        let end = (self.caret..=self.text.len()).rev().find(|i| self.width(first, *i) <= wide + 1.0).unwrap_or(self.caret);
+        (first, &self.text[first..end])
+    }
+
+    /// How far it is from one letter to the start of another, at scale 1.
+    pub fn width(&self, from: usize, to: usize) -> f32 {
+        // One more for the gap after the last.
+        if to > from { UiBatch::text_width(&self.text[from..to], 1.0) + 1.0 } else { 0.0 }
     }
 
     pub fn clear(&mut self) {
@@ -219,12 +364,17 @@ pub struct GuiState {
     /// Text field receiving keystrokes.
     focus: Option<u64>,
     focus_changed: Instant,
+    /// What the mouse was over last frame, and is over in this one.
+    hot: Option<u64>,
+    next_hot: Option<u64>,
+    /// A button was pressed that hasn't come up yet.
+    down: bool,
     pub clipboard: Clipboard,
 }
 
 impl Default for GuiState {
     fn default() -> Self {
-        Self { active: None, focus: None, focus_changed: Instant::now(), clipboard: Clipboard::default() }
+        Self { active: None, focus: None, focus_changed: Instant::now(), hot: None, next_hot: None, down: false, clipboard: Clipboard::default() }
     }
 }
 
@@ -265,7 +415,20 @@ pub struct Gui<'a> {
 
 impl<'a> Gui<'a> {
     pub fn new(batch: &'a mut UiBatch, input: &'a Input, state: &'a mut GuiState, scale: f32, w: f32, h: f32) -> Self {
+        state.hot = state.next_hot.take();
+        if state.down && !input.mouse_held[0] {
+            state.down = false;
+            play(Sfx::Release);
+        }
         Self { batch, input, state, s: scale, w, h }
+    }
+
+    /// Notes that the mouse is over something that can be pressed.
+    fn over(&mut self, id: u64) {
+        if self.state.hot != Some(id) && self.state.next_hot != Some(id) {
+            play(Sfx::Hover);
+        }
+        self.state.next_hot = Some(id);
     }
 
     pub fn hovered(&self, r: Rect) -> bool {
@@ -279,10 +442,6 @@ impl<'a> Gui<'a> {
     /// Text width in pixels at `size` × the base font size.
     pub fn text_w(&self, t: &str, size: f32) -> f32 {
         UiBatch::text_width(t, self.s * size)
-    }
-
-    pub fn line_h(&self) -> f32 {
-        GLYPH * self.s
     }
 
     pub fn label(&mut self, x: f32, y: f32, t: &str, color: Color, size: f32) {
@@ -299,34 +458,39 @@ impl<'a> Gui<'a> {
         if self.text_w(t, size) <= max_w {
             return t.to_string();
         }
-        let glyph = GLYPH * self.s * size;
-        let n = ((max_w / glyph) as usize).saturating_sub(3);
-        format!("{}...", &t[..n.min(t.len())])
+        let mut short = t.to_string();
+        while !short.is_empty() && self.text_w(&format!("{short}..."), size) > max_w {
+            short.pop();
+        }
+        short + "..."
     }
 
+    /// Where a list or the like goes.
     pub fn panel(&mut self, r: Rect) {
         let s = self.s;
-        self.batch.rect(r.x, r.y, r.w, r.h, [12, 14, 20, 215]);
-        self.batch.outline(r.x, r.y, r.w, r.h, s.max(1.0), [255, 255, 255, 28]);
+        soft(self.batch, r, s, INK);
+        let r = r.inset(s);
+        self.batch.rect(r.x, r.y, r.w, r.h, [44, 40, 47, 236]);
+        self.batch.rect(r.x, r.y, r.w, s, [0, 0, 0, 80]);
     }
 
     /// The background of a row in a list. Returns whether the mouse is on it.
     pub fn row(&mut self, r: Rect, selected: bool) -> bool {
         let hover = self.hovered(r);
-        if selected || hover {
-            self.batch.rect(r.x, r.y, r.w, r.h, if selected { [44, 62, 96, 230] } else { [255, 255, 255, 18] });
+        if hover {
+            self.over(hash(&format!("row {} {}", r.x, r.y)));
+            if self.input.mouse_pressed[0] {
+                play(Sfx::Tick);
+            }
         }
         if selected {
-            self.batch.outline(r.x, r.y, r.w, r.h, self.s, [150, 190, 255, 255]);
+            soft(self.batch, r, self.s, ACCENT);
+            let r = r.inset(self.s);
+            self.batch.rect(r.x, r.y, r.w, r.h, [66, 84, 84, 255]);
+        } else if hover {
+            soft(self.batch, r, self.s, [255, 244, 226, 22]);
         }
         hover
-    }
-
-    fn frame(&mut self, r: Rect, fill: Color, border: Color) {
-        let s = self.s;
-        self.batch.rect(r.x, r.y, r.w, r.h, border);
-        self.batch.rect(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s, fill);
-        self.batch.rect(r.x + s, r.y + s, r.w - 2.0 * s, s, [255, 255, 255, 26]);
     }
 
     pub fn button(&mut self, id: &str, r: Rect, label: &str) -> bool {
@@ -334,50 +498,107 @@ impl<'a> Gui<'a> {
     }
 
     pub fn button_ex(&mut self, id: &str, r: Rect, label: &str, enabled: bool) -> bool {
-        let _ = id;
-        let hover = enabled && self.hovered(r);
-        let pressed = hover && self.input.mouse_held[0];
-        let fill = if !enabled {
-            [34, 36, 42, 200]
-        } else if pressed {
-            [40, 52, 74, 245]
-        } else if hover {
-            [62, 84, 120, 245]
-        } else {
-            [42, 46, 56, 238]
-        };
-        let border = if hover { [150, 190, 255, 255] } else { [8, 9, 12, 255] };
-        self.frame(r, fill, border);
-        let color = if enabled { TEXT } else { [110, 114, 122, 255] };
-        let text = self.fit(label, 1.0, r.w - 6.0 * self.s);
-        let ty = r.y + (r.h - self.line_h()) / 2.0;
-        self.label_centered(r.center_x(), ty, &text, color, 1.0);
-        enabled && self.clicked(r)
+        self.press(id, r, enabled, FACE, |g, front| {
+            let text = g.fit(label, 1.0, front.w - 4.0 * g.s);
+            let y = g.middle(front);
+            let x = (front.center_x() - g.text_w(&text, 1.0) / 2.0).round();
+            g.label(x, y, &text, if enabled { TEXT } else { FAINT }, 1.0);
+        })
     }
 
-    /// A button showing `label: ON/OFF` that flips `value`.
-    pub fn toggle(&mut self, id: &str, r: Rect, label: &str, value: &mut bool) -> bool {
-        let text = format!("{label}: {}", if *value { "On" } else { "Off" });
-        if self.button(id, r, &text) {
-            *value = !*value;
-            true
-        } else {
-            false
+    /// The button most people are here for.
+    pub fn main_button(&mut self, id: &str, r: Rect, label: &str, enabled: bool) -> bool {
+        self.press(id, r, enabled, [78, 128, 120, 255], |g, front| {
+            let text = g.fit(label, 1.0, front.w - 4.0 * g.s);
+            let y = g.middle(front);
+            let x = (front.center_x() - g.text_w(&text, 1.0) / 2.0).round();
+            g.label(x, y, &text, if enabled { WHITE } else { FAINT }, 1.0);
+        })
+    }
+
+    /// A button for the next of several choices: what it's about on the left,
+    /// and what's chosen on the right.
+    pub fn choice(&mut self, id: &str, r: Rect, label: &str, value: &str) -> bool {
+        self.press(id, r, true, FACE, |g, front| {
+            let (s, y) = (g.s, g.middle(front));
+            g.label(front.x + 5.0 * s, y, label, TEXT, 1.0);
+            let value = g.fit(value, 1.0, front.w - g.text_w(label, 1.0) - 16.0 * s);
+            let w = g.text_w(&value, 1.0);
+            g.label((front.x + front.w - 5.0 * s - w).round(), y, &value, ACCENT, 1.0);
+        })
+    }
+
+    /// Where text goes to be in the middle of a button.
+    fn middle(&self, front: Rect) -> f32 {
+        front.y + ((front.h - 7.0 * self.s) / 2.0).round()
+    }
+
+    /// Anything that goes down when it's pressed. `draw` puts something on its
+    /// front.
+    pub fn press(&mut self, id: &str, r: Rect, enabled: bool, face: Color, draw: impl FnOnce(&mut Self, Rect)) -> bool {
+        let hover = self.hovered(r);
+        if hover && enabled {
+            self.over(hash(id));
         }
+        let down = hover && enabled && self.input.mouse_held[0];
+        let face = match (enabled, hover) {
+            (false, _) => LIP,
+            (true, true) => mix(face, WHITE, 0.14),
+            (true, false) => face,
+        };
+        let front = raised(self.batch, r, self.s, face, if hover && enabled { [250, 236, 208, 255] } else { INK }, if down { 2.0 } else { 0.0 });
+        draw(self, front);
+        let clicked = self.clicked(r);
+        if clicked {
+            play(if enabled { Sfx::Press } else { Sfx::Deny });
+            self.state.down = enabled;
+        }
+        clicked && enabled
     }
 
-    /// A horizontal slider over `t` in [0, 1] with `label` drawn on it.
-    pub fn slider(&mut self, id: &str, r: Rect, label: &str, t: &mut f32) -> bool {
+    /// A button with a switch on it that flips `value`.
+    pub fn toggle(&mut self, id: &str, r: Rect, label: &str, value: &mut bool) -> bool {
+        let on = *value;
+        let hover = self.hovered(r);
+        if hover {
+            self.over(hash(id));
+        }
+        let s = self.s;
+        let front = raised(self.batch, r, s, if hover { mix(FACE, WHITE, 0.14) } else { FACE }, if hover { [250, 236, 208, 255] } else { INK }, 0.0);
+        let y = self.middle(front);
+        let text = self.fit(label, 1.0, front.w - 34.0 * s);
+        self.label(front.x + 5.0 * s, y, &text, TEXT, 1.0);
+        let track = Rect::new(front.x + front.w - 25.0 * s, front.y + ((front.h - 9.0 * s) / 2.0).round(), 20.0 * s, 9.0 * s);
+        soft(self.batch, track, s, INK);
+        self.batch.rect(track.x + s, track.y + s, track.w - 2.0 * s, track.h - 2.0 * s, if on { [92, 150, 128, 255] } else { [50, 45, 53, 255] });
+        let knob = Rect::new(track.x + if on { 10.0 * s } else { 0.0 }, track.y - s, 10.0 * s, 11.0 * s);
+        raised(self.batch, knob, s, [214, 205, 190, 255], INK, 0.0);
+        let clicked = self.clicked(r);
+        if clicked {
+            *value = !on;
+            play(if on { Sfx::Off } else { Sfx::On });
+        }
+        clicked
+    }
+
+    /// A slider over `t` in [0, 1]: what it's about on the left, how it's set
+    /// on the right, and a groove under them.
+    pub fn slider(&mut self, id: &str, r: Rect, label: &str, value: &str, t: &mut f32) -> bool {
         let h = hash(id);
         let s = self.s;
         if self.clicked(r) {
             self.state.active = Some(h);
         }
+        let groove = Rect::new(r.x + 5.0 * s, r.y + r.h - 6.0 * s, r.w - 10.0 * s, 3.0 * s);
         let mut changed = false;
         if self.state.active == Some(h) {
             if self.input.mouse_held[0] {
-                let v = ((self.input.cursor.0 - r.x - 2.0 * s) / (r.w - 4.0 * s)).clamp(0.0, 1.0);
+                let v = ((self.input.cursor.0 - groove.x) / groove.w).clamp(0.0, 1.0);
                 if (v - *t).abs() > f32::EPSILON {
+                    // It clicks along as over small teeth.
+                    if (v * 20.0).round() != (*t * 20.0).round() {
+                        play_at(Sfx::Tick, 0.8 + v * 0.5);
+                    }
                     *t = v;
                     changed = true;
                 }
@@ -386,18 +607,21 @@ impl<'a> Gui<'a> {
             }
         }
         let hover = self.hovered(r) || self.state.active == Some(h);
-        self.frame(r, [26, 29, 36, 240], if hover { [150, 190, 255, 255] } else { [8, 9, 12, 255] });
-        let inner = r.w - 2.0 * s;
-        self.batch.rect(r.x + s, r.y + s, inner * t.clamp(0.0, 1.0), r.h - 2.0 * s, [70, 110, 170, 170]);
-        // The handle: notches at the top and bottom edges, clear of the label.
-        let kx = r.x + s + (inner - 4.0 * s) * t.clamp(0.0, 1.0);
-        let knob = if hover { [235, 240, 255, 255] } else { [190, 196, 210, 255] };
-        let notch = (r.h * 0.22).max(2.0 * s);
-        self.batch.rect(kx, r.y, 4.0 * s, notch, knob);
-        self.batch.rect(kx, r.y + r.h - notch, 4.0 * s, notch, knob);
-        let ty = r.y + (r.h - self.line_h()) / 2.0;
-        let text = self.fit(label, 1.0, r.w - 6.0 * s);
-        self.label_centered(r.center_x(), ty, &text, TEXT, 1.0);
+        if hover {
+            self.over(h);
+        }
+        soft(self.batch, r, s, if hover { [250, 236, 208, 255] } else { INK });
+        let inner = r.inset(s);
+        self.batch.rect(inner.x, inner.y, inner.w, inner.h, [58, 52, 61, 255]);
+        let vw = self.text_w(value, 1.0);
+        let text = self.fit(label, 1.0, r.w - vw - 16.0 * s);
+        self.label(r.x + 6.0 * s, r.y + 2.0 * s, &text, TEXT, 1.0);
+        self.label((r.x + r.w - 6.0 * s - vw).round(), r.y + 2.0 * s, value, ACCENT, 1.0);
+        self.batch.rect(groove.x, groove.y, groove.w, groove.h, INK);
+        let at = (groove.w * t.clamp(0.0, 1.0)).round();
+        self.batch.rect(groove.x, groove.y + s, at, s, ACCENT);
+        let knob = Rect::new((groove.x + at - 3.0 * s).round(), groove.y - 2.0 * s, 7.0 * s, 8.0 * s);
+        raised(self.batch, knob, s, [214, 205, 190, 255], INK, 0.0);
         changed
     }
 
@@ -420,52 +644,41 @@ impl<'a> Gui<'a> {
             resp.changed = edit.handle(self.input, &mut self.state.clipboard);
             if resp.changed {
                 self.state.focus_changed = Instant::now();
+                play(Sfx::Type);
             }
             resp.submitted = self.input.pressed(KeyCode::Enter) || self.input.pressed(KeyCode::NumpadEnter);
         }
-        let border = if focused {
-            [170, 200, 255, 255]
-        } else if self.hovered(r) {
-            [120, 130, 150, 255]
-        } else {
-            [70, 74, 84, 255]
-        };
-        self.batch.rect(r.x, r.y, r.w, r.h, border);
-        self.batch.rect(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s, [6, 7, 10, 245]);
-        let tx = r.x + 4.0 * s;
-        let ty = r.y + (r.h - self.line_h()) / 2.0;
-        let glyph = GLYPH * s;
+        soft(self.batch, r, s, if focused { ACCENT } else if self.hovered(r) { MUTED } else { INK });
+        let inner = r.inset(s);
+        self.batch.rect(inner.x, inner.y, inner.w, inner.h, [32, 28, 35, 255]);
+        self.batch.rect(inner.x, inner.y, inner.w, s, [0, 0, 0, 90]);
+        let tx = r.x + 5.0 * s;
+        let ty = r.y + ((r.h - 7.0 * s) / 2.0).round();
         // Scroll so the caret stays visible.
-        let visible = ((r.w - 8.0 * s) / glyph).floor().max(1.0) as usize;
-        let first = edit.caret().saturating_sub(visible.saturating_sub(1));
+        let (first, shown) = edit.window((r.w - 10.0 * s) / s);
         if edit.text.is_empty() && !focused {
-            self.batch.text(tx, ty, s, MUTED, placeholder);
+            self.batch.text(tx, ty, s, FAINT, placeholder);
         } else {
-            let end = (first + visible).min(edit.text.len());
-            self.batch.text(tx, ty, s, TEXT, &edit.text[first..end]);
+            self.batch.text(tx, ty, s, TEXT, shown);
         }
         let blink = (self.state.focus_changed.elapsed().as_millis() / 530).is_multiple_of(2);
         if focused && blink {
-            let cx = tx + (edit.caret() - first) as f32 * glyph;
-            self.batch.rect(cx, ty - s, s.max(1.0), glyph + 2.0 * s, WHITE);
+            let cx = tx + edit.width(first, edit.caret()) * s;
+            self.batch.rect(cx, ty - 2.0 * s, s.max(1.0), 11.0 * s, WHITE);
         }
         resp
     }
 
-    /// The game's wordmark with an extruded shadow.
+    /// The game's wordmark, in blocks with some depth to them.
     pub fn logo(&mut self, cx: f32, y: f32, text: &str, size: f32) {
         let px = self.s * size;
-        let w = UiBatch::text_width(text, px);
-        let x = cx - w / 2.0;
-        let depth = (px * 0.5).max(2.0) as i32;
+        let x = (cx - UiBatch::text_width(text, px) / 2.0).round();
+        let depth = (px * 0.75).round() as i32;
         for d in (1..=depth).rev() {
-            let shade = 30 + (depth - d) as u8 * 3;
-            self.batch.text(x + d as f32 * 0.6, y + d as f32, px, [shade, shade + 8, shade + 24, 255], text);
+            let c = if d == depth { INK } else { mix([116, 92, 78, 255], INK, 0.25 + 0.4 * d as f32 / depth as f32) };
+            self.batch.text(x, y + d as f32, px, c, text);
         }
-        self.batch.text(x, y, px, [244, 246, 250, 255], text);
-        // A thin accent underline.
-        let uw = w * 0.42;
-        self.batch.rect(cx - uw / 2.0, y + GLYPH * px + 4.0 * self.s, uw, self.s.max(2.0), ACCENT);
+        self.batch.text(x, y, px, [246, 236, 214, 255], text);
     }
 }
 
@@ -497,6 +710,10 @@ mod tests {
         e.handle(&typing(&[KeyCode::Home], "", false), &mut clip);
         e.handle(&typing(&[KeyCode::Delete], "", false), &mut clip);
         assert_eq!(e.text, "ello world");
+        // A long one shows the end you're at.
+        let long = TextEdit::new("aaaaaaaaaabbbbbbbbbb", 32);
+        assert_eq!(long.window(26.0), (15, "bbbbb"));
+        assert_eq!(e.window(500.0), (0, "ello world"));
         // Non-ASCII is dropped (the font is ASCII) and the length is capped.
         let mut e = TextEdit::new("", 4);
         e.handle(&typing(&[], "héllo", false), &mut clip);

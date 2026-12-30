@@ -83,10 +83,11 @@ pub enum Action {
     LockCannon,
     Zoom,
     FireBag,
+    Help,
 }
 
 impl Action {
-    pub const ALL: [Action; 30] = [
+    pub const ALL: [Action; 31] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -98,59 +99,74 @@ impl Action {
         Action::Attack,
         Action::Use,
         Action::PickBlock,
+        Action::Drop,
         Action::Inventory,
         Action::Guide,
-        Action::Drop,
+        Action::Help,
+        Action::Zoom,
+        Action::CycleCamera,
+        Action::SwapShoulder,
         Action::GetOut,
+        Action::LockCannon,
+        Action::FireBag,
+        Action::ZoomIn,
+        Action::ZoomOut,
         Action::Chat,
         Action::Command,
         Action::PlayerList,
-        Action::ToggleSpectator,
         Action::ToggleHud,
         Action::Screenshot,
-        Action::ToggleDebug,
         Action::Fullscreen,
-        Action::CycleCamera,
-        Action::SwapShoulder,
-        Action::Zoom,
-        Action::ZoomIn,
-        Action::ZoomOut,
-        Action::LockCannon,
-        Action::FireBag,
+        Action::ToggleSpectator,
+        Action::ToggleDebug,
     ];
+
+    /// The part of the list of controls it begins, if it's the first of one.
+    pub fn heading(self) -> Option<&'static str> {
+        Some(match self {
+            Action::Forward => "Moving",
+            Action::Attack => "Hands and items",
+            Action::Zoom => "View",
+            Action::GetOut => "Vehicles and cannons",
+            Action::Chat => "Chat",
+            Action::ToggleHud => "Other",
+            _ => return None,
+        })
+    }
 
     pub fn label(self) -> &'static str {
         match self {
-            Action::Forward => "Walk forward",
-            Action::Back => "Walk backward",
-            Action::Left => "Strafe left",
-            Action::Right => "Strafe right",
+            Action::Forward => "Forward",
+            Action::Back => "Back",
+            Action::Left => "Left",
+            Action::Right => "Right",
             Action::Jump => "Jump / fly up",
             Action::Sprint => "Sprint",
             Action::Sneak => "Sneak / fly down",
             Action::ToggleFly => "Toggle flying",
-            Action::Attack => "Break block",
-            Action::Use => "Place / use block",
+            Action::Attack => "Break / attack",
+            Action::Use => "Place / use",
             Action::PickBlock => "Pick block",
+            Action::Drop => "Drop item",
             Action::Inventory => "Inventory",
             Action::Guide => "Field guide",
-            Action::Drop => "Drop item",
-            Action::GetOut => "Get out",
-            Action::Chat => "Open chat",
-            Action::Command => "Open command",
-            Action::PlayerList => "Player list",
-            Action::ToggleSpectator => "Toggle spectator",
-            Action::ToggleHud => "Hide HUD",
-            Action::Screenshot => "Screenshot",
-            Action::ToggleDebug => "Debug overlay",
-            Action::Fullscreen => "Fullscreen",
+            Action::Help => "Show controls",
+            Action::Zoom => "Zoom",
             Action::CycleCamera => "Change camera",
             Action::SwapShoulder => "Swap shoulder",
-            Action::Zoom => "Look closer",
-            Action::ZoomIn => "Zoom a cannon's map in",
-            Action::ZoomOut => "Zoom a cannon's map out",
-            Action::LockCannon => "Lock a cannon",
-            Action::FireBag => "Fire a cannon's bag",
+            Action::GetOut => "Get out",
+            Action::LockCannon => "Lock cannon aim",
+            Action::FireBag => "Fire cargo",
+            Action::ZoomIn => "Zoom cannon map in",
+            Action::ZoomOut => "Zoom cannon map out",
+            Action::Chat => "Chat",
+            Action::Command => "Command",
+            Action::PlayerList => "Player list",
+            Action::ToggleHud => "Hide HUD",
+            Action::Screenshot => "Screenshot",
+            Action::Fullscreen => "Fullscreen",
+            Action::ToggleSpectator => "Spectator mode",
+            Action::ToggleDebug => "Debug info",
         }
     }
 
@@ -187,6 +203,7 @@ impl Action {
             Action::ZoomOut => Minus,
             Action::LockCannon => KeyL,
             Action::FireBag => KeyB,
+            Action::Help => KeyH,
         })
     }
 }
@@ -200,6 +217,19 @@ pub enum Binding {
 }
 
 impl Binding {
+    /// Its name where there's little room, as on a drawn key.
+    pub fn short(self) -> String {
+        use KeyCode::*;
+        match self {
+            Binding::Key(ShiftLeft | ShiftRight) => "Shift".into(),
+            Binding::Key(ControlLeft | ControlRight) => "Ctrl".into(),
+            Binding::Key(AltLeft | AltRight) => if cfg!(target_os = "macos") { "Opt".into() } else { "Alt".into() },
+            Binding::Key(SuperLeft | SuperRight) => if cfg!(windows) { "Win".into() } else { "Cmd".into() },
+            Binding::Unbound => "-".into(),
+            b => b.label(),
+        }
+    }
+
     pub fn label(self) -> String {
         match self {
             Binding::Key(k) => key_name(k),
@@ -303,8 +333,12 @@ pub struct Settings {
     pub invert_y: bool,
     /// Walk up single blocks without jumping.
     pub auto_step: bool,
-    /// The compass, and the names of islands as you reach them.
+    /// The compass.
     pub show_guide: bool,
+    /// How loud buttons and the like are, from 0 to 1.
+    pub ui_volume: f32,
+    /// How often you've been told how to see the controls of each thing.
+    pub hinted: BTreeMap<String, u8>,
     #[serde(deserialize_with = "known")]
     pub bindings: BTreeMap<Action, Binding>,
     pub lighting: crate::render::LightingConfig,
@@ -356,6 +390,8 @@ impl Default for Settings {
             invert_y: false,
             auto_step: true,
             show_guide: true,
+            ui_volume: 0.6,
+            hinted: BTreeMap::new(),
             bindings: Action::ALL.iter().map(|a| (*a, a.default_binding())).collect(),
             lighting: Default::default(),
         }
@@ -366,7 +402,9 @@ pub const FOV_RANGE: (f32, f32) = (30.0, 110.0);
 pub const VIEW_RANGE: (u8, u8) = (2, 32);
 pub const VIEW_VERTICAL_RANGE: (u8, u8) = (1, 8);
 pub const SENSITIVITY_RANGE: (f32, f32) = (0.1, 3.0);
-pub const MAX_GUI_SCALE: u8 = 6;
+pub const MAX_GUI_SCALE: u8 = 10;
+/// The least room, in GUI units, that automatic scaling leaves for things.
+const ROOM: (u32, u32) = (480, 300);
 
 impl Settings {
     pub fn binding(&self, a: Action) -> Binding {
@@ -381,6 +419,7 @@ impl Settings {
         self.view_distance = self.view_distance.clamp(VIEW_RANGE.0, VIEW_RANGE.1);
         self.view_vertical = self.view_vertical.clamp(VIEW_VERTICAL_RANGE.0, VIEW_VERTICAL_RANGE.1);
         self.brightness = fin(self.brightness, d.brightness).clamp(0.0, 1.0);
+        self.ui_volume = fin(self.ui_volume, d.ui_volume).clamp(0.0, 1.0);
         self.gui_scale = self.gui_scale.min(MAX_GUI_SCALE);
         if self.max_fps != 0 {
             self.max_fps = self.max_fps.clamp(15, 1000);
@@ -442,9 +481,9 @@ impl Settings {
         Ok(())
     }
 
-    /// Pixels per GUI unit for a framebuffer of `height` pixels.
-    pub fn resolved_gui_scale(&self, height: u32) -> f32 {
-        let auto = (height / 450).clamp(1, MAX_GUI_SCALE as u32);
+    /// Pixels per GUI unit for a framebuffer of so many pixels.
+    pub fn resolved_gui_scale(&self, (width, height): (u32, u32)) -> f32 {
+        let auto = (height / ROOM.1).min(width / ROOM.0).clamp(1, MAX_GUI_SCALE as u32);
         if self.gui_scale == 0 { auto as f32 } else { self.gui_scale as f32 }
     }
 }
@@ -510,6 +549,16 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
         assert!(path.with_extension("json.bad").exists());
+    }
+
+    #[test]
+    fn the_automatic_scale_leaves_room_on_any_screen() {
+        let s = Settings::default();
+        let at = |w, h| s.resolved_gui_scale((w, h));
+        assert_eq!([at(3200, 1800), at(3456, 2234), at(5120, 2880), at(1920, 1080), at(1600, 900)], [6.0, 7.0, 9.0, 3.0, 3.0]);
+        // One stood on its side, and a tiny one.
+        assert_eq!([at(1200, 1920), at(300, 200)], [2.0, 1.0]);
+        assert_eq!(Settings { gui_scale: 4, ..s.clone() }.resolved_gui_scale((3200, 1800)), 4.0);
     }
 
     #[test]

@@ -264,7 +264,7 @@ mod tests {
     }
 
     fn after(secs: f32, kind: Kind, night: f32, world: &VoxelWorld) -> (usize, usize) {
-        let isle = FarIsle { middle: DVec3::ZERO, radius: 200.0, kind, great: true };
+        let isle = FarIsle { middle: DVec3::ZERO, radius: 200.0, kind };
         let land = FarLand { isles: vec![isle], ..Default::default() };
         let (mut a, mut p) = (Ambience::default(), Particles::default());
         for _ in 0..(secs * 60.0) as usize {

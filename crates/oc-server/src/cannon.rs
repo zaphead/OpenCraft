@@ -269,7 +269,7 @@ impl Server {
 
     fn put_out(&mut self, ci: usize, r: &mut Ride) {
         (r.lit, r.changed) = (false, true);
-        self.tell(ci, if r.kind == RideKind::ElectricCannon { "You let it be" } else { "You put the fuse out" });
+        self.tell(ci, if r.kind == RideKind::ElectricCannon { "Launch canceled" } else { "Fuse out" });
     }
 
     /// Lights a cannon with a bag in it from beside it, or puts it out.
@@ -279,11 +279,11 @@ impl Server {
         }
         let Some(mut r) = self.rides.remove(&id) else { return };
         if let Some(who) = &r.seats[0] {
-            self.tell(ci, format!("{who} is working it"));
+            self.tell(ci, format!("{who} is using it"));
         } else if r.lit {
             self.put_out(ci, &mut r);
         } else if r.hold[BAG].is_none() {
-            self.tell(ci, "There's no cargo bag in it. Get in to fire yourself");
+            self.tell(ci, "No cargo bag loaded");
         } else if let More::Cannon(aim) = r.more
             && self.can_fire(ci, &r, aim)
         {
@@ -304,13 +304,13 @@ impl Server {
         let electric = r.kind == RideKind::ElectricCannon;
         let pieces = takes_powder(aim.power);
         let why = if !free && electric && r.fire < takes_charge(aim.power) as f64 {
-            format!("That takes {:.0} Wh, and there's {:.0} in it", takes_charge(aim.power), r.fire.floor())
+            format!("Needs {:.0} Wh, has {:.0}", takes_charge(aim.power), r.fire.floor())
         } else if !free && !electric && powder < pieces {
-            format!("That takes {pieces} powder, and there's {powder} in it")
+            format!("Needs {pieces} powder, has {powder}")
         } else if blocked {
-            "Something's right in front of the barrel".into()
+            "The barrel is blocked".into()
         } else if !electric && foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3()) {
-            "No fire burns in this bad air".into()
+            "The air here is too bad for a fire".into()
         } else {
             return true;
         };
@@ -320,7 +320,7 @@ impl Server {
 
     fn fire(&mut self, ci: usize, id: EntityId, r: &mut Ride, aim: Aim, flight: Flight) {
         if r.seats[0].is_none() && r.hold[BAG].is_none() {
-            self.tell(ci, "It fizzles: there's no bag left in it");
+            self.tell(ci, "Launch failed: no cargo bag");
             return;
         }
         let electric = r.kind == RideKind::ElectricCannon;
@@ -331,7 +331,7 @@ impl Server {
             let left = r.hold[POWDER].filter(|s| s.count >= pieces);
             // Somebody took it out while the fuse burned.
             let Some(s) = left else {
-                self.tell(ci, "It fizzles: there isn't enough powder left");
+                self.tell(ci, "Launch failed: not enough powder");
                 return;
             };
             r.hold[POWDER] = Some(oc_core::ItemStack { count: s.count - pieces, ..s }).filter(|s| s.count > 0);

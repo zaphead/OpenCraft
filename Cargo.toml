@@ -35,7 +35,6 @@ thiserror = "2"
 wgpu = "31"
 winit = { version = "0.30", features = ["serde"] }
 pollster = "0.4"
-font8x8 = "0.3"
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 dirs = "6"

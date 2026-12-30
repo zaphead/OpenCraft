@@ -59,10 +59,10 @@ fn remove(file: &Path) -> std::io::Result<()> {
 /// Checks that a program runs here and is the version it should be. Where it
 /// comes from is known from the signed hash it was downloaded against.
 pub fn check(new: &Path, version: &str, _running: &Path) -> Result<()> {
-    let out = Command::new(new).arg("--version").stdin(Stdio::null()).output().context("the new version doesn't run on this PC")?;
+    let out = Command::new(new).arg("--version").stdin(Stdio::null()).output().context("the new version doesn't work on this PC")?;
     let is = String::from_utf8_lossy(&out.stdout);
     let is = is.split_whitespace().last().unwrap_or("nothing");
-    ensure!(out.status.success() && is == version, "it's version {is} and not {version}");
+    ensure!(out.status.success() && is == version, "it's version {is}, not {version}");
     Ok(())
 }
 

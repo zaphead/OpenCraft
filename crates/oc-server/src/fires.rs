@@ -89,7 +89,7 @@ impl Server {
     /// it wouldn't burn.
     pub(crate) fn relight(&mut self, ci: usize, p: IVec3) -> bool {
         if foul_air(&self.world, p) {
-            self.reply(ci, ChatKind::Info, "No flame burns in this bad air");
+            self.reply(ci, ChatKind::Info, "The air here is too bad for a fire");
             return false;
         }
         let Some(lit) = self.world.block(p).unwrap_or(AIR).relit() else { return false };

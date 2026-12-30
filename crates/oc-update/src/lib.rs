@@ -156,14 +156,14 @@ impl Updater {
             self.lock().status = Status::Downloading((have as f32 / m.size.max(1) as f32).min(1.0));
             std::thread::sleep(Duration::from_millis(50));
         };
-        ensure!(status.success(), "the download broke off");
+        ensure!(status.success(), "the download was interrupted");
         Ok(())
     }
 
     /// Puts the new version in place and leaves a helper to open it once this
     /// program has quit, which must follow. `pass` goes on to it.
     pub fn install(&self, pass: &[String]) -> Result<()> {
-        let app = self.app.as_ref().context("this isn't an app that can be updated")?;
+        let app = self.app.as_ref().context("this copy of the game can't be updated")?;
         let m = self.news().filter(|_| self.status() == Status::Ready).context("there's nothing to install")?;
         install::swap(app, &self.cache.join("new").join(install::APP), &m.version)?;
         if let Err(e) = install::hand_over(app, &m.version, &self.cache, pass) {
@@ -209,7 +209,7 @@ fn curl(url: &str) -> Command {
 /// has to be asked: `api.ipify.org` does nothing but answer that.
 pub fn public_address() -> Result<std::net::IpAddr> {
     let answer = String::from_utf8(fetch("https://api.ipify.org")?)?;
-    answer.trim().parse().context("that wasn't an address")
+    answer.trim().parse().context("no address came back")
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>> {

@@ -13,10 +13,11 @@ use oc_update::Status;
 
 use crate::gui::{self, Color, Gui, Rect, TextEdit};
 use crate::hosting::Hosting;
-use crate::menu::{BUTTON_H, GAP, MenuAction, MenuContext, Screen, column, heading, relative_time, wrap_text};
+use crate::menu::{BUTTON_H, GAP, MenuAction, MenuContext, Screen, column, heading, relative_time};
 use crate::platform;
+use crate::render::ui::wrap_text;
 
-const GOOD: Color = [130, 210, 130, 255];
+const GOOD: Color = gui::GOOD;
 const ROW: f32 = 13.0;
 
 pub struct ServerScreen {
@@ -80,7 +81,7 @@ fn role_name(r: Role) -> &'static str {
 fn span(d: Duration) -> String {
     let m = d.as_secs() / 60;
     match m {
-        0 => "less than a minute".into(),
+        0 => "under a minute".into(),
         1..=59 => format!("{m} min"),
         60..=2879 => format!("{} h {} min", m / 60, m % 60),
         _ => format!("{} days", m / 1440),
@@ -93,7 +94,7 @@ fn people(asking: Vec<(String, bool)>, here: &[Present], rules: &Rules) -> Vec<L
     let mut out: Vec<Line> = asking
         .into_iter()
         .map(|(name, has_things)| {
-            let text = if has_things { "wants to join, and has the name of somebody from before" } else { "wants to join" };
+            let text = if has_things { "wants to join (this name was used before)" } else { "wants to join" };
             Line { name, text: text.into(), color: gui::WARN, person: None, on: false, asking: true }
         })
         .collect();
@@ -101,7 +102,7 @@ fn people(asking: Vec<(String, bool)>, here: &[Present], rules: &Rules) -> Vec<L
         let mut text = format!("{}, {}", role_name(p.role), mode_name(p.mode));
         match p.delay {
             Some(d) => text += &format!(", {} ms", d.as_millis()),
-            None => text += ", at this computer",
+            None => text += ", this computer",
         }
         let person = p.delay.and_then(|_| rules.people.get(&p.name).cloned());
         out.push(Line { name: p.name.clone(), text, color: GOOD, person, on: true, asking: false });
@@ -109,7 +110,7 @@ fn people(asking: Vec<(String, bool)>, here: &[Present], rules: &Rules) -> Vec<L
     let mut away: Vec<(&String, &Person)> = rules.people.iter().filter(|(n, _)| !here.iter().any(|h| &h.name == *n && h.delay.is_some())).collect();
     away.sort_by_key(|(_, p)| std::cmp::Reverse(p.last_on));
     for (name, p) in away {
-        let when = if p.last_on == 0 { "not here yet".to_string() } else { format!("on {}", relative_time(UNIX_EPOCH + Duration::from_secs(p.last_on))) };
+        let when = if p.last_on == 0 { "never joined".to_string() } else { format!("last on {}", relative_time(UNIX_EPOCH + Duration::from_secs(p.last_on)).to_lowercase()) };
         let (text, color) = if p.banned { ("banned".into(), gui::ERROR) } else { (format!("{}, {when}", role_name(p.role)), gui::MUTED) };
         out.push(Line { name: name.clone(), text, color, person: Some(p.clone()), on: false, asking: false });
     }
@@ -127,18 +128,18 @@ pub fn server(sc: &mut ServerScreen, g: &mut Gui, ctx: &mut MenuContext) -> Menu
     let name = g.fit(&h.name, 2.0, g.w * 0.6);
     g.label(m, m, &name, gui::WHITE, 2.0);
     let (state, color) = match &h.shut {
-        Some(_) => ("Closed to others", gui::ERROR),
-        None => ("Open", GOOD),
+        Some(_) => ("Offline", gui::ERROR),
+        None => ("Online", GOOD),
     };
     let w = g.text_w(state, 1.0);
     g.label(g.w - m - w, m, state, color, 1.0);
-    let version = format!("OpenCraft {}", oc_update::VERSION);
-    let w = g.text_w(&version, 1.0);
-    g.label(g.w - m - w, m + 11.0 * s, &version, gui::MUTED, 1.0);
-    let on = if here.len() == 1 { "1 player on".to_string() } else { format!("{} players on", here.len()) };
-    let line = format!("{on}, running for {}, {:.1} ms a tick", span(h.opened.elapsed()), h.door.stats.mspt());
+    let version = oc_update::VERSION;
+    let w = g.text_w(version, 1.0);
+    g.label(g.w - m - w, m + 11.0 * s, version, gui::TEXT, 1.0);
+    let on = if here.len() == 1 { "1 player".to_string() } else { format!("{} players", here.len()) };
+    let line = format!("{on}, up {}, {:.1} ms/tick", span(h.opened.elapsed()), h.door.stats.mspt());
     let line = g.fit(&line, 1.0, g.w - 2.0 * m);
-    g.label(m, m + 21.0 * s, &line, gui::MUTED, 1.0);
+    g.label(m, m + 21.0 * s, &line, gui::TEXT, 1.0);
 
     let top = m + 38.0 * s;
     let left_w = ((g.w - 3.0 * m) * 0.5).min(400.0 * s);
@@ -160,13 +161,12 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
     let s = g.s;
     let mut action = MenuAction::None;
     let mut y = at.y;
-    let cols = (at.w / (8.0 * s)) as usize;
     let row = |y: f32| Rect::new(at.x, y, at.w, BUTTON_H * s);
     let step = (BUTTON_H + GAP) * s;
     let access = &h.door.access;
 
     let (invite, everywhere) = h.invite();
-    g.label(at.x, y, "Invite: send this to friends", gui::MUTED, 1.0);
+    g.label(at.x, y, "Invite", gui::TEXT, 1.0);
     y += 11.0 * s;
     let r = row(y);
     let copy = Rect { x: r.x + r.w - 64.0 * s, w: 64.0 * s, ..r };
@@ -176,15 +176,15 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
     g.label(field.x + 5.0 * s, field.y + 6.0 * s, &text, gui::TEXT, 1.0);
     if g.button("copy-invite", copy, "Copy") {
         g.state.clipboard.set(&invite.to_string());
-        sc.note = Some(("Copied. It has no password in it: tell them that yourself.".into(), true));
+        sc.note = Some(("Invite copied. It doesn't include the password.".into(), true));
     }
     y += step;
     let hint = match (&h.shut, everywhere) {
         (Some(why), _) => (why.clone(), gui::ERROR),
-        (None, true) => (format!("Your router has to pass port {} on to this computer.", rules.port), gui::MUTED),
-        (None, false) => ("For now it only works in your own network. For anyone elsewhere, put your internet address below.".into(), gui::WARN),
+        (None, true) => (format!("Forward port {} on your router to this computer.", rules.port), gui::TEXT),
+        (None, false) => ("Only works on your own network. Add your public address to let anyone else join.".into(), gui::WARN),
     };
-    for l in wrap_text(&hint.0, cols) {
+    for l in wrap_text(&hint.0, at.w / s) {
         g.label(at.x, y, &l, hint.1, 1.0);
         y += 10.0 * s;
     }
@@ -192,9 +192,9 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
 
     // Address and port.
     let r = row(y);
-    g.label(r.x, r.y + 6.0 * s, "Address", gui::MUTED, 1.0);
+    g.label(r.x, r.y + 6.0 * s, "Address", gui::TEXT, 1.0);
     let field = Rect { x: r.x + 64.0 * s, w: r.w - 64.0 * s - 68.0 * s, ..r };
-    if g.text_field("address", field, &mut sc.address, "none").changed {
+    if g.text_field("address", field, &mut sc.address, "None").changed {
         let clean: String = sc.address.text.chars().filter(|c| c.is_ascii_alphanumeric() || ".-:".contains(*c)).collect();
         access.change(|r| r.address = clean);
     }
@@ -212,14 +212,14 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
             Some(ip) => {
                 sc.address.set(&ip.to_string());
                 access.change(|r| r.address = ip.to_string());
-                ("Found it. It may change now and then, unless your provider says otherwise.".into(), true)
+                ("Address found. Some providers change it from time to time.".into(), true)
             }
-            None => ("Couldn't find out. Is this computer online?".into(), false),
+            None => ("Couldn't find your address. Are you online?".into(), false),
         });
     }
     y += step;
     let r = row(y);
-    g.label(r.x, r.y + 6.0 * s, "Port", gui::MUTED, 1.0);
+    g.label(r.x, r.y + 6.0 * s, "Port", gui::TEXT, 1.0);
     let field = Rect { x: r.x + 64.0 * s, w: 60.0 * s, ..r };
     let typed = g.text_field("port", field, &mut sc.port, "4747");
     let port = sc.port.text.parse::<u16>().ok().filter(|p| *p > 0);
@@ -233,9 +233,9 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
     #[cfg(windows)]
     {
         let r = Rect { x: at.x + at.w - 140.0 * s, w: 140.0 * s, ..r };
-        if g.button("firewall", r, "Allow in Firewall") {
+        if g.button("firewall", r, "Open Firewall") {
             sc.note = Some(match platform::open_firewall(rules.port) {
-                Ok(()) => ("Windows lets players through its firewall now, if you said yes.".into(), true),
+                Ok(()) => ("The firewall is open if you clicked Yes.".into(), true),
                 Err(e) => (format!("{e:#}"), false),
             });
         }
@@ -247,8 +247,7 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
     let r = row(y);
     match &mut sc.password {
         None => {
-            let label = if rules.wants_password() { "Password: Set. Change..." } else { "Password: None. Set One..." };
-            if g.button("password", r, label) {
+            if g.choice("password", r, "Password...", if rules.wants_password() { "On" } else { "None" }) {
                 sc.password = Some(TextEdit::new("", 64));
                 g.state.focus("new-password");
             }
@@ -266,8 +265,8 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
             };
             if let Some(to) = to {
                 sc.note = Some(match access.set_password(to.as_deref()) {
-                    Ok(()) if to.is_some() => ("New players need the password from now on.".into(), true),
-                    Ok(()) => ("There's no password: anyone with the invite can join.".into(), true),
+                    Ok(()) if to.is_some() => ("Password set. New players will need it.".into(), true),
+                    Ok(()) => ("Password removed. Anyone with the invite can join.".into(), true),
                     Err(e) => (format!("{e:#}"), false),
                 });
                 sc.password = None;
@@ -277,15 +276,15 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
     y += step;
     let (l, r) = row(y).split_h(GAP * s);
     let mut invited = rules.invited_only;
-    if g.toggle("ask-first", l, "Ask Me First", &mut invited) {
+    if g.toggle("ask-first", l, "Approve joins", &mut invited) {
         access.change(|r| r.invited_only = invited);
         sc.note = Some(if invited {
-            ("New people have to wait until you allow them, on the right.".into(), true)
+            ("New players will wait for your approval.".into(), true)
         } else {
-            ("Anyone with the invite, and the password if there is one, can join.".into(), true)
+            ("New players can join right away.".into(), true)
         });
     }
-    if g.button("new-mode", r, &format!("Start In: {}", mode_name(rules.new_mode))) {
+    if g.choice("new-mode", r, "Mode", mode_name(rules.new_mode)) {
         let next = if rules.new_mode == GameMode::Survival { GameMode::Creative } else { GameMode::Survival };
         access.change(|r| r.new_mode = next);
     }
@@ -293,24 +292,24 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
     let (l, r) = row(y).split_h(GAP * s);
     const PLAYERS: f32 = 31.0;
     let mut t = (rules.most_players.max(1) - 1) as f32 / PLAYERS;
-    if g.slider("most-players", l, &format!("Room For: {}", rules.most_players), &mut t) {
+    if g.slider("most-players", l, "Max players", &rules.most_players.to_string(), &mut t) {
         access.change(|r| r.most_players = 1 + (t * PLAYERS).round() as usize);
     }
     let (lo, hi) = (4.0, 24.0);
     let mut t = (rules.most_view.horizontal as f32 - lo) / (hi - lo);
-    if g.slider("most-view", r, &format!("View Up To: {}", rules.most_view.horizontal), &mut t) {
+    if g.slider("most-view", r, "Max view", &rules.most_view.horizontal.to_string(), &mut t) {
         access.change(|r| r.most_view.horizontal = (lo + t * (hi - lo)).round() as u8);
     }
     y += step + 6.0 * s;
 
     // The program.
     let mut by_itself = rules.update_when_empty;
-    if g.toggle("self-update", row(y), "Update When Nobody's On", &mut by_itself) {
+    if g.toggle("self-update", row(y), "Update when empty", &mut by_itself) {
         access.change(|r| r.update_when_empty = by_itself);
     }
     y += step;
     let mut login = sc.at_login;
-    if g.toggle("at-login", row(y), "Start When I Log In", &mut login) {
+    if g.toggle("at-login", row(y), "Start at login", &mut login) {
         let mut args: Vec<String> = ctx.data_dir.iter().flat_map(|d| ["--data-dir".to_string(), d.display().to_string()]).collect();
         args.extend(["--serve".into(), h.argument(&ctx.paths.worlds())]);
         let stuck = ctx.updater.stuck().filter(|_| login);
@@ -319,8 +318,8 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
             None => platform::start_at_login(&h.name, login.then_some(&args[..])),
         };
         sc.note = Some(match done {
-            Ok(()) if login => ("This server will start whenever you log in to this computer.".into(), true),
-            Ok(()) => ("It won't start by itself any more.".into(), true),
+            Ok(()) if login => ("The server will start when you log in.".into(), true),
+            Ok(()) => ("The server won't start at login anymore.".into(), true),
             Err(e) => (format!("{e:#}"), false),
         });
         sc.at_login = platform::starts_at_login(&h.name);
@@ -328,7 +327,7 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
     y += step;
     let update = match ctx.updater.status() {
         Status::Quiet => None,
-        Status::Downloading(done) => Some(format!("Downloading Update: {:.0}%", done * 100.0)),
+        Status::Downloading(done) => Some(format!("Downloading {:.0}%", done * 100.0)),
         _ => ctx.updater.news().map(|n| format!("Update to {}", n.version)),
     };
     let (l, r) = row(y).split_h(GAP * s);
@@ -344,14 +343,14 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
 
     if let Some((text, good)) = &sc.note {
         y += 2.0 * s;
-        for l in wrap_text(text, cols) {
+        for l in wrap_text(text, at.w / s) {
             g.label(at.x, y, &l, if *good { GOOD } else { gui::ERROR }, 1.0);
             y += 10.0 * s;
         }
     }
 
     let (l, r) = row(at.y + at.h - BUTTON_H * s).split_h(GAP * s);
-    if g.button("play-hosted", l, "Play") {
+    if g.main_button("play-hosted", l, "Play", true) {
         action = MenuAction::PlayHosted;
     }
     if g.button("stop-server", r, "Stop Server") {
@@ -363,18 +362,18 @@ fn settings(sc: &mut ServerScreen, g: &mut Gui, h: &mut Hosting, rules: &Rules, 
 
 fn list(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, lines: Vec<Line>, at: Rect) {
     let s = g.s;
-    g.label(at.x, at.y, "People", gui::MUTED, 1.0);
+    g.label(at.x, at.y, "Players", gui::TEXT, 1.0);
     let panel = Rect::new(at.x, at.y + 11.0 * s, at.w, at.h - (11.0 + BUTTON_H + GAP) * s);
     g.panel(panel);
     if lines.is_empty() {
-        g.label_centered(panel.center_x(), panel.y + panel.h / 2.0 - 4.0 * s, "Nobody has been here yet", gui::MUTED, 1.0);
+        g.label_centered(panel.center_x(), panel.y + panel.h / 2.0 - 4.0 * s, "No one has joined yet", gui::MUTED, 1.0);
     }
     let fit = ((panel.h - 4.0 * s) / (ROW * s)).floor().max(1.0) as usize;
     if g.hovered(panel) && g.input.scroll != 0.0 {
         sc.scroll = if g.input.scroll > 0.0 { sc.scroll.saturating_sub(1) } else { sc.scroll + 1 };
     }
     sc.scroll = sc.scroll.min(lines.len().saturating_sub(fit));
-    let longest = lines.iter().map(|l| l.name.len()).max().unwrap_or(0);
+    let longest = lines.iter().map(|l| g.text_w(&l.name, 1.0)).fold(0.0, f32::max);
     for (i, l) in lines.iter().skip(sc.scroll).take(fit).enumerate() {
         let r = Rect::new(panel.x + 2.0 * s, panel.y + (2.0 + i as f32 * ROW) * s, panel.w - 4.0 * s, ROW * s);
         if g.row(r, sc.selected.as_ref() == Some(&l.name)) && g.input.mouse_pressed[0] {
@@ -383,7 +382,7 @@ fn list(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, lines: Vec<Line>, at: R
         let ty = r.y + 3.0 * s;
         g.batch.rect(r.x + 4.0 * s, ty + 2.0 * s, 3.0 * s, 3.0 * s, l.color);
         g.label(r.x + 12.0 * s, ty, &l.name, gui::TEXT, 1.0);
-        let x = r.x + (12.0 + 8.0 * (longest + 1) as f32) * s;
+        let x = r.x + 20.0 * s + longest;
         let text = g.fit(&l.text, 1.0, r.x + r.w - x);
         g.label(x, ty, &text, l.color, 1.0);
     }
@@ -393,7 +392,7 @@ fn list(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, lines: Vec<Line>, at: R
     let chosen = sc.selected.as_ref().and_then(|n| lines.iter().find(|l| &l.name == n));
     let Some(l) = chosen else {
         if !lines.is_empty() {
-            g.label(row.x, row.y + 6.0 * s, "Click a name to change what they may do", gui::MUTED, 1.0);
+            g.label(row.x, row.y + 6.0 * s, "Select a player to manage them", gui::TEXT, 1.0);
         }
         return;
     };
@@ -401,19 +400,20 @@ fn list(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, lines: Vec<Line>, at: R
     let part = |i: usize, n: usize| Rect::new(row.x + i as f32 * (w + GAP * s), row.y, w * n as f32 + GAP * s * (n - 1) as f32, row.h);
     let name = &l.name;
     if l.asking {
-        if g.button("allow", part(0, 2), "Let Them In") {
+        if g.button("allow", part(0, 2), "Allow") {
             h.command(format!("allow {name}"));
         }
-        if g.button("turn-down", part(2, 2), "Not Now") {
+        if g.button("turn-down", part(2, 2), "Deny") {
             h.door.access.turn_down(name);
         }
         return;
     }
     let Some(p) = &l.person else {
-        g.label(row.x, row.y + 6.0 * s, "Whoever plays at this computer is an owner", gui::MUTED, 1.0);
+        g.label(row.x, row.y + 6.0 * s, "Playing on this computer", gui::TEXT, 1.0);
         return;
     };
-    if g.button_ex("role", part(0, 2), &format!("Role: {}", role_name(p.role)), !p.banned) {
+    let pressed = if p.banned { g.button_ex("role", part(0, 2), role_name(p.role), false) } else { g.choice("role", part(0, 2), "Role", role_name(p.role)) };
+    if pressed {
         let next = match p.role {
             Role::Player => "trusted",
             Role::Trusted => "owner",
@@ -425,9 +425,9 @@ fn list(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, lines: Vec<Line>, at: R
         if g.button("kick", part(2, 1), "Kick") {
             h.command(format!("kick {name}"));
         }
-    } else if g.button("forget", part(2, 1), "Forget") {
+    } else if g.button("forget", part(2, 1), "Reset") {
         // They may have a new computer, and with it a new key.
-        let done = h.door.access.forget(name).map(|n| format!("Forgot {n}. Whoever comes by that name next has to wait for your yes."));
+        let done = h.door.access.forget(name).map(|n| format!("{n} was reset. The next person with that name needs your approval."));
         sc.note = Some(done.map_or_else(|e| (e, false), |t| (t, true)));
     }
     if g.button("ban", part(3, 1), if p.banned { "Unban" } else { "Ban" }) {
@@ -439,7 +439,6 @@ fn news(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, at: Rect) {
     let s = g.s;
     let panel = Rect { h: at.h - (BUTTON_H + GAP) * s, ..at };
     g.panel(panel);
-    let cols = ((panel.w - 10.0 * s) / (8.0 * s)).max(10.0) as usize;
     let fit = ((panel.h - 6.0 * s) / (10.0 * s)).floor().max(1.0) as usize;
     let mut lines: Vec<(String, Color)> = Vec::new();
     for (kind, text) in h.door.board.news(0).1.iter().rev() {
@@ -449,7 +448,7 @@ fn news(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, at: Rect) {
             ChatKind::Info => gui::MUTED,
             _ => gui::TEXT,
         };
-        lines.extend(wrap_text(&plain, cols).into_iter().rev().map(|l| (l, color)));
+        lines.extend(wrap_text(&plain, panel.w / s - 10.0).into_iter().rev().map(|l| (l, color)));
         if lines.len() >= fit {
             break;
         }
@@ -459,7 +458,7 @@ fn news(sc: &mut ServerScreen, g: &mut Gui, h: &Hosting, at: Rect) {
         g.label(panel.x + 5.0 * s, panel.y + (4.0 + i as f32 * 10.0) * s, l, *color, 1.0);
     }
     let field = Rect::new(at.x, at.y + at.h - BUTTON_H * s, at.w, BUTTON_H * s);
-    let typed = g.text_field("say", field, &mut sc.say, "Say something, or type / and a command");
+    let typed = g.text_field("say", field, &mut sc.say, "Chat, or / for commands");
     let text = sc.say.text.trim().to_string();
     if typed.submitted && !text.is_empty() {
         h.command(if text.starts_with('/') { text } else { format!("say {text}") });
@@ -471,10 +470,10 @@ pub fn confirm_stop(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
     let cy = g.h * 0.35;
     let n = ctx.hosting.as_ref().map_or(0, |h| h.door.board.here().iter().filter(|p| p.delay.is_some()).count());
-    heading(g, "Stop the server?", cy);
-    let who = if n == 1 { "Somebody is still playing.".to_string() } else { format!("{n} people are still playing.") };
+    heading(g, "Stop the Server?", cy);
+    let who = if n == 1 { "1 person is still playing.".to_string() } else { format!("{n} people are still playing.") };
     g.label_centered(g.w / 2.0, cy + 26.0 * s, &who, gui::TEXT, 1.0);
-    g.label_centered(g.w / 2.0, cy + 38.0 * s, "The world is saved, and they'll be told.", gui::MUTED, 1.0);
+    g.label_centered(g.w / 2.0, cy + 38.0 * s, "The world will be saved.", gui::TEXT, 1.0);
     let (l, r) = column(g, cy + 60.0 * s, 0).split_h(GAP * s);
     if g.button("stop-yes", l, "Stop") {
         return MenuAction::StopServer;
@@ -518,10 +517,10 @@ pub fn backups(sc: &mut BackupsScreen, g: &mut Gui, ctx: &mut MenuContext) -> Me
     }
     heading(g, "Backups", 16.0 * s);
     let list = Rect::new(g.w / 2.0 - 160.0 * s, 62.0 * s, 320.0 * s, g.h - 62.0 * s - 76.0 * s);
-    g.label_centered(g.w / 2.0, 40.0 * s, "Made every two hours of play, and before every update", gui::MUTED, 1.0);
+    g.label_centered(g.w / 2.0, 40.0 * s, "Every 2 hours of play, and before each update", gui::TEXT, 1.0);
     g.panel(list);
     if sc.names.is_empty() {
-        g.label_centered(g.w / 2.0, list.y + list.h / 2.0 - 4.0 * s, "None yet", gui::MUTED, 1.0);
+        g.label_centered(g.w / 2.0, list.y + list.h / 2.0 - 4.0 * s, "No backups yet", gui::MUTED, 1.0);
     }
     let fit = ((list.h - 4.0 * s) / (ROW * s)).floor().max(1.0) as usize;
     if g.hovered(list) && g.input.scroll != 0.0 {
@@ -534,7 +533,7 @@ pub fn backups(sc: &mut BackupsScreen, g: &mut Gui, ctx: &mut MenuContext) -> Me
             (sc.selected, sc.sure) = (Some(i), false);
         }
         let name = match sc.names[i].as_str() {
-            n if n.starts_with("format-") || n.starts_with("generator-") => format!("Before an update ({n})"),
+            n if n.starts_with("format-") || n.starts_with("generator-") => format!("Before update ({n})"),
             n => n.to_string(),
         };
         let age = sc.made[i].map(relative_time).unwrap_or_default();
@@ -544,7 +543,7 @@ pub fn backups(sc: &mut BackupsScreen, g: &mut Gui, ctx: &mut MenuContext) -> Me
         g.label(r.x + r.w - 4.0 * s - w, r.y + 3.0 * s, &age, gui::MUTED, 1.0);
     }
     if sc.sure {
-        let text = "Everyone is sent off, and what was built since is set aside.";
+        let text = "Everyone will be disconnected, and newer changes will be undone.";
         g.label_centered(g.w / 2.0, g.h - 70.0 * s, text, gui::WARN, 1.0);
     }
     let wide = Rect::new(list.x, g.h - 56.0 * s, list.w, BUTTON_H * s);
@@ -553,7 +552,7 @@ pub fn backups(sc: &mut BackupsScreen, g: &mut Gui, ctx: &mut MenuContext) -> Me
         h.command("backup");
     }
     let chosen = sc.selected.and_then(|i| sc.names.get(i)).cloned();
-    if g.button_ex("go-back", r, if sc.sure { "Yes, Go Back" } else { "Go Back to This" }, chosen.is_some())
+    if g.button_ex("go-back", r, if sc.sure { "Yes, Restore" } else { "Restore..." }, chosen.is_some())
         && let Some(name) = chosen
     {
         if sc.sure {

@@ -269,7 +269,7 @@ impl Server {
             if up.pos.y - c.state.pos.y < 0.8 && !oc_core::physics::any_solid(&self.world, &up.aabb()) {
                 c.state.pos = up.pos;
             }
-            self.hurt(ci, 0.25, "was buried by a slide");
+            self.hurt(ci, 0.25, "was buried in a landslide");
         }
     }
 

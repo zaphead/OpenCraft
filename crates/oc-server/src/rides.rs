@@ -256,7 +256,7 @@ impl Server {
             return;
         }
         if self.rides[&id].kind == RideKind::Lift && self.lift_in_use(&self.rides[&id]) {
-            self.tell(ci, "Not with somebody on it");
+            self.tell(ci, "Someone is still on it");
             return;
         }
         self.show_swing(ci);
@@ -297,7 +297,7 @@ impl Server {
         let c = &mut self.clients[ci];
         let Some(place) = r.seats.iter().position(Option::is_none) else {
             let who = r.seats.iter().flatten().cloned().collect::<Vec<_>>().join(" and ");
-            c.send(ServerMsg::Chat { kind: ChatKind::Info, text: format!("There's no room: {who} sits there") });
+            c.send(ServerMsg::Chat { kind: ChatKind::Info, text: format!("Full: {who}") });
             return;
         };
         r.seats[place] = Some(c.name.clone());
@@ -462,7 +462,7 @@ impl Server {
                 let spent = if was_lit { dt } else { 0.0 };
                 let foul = foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3());
                 if foul && r.lit {
-                    c.send(ServerMsg::Chat { kind: ChatKind::Info, text: "No fire burns in this bad air".into() });
+                    c.send(ServerMsg::Chat { kind: ChatKind::Info, text: "The air here is too bad for a fire".into() });
                 }
                 r.lit = r.lit && !foul && !helm.venting && (c.state.mode == GameMode::Creative || r.burn(spent));
             }

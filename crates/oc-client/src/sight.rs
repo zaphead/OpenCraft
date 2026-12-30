@@ -20,11 +20,12 @@ use oc_worldgen::islands::sketch::Layer;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::chart::{BEACON, Chart, Picture, Square, Tops, top_of};
+use crate::card::metres;
 use crate::fx::ItemArt;
 use crate::gui::{self, Color};
 use crate::gunner::{DRAWN, Lock};
 use crate::render::Camera;
-use crate::render::ui::UiBatch;
+use crate::render::ui::{UiBatch, icon};
 
 /// Above this there may be islands, and the map shows them.
 const AMONG_ISLANDS: f64 = 850.0;
@@ -108,13 +109,23 @@ pub struct Sight {
     over: Option<IVec3>,
 }
 
+/// Where a shot goes, for whoever is about to fire it.
+#[derive(Clone, Copy, Debug)]
+pub struct Outcome {
+    pub icon: char,
+    pub color: Color,
+    pub trouble: Option<&'static str>,
+    pub far: f64,
+    pub secs: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ends {
     /// Going up, against rock.
     Rock,
     /// Coming down, against the side of an island, and off it again.
-    Side(&'static str),
-    Isle(&'static str),
+    Side,
+    Isle,
     Stony,
 }
 
@@ -262,7 +273,6 @@ impl Sight {
         }
         let near = path.follow(0, path.down_to(FLOOR), |c| world.block(c).is_some_and(stops).then_some(()));
         let far = self.far.filter(|(p, f)| *p == path && world.block(path.at(f.step + 1).floor().as_ivec3()).is_none()).map(|(_, f)| f);
-        let isle = self.far.and_then(|(_, f)| f.isle);
         let side = far.is_some_and(|f| f.side);
         let (step, side) = match (near.map(|(s, _)| s), far.map(|f| f.step)) {
             (Some(a), b) if b.is_none_or(|b| a <= b) => {
@@ -279,8 +289,8 @@ impl Sight {
                 let what = match y {
                     _ if path.vel_at(step).y > 0.0 => Ends::Rock,
                     y if y < UPPER_LAYER_Y as f64 => Ends::Stony,
-                    _ if side => Ends::Side(isle.unwrap_or("islands")),
-                    _ => Ends::Isle(isle.unwrap_or("islands")),
+                    _ if side => Ends::Side,
+                    _ => Ends::Isle,
                 };
                 Some((step, y, what))
             }
@@ -342,25 +352,23 @@ impl Sight {
     #[cfg(test)]
     pub fn settled(&self, path: Path) -> Option<(DVec3, bool)> {
         self.far.filter(|(p, _)| *p == path)?;
-        self.ends.map(|(step, _, ends)| (path.at(step), matches!(ends, Ends::Isle(_))))
+        self.ends.map(|(step, _, ends)| (path.at(step), matches!(ends, Ends::Isle)))
     }
 
-    /// What becomes of the shot, in words. `what` is fired: "you" or "a bag".
-    pub fn say(&self, path: Path, what: &str) -> (Color, String) {
-        let Some((step, _, ends)) = self.ends else { return (gui::MUTED, "Working out where it goes...".into()) };
+    /// What becomes of the shot, once that's known.
+    pub fn outcome(&self, path: Path) -> Option<Outcome> {
+        let (step, _, ends) = self.ends?;
         let at = path.at(step);
-        let secs = (step as f64 / STEPS as f64).round();
-        let along = (at - path.from).with_y(0.0).length();
-        let (way, down) = if path.vel.y < 0.0 { ("down", "down ") } else { ("up", "") };
-        match ends {
-            Ends::Rock => (gui::ERROR, format!("Hits rock on the way up, {:.0} blocks above", at.y - path.from.y)),
-            Ends::Side(name) => (gui::ERROR, format!("Hits the side of the {name} and falls: {along:.0} blocks off")),
-            Ends::Isle(name) => (gui::TEXT, format!("Fires {what} {way} to the {name}: {along:.0} blocks off, in {secs:.0} s")),
-            Ends::Stony if way == "up" && path.at(path.top().min(step)).y > AMONG_ISLANDS => {
-                (gui::WARN, format!("Goes past the islands and down to stony ground, {along:.0} blocks off, in {secs:.0} s"))
-            }
-            Ends::Stony => (gui::TEXT, format!("Fires {what} {down}to stony ground, {along:.0} blocks off, in {secs:.0} s")),
-        }
+        let far = (at - path.from).with_y(0.0).length();
+        let past = path.vel.y >= 0.0 && path.at(path.top().min(step)).y > AMONG_ISLANDS;
+        let (icon, color, trouble) = match ends {
+            Ends::Rock => (icon::CROSS, gui::ERROR, Some("Hits rock")),
+            Ends::Side => (icon::CROSS, gui::ERROR, Some("Hits the edge")),
+            Ends::Isle => (icon::ISLE, gui::TEXT, None),
+            Ends::Stony if past => (icon::MISS, gui::WARN, Some("Misses")),
+            Ends::Stony => (icon::STONY, gui::TEXT, None),
+        };
+        Some(Outcome { icon, color, trouble, far, secs: step as f64 / STEPS as f64 })
     }
 
     /// Draws the shot's way over the view, seen from `cam`. `locked` is the
@@ -391,11 +399,11 @@ impl Sight {
                 ui.rect(if sx < 0.0 { cx } else { cx - long + t }, cy, long, t, c);
                 ui.rect(cx, if sy < 0.0 { cy } else { cy - long + t }, t, long, c);
             }
-            let off = format!("{:.0}", at.distance(cam.pos));
-            ui.label((x - UiBatch::text_width(&off, s * 0.75) / 2.0).round(), (y - r - 9.0 * s).round(), s * 0.75, c, &off);
+            let off = metres(at.distance(cam.pos));
+            ui.label((x - UiBatch::text_width(&off, s) / 2.0).round(), (y - r - 10.0 * s).round(), s, c, &off);
         }
         let Some((step, _, ends)) = self.ends else { return };
-        let bad = matches!(ends, Ends::Rock | Ends::Side(_));
+        let bad = matches!(ends, Ends::Rock | Ends::Side);
         for i in (STEPS / 14..step).step_by(STEPS as usize / 14) {
             let close = bad && step - i < STEPS / 2;
             let far = path.at(i).distance(cam.pos) as f32;
@@ -413,18 +421,17 @@ impl Sight {
         }
     }
 
-    /// Draws the map at the side of the screen. `keys` zoom it
-    /// in and out.
-    pub fn draw_map(&self, ui: &mut UiBatch, path: Path, locked: Option<IVec3>, keys: &[String; 2], size: (f32, f32, f32)) {
+    /// Draws the map at the side of the screen.
+    pub fn draw_map(&self, ui: &mut UiBatch, path: Path, locked: Option<IVec3>, size: (f32, f32, f32)) {
         let Some((step, _, ends)) = self.ends else { return };
-        self.chart.show(ui, (path, step), ring(ends, locked), &self.surveys, keys, size);
+        self.chart.show(ui, (path, step), ring(ends, locked), &self.surveys, size);
     }
 }
 
 /// The colour of the ring a shot ends in.
 fn ring(ends: Ends, locked: Option<IVec3>) -> Color {
     match ends {
-        Ends::Rock | Ends::Side(_) => gui::ERROR,
+        Ends::Rock | Ends::Side => gui::ERROR,
         _ if locked.is_some() => BEACON,
         _ => gui::WARN,
     }
@@ -543,11 +550,6 @@ impl Surveyor {
         });
         Arc::new(tops.collect())
     }
-}
-
-/// Which way it's aimed, in words.
-pub fn settings(aim: Aim) -> String {
-    format!("Turn {:.2}   Tilt {:.2}", aim.turn_degrees(), aim.tilt_degrees())
 }
 
 #[cfg(test)]
