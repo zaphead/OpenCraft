@@ -345,7 +345,7 @@ fn old_land_is_seen_from_afar(g: &mut Game, now: &FxHashMap<ChunkPos, SavedChunk
         std::thread::sleep(Duration::from_millis(2));
         for m in g.tick(1) {
             if let ServerMsg::OldLook { at, data, left } = m {
-                look.add(at, codec::decode_blocks(&data, None).unwrap());
+                look.add(at, codec::decode_blocks(&data, None).unwrap(), false);
                 (bytes, done) = (bytes + data.len(), left == 0);
             }
         }
@@ -362,7 +362,7 @@ fn old_land_is_seen_from_afar(g: &mut Game, now: &FxHashMap<ChunkPos, SavedChunk
             now.get(&ChunkPos::from_block(p)).is_some_and(|c| cube(c.blocks.get(oc_core::local_index(p.x & 31, p.y & 31, p.z & 31))))
         });
         let chunk = at.div_euclid(IVec2::splat(64));
-        let s = look.draw_over(None, chunk, 2).unwrap();
+        let s = look.draw_over(None, chunk, 2, false).unwrap();
         let c = (at - chunk * 64) / 2;
         let seen = (s.low..s.low + s.layers()).rev().find(|y| s.at(c.x, *y, c.y) != AIR).map(|y| y * 2 + 2);
         all += 1;

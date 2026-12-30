@@ -172,6 +172,11 @@ impl RegionFile {
         self.slots[i].bytes != 0
     }
 
+    /// Whether a record is there without its mark.
+    pub fn unmarked(&self, i: usize) -> bool {
+        self.contains(i) && self.slots[i].bytes & MARK == 0
+    }
+
     /// Reads a record. Corrupt records return `InvalidData`.
     pub fn read(&self, i: usize) -> io::Result<Option<Record>> {
         let s = self.slots[i];

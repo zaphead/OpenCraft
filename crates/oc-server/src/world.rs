@@ -110,6 +110,8 @@ pub struct ServerWorld {
     pub water: Surfaces,
     /// Chunks loaded lately, and whether they had been changed.
     pub arrived: Vec<(ChunkPos, bool)>,
+    /// Chunks with blocks changed since anybody last asked.
+    pub changed: FxHashSet<ChunkPos>,
     pub land: Land,
 }
 
@@ -140,6 +142,7 @@ impl ServerWorld {
             land_at_once: (threads / 4).max(1),
             water: Surfaces::default(),
             arrived: Vec::new(),
+            changed: FxHashSet::default(),
             land,
         }
     }
@@ -369,6 +372,7 @@ impl ServerWorld {
         chunk.persistent = true;
         chunk.touched = true;
         chunk.dirty = true;
+        self.changed.insert(cpos);
 
         let ci = column_index(p.x & CHUNK_MASK, p.z & CHUNK_MASK);
         let (top, bottom) = self.columns[&col].ready().unwrap().heights.span(ci);

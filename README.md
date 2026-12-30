@@ -546,8 +546,10 @@ channel. See [docs/server.md](docs/server.md#how-it-works).
   CRC-checked. Every island somebody comes near is saved whole, in the
   background, so that it stays as it is when an update changes the terrain
   generator. Land only seen from afar is regenerated from the seed. A
-  `session.lock` file prevents two
-  processes opening one world.
+  `session.lock` file prevents two processes opening one world.
+- What people build or dig shows from afar too: a few seconds after a change,
+  a thread draws that part of the world in cells of two blocks (`looks.rs`),
+  and every player is sent it once there's nothing nearer to send.
 
 ### Client
 

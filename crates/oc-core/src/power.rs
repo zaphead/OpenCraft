@@ -101,8 +101,7 @@ pub const RATINGS: &[Rating] = &[
     vehicle("hover_skiff", SKIFF_HOVERS + SKIFF_GOES, 1000.0),
 ];
 
-/// What a skiff draws to stay up, for going at its best besides, and for
-/// climbing on top of that.
+/// What a skiff draws to stay up, and for going at its best besides.
 const SKIFF_HOVERS: f32 = 100.0;
 const SKIFF_GOES: f32 = 300.0;
 

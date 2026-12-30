@@ -1312,6 +1312,11 @@ impl BlockId {
         (self.0 as usize).checked_sub(LISTED.len()).filter(|i| *i < HEAPS)
     }
 
+    /// Loose ground lying about in less than a whole block.
+    pub fn is_heap(self) -> bool {
+        self.heap_index().is_some()
+    }
+
     pub(crate) fn heap(index: usize) -> BlockId {
         BlockId((LISTED.len() + index) as u16)
     }

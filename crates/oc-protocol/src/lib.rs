@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, Slot, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -136,6 +136,8 @@ pub enum ServerMsg {
     /// What a part of the old land looks like from afar: a chunk of cells two
     /// blocks wide, encoded as any other. `left` more are to come.
     OldLook { at: IVec3, data: Arc<[u8]>, left: u32 },
+    /// The same of a part somebody has changed: everything that's there now.
+    Look { at: IVec3, data: Arc<[u8]> },
     /// Sky heightmap for a column; always sent before the column's first chunk.
     Column { pos: ColumnPos, heights: Arc<[u8]> },
     /// Encoded chunk blocks (see `oc_core::codec`). Shared so one encoding
@@ -650,6 +652,7 @@ mod tests {
             ServerMsg::Column { pos: ColumnPos::new(-1, 2), heights: Arc::from(vec![1u8, 2, 3]) },
             ServerMsg::Chunk { pos: ChunkPos::new(1, -2, 3), data: Arc::from(vec![9u8; 100]) },
             ServerMsg::OldLook { at: IVec3::new(-1, 16, 2), data: vec![1, 2].into(), left: 3 },
+            ServerMsg::Look { at: IVec3::new(-1, 16, 2), data: vec![1, 2].into() },
             ServerMsg::UnloadChunk { pos: ChunkPos::new(0, 0, 0) },
             ServerMsg::BlockUpdates(vec![(IVec3::new(1, 2, 3), BlockId(1))]),
             ServerMsg::HeightUpdates { pos: ColumnPos::new(3, 4), cells: vec![(5, -100, i32::MIN)] },

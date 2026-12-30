@@ -334,12 +334,16 @@ impl<P: Copy + Eq + std::hash::Hash + std::fmt::Debug> Store<P> {
 
     /// Every record on disk.
     fn all(&self) -> std::io::Result<Vec<P>> {
+        self.all_that(RegionFile::contains)
+    }
+
+    fn all_that(&self, counts: impl Fn(&RegionFile, usize) -> bool) -> std::io::Result<Vec<P>> {
         let mut out = Vec::new();
         for f in std::fs::read_dir(&self.dir)? {
             let Some(key) = f?.file_name().to_str().and_then(self.parse) else { continue };
             let Some(region) = self.region(key, false)? else { continue };
             let region = region.lock();
-            out.extend((0..self.slots).filter(|i| region.contains(*i)).map(|i| (self.find)(key, i)));
+            out.extend((0..self.slots).filter(|i| counts(&region, *i)).map(|i| (self.find)(key, i)));
         }
         Ok(out)
     }
@@ -618,6 +622,11 @@ impl WorldStorage {
     /// Everything on disk; what is still queued doesn't count.
     pub fn all_chunks(&self) -> std::io::Result<Vec<ChunkPos>> {
         self.shared.chunks.all()
+    }
+
+    /// Those that something has changed since they were generated.
+    pub fn changed_chunks(&self) -> std::io::Result<Vec<ChunkPos>> {
+        self.shared.chunks.all_that(RegionFile::unmarked)
     }
 
     pub fn all_columns(&self) -> std::io::Result<Vec<ColumnPos>> {

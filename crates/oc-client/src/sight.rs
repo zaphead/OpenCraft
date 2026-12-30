@@ -467,7 +467,7 @@ impl Surveyor {
 
     fn learn(&mut self, at: IVec3, data: &[u8]) {
         if let Ok(b) = codec::decode_blocks(data, None) {
-            self.look.add(at, b);
+            self.look.add(at, b, false);
         }
     }
 
@@ -541,7 +541,7 @@ impl Surveyor {
     /// The land in a square, from above.
     fn tops(&self, (land, cell, at): Square) -> Tops {
         let sketch = self.islands.sketch(land, at, cell);
-        let sketch = if land == Layer::Islands { self.look.draw_over(sketch, at, cell) } else { sketch };
+        let sketch = if land == Layer::Islands { self.look.draw_over(sketch, at, cell, false) } else { sketch };
         let tops = (0..CHUNK_SIZE * CHUNK_SIZE).map(|i| {
             let s = sketch.as_ref()?;
             let is = |y: i32| s.at(i % CHUNK_SIZE, y, i / CHUNK_SIZE);

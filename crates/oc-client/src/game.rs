@@ -1416,6 +1416,11 @@ impl Game {
                     }
                     self.old_looks.push((at, data));
                 }
+                ServerMsg::Look { at, data } => {
+                    if let Some(far) = &self.far {
+                        far.look(at, data);
+                    }
+                }
                 ServerMsg::UnloadChunk { pos } => self.unload_chunk(pos, renderer),
                 ServerMsg::BlockUpdates(updates) => {
                     for (p, b) in updates {

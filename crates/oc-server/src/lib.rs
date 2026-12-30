@@ -19,6 +19,7 @@ mod land;
 mod lift;
 #[cfg(test)]
 mod lift_tests;
+mod looks;
 mod old_look;
 mod power;
 #[cfg(test)]
@@ -214,6 +215,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
     let storage = Arc::new(storage);
     let threads = config.worker_threads.max(1);
     let old_look = old_look::OldLooks::start(&storage, land.old_columns());
+    let looks = looks::Looks::start(&storage, &generator);
     let mut server = Server {
         world: ServerWorld::new(Arc::clone(&generator), Arc::clone(&storage), land, threads),
         storage,
@@ -236,6 +238,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
         rides: FxHashMap::default(),
         aloft: FxHashMap::default(),
         old_look,
+        looks,
     };
     server.load_sim()?;
     Ok(server)
@@ -315,6 +318,8 @@ struct Client {
     known_bodies: FxHashSet<PlayerId>,
     /// What they don't have yet of `Server::old_look`, once they've begun.
     old_looks_left: Option<Vec<u32>>,
+    /// The parts of `Server::looks` they're still to be sent.
+    looks_left: Vec<IVec3>,
     shown: bodies::Shown,
     /// Their latest input, and the buttons newly pressed since a ride last
     /// looked.
@@ -397,6 +402,7 @@ struct Server {
     /// What stands on a lift that's on its way, and on which.
     aloft: FxHashMap<EntityId, EntityId>,
     old_look: Option<old_look::OldLooks>,
+    looks: looks::Looks,
 }
 
 impl Server {
@@ -504,6 +510,7 @@ impl Server {
         self.tick_animals();
         self.sync_bodies();
         self.tend_sharing();
+        self.tick_looks();
 
         if self.tick.is_multiple_of(TICK_RATE as u64) {
             let time = self.time();
@@ -663,6 +670,7 @@ impl Server {
             flow,
             known_bodies: FxHashSet::default(),
             old_looks_left: None,
+            looks_left: self.looks_from(state.pos),
             shown: Default::default(),
             last_cmd: InputCmd::default(),
             taps: 0,
@@ -920,6 +928,7 @@ impl Server {
         });
         self.clients[ci].pending = pending;
         if budget > 0 && can_send {
+            self.send_looks(ci);
             self.send_old_look(ci);
         }
     }
