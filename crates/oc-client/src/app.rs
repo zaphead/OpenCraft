@@ -58,6 +58,7 @@ pub struct AppOptions {
     pub hold_attack: bool,
     pub hold_forward: bool,
     pub zoom: bool,
+    pub put_down: Option<f32>,
     pub parachute: bool,
     pub board: bool,
     pub hold_look: bool,
@@ -781,6 +782,14 @@ impl App {
         {
             s.game.run_command(cmd);
             c.late_done += 1;
+        }
+        if let (Some(lead), Some(s)) = (self.opts.put_down, &mut self.session)
+            && (now - since).as_secs_f32() >= self.opts.screenshot_delay - lead
+        {
+            s.game.put_down_held();
+            self.opts.put_down = None;
+            // From here on it looks where the cannon points.
+            self.opts.look = None;
         }
         if (now - since).as_secs_f32() >= self.opts.screenshot_delay
             && let Some(gfx) = &mut self.gfx

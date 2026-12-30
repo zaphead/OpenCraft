@@ -404,11 +404,12 @@ impl Server {
             }
             "aim" => {
                 let [turn, tilt, power] = ["turn", "tilt", "power"].map(|n| p.int(n).unwrap_or(0) as u16);
-                let aim = Aim { turn: turn * NOTCHES, tilt: tilt * NOTCHES, power: power as u8 };
-                if !self.set_aim(ci, aim) {
+                let aim = Aim { turn: turn * NOTCHES, tilt: (tilt * NOTCHES) as i16, power: power as u8 };
+                let Some(aim) = self.set_aim(ci, aim) else {
                     return Err("you aren't at a cannon, or it's locked, or its fuse is lit".into());
-                }
-                Ok(Some(format!("Aimed {turn} degrees round and {tilt} up, at {power}% power")))
+                };
+                let way = if aim.hangs() { "down" } else { "up" };
+                Ok(Some(format!("Aimed {turn} degrees round and {tilt} {way}, at {power}% power")))
             }
             "goto" => {
                 let place = p.literals.first().copied().unwrap_or("home");

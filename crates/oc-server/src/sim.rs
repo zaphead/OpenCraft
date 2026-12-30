@@ -30,7 +30,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 11;
+const SIM_VERSION: u8 = 13;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -119,7 +119,8 @@ struct Later {
     /// Version 6: what else there is to know of each ride, in the same order,
     /// and where beacons are. Version 7 has lifts among them, and from
     /// version 9 cannons are set in finer notches, and from version 10 their
-    /// power is in percent.
+    /// power is in percent, and from version 12 they may point down.
+    /// Version 13 has shots that fall as fast as anybody.
     more: Vec<More>,
     beacons: Vec<IVec3>,
     /// Version 8: fuel in generators, and tools in chargers.
@@ -171,11 +172,17 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
     if version < 8 {
         later.power.in_watts();
     }
+    if version < 12 {
+        later.more.iter_mut().for_each(More::signed);
+    }
     if version < 9 {
         later.more.iter_mut().for_each(More::finer);
     }
     if version < 10 {
         later.more.iter_mut().for_each(More::in_percent);
+    }
+    if version < 13 {
+        later.more.iter_mut().for_each(More::by_gravity);
     }
     if !rest.is_empty() {
         bail!("there's more in it than there should be");

@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 
 use glam::{DVec3, IVec3};
 use oc_protocol::EntityId;
-use oc_core::cannon::{Aim, FULL, NOTCHES, PIVOT, TILTS, slide};
+use oc_core::cannon::{Aim, FULL, NOTCHES, PIVOT, pivot, slide, tilts};
 
 /// How much the view turns, as a share of what it does on foot.
 const STEADY: f64 = 0.6;
@@ -78,6 +78,8 @@ pub struct Work {
 pub struct Gunner {
     pub id: EntityId,
     /// Where the barrel points, finer than its notches, and what's in it.
+    /// Whether it hangs upside down, and points down.
+    hangs: bool,
     yaw: f64,
     pitch: f64,
     power: f64,
@@ -111,6 +113,7 @@ impl Gunner {
     pub fn new(id: EntityId, told: Aim) -> Self {
         let mut g = Self {
             id,
+            hangs: false,
             yaw: 0.0,
             pitch: 0.0,
             power: 0.0,
@@ -137,6 +140,7 @@ impl Gunner {
     /// Sets it as somebody else has.
     fn take(&mut self, aim: Aim) {
         (self.yaw, self.pitch, self.power) = (aim.yaw().rem_euclid(TAU), aim.tilt_degrees().to_radians(), aim.power as f64);
+        self.hangs = aim.hangs();
         self.sent.clear();
         self.lock = None;
     }
@@ -162,7 +166,7 @@ impl Gunner {
 
     /// Which way you look.
     pub fn view(&self) -> (f32, f32) {
-        ((self.yaw + self.off[0]).rem_euclid(TAU) as f32, (self.pitch + self.off[1]).clamp(-1.5, 1.57) as f32)
+        ((self.yaw + self.off[0]).rem_euclid(TAU) as f32, (self.pitch + self.off[1]).clamp(-1.57, 1.57) as f32)
     }
 
     /// Looks some way without turning the cannon.
@@ -182,11 +186,13 @@ impl Gunner {
     /// The eye, for a cannon that stands at `at`: over the barrel, so that
     /// it isn't in the way.
     pub fn eye(&self, at: DVec3) -> DVec3 {
-        let (sin, cos) = self.pitch.sin_cos();
+        let (sin, cos) = self.pitch.abs().sin_cos();
         let ahead = DVec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
+        // Under one that hangs it's the same, upside down.
+        let up = if self.hangs { DVec3::NEG_Y } else { DVec3::Y };
         // Nearer to the pivot when it's steep, or it would be in the ground.
         let back = BACK.min((PIVOT + OVER * cos - LOWEST) / sin);
-        at + DVec3::Y * PIVOT - (ahead * cos + DVec3::Y * sin) * back + (DVec3::Y * cos - ahead * sin) * OVER
+        at + DVec3::Y * pivot(self.hangs) - (ahead * cos + up * sin) * back + (up * cos - ahead * sin) * OVER
     }
 
     /// The mouse has moved, by what turns the view so far on foot.
@@ -194,7 +200,7 @@ impl Gunner {
         let k = STEADY / self.nearer();
         if self.round {
             self.off[0] += yaw * k / STEADY;
-            self.off[1] = (self.off[1] + pitch * k / STEADY).clamp(-1.5 - self.pitch, 1.57 - self.pitch);
+            self.off[1] = (self.off[1] + pitch * k / STEADY).clamp(-1.57 - self.pitch, 1.57 - self.pitch);
         } else if self.lock.is_some() {
             self.pull = [self.pull[0] + yaw * k, self.pull[1] + pitch * k];
             if self.pull[0].hypot(self.pull[1]) * self.nearer() > PULL_OFF {
@@ -263,7 +269,8 @@ impl Gunner {
 
     /// Keeps it between its ends.
     fn stop(&mut self) {
-        let [lo, hi] = [TILTS.0, TILTS.1].map(|t| (t as f64 / NOTCHES as f64).to_radians());
+        let (lo, hi) = tilts(self.hangs);
+        let [lo, hi] = [lo, hi].map(|t| (t as f64 / NOTCHES as f64).to_radians());
         self.pitch = self.pitch.clamp(lo, hi);
     }
 
@@ -357,11 +364,12 @@ impl Gunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oc_core::cannon::HANGS;
 
     const DT: f64 = 1.0 / 60.0;
 
     fn start() -> Aim {
-        Aim { turn: 270 * NOTCHES, tilt: 80 * NOTCHES, power: 55 }
+        Aim { turn: 270 * NOTCHES, tilt: 80 * NOTCHES as i16, power: 55 }
     }
 
     /// A server that answers a few frames later.
@@ -406,7 +414,7 @@ mod tests {
         assert_eq!(f.has, f.g.aim());
         // It stops at its ends, and the view with it.
         f.g.look(0.0, 9.0);
-        assert_eq!(f.g.aim().tilt, TILTS.1);
+        assert_eq!(f.g.aim().tilt, tilts(false).1);
         assert!((f.g.view().1 - 89f32.to_radians()).abs() < 1e-3);
         // Somebody sets it by a command.
         f.run(30, Work::default());
@@ -445,8 +453,8 @@ mod tests {
     fn a_beacon_under_the_ring_on_the_map_draws_it_from_any_aim() {
         let mut f = Far::new();
         // A flat shot at full power comes down there too.
-        let aim = Aim { turn: 290 * NOTCHES, tilt: 82 * NOTCHES, power: 80 };
-        let flat = Aim { turn: 290 * NOTCHES, tilt: 45 * NOTCHES, power: 100 };
+        let aim = Aim { turn: 290 * NOTCHES, tilt: 82 * NOTCHES as i16, power: 80 };
+        let flat = Aim { turn: 290 * NOTCHES, tilt: 45 * NOTCHES as i16, power: 100 };
         let beacon = IVec3::new(-300, 1000, -90);
         f.locks = vec![Lock { beacon, aim, dir: aim.along() }];
         f.has = flat;
@@ -478,8 +486,8 @@ mod tests {
 
     #[test]
     fn it_fires_as_it_is_seen_to_be_set() {
-        let aim = Aim { turn: 290 * NOTCHES, tilt: 82 * NOTCHES, power: 80 };
-        let mut g = Gunner::new(1, Aim { turn: 289 * NOTCHES, tilt: 80 * NOTCHES, power: 55 });
+        let aim = Aim { turn: 290 * NOTCHES, tilt: 82 * NOTCHES as i16, power: 80 };
+        let mut g = Gunner::new(1, Aim { turn: 289 * NOTCHES, tilt: 80 * NOTCHES as i16, power: 55 });
         let locks = [Lock { beacon: IVec3::ONE, aim, dir: aim.along() }];
         g.update(DT, Work::default(), g.told, false, 0.0, &locks);
         assert!(g.locked().is_some() && g.aim() != aim, "it's on its way there");
@@ -573,11 +581,37 @@ mod tests {
     }
 
     #[test]
+    fn one_that_hangs_points_down_and_is_seen_from_below() {
+        let told = start().over(true);
+        let mut g = Gunner::new(1, told);
+        assert_eq!(g.aim(), told);
+        for tilt in [10.0f64, 45.0, 90.0] {
+            g.pitch = -tilt.to_radians();
+            let aim = g.aim();
+            let eye = g.eye(DVec3::ZERO) - DVec3::Y * pivot(true);
+            let beside = eye - aim.along() * eye.dot(aim.along());
+            assert!((beside.length() - OVER).abs() < 0.01 && beside.y < 0.0);
+            assert!(eye.y + pivot(true) < HANGS - 0.3, "it's in what that hangs from");
+            assert!((g.view().1 as f64 - g.pitch).abs() < 1e-3);
+        }
+        // It never turns up.
+        g.look(0.0, 9.0);
+        assert_eq!(g.aim().tilt, tilts(true).1);
+        g.look(0.0, -9.0);
+        assert_eq!(g.aim().tilt, tilts(true).0);
+        // Until it has fallen, and stands.
+        g.update(DT, Work::default(), start(), false, 0.0, &[]);
+        assert_eq!(g.aim(), start());
+        g.look(0.0, -9.0);
+        assert_eq!(g.aim().tilt, tilts(false).0);
+    }
+
+    #[test]
     fn a_beacon_draws_it_and_lets_go_when_pulled() {
         let mut f = Far::new();
         // North-west of where it points, and shot at more steeply.
-        let aim = Aim { turn: 290 * NOTCHES, tilt: 82 * NOTCHES + 37, power: 80 };
-        let dir = Aim { turn: 290 * NOTCHES, tilt: 60 * NOTCHES, power: 1 }.along();
+        let aim = Aim { turn: 290 * NOTCHES, tilt: 82 * NOTCHES as i16 + 37, power: 80 };
+        let dir = Aim { turn: 290 * NOTCHES, tilt: 60 * NOTCHES as i16, power: 1 }.along();
         let beacon = IVec3::new(-300, 1000, -90);
         let far = Aim { turn: 200 * NOTCHES, ..start() };
         f.locks = vec![Lock { beacon, aim, dir }];
@@ -588,7 +622,7 @@ mod tests {
         f.run(30, Work::default());
         assert_eq!((f.g.locked(), f.g.aim()), (None, far), "it's too far off");
         // Looking at the beacon itself will do, and it goes there smoothly.
-        to(&mut f.g, Aim { turn: 291 * NOTCHES, tilt: 61 * NOTCHES, power: 55 });
+        to(&mut f.g, Aim { turn: 291 * NOTCHES, tilt: 61 * NOTCHES as i16, power: 55 });
         let mut last = f.g.pitch;
         for _ in 0..90 {
             f.run(1, Work::default());
@@ -629,8 +663,8 @@ mod tests {
     #[test]
     fn sweeping_past_a_beacon_does_not_stop_you() {
         let mut f = Far::new();
-        let aim = Aim { turn: 300 * NOTCHES, tilt: 30 * NOTCHES, power: 55 };
-        f.g.take(Aim { turn: 250 * NOTCHES, tilt: 30 * NOTCHES, power: 55 });
+        let aim = Aim { turn: 300 * NOTCHES, tilt: 30 * NOTCHES as i16, power: 55 };
+        f.g.take(Aim { turn: 250 * NOTCHES, tilt: 30 * NOTCHES as i16, power: 55 });
         f.g.told = f.g.aim();
         f.has = f.g.aim();
         f.locks = vec![Lock { beacon: IVec3::ZERO, aim, dir: aim.along() }];

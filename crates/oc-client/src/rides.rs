@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_4;
 
 use glam::{Affine3A, DQuat, DVec3, Quat, Vec3};
-use oc_core::cannon::PIVOT;
+use oc_core::cannon::{HANGS, PERCH, PIVOT, pivot};
 use oc_core::ride::BALLOON_CLIMB;
 use oc_core::lift;
 use oc_core::power::{self, watts};
@@ -31,7 +31,7 @@ const ADRIFT: f64 = 6.0;
 /// news of whatever stops says that it stands still.
 const LATE: f64 = 5.0;
 /// Further than this in one tick, and it didn't fly there.
-const LEAP: f64 = 12.0;
+const LEAP: f64 = 25.0;
 /// Faster than this, and it leaves smoke behind.
 const SMOKES: f64 = 25.0;
 /// How far off they cast shadows.
@@ -52,6 +52,8 @@ struct Ride {
     /// How far open its parachute is, for a bag.
     chute: f32,
     lines: Lines,
+    /// Whether it's a cannon with a bag in it.
+    bag: bool,
     /// How high up its winch is, for a lift.
     winch: Option<i32>,
 }
@@ -89,13 +91,19 @@ pub struct Rides {
 }
 
 impl Ride {
+    /// Whether it's a cannon that hangs upside down.
+    fn hangs(&self) -> bool {
+        self.kind.is_cannon() && self.now.pitch < 0.0
+    }
+
     /// Where its flame is while it's lit. A bag's is no flame.
     fn flame(&self) -> Option<DVec3> {
         match self.kind {
             RideKind::Balloon => Some(self.now.pos + DVec3::Y * FIRE),
             RideKind::Cannon => {
-                let turn = Quat::from_rotation_y(self.now.yaw) * Quat::from_rotation_x(self.now.pitch);
-                Some(self.now.pos + DVec3::Y * PIVOT + (turn * VENT).as_dvec3())
+                let over = Quat::from_rotation_z(if self.hangs() { std::f32::consts::PI } else { 0.0 });
+                let turn = Quat::from_rotation_y(self.now.yaw) * over * Quat::from_rotation_x(self.now.pitch.abs());
+                Some(self.now.pos + DVec3::Y * pivot(self.hangs()) + (turn * VENT).as_dvec3())
             }
             // It has no fuse.
             RideKind::ElectricCannon => None,
@@ -146,9 +154,9 @@ impl Ride {
 
 impl Rides {
     /// Also tells of one that has changed: its fire lit, or gone out.
-    pub fn spawn(&mut self, id: EntityId, kind: RideKind, pose: RidePose, lit: bool, winch: Option<i32>) {
-        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, along: Vec3::ZERO, chute: 0.0, lines: Lines::default(), winch });
-        (r.kind, r.lit, r.winch) = (kind, lit, winch);
+    pub fn spawn(&mut self, id: EntityId, kind: RideKind, pose: RidePose, lit: bool, bag: bool, winch: Option<i32>) {
+        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, bag, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, along: Vec3::ZERO, chute: 0.0, lines: Lines::default(), winch });
+        (r.kind, r.lit, r.bag, r.winch) = (kind, lit, bag, winch);
     }
 
     pub fn moved(&mut self, tick: u64, moves: Vec<(EntityId, RidePose)>) {
@@ -249,11 +257,16 @@ impl Rides {
 
     /// Where the feet of whoever sits there are, as shown.
     pub fn seat(&self, s: Seat) -> Option<DVec3> {
-        self.all.get(&s.ride).map(|r| r.kind.seat(r.now.pos, r.now.yaw, s.place))
+        self.all.get(&s.ride).map(|r| r.kind.seat(r.now.pos, r.now.yaw, s.place) - DVec3::Y * if r.hangs() { PERCH } else { 0.0 })
     }
 
     pub fn kind(&self, id: EntityId) -> Option<RideKind> {
         self.all.get(&id).map(|r| r.kind)
+    }
+
+    /// Whether it's a cannon that can be fired from beside it.
+    pub fn has_bag(&self, id: EntityId) -> bool {
+        self.all.get(&id).is_some_and(|r| r.bag)
     }
 
     pub fn nearest(&self, to: DVec3) -> Option<EntityId> {
@@ -390,11 +403,13 @@ impl Rides {
     }
 
     /// Where fires burn is added to `flames`.
-    pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3, time: f32, flames: &mut Vec<DVec3>) {
+    /// `mine` is the cannon you look over, if you do.
+    pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3, mine: Option<EntityId>, time: f32, flames: &mut Vec<DVec3>) {
         let mut near: Vec<(f64, &Ride)> = self.all.values().map(|r| (r.now.pos.distance_squared(eye), r)).collect();
+        let mine = mine.and_then(|id| self.all.get(&id));
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (d2, r) in near {
-            let light = light_at(world, r.now.pos + DVec3::Y * 1.6);
+            let light = light_at(world, r.now.pos + DVec3::Y * if r.hangs() { 0.7 } else { 1.6 });
             let frame = Affine3A::from_rotation_translation(Quat::from_rotation_y(r.now.yaw), (r.now.pos - eye).as_vec3());
             // Where its shadow comes from.
             let bulk: &[(f32, Vec3)] = match r.kind {
@@ -403,6 +418,9 @@ impl Rides {
                     &[(4.6, Vec3::new(1.4, 0.9, 1.4)), (0.5, Vec3::new(0.62, 0.42, 0.62))]
                 }
                 RideKind::Cannon | RideKind::ElectricCannon => {
+                    if r.hangs() && !mine.is_some_and(|m| std::ptr::eq(m, r)) {
+                        push_perch(out, art, frame, light);
+                    }
                     push_cannon(out, art, frame, r.now.pitch, (r.kind == RideKind::ElectricCannon).then_some(r.lit), light);
                     &[(0.6, Vec3::new(0.5, 0.55, 0.45))]
                 }
@@ -522,12 +540,34 @@ fn push_balloon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32
 const STAVES: [(f32, f32, f32); 5] = [(0.42, 0.24, 0.06), (0.1, 0.34, 0.28), (-0.62, 0.28, 0.46), (-1.28, 0.24, 0.24), (-1.58, 0.31, 0.12)];
 
 /// `coils`: for an electric one, whether it's about to fire.
+/// What whoever works a cannon that hangs stands on: a board on two rods.
+fn push_perch(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
+    let (wood, steel) = (art.faces(blocks::HARDWOOD_PLANKS)[2] as u32, art.extra("gunmetal") as u32);
+    let mut part = |center: [f32; 3], half: [f32; 3], layer: u32| {
+        let corner = std::array::from_fn(|i| ((center[i] - half[i]) * 16.0 + 64.0).round() as u32 % 16);
+        push_part(out, frame, center.into(), half.into(), layer, corner, light);
+    };
+    let (top, floor) = (HANGS as f32, 0.1 - PERCH as f32);
+    part([0.0, top - 0.04, 0.9], [0.07, 0.04, 0.42], steel);
+    part([0.0, top - 0.04, 1.3], [0.56, 0.04, 0.07], steel);
+    for side in [-0.53, 0.53] {
+        part([side, (top + floor) / 2.0, 1.3], [0.03, (top - floor) / 2.0, 0.03], steel);
+    }
+    part([0.0, floor - 0.03, 1.3], [0.58, 0.03, 0.3], wood);
+}
+
 fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32, coils: Option<bool>, light: u32) {
     let wood = art.faces(blocks::HARDWOOD_PLANKS)[2] as u32;
     let [steel, dark] = ["gunmetal", "dark"].map(|n| art.extra(n) as u32);
     let mut part = |frame: Affine3A, center: [f32; 3], half: [f32; 3], layer: u32| {
         let corner = std::array::from_fn(|i| ((center[i] - half[i]) * 16.0 + 64.0).round() as u32 % 16);
         push_part(out, frame, center.into(), half.into(), layer, corner, light);
+    };
+    let (frame, pitch) = if pitch < 0.0 {
+        // Upside down.
+        (frame * Affine3A::from_rotation_translation(Quat::from_rotation_z(std::f32::consts::PI), Vec3::Y * HANGS as f32), -pitch)
+    } else {
+        (frame, pitch)
     };
     // A bed that turns on a plate, and two cheeks that hold the barrel.
     part(frame, [0.0, 0.05, 0.0], [0.62, 0.05, 0.62], steel);
@@ -688,7 +728,7 @@ mod tests {
 
     fn one() -> Rides {
         let mut r = Rides::default();
-        r.spawn(1, RideKind::Balloon, pose(0.0), false, None);
+        r.spawn(1, RideKind::Balloon, pose(0.0), false, false, None);
         r
     }
 
@@ -696,7 +736,7 @@ mod tests {
     fn what_turns_on_the_spot_stays_on_it() {
         let at = |yaw: f32| RidePose { pos: DVec3::new(420.51, 3.1, 1.13), yaw, pitch: 0.0 };
         let mut r = Rides::default();
-        r.spawn(1, RideKind::Cannon, at(0.0), false, None);
+        r.spawn(1, RideKind::Cannon, at(0.0), false, false, None);
         for i in 0..200u64 {
             if i % 6 == 0 {
                 r.moved(100 + i / 6, vec![(1, at(i.min(90) as f32 * 0.01))]);
@@ -748,7 +788,7 @@ mod tests {
     #[test]
     fn what_stands_on_a_lift_goes_along_with_it_as_shown() {
         let mut r = one();
-        r.spawn(7, RideKind::Lift, pose(100.0), true, Some(104));
+        r.spawn(7, RideKind::Lift, pose(100.0), true, false, Some(104));
         assert!(!r.sends_up(7));
         r.load(7, vec![(1, DVec3::new(0.5, 0.25, 0.0)), (30, DVec3::X)]);
         for tick in 1..=60 {
@@ -793,9 +833,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cannon_that_hangs_is_drawn_under_what_holds_it() {
+        let art = ItemArt::default();
+        for pitch in [-0.2f32, -0.8, -1.5] {
+            let mut out = ModelBatch::default();
+            push_cannon(&mut out, &art, Affine3A::IDENTITY, pitch, None, 0);
+            push_perch(&mut out, &art, Affine3A::IDENTITY, 0);
+            let mut low = f32::MAX;
+            for b in &out.boxes {
+                let [u, v, w] = b.axes.map(|a| Vec3::new(a[0], a[1], a[2]));
+                assert!(u.cross(v).dot(w) > 0.0, "inside out");
+                let r = u.abs() + v.abs() + w.abs();
+                assert!(b.center[1] + r.y < HANGS as f32 + 0.001, "it's in what holds it");
+                if b.center[2] < 0.0 {
+                    low = low.min(b.center[1] - r.y);
+                }
+            }
+            // The end of its barrel is where shots leave it.
+            let end = pivot(true) as f32 + pitch.sin() * oc_core::cannon::BARREL as f32;
+            assert!((low - end).abs() < 0.35, "it ends at {low}, not {end}");
+        }
+    }
+
+    #[test]
     fn a_skiff_tells_how_far_it_gets_and_when_to_turn_back() {
         let mut r = Rides::default();
-        r.spawn(3, RideKind::Skiff, pose(1000.0), true, None);
+        r.spawn(3, RideKind::Skiff, pose(1000.0), true, false, None);
         let dock = |x| Some(glam::IVec3::new(x, 990, 0));
         let mut say = |y: f64, has: f32, dock, over, yaw| {
             r.all.get_mut(&3).unwrap().now = pose(y);
@@ -818,7 +881,7 @@ mod tests {
         assert!((turn(6.2) + 0.083).abs() < 0.01 && (turn(-6.2) - 0.083).abs() < 0.01 && (turn(1.0) - 1.0).abs() < 0.001);
         let mut r = Rides::default();
         let at = |yaw| RidePose { yaw, ..Default::default() };
-        r.spawn(1, RideKind::Cannon, at(0.0), false, None);
+        r.spawn(1, RideKind::Cannon, at(0.0), false, false, None);
         r.moved(100, vec![(1, at(0.0))]);
         r.moved(101, vec![(1, at(-6.27))]);
         assert!(r.all.get_mut(&1).unwrap().at(100.5).yaw.abs() < 0.01);
@@ -827,7 +890,7 @@ mod tests {
     #[test]
     fn you_aim_at_any_but_your_own() {
         let mut r = one();
-        r.spawn(2, RideKind::Balloon, RidePose { pos: DVec3::X * 3.0, ..Default::default() }, false, None);
+        r.spawn(2, RideKind::Balloon, RidePose { pos: DVec3::X * 3.0, ..Default::default() }, false, false, None);
         let aim = |mine| r.aimed_at(DVec3::Y * 0.8, DVec3::X, 4.0, mine).map(|(id, _)| id);
         assert_eq!((aim(None), aim(Some(1)), aim(Some(2))), (Some(1), Some(2), Some(1)));
         // Looking through between the basket and the cloth finds it too, but

@@ -67,7 +67,7 @@ const CANNON: RideDef = RideDef {
     display: "Cannon",
     placed: true,
     seats: &[DVec3::new(0.0, 0.1, 1.3)],
-    hull: &[(0.7, 0.0, 1.35)],
+    hull: &[(0.7, 0.0, cannon::TALL)],
     hold: cannon::CARGO + CHEST,
     special: cannon::CARGO,
 };
@@ -197,10 +197,26 @@ impl RideKind {
             let y = lift::top(hit) as f64;
             return (world.block(hit) == Some(LIFT_WINCH) && !any_solid(world, &lift::room(hit, y))).then(|| lift::place(hit, y));
         }
+        if self.hangs_from(world, hit, normal) {
+            let at = hit.as_dvec3() + DVec3::new(0.5, -cannon::HANGS, 0.5);
+            return (self.held_up(world, at) && self.fits(world, at)).then_some(at);
+        }
         let through = world.block(hit).is_some_and(|b| !b.def().solid);
         let cell = if through { hit } else { hit + normal };
         let at = cell.as_dvec3() + DVec3::new(0.5, 0.0, 0.5);
         self.fits(world, at).then_some(at)
+    }
+
+    /// Whether it would hang upside down, put against a side of a block: a
+    /// cannon does under one.
+    pub fn hangs_from(self, world: &impl BlockAccess, hit: IVec3, normal: IVec3) -> bool {
+        self.is_cannon() && normal == IVec3::NEG_Y && world.block(hit).is_some_and(|b| b.def().solid)
+    }
+
+    /// Whether there's something over a cannon that hangs at `at`.
+    pub fn held_up(self, world: &impl BlockAccess, at: DVec3) -> bool {
+        let top = at + DVec3::Y * cannon::HANGS;
+        any_solid(world, &Aabb { min: top - DVec3::new(0.3, 0.0, 0.3), max: top + DVec3::new(0.3, 0.1, 0.3) })
     }
 
     /// Where the feet of somebody in it are.
@@ -261,7 +277,7 @@ pub fn step_bag(b: &mut RideBody, ring: DVec3, blown: &mut DVec3, wind: f64, wor
     *blown += gust * dt;
     let left = ((b.pos.y - ring.y) / cannon::BAG_SINK).max(0.5);
     let go = ((ring + *blown - b.pos) / left).with_y(0.0) + gust;
-    b.vel = DVec3::new(ease(b.vel.x, go.x, 3.0, dt), ease(b.vel.y, -cannon::BAG_SINK, 3.0, dt), ease(b.vel.z, go.z, 3.0, dt));
+    b.vel = DVec3::new(ease(b.vel.x, go.x, 5.5, dt), ease(b.vel.y, -cannon::BAG_SINK, 5.5, dt), ease(b.vel.z, go.z, 5.5, dt));
     move_ride(RideKind::Bag, b, world, dt);
 }
 

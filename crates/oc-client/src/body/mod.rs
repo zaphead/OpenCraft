@@ -109,7 +109,7 @@ impl Default for Lines {
 /// Blocks a second at which it pulls back as hard as a body weighs.
 const HEAVY: f32 = 14.0;
 /// Faster than anything goes that isn't put somewhere else.
-const TOO_FAST: f32 = 400.0;
+const TOO_FAST: f32 = 500.0;
 
 impl Lines {
     /// Whatever hangs from it went by `step`. While it's folded, it's ready

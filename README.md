@@ -70,6 +70,7 @@ Useful flags (`--help` for all):
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
 | At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold C or right click to zoom in, hold sneak to look round without turning it, = and - zoom the map in and out, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
+| B | looking at a cannon with a cargo bag in it: fires the bag from where you stand, and stops it again |
 | On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
 | On a skiff | WASD flies it, Space goes up, sneak goes down and lands, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
@@ -278,8 +279,10 @@ What is in the game today:
   and hoe. A furnace smelts iron. Steel is iron and coal in a coal fire kept
   hot by pumping a bellows beside the furnace, or in an electric furnace.
 - **Getting about**: rope bridges lay themselves on from the end of the last
-  piece, and ladders and ropes climb. A parachute (cloth and rope) opens at any
+  piece, and ladders and ropes climb. Ladders stand and hang in the open, too:
+  use one on the last to add another, up or down. A parachute (cloth and rope) opens at any
   height and lets you down at about 4 blocks a second, steering only a little.
+  It holds you back the same whichever way you're going.
   It trails out behind you the way you're going, and swings upright as you slow.
 - **The balloon** (cloth, iron, rope and a chest) carries one person and nine
   slots of cargo. A coal fire takes it up 5 blocks a second, about 100 blocks
@@ -289,9 +292,13 @@ What is in the game today:
 - **The cannon** (steel and hardwood) is the quick way home. It fires you, or a
   cargo bag (cloth and rope) with a chest's worth in it, on powder made from
   sulfur and coal. It points where you look, and its power goes from 0 to
-  100%, a piece of powder for every ten. The sight draws the whole way of the
+  100%, a piece of powder for every ten. A shot leaves at 3 blocks a second
+  for every percent, 300 at most, and falls as fast as anybody does. The sight draws the whole way of the
   shot through whatever is in between, with a ring where it ends and a map of
-  the land there. Red means it hits an island from below or on its side. The same settings always end in the same ring. A bag
+  the land there. Red means it hits an island from below or on its side. The same settings always end in the same ring.
+  Put it under a solid block and it hangs there upside down, to shoot down:
+  from a beam over a hole, say, to the stony world. With a bag in it, B fires
+  it from beside it, the way it's set. A bag
   opens its own parachute near the ground, where only the wind can shift it, and
   you have to open yours, on the way up or down. Lock it with L and it stays set just so, for everybody,
   until it's unlocked. It still fires.
@@ -303,8 +310,8 @@ What is in the game today:
 - **Beacons** (copper, glass and sulfur) show in every cannon's sight, with the
   ground 32 blocks around them just as it is: trees, houses and all. The rest
   of the map is worked out from the world's seed. Look near a beacon, or rest
-  the ring on it on the map, and the cannon snaps to it, with the least power
-  that gets there, as long as nothing is in the way. Brackets around it show that there's a clear shot. Pull the
+  the ring on it on the map, and the cannon snaps to it, with the fastest shot
+  that gets there without hitting anything: flat, and with a lot of power. Brackets around it show that there's a clear shot. Pull the
   mouse away, use WASD or change the power to aim by hand again. Beacons within
   100 blocks of the cannon are left out, so one for the way back can stand
   beside it.

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use glam::{DVec3, IVec3};
 use oc_core::blocks::*;
-use oc_core::cannon::{Aim, BAG, CARGO, NOTCHES, POWDER};
+use oc_core::cannon::{Aim, BAG, CARGO, HANGS, NOTCHES, POWDER, Path};
 use oc_core::physics::buttons;
 use oc_core::world::BlockAccess;
 use oc_core::{BlockId, ChunkPos, GameMode, InvAction, ItemStack, RideKind, Window};
@@ -38,7 +38,7 @@ fn set_down(g: &mut Game, c: IVec3) -> u64 {
 }
 
 pub(crate) fn aim(g: &mut Game, id: u64, turn: u16, tilt: u16, power: u8) {
-    g.s.rides.get_mut(&id).unwrap().more = More::Cannon(Aim { turn: turn * NOTCHES, tilt: tilt * NOTCHES, power });
+    g.s.rides.get_mut(&id).unwrap().more = More::Cannon(Aim { turn: turn * NOTCHES, tilt: (tilt * NOTCHES) as i16, power });
 }
 
 pub(crate) fn load(g: &mut Game, id: u64, slot: usize, name: &str, n: u8) {
@@ -186,10 +186,9 @@ fn a_parachute_opens_on_the_way_up_too() {
 fn a_short_shot_hurts_as_a_fall_does_and_water_softens_it() {
     let mut g = Game::new();
     let id = below(&mut g);
-    // Straight up on one piece comes down as fast as it left: 45 blocks a
-    // second, as from a fall of 32. A little cannon can't miss itself, so it
-    // is aimed a bit to the side.
-    aim(&mut g, id, 0, 88, 11);
+    // Nearly straight up on 11 percent comes down as fast as it left: 33
+    // blocks a second, as from a fall of 17.
+    aim(&mut g, id, 0, 78, 11);
     load(&mut g, id, POWDER, "powder", 2);
     let c = g.s.rides[&id].body.pos.floor().as_ivec3();
     let pool = |b: BlockId| (-9..=9).flat_map(move |z| (-9..=9).flat_map(move |x| (-6..12).map(move |y| (c + IVec3::new(x, y, z - 14), if y < -5 || x.abs() == 9 && y < 0 || (z == 9 || z == -9) && y < 0 { STONE } else if y < 0 { b } else { AIR })))).collect::<Vec<_>>();
@@ -215,7 +214,7 @@ fn a_cannon_answers_whoever_sits_there_and_everyone_sees_it_fire() {
     };
     g.c.send(ClientMsg::Aim(Aim { turn: 9000, tilt: 5, power: 199 }));
     let news = g.tick(2);
-    assert_eq!(set(&g), Aim { turn: 9000, tilt: 10 * NOTCHES, power: 100 });
+    assert_eq!(set(&g), Aim { turn: 9000, tilt: 10 * NOTCHES as i16, power: 100 });
     assert!((g.s.rides[&id].body.yaw + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
     assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Cannon { aim, load: Load::Powder(0), bag: false, locked: false }) if *aim == set(&g))));
     // Locked, it stays as it is till it's unlocked.
@@ -382,4 +381,203 @@ fn a_cannon_set_in_coarse_notches_still_points_the_same_way() {
     m.in_percent();
     let More::Cannon(aim) = m else { panic!() };
     assert_eq!((aim.turn_degrees(), aim.tilt_degrees(), aim.power), (270.0, 85.0, 100));
+}
+
+#[test]
+fn cannons_saved_before_any_hung_still_point_up() {
+    #[derive(serde::Serialize)]
+    #[allow(dead_code)]
+    enum Old {
+        Nothing,
+        Cannon { turn: u16, tilt: u16, power: u8 },
+    }
+    for tilt in [1000, 1001, 6000, 8899, 8900] {
+        let bytes = postcard::to_allocvec(&Old::Cannon { turn: 35999, tilt, power: 70 }).unwrap();
+        let mut m: More = postcard::from_bytes(&bytes).unwrap();
+        m.signed();
+        assert_eq!(m, More::Cannon(Aim { turn: 35999, tilt: tilt as i16, power: 70 }));
+    }
+}
+
+#[test]
+fn a_cannon_with_a_bag_in_it_is_fired_from_beside_it() {
+    let mut g = Game::new();
+    g.s.sim.sky.clear(0);
+    let id = below(&mut g);
+    aim(&mut g, id, 275, 82, 89);
+    g.s.rides.get_mut(&id).unwrap().locked = true;
+    load(&mut g, id, POWDER, "powder", 20);
+    load(&mut g, id, CARGO, "coal", 5);
+    g.c.send(ClientMsg::GetOut);
+    g.tick(2);
+    let light = |g: &mut Game| {
+        g.c.send(ClientMsg::Light { id });
+        let news = g.tick(1);
+        (g.s.rides[&id].lit, news)
+    };
+    let told = |news: &[ServerMsg], what: &str| news.iter().any(|m| matches!(m, ServerMsg::Chat { text, .. } if text.contains(what)));
+    // Nobody is fired who isn't in it.
+    let (lit, news) = light(&mut g);
+    assert!(!lit && told(&news, "no cargo bag"), "{news:?}");
+    load(&mut g, id, BAG, "cargo_bag", 1);
+    let shown = |news: &[ServerMsg]| news.iter().any(|m| matches!(m, ServerMsg::EntitySpawn { id: i, kind: oc_protocol::EntityKind::Ride { bag: true, .. }, .. } if *i == id));
+    assert!(shown(&g.tick(1)), "nobody sees that there's a bag in it");
+    // Lit, put out, and lit again. A jump does nothing to it from out here.
+    for lit in [true, false, true] {
+        assert_eq!(light(&mut g).0, lit);
+        g.press(2, 0, 0.0, 0);
+        g.press(1, 0, 0.0, buttons::JUMP);
+        assert_eq!(g.s.rides[&id].lit, lit);
+    }
+    // You can walk off meanwhile.
+    let away = g.s.rides[&id].body.pos + DVec3::new(-4.0, 0.0, 0.0);
+    g.s.teleport(0, away);
+    until(&mut g, "a shot", 600, |g| bag(g).is_some());
+    let r = &g.s.rides[&id];
+    assert!(!r.lit && r.locked && r.hold[BAG].is_none() && r.hold[POWDER].map(|s| s.count) == Some(11));
+    assert!(g.s.clients[0].state.ride.is_none() && me_at(&g).distance(away) < 5.0);
+    let (b, ..) = bag(&g).unwrap();
+    assert_eq!(g.s.rides[&b].hold[0], Some(ItemStack::new(item("coal"), 5)));
+    // Whoever takes the bag out while it burns has nothing to fire.
+    g.go(g.s.rides[&id].body.pos + DVec3::new(2.0, 0.0, 0.0));
+    load(&mut g, id, BAG, "cargo_bag", 1);
+    assert!(light(&mut g).0);
+    g.s.rides.get_mut(&id).unwrap().hold[BAG] = None;
+    let (_, news) = until(&mut g, "it to go out", 600, |g| !g.s.rides[&id].lit);
+    assert!(told(&news, "fizzles") || told(&g.tick(1), "fizzles"));
+    assert_eq!(g.s.rides[&id].hold[POWDER].map(|s| s.count), Some(11));
+    // Not under somebody who sits there.
+    load(&mut g, id, BAG, "cargo_bag", 1);
+    let f = friend(&mut g, "f");
+    let fi = g.s.clients.iter().position(|c| c.name == "f").unwrap();
+    g.s.clients[fi].state.pos = g.s.rides[&id].body.pos + DVec3::X * 2.0;
+    g.s.board(fi, id);
+    let (lit, news) = light(&mut g);
+    assert!(!lit && told(&news, "f is working it"), "{news:?}");
+    drop(f);
+}
+
+#[test]
+fn what_was_aimed_and_in_the_air_before_goes_where_it_was_going() {
+    // As both were when shots fell more slowly.
+    let old = |power: f64, tilt: f64| {
+        let (sin, cos) = tilt.to_radians().sin_cos();
+        DVec3::new(cos, sin, 0.0) * (30.0 + 1.35 * power)
+    };
+    for (power, tilt) in [(100, 70), (89, 82), (40, 45), (0, 30)] {
+        let vel = old(power as f64, tilt as f64);
+        let mut m = More::Cannon(Aim { turn: 9000, tilt: tilt * NOTCHES as i16, power });
+        m.by_gravity();
+        let More::Cannon(now) = m else { panic!() };
+        let far = |v: DVec3, pull: f64| 2.0 * v.x * v.y / pull;
+        let (was, is) = (far(vel, 10.0), far(now.path(DVec3::ZERO).vel, 32.0));
+        assert!((is / was - 1.0).abs() < 0.06, "{power}% went {was}, and goes {is}");
+    }
+    let vel = old(89.0, 82.0);
+    let mut m = More::Flight(crate::cannon::Flight { path: Path { from: DVec3::Y, vel }, step: 2000, ends: 9000, ring: DVec3::ZERO, blown: None });
+    m.by_gravity();
+    let More::Flight(f) = m else { panic!() };
+    for (step, was) in [(f.step, 2000.0 / 400.0), (f.ends, 9000.0 / 400.0)] {
+        let at = DVec3::Y + vel * was - DVec3::Y * 5.0 * was * was;
+        assert!(f.path.at(step).distance(at) < 1.0, "it was at {at}, and is at {}", f.path.at(step));
+    }
+}
+
+/// Hangs a cannon under a beam in the stony world, with the player standing
+/// on a ledge beside it. Gives which it is, the beam, and where they stand.
+fn under(g: &mut Game, name: &str) -> (u64, IVec3, DVec3) {
+    let (x, z) = (420, 0);
+    let ground = g.s.world.generator().islands().stony().height(x, z);
+    let beam = IVec3::new(x, ground + 40, z);
+    let stand = beam.as_dvec3() + DVec3::new(3.5, -2.0, 0.5);
+    g.go(stand);
+    let room = (-5..=5).flat_map(|z| (-5..=5).flat_map(move |x| (-40..6).map(move |y| (beam + IVec3::new(x, y, z), if y < -38 { STONE } else { AIR }))));
+    g.s.set_blocks(&room.collect::<Vec<_>>());
+    g.s.set_blocks(&[(beam, STONE), (beam + IVec3::new(3, -3, 0), STONE)]);
+    g.go(stand);
+    g.hold(name, 1);
+    g.place(beam, IVec3::NEG_Y, 0);
+    g.tick(2);
+    let id = *g.s.rides.iter().find(|(_, r)| r.kind.is_cannon()).expect("a cannon").0;
+    (id, beam, stand)
+}
+
+#[test]
+fn a_cannon_under_a_block_hangs_there_and_shoots_down() {
+    let mut g = Game::new();
+    g.s.sim.sky.clear(0);
+    let (id, beam, stand) = under(&mut g, "cannon");
+    assert_eq!(g.count("cannon"), 0);
+    let at = beam.as_dvec3() + DVec3::new(0.5, -HANGS, 0.5);
+    g.tick(40);
+    assert!(g.s.rides[&id].hangs() && g.s.rides[&id].body.pos == at, "it's at {}", g.s.rides[&id].body.pos);
+    g.s.board(0, id);
+    g.tick(2);
+    // Whoever works it is right under what it hangs from, and gets out to
+    // where they got in.
+    let feet = me_at(&g).y - beam.y as f64;
+    assert!((-2.0..=-1.8).contains(&feet), "{feet}");
+    g.s.get_out(0);
+    g.tick(4);
+    assert!(me_at(&g).distance(stand) < 0.1, "at {}, not {stand}", me_at(&g));
+    g.s.board(0, id);
+    g.tick(2);
+    // It only ever points down.
+    assert_eq!(g.s.set_aim(0, Aim { turn: 9000, tilt: 1200, power: 5 }), Some(Aim { turn: 9000, tilt: -1200, power: 5 }));
+    // Straight down, too.
+    assert_eq!(g.s.set_aim(0, Aim { turn: 9000, tilt: 9000, power: 5 }), Some(Aim { turn: 9000, tilt: -9000, power: 5 }));
+    g.s.set_aim(0, Aim { turn: 9000, tilt: -7000, power: 5 });
+    // It's still so in a world that's been saved.
+    let r = &g.s.rides[&id];
+    let again = crate::rides::Ride::load(r.save(), r.more.clone()).unwrap();
+    assert!(again.hangs() && again.body.pos == at);
+    // And fires a bag, which gets to where it's aimed.
+    load(&mut g, id, POWDER, "powder", 9);
+    load(&mut g, id, BAG, "cargo_bag", 1);
+    g.press(1, 0, 0.0, buttons::JUMP);
+    until(&mut g, "a shot", 400, |g| bag(g).is_some());
+    let (_, r) = g.s.rides.iter().find(|(_, r)| r.kind == RideKind::Bag).unwrap();
+    let More::Flight(f) = &r.more else { panic!() };
+    let ring = f.ring;
+    assert!(f.path.vel.y < 0.0 && ring.x > at.x && ring.y < at.y - 20.0, "it's aimed at {ring}");
+    until(&mut g, "a landing", 20 * 60, |g| bag(g).unwrap().2);
+    let (_, down, _) = bag(&g).unwrap();
+    assert!((down - ring).with_y(0.0).length() < 1.0 && (down.y - ring.y).abs() < 2.0, "{down} for {ring}");
+    assert_eq!(g.s.rides[&id].body.pos, at);
+}
+
+#[test]
+fn a_cannon_with_nothing_to_hang_from_falls_on_its_feet() {
+    let mut g = Game::new();
+    let (id, beam, stand) = under(&mut g, "cannon");
+    g.s.board(0, id);
+    g.s.lock_aim(0, true);
+    g.tick(2);
+    g.s.unseat(0);
+    g.go(stand);
+    g.s.set_blocks(&[(beam, AIR)]);
+    g.tick(20 * 5);
+    let r = &g.s.rides[&id];
+    assert!(!r.hangs() && !r.locked && r.body.on_ground && r.body.pos.y < beam.y as f64 - 30.0, "it's at {}", r.body.pos);
+    // There's no hanging one where it doesn't fit.
+    g.s.strike_ride(0, id);
+    let mut g = Game::new();
+    let (id, beam, _) = under(&mut g, "cannon");
+    g.s.rides.remove(&id);
+    g.s.set_blocks(&[(beam + IVec3::new(1, -1, 0), STONE)]);
+    g.hold("cannon", 1);
+    g.place(beam, IVec3::NEG_Y, 0);
+    g.tick(2);
+    assert!(g.s.rides.is_empty() && g.count("cannon") == 1);
+}
+
+#[test]
+fn an_electric_cannon_that_hangs_takes_its_wire_from_above() {
+    for (y, some) in [(-1, true), (-2, false)] {
+        let mut g = Game::new();
+        let (id, beam, _) = under(&mut g, "electric_cannon");
+        g.s.set_blocks(&[(beam + IVec3::new(-1, 0, 0), STONE), (beam + IVec3::new(-1, y, 0), WIRE)]);
+        g.tick(5);
+        assert_eq!(g.s.rides[&id].wired.is_some(), some, "wire {y} under");
+    }
 }

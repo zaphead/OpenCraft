@@ -43,13 +43,17 @@ pub fn plan(world: &impl BlockAccess, held: BlockId, hit: IVec3, normal: IVec3, 
     }
     // Ropes and ladders carry on from the one you point at.
     if held.climbable() && there.family() == held {
-        for way in if held.hangs() { &[IVec3::NEG_Y][..] } else { &[IVec3::Y, IVec3::NEG_Y] } {
-            let end = (1..=EXTEND).map(|i| hit + *way * i).find(|p| world.block(*p) != Some(there));
-            if let Some(p) = end.filter(|p| free(*p) && supported(world, *p, there)) {
-                return Some(vec![(p, there)]);
-            }
+        let ends = |way: IVec3| (1..=EXTEND).map(|i| hit + way * i).find(|p| world.block(*p) != Some(there)).filter(|p| free(*p) && supported(world, *p, there));
+        if held.hangs() {
+            return ends(IVec3::NEG_Y).map(|p| vec![(p, there)]);
         }
-        return None;
+        // Up, or down if it's pointed at from below. Either way it would
+        // rather follow a wall than go on by itself.
+        let ways = if normal == IVec3::NEG_Y { [IVec3::NEG_Y, IVec3::Y] } else { [IVec3::Y, IVec3::NEG_Y] };
+        let ends = ways.map(ends).into_iter().flatten();
+        let wall = side_dir(there.def().variant);
+        let walled = ends.clone().find(|p| world.block(*p + wall).is_some_and(|b| b.is_opaque()));
+        return walled.or(ends.clone().next()).map(|p| vec![(p, there)]);
     }
     // Building into long grass replaces it.
     let (mut pos, normal) = if there.def().replaceable { (hit, IVec3::Y) } else { (hit + normal, normal) };
@@ -156,6 +160,36 @@ mod tests {
     }
 
     const EAST: u8 = 0;
+
+    #[test]
+    fn ladders_stand_by_themselves_and_grow_from_either_end() {
+        let mut w = Cliff::default();
+        // On open ground, facing away from whoever puts it there.
+        let foot = IVec3::new(-3, 0, 0);
+        let up = LADDER.with_variant(EAST);
+        assert_eq!(plan(&w, LADDER, foot - IVec3::Y, IVec3::Y, EAST), Some(vec![(foot, up)]));
+        for y in 0..12 {
+            w.0.insert(foot + IVec3::Y * y, up);
+            let from = foot + IVec3::Y * (y - 4).max(0);
+            assert_eq!(plan(&w, LADDER, from, IVec3::NEG_X, 2), Some(vec![(foot + IVec3::Y * (y + 1), up)]), "from any side");
+        }
+        // Over the edge, one that goes down the cliff does so from the top.
+        let top = IVec3::new(0, -1, 0);
+        let down = LADDER.placed_variant(IVec3::X, EAST).unwrap();
+        assert_eq!(plan(&w, LADDER, top - IVec3::X, IVec3::X, 2), Some(vec![(top, down)]));
+        w.0.insert(top, down);
+        for n in [IVec3::Y, IVec3::X] {
+            assert_eq!(plan(&w, LADDER, top, n, 2), Some(vec![(top - IVec3::Y, down)]));
+        }
+        // Out in the open, from below it goes down.
+        let air = IVec3::new(9, 9, 9);
+        w.0.insert(air, up);
+        assert_eq!(plan(&w, LADDER, air, IVec3::NEG_Y, 1), Some(vec![(air - IVec3::Y, up)]));
+        assert_eq!(plan(&w, LADDER, air, IVec3::X, 1), Some(vec![(air + IVec3::Y, up)]));
+        // And under a roof.
+        w.0.insert(air + IVec3::Y, STONE);
+        assert_eq!(plan(&w, LADDER, air, IVec3::X, 1), Some(vec![(air - IVec3::Y, up)]));
+    }
 
     #[test]
     fn bridges_grow_out_from_an_edge() {

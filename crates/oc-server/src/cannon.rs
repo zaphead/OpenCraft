@@ -7,7 +7,7 @@
 
 use glam::{DVec3, IVec3};
 use oc_core::blocks::{AIR, BEACON};
-use oc_core::cannon::{Aim, BAG, CARGO, FLOOR, LAST, NOTCHES, OPENS, POWDER, Path, STEPS, as_a_fall, holds, takes_charge, takes_powder};
+use oc_core::cannon::{Aim, BAG, CARGO, FASTEST, FLOOR, HANGS, LAST, NOTCHES, OPENS, POWDER, PULL, Path, STEPS, as_a_fall, holds, takes_charge, takes_powder};
 use oc_core::coords::{CHUNK_MASK, column_index};
 use oc_core::physics::{Aabb, any_solid, buttons};
 use oc_core::place::foul_air;
@@ -49,10 +49,19 @@ pub(crate) enum More {
 }
 
 impl More {
+    /// Cannons only pointed up once, so their tilt was written without a
+    /// sign. Read as if it had one, every other number comes out as one below
+    /// nothing.
+    pub(crate) fn signed(&mut self) {
+        if let More::Cannon(a) = self {
+            a.tilt = (a.tilt << 1) ^ (a.tilt >> 15);
+        }
+    }
+
     /// Cannons once had 20 notches to a degree.
     pub(crate) fn finer(&mut self) {
         if let More::Cannon(a) = self {
-            (a.turn, a.tilt) = (a.turn * (NOTCHES / 20), a.tilt * (NOTCHES / 20));
+            (a.turn, a.tilt) = (a.turn * (NOTCHES / 20), a.tilt * (NOTCHES / 20) as i16);
         }
     }
 
@@ -60,6 +69,23 @@ impl More {
     pub(crate) fn in_percent(&mut self) {
         if let More::Cannon(a) = self {
             a.power = (a.power as f32 * 100.0 / 9.0).round() as u8;
+        }
+    }
+
+    /// Shots once fell at 10 blocks a second each second, looked at 400 times
+    /// in one, and left at from 30 to 165. They go the same way now, only
+    /// sooner, and whatever a cannon was aimed at it still about hits.
+    pub(crate) fn by_gravity(&mut self) {
+        let sooner = (PULL / 10.0).sqrt();
+        match self {
+            More::Cannon(a) => a.power = ((30.0 + 1.35 * a.power as f64) * sooner / FASTEST * 100.0).round().min(100.0) as u8,
+            More::Flight(f) => {
+                f.path.vel *= sooner;
+                for s in [&mut f.step, &mut f.ends] {
+                    *s = (*s as f64 / 400.0 / sooner * STEPS as f64) as u32;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -139,18 +165,30 @@ impl Server {
         }
     }
 
-    /// Changes how the cannon somebody is at is set. False if there's none,
-    /// it's locked, or it's too late.
-    pub(crate) fn set_aim(&mut self, ci: usize, to: Aim) -> bool {
+    /// Keeps a cannon hanging, as long as what it hangs from is there. Once
+    /// that's gone it turns over and falls, as any does.
+    fn hold_up(&self, r: &mut Ride) {
+        let above = (r.body.pos + DVec3::Y * (HANGS + 0.05)).floor().as_ivec3();
+        if self.world.block(above).is_none() || r.kind.held_up(&self.world, r.body.pos) {
+            (r.body.vel, r.body.on_ground) = (DVec3::ZERO, true);
+        } else if let More::Cannon(aim) = &mut r.more {
+            *aim = aim.over(false);
+            (r.lit, r.locked, r.changed, r.body.on_ground) = (false, false, true, false);
+        }
+    }
+
+    /// Changes how the cannon somebody is at is set, and says how. `None` if
+    /// there's none, it's locked, or it's too late.
+    pub(crate) fn set_aim(&mut self, ci: usize, to: Aim) -> Option<Aim> {
         if let Some(Seat { ride, .. }) = self.clients[ci].state.ride
             && let Some(r) = self.rides.get_mut(&ride)
             && !(r.lit || r.locked)
             && let More::Cannon(aim) = &mut r.more
         {
-            *aim = to.sound();
-            return true;
+            *aim = to.over(aim.hangs()).sound();
+            return Some(*aim);
         }
-        false
+        None
     }
 
     /// Locks the cannon somebody is at the way it's set, or unlocks it.
@@ -168,8 +206,10 @@ impl Server {
         // Right up against it will do.
         let (lo, hi) = r.kind.around(r.body.pos + DVec3::Y * 0.01);
         let (lo, hi) = (lo - DVec3::new(0.5, 0.0, 0.5), hi + DVec3::new(0.5, 0.0, 0.5));
+        // At its foot, which is at the top of one that hangs.
+        let foot = if r.hangs() { hi.y - 0.1 } else { lo.y };
         let power = &mut self.sim.power;
-        let wire = power.wire_in(lo.floor().as_ivec3(), hi.with_y(lo.y).floor().as_ivec3());
+        let wire = power.wire_in(lo.with_y(foot).floor().as_ivec3(), hi.with_y(foot).floor().as_ivec3());
         r.wired = wire.map(|p| power.level_at(p) as f64);
         let Some(p) = wire.filter(|_| r.fire < holds() as f64) else { return };
         let watts = rating("electric_cannon").map_or(0.0, |r| r.watts);
@@ -183,7 +223,7 @@ impl Server {
     /// A tick at a cannon: it turns the way it's set, whoever sits there
     /// lights it, and when the fuse has burnt down it fires.
     pub(crate) fn work_cannon(&mut self, id: EntityId, r: &mut Ride, dt: f64) {
-        self.drop_ride(r, dt);
+        if r.hangs() { self.hold_up(r) } else { self.drop_ride(r, dt) }
         if r.kind == RideKind::ElectricCannon {
             let before = self.sim.power.plugs.len();
             self.charge_cannon(r);
@@ -194,11 +234,17 @@ impl Server {
             return;
         };
         let gunner = r.seats[0].as_ref().and_then(|name| self.clients.iter().position(|c| c.name == *name && !c.disconnected));
-        let Some(ci) = gunner else {
+        // Or whoever lit it from beside it, wherever they are by now.
+        if gunner.is_some() || !r.lit {
+            r.lighter = None;
+        }
+        let lighter = r.lighter.as_ref().and_then(|name| self.clients.iter().position(|c| c.name == *name && !c.disconnected));
+        let Some(ci) = gunner.or(lighter) else {
             r.changed |= std::mem::take(&mut r.lit);
+            r.body.yaw = aim.yaw() as f32;
             return;
         };
-        let struck = std::mem::take(&mut self.clients[ci].taps) & buttons::JUMP != 0;
+        let struck = gunner.is_some() && std::mem::take(&mut self.clients[ci].taps) & buttons::JUMP != 0;
         if !r.lit {
             r.body.yaw = aim.yaw() as f32;
             if struck && self.can_fire(ci, r, aim) {
@@ -207,8 +253,7 @@ impl Server {
             return;
         }
         if struck {
-            (r.lit, r.changed) = (false, true);
-            self.tell(ci, if r.kind == RideKind::ElectricCannon { "You let it be" } else { "You put the fuse out" });
+            self.put_out(ci, r);
             return;
         }
         r.fuse = r.fuse.saturating_sub(1);
@@ -222,12 +267,40 @@ impl Server {
         }
     }
 
+    fn put_out(&mut self, ci: usize, r: &mut Ride) {
+        (r.lit, r.changed) = (false, true);
+        self.tell(ci, if r.kind == RideKind::ElectricCannon { "You let it be" } else { "You put the fuse out" });
+    }
+
+    /// Lights a cannon with a bag in it from beside it, or puts it out.
+    pub(crate) fn light_cannon(&mut self, ci: usize, id: EntityId) {
+        if self.clients[ci].state.ride.is_some() || !self.beside_ride(ci, id) || !self.rides[&id].kind.is_cannon() {
+            return;
+        }
+        let Some(mut r) = self.rides.remove(&id) else { return };
+        if let Some(who) = &r.seats[0] {
+            self.tell(ci, format!("{who} is working it"));
+        } else if r.lit {
+            self.put_out(ci, &mut r);
+        } else if r.hold[BAG].is_none() {
+            self.tell(ci, "There's no cargo bag in it. Get in to fire yourself");
+        } else if let More::Cannon(aim) = r.more
+            && self.can_fire(ci, &r, aim)
+        {
+            (r.lit, r.changed, r.fuse) = (true, true, FUSE);
+            r.lighter = Some(self.clients[ci].name.clone());
+        }
+        self.rides.insert(id, r);
+    }
+
     /// Whether it's ready, or else why not.
     fn can_fire(&mut self, ci: usize, r: &Ride, aim: Aim) -> bool {
         let path = aim.path(r.body.pos);
         let powder = r.hold[POWDER].map_or(0, |s| s.count);
         let free = self.clients[ci].state.mode == GameMode::Creative;
-        let blocked = path.follow(0, STEPS, |c| self.world.block(c).is_some_and(stops).then_some(())).is_some_and(|(s, _)| path.at(s).distance(path.from) < MUZZLE);
+        // Straight on from the barrel: with hardly any power it only drops.
+        let ahead = Path { vel: aim.along() * FASTEST, ..path };
+        let blocked = ahead.follow(0, STEPS / 50, |c| self.world.block(c).is_some_and(stops).then_some(())).is_some_and(|(s, _)| ahead.at(s).distance(path.from) < MUZZLE);
         let electric = r.kind == RideKind::ElectricCannon;
         let pieces = takes_powder(aim.power);
         let why = if !free && electric && r.fire < takes_charge(aim.power) as f64 {
@@ -246,6 +319,10 @@ impl Server {
     }
 
     fn fire(&mut self, ci: usize, id: EntityId, r: &mut Ride, aim: Aim, flight: Flight) {
+        if r.seats[0].is_none() && r.hold[BAG].is_none() {
+            self.tell(ci, "It fizzles: there's no bag left in it");
+            return;
+        }
         let electric = r.kind == RideKind::ElectricCannon;
         if self.clients[ci].state.mode != GameMode::Creative && electric {
             r.fire = (r.fire - takes_charge(aim.power) as f64).max(0.0);

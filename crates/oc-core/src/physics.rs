@@ -48,6 +48,8 @@ const CLIMB_SPEED: f64 = 3.0;
 /// along: slower than walking.
 const PARACHUTE_SINK: f64 = 4.0;
 const PARACHUTE_STEER: f64 = 3.5;
+/// How hard it holds you back, the same whichever way you're going.
+const PARACHUTE_DRAG: f64 = 4.5;
 /// How fast rising air lifts one.
 const UPDRAFT_LIFT: f64 = 10.0;
 /// What a full storm drags it along at.
@@ -423,17 +425,13 @@ fn smoothing(rate: f64) -> f64 {
 }
 
 /// Under an open parachute: down at a steady pace from any height, nudged
-/// along a little and slow to answer. The wind takes it along, and rising
+/// along a little. The wind takes it along, and rising
 /// air takes it up.
 fn parachute(s: &mut PlayerState, wish: DVec3, lifted: bool) {
     let wind = s.wind as f64 / 255.0;
     let go = wish * PARACHUTE_STEER + WINDWARD * PARACHUTE_WIND * wind;
-    let k = smoothing(1.2);
-    s.vel.x = approach(s.vel.x, go.x, k);
-    s.vel.z = approach(s.vel.z, go.z, k);
     let climb = if lifted { UPDRAFT_LIFT } else { -PARACHUTE_SINK };
-    // It catches a fall quickly.
-    s.vel.y = approach(s.vel.y, climb, smoothing(if s.vel.y < climb { 4.5 } else { 2.2 }));
+    s.vel += (go.with_y(climb) - s.vel) * smoothing(PARACHUTE_DRAG);
 }
 
 /// Advances the player by one fixed tick.
@@ -499,8 +497,10 @@ pub fn step(s: &mut PlayerState, input: &InputCmd, world: &impl BlockAccess) {
         // Climbing holds on to the rope, in water or out, whichever way you
         // push, until your feet are at the top of it.
         let top = world.block(at + IVec3::Y) != Some(b);
+        // Nothing but the ladder itself stops you behind one that stands free.
+        let backed = !b.hangs() && world.block(at + side_dir(b.def().variant)).is_some_and(|w| w.def().solid);
         let to = (at.as_dvec3() + DVec3::splat(0.5) - s.pos) * 6.0;
-        let go = if top || up_ladder { wish * SNEAK_SPEED * 1.4 } else { to.clamp(DVec3::splat(-SNEAK_SPEED), DVec3::splat(SNEAK_SPEED)) };
+        let go = if top || up_ladder && backed { wish * SNEAK_SPEED * 1.4 } else { to.clamp(DVec3::splat(-SNEAK_SPEED), DVec3::splat(SNEAK_SPEED)) };
         let k = smoothing(12.0);
         s.vel.x = approach(s.vel.x, go.x, k);
         s.vel.z = approach(s.vel.z, go.z, k);
@@ -839,6 +839,25 @@ mod tests {
     }
 
     #[test]
+    fn a_ladder_that_stands_free_holds_you_all_the_way_up() {
+        let mut w = world();
+        for y in 0..9 {
+            w.overrides.insert(IVec3::new(1, y, 0), LADDER);
+        }
+        // To a ledge that only its top reaches.
+        w.overrides.insert(IVec3::new(2, 8, 0), STONE);
+        let mut s = PlayerState { pos: DVec3::new(0.5, 0.0, 0.5), on_ground: true, ..Default::default() };
+        let east = InputCmd { yaw: -std::f32::consts::FRAC_PI_2, forward: 1, ..Default::default() };
+        let mut ticks = 0;
+        while !(s.on_ground && s.pos.y >= 9.0) {
+            step(&mut s, &east, &w);
+            ticks += 1;
+            assert!(ticks < 400, "it's at {}", s.pos);
+            assert!(s.pos.y > 7.0 || s.pos.x < 1.8, "off the back of it at {}", s.pos);
+        }
+    }
+
+    #[test]
     fn ladders_are_climbed_by_walking_into_them() {
         let mut w = world();
         for y in 0..6 {
@@ -883,6 +902,22 @@ mod tests {
         let from = s.pos;
         run(&mut s, InputCmd { forward: 1, buttons: buttons::JUMP, ..Default::default() }, &w, 60);
         assert!(s.pos == from && s.ride == seat && !s.parachuting);
+    }
+
+    #[test]
+    fn a_parachute_holds_back_the_same_every_way() {
+        let w = world();
+        // How far it carries you on, out of a shot.
+        let goes = |vel: DVec3| {
+            let mut s = PlayerState { pos: DVec3::new(0.5, 1000.0, 0.5), vel, has_parachute: true, parachuting: true, ..Default::default() };
+            run(&mut s, InputCmd::default(), &w, 180);
+            s.pos - DVec3::new(0.5, 1000.0, 0.5) + DVec3::Y * PARACHUTE_SINK * 3.0
+        };
+        let (along, up, down) = (goes(DVec3::X * 100.0).x, goes(DVec3::Y * 100.0).y, -goes(DVec3::NEG_Y * 100.0).y);
+        assert!((18.0..25.0).contains(&along) && (up - along).abs() < 2.0 && (down - along).abs() < 2.0, "{along} along, {up} up, {down} down");
+        // Mostly down stays mostly down.
+        let d = goes(DVec3::new(20.0, -100.0, 0.0));
+        assert!(d.x < 5.0 && -d.y > 4.0 * d.x, "went {d}");
     }
 
     #[test]

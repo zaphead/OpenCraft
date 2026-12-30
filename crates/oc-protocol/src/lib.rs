@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -87,6 +87,8 @@ pub enum ClientMsg {
     Aim(Aim),
     /// Lock it that way, or let it be aimed again.
     LockAim(bool),
+    /// Lights a cannon from beside it, with a bag in it, or puts it out.
+    Light { id: EntityId },
     SetViewDistance(ViewDistance),
     /// A chat line, broadcast to everyone.
     Chat(String),
@@ -426,8 +428,8 @@ pub enum EntityKind {
     Animal { kind: Animal, young: bool, shorn: bool },
     /// Something to ride in, with its fire lit or out. A cannon's fire is its
     /// fuse, a bag's is its parachute, and a lift's is that it's on its way.
-    /// A lift hangs from its winch, at a height.
-    Ride { kind: RideKind, yaw: f32, pitch: f32, lit: bool, winch: Option<i32> },
+    /// A cannon may have a bag in it. A lift hangs from its winch, at a height.
+    Ride { kind: RideKind, yaw: f32, pitch: f32, lit: bool, bag: bool, winch: Option<i32> },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +609,7 @@ mod tests {
             ClientMsg::GetOut,
             ClientMsg::Aim(Aim { turn: 35999, tilt: 8412, power: 77 }),
             ClientMsg::LockAim(true),
+            ClientMsg::Light { id: 7 },
             ClientMsg::Hang { seq: 5, from: IVec3::ONE, to: IVec3::X * 9 },
             ClientMsg::Watch(Some(IVec3::NEG_ONE)),
             ClientMsg::AbortDig,
@@ -652,7 +655,7 @@ mod tests {
             ServerMsg::Inventory { ack: 9, inv: Box::new(inv) },
             ServerMsg::EntitySpawn { id: 7, kind: EntityKind::Item(stack), pos: DVec3::ONE, vel: DVec3::Y },
             ServerMsg::EntityMoves(vec![(7, DVec3::new(1.0, 2.0, 3.0))]),
-            ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, pitch: 0.1, lit: true, winch: Some(-7) }, pos: DVec3::ONE, vel: DVec3::ZERO },
+            ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, pitch: 0.1, lit: true, bag: true, winch: Some(-7) }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25, pitch: 1.0 })] },
             ServerMsg::Riding(RideReport::Balloon { fuel: 40.0, landed: true }),
             ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Powder(9), bag: true, locked: true }),

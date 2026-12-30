@@ -82,10 +82,11 @@ pub enum Action {
     ZoomOut,
     LockCannon,
     Zoom,
+    FireBag,
 }
 
 impl Action {
-    pub const ALL: [Action; 29] = [
+    pub const ALL: [Action; 30] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -115,6 +116,7 @@ impl Action {
         Action::ZoomIn,
         Action::ZoomOut,
         Action::LockCannon,
+        Action::FireBag,
     ];
 
     pub fn label(self) -> &'static str {
@@ -148,6 +150,7 @@ impl Action {
             Action::ZoomIn => "Zoom a cannon's map in",
             Action::ZoomOut => "Zoom a cannon's map out",
             Action::LockCannon => "Lock a cannon",
+            Action::FireBag => "Fire a cannon's bag",
         }
     }
 
@@ -183,6 +186,7 @@ impl Action {
             Action::ZoomIn => Equal,
             Action::ZoomOut => Minus,
             Action::LockCannon => KeyL,
+            Action::FireBag => KeyB,
         })
     }
 }

@@ -221,6 +221,8 @@ pub struct Game {
     next_seq: u32,
     accumulator: f64,
     pending_fly_toggle: bool,
+    /// Jump was pressed and nobody has been told yet.
+    pending_jump: bool,
     corrections: u32,
     spectator_level: u8,
     ever_ready: bool,
@@ -359,6 +361,7 @@ impl Game {
             next_seq: 1,
             accumulator: 0.0,
             pending_fly_toggle: false,
+            pending_jump: false,
             corrections: 0,
             spectator_level: physics::SPECTATOR_DEFAULT_LEVEL,
             ever_ready: false,
@@ -457,6 +460,13 @@ impl Game {
 
     /// Points the view (radians; yaw 0 faces -Z).
     /// Throws one of the held item, as the drop key does.
+    /// Puts down the ride in hand (for captures).
+    pub fn put_down_held(&mut self) {
+        if let Some(kind) = self.inv.held().and_then(|s| RideKind::of(s.item)) {
+            self.put_down(kind);
+        }
+    }
+
     pub fn drop_held(&mut self) {
         self.inv_do(InvAction::DropHeld { all: false });
     }
@@ -1119,7 +1129,7 @@ impl Game {
         let Some(foot) = self.rides.pose(id).map(|p| p.pos) else { return };
         self.open_sight();
         if let Some(sight) = &mut self.sight {
-            sight.update(dt, foot, path, &self.world);
+            sight.update(dt, foot, path, &self.world, view_of(&self.settings));
         }
     }
 
@@ -1231,7 +1241,8 @@ impl Game {
             self.flames.held.push(hand);
         }
         self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
-        self.rides.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32(), &mut self.flames.held);
+        let mine = self.gunner.as_ref().filter(|_| !view.body_visible).map(|g| g.id);
+        self.rides.draw(&mut self.models, &self.art, &self.world, cam.pos, mine, self.started.elapsed().as_secs_f32(), &mut self.flames.held);
         if let Some((p, _)) = self.in_the_way.filter(|(_, since)| since.elapsed() < IN_THE_WAY) {
             crate::rides::push_mark(&mut self.models, &self.art, (p.as_dvec3() - cam.pos).as_vec3());
         }
@@ -1386,7 +1397,7 @@ impl Game {
                 ServerMsg::EntitySpawn { id, kind: EntityKind::Animal { kind, young, shorn }, pos, .. } => {
                     self.creatures.spawn_animal(id, pos, kind, young, shorn)
                 }
-                ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, pitch, lit, winch }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw, pitch }, lit, winch),
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, pitch, lit, bag, winch }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw, pitch }, lit, bag, winch),
                 ServerMsg::Loads { ride, loads } => self.rides.load(ride, loads),
                 ServerMsg::InTheWay(p) => self.in_the_way = Some((p, Instant::now())),
                 ServerMsg::RideMoves { tick, moves } => self.rides.moved(tick, moves),
@@ -1575,6 +1586,16 @@ impl Game {
 
     fn integrate_prepared(&mut self, changes: &mut LightChanges) {
         let start = Instant::now();
+        // What's right around you goes first. Whoever flies fast is far ahead
+        // of the rest, and stays where they are till there's land there.
+        let here = ChunkPos::from_block(self.state.pos.floor().as_ivec3());
+        let mut first = 0;
+        for i in 0..self.prepared.len() {
+            if (self.prepared[i].pos.0 - here.0).abs().max_element() <= 1 {
+                self.prepared.swap(first, i);
+                first += 1;
+            }
+        }
         while let Some(p) = self.prepared.pop_front() {
             let Some(pending) = self.pending.get(&p.pos) else { continue };
             if pending.id != p.id {
@@ -1618,7 +1639,7 @@ impl Game {
             cmd.forward = held(Action::Forward) as i8 - held(Action::Back) as i8;
             cmd.strafe = held(Action::Right) as i8 - held(Action::Left) as i8;
             let mut b = 0;
-            if held(Action::Jump) {
+            if held(Action::Jump) || self.pending_jump {
                 b |= buttons::JUMP;
             }
             if held(Action::Sneak) {
@@ -1632,6 +1653,7 @@ impl Game {
             }
             cmd.buttons = b;
         }
+        self.pending_jump = false;
         if std::mem::take(&mut self.pending_fly_toggle) {
             cmd.buttons |= buttons::TOGGLE_FLY;
         }
@@ -1639,7 +1661,12 @@ impl Game {
     }
 
     fn simulate(&mut self, dt: f64, input: &Input, controls: bool) {
-        if !self.terrain_ready() {
+        // However short a tap, and however long a frame, it counts: it may be
+        // for a parachute.
+        self.pending_jump = controls && (self.pending_jump || input.action_pressed(&self.settings, Action::Jump));
+        // Whoever rides can do without the ground. A shot flies faster than
+        // that loads.
+        if !self.terrain_ready() && (self.state.ride.is_none() || !self.joined) {
             self.accumulator = 0.0;
             self.prev_state = self.state;
             return;
@@ -1830,6 +1857,7 @@ impl Game {
         let (attack, attack_held) = (input.action_pressed(st, Action::Attack), input.action_held(st, Action::Attack));
         let (use_, use_held) = (input.action_pressed(st, Action::Use), input.action_held(st, Action::Use));
         let pick = input.action_pressed(st, Action::PickBlock);
+        let fire = input.action_pressed(st, Action::FireBag);
         let sneaking = input.action_held(st, Action::Sneak);
         if attack && !self.state.is_spectator() {
             self.anim.swing();
@@ -1846,7 +1874,9 @@ impl Game {
         }
         if let Some(id) = self.craft {
             self.stop_digging();
-            if attack {
+            if fire && self.rides.has_bag(id) {
+                self.conn.send(ClientMsg::Light { id });
+            } else if attack {
                 self.conn.send(ClientMsg::Strike { id });
             } else if use_ && (sneaking || self.rides.kind(id).is_some_and(|k| k.def().seats.is_empty())) {
                 self.open_hold(id);
@@ -2239,6 +2269,7 @@ impl Game {
             }
 
             // What can be done with the ride in view.
+            let mut below = 0;
             if self.screen.is_none()
                 && let Some(kind) = self.craft.and_then(|id| self.rides.kind(id))
             {
@@ -2247,7 +2278,15 @@ impl Game {
                 let sneak = key(Action::Sneak);
                 let mut lines = match kind {
                     RideKind::Bag => vec![format!("{use_}: open the bag")],
-                    RideKind::Cannon | RideKind::ElectricCannon => vec![format!("{use_}: work the cannon"), format!("{sneak} + {use_}: load it")],
+                    RideKind::Cannon | RideKind::ElectricCannon => {
+                        let id = self.craft.unwrap_or_default();
+                        let fire = match self.rides.lit(id) {
+                            true => format!("{}: put it out", key(Action::FireBag)),
+                            false => format!("{}: fire the bag in it", key(Action::FireBag)),
+                        };
+                        let fire = self.rides.has_bag(id).then_some(fire);
+                        [Some(format!("{use_}: work the cannon")), fire, Some(format!("{sneak} + {use_}: load it"))].into_iter().flatten().collect()
+                    }
                     RideKind::Lift => {
                         let way = if self.craft.is_some_and(|id| self.rides.sends_up(id)) { "up" } else { "down" };
                         vec![format!("{use_}: send it {way}"), format!("{sneak} + {use_}: cargo")]
@@ -2259,6 +2298,7 @@ impl Game {
                     RideKind::Skiff => format!("{}: take it apart, and lose its charge", key(Action::Attack)),
                     _ => format!("{}: take it apart", key(Action::Attack)),
                 });
+                below = lines.len() - 1;
                 for (i, text) in lines.iter().enumerate() {
                     let tw = UiBatch::text_width(text, s);
                     ui.label(((w - tw) / 2.0).round(), h / 2.0 + (14.0 + 11.0 * i as f32) * s, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
@@ -2270,7 +2310,6 @@ impl Game {
                 && self.rig.mode != CameraMode::Front
                 && let Some(lines) = self.electric().and_then(|(_, id)| self.wires.say(id))
             {
-                let below = if self.craft.is_some() { 2 } else { 0 };
                 crate::wires::panel(ui, &lines, self.wires.level(), below, s, w, h);
             }
 
@@ -3127,6 +3166,102 @@ mod tests {
     }
 
     #[test]
+    fn a_parachute_opens_out_of_the_fastest_shot_with_no_land_loaded() {
+        let mut h = Harness::new();
+        h.run_until("terrain", 40.0, |g| g.is_idle());
+        h.game.run_command("gamemode survival");
+        h.game.run_command("give parachute");
+        h.game.run_command("give powder 64");
+        h.game.run_command("summon cannon");
+        h.run_until("getting in", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id: g.rides.nearest(g.state.pos).unwrap_or_default() }); false });
+        h.game.run_command("gamemode creative");
+        h.game.run_command("aim 0 60 100");
+        h.run_until("the aim", 3.0, |g| g.gun().is_some_and(|g| g.1.power == 100));
+        let cannon = h.game.state.ride.unwrap().ride;
+        let tap = |h: &mut Harness| {
+            // Down and up again within a frame.
+            h.input.key(KeyCode::Space, true, false);
+            h.input.key(KeyCode::Space, false, false);
+            h.frame();
+        };
+        tap(&mut h);
+        h.run_until("a shot", 20.0, |g| g.state.ride.is_some_and(|s| s.ride != cannon));
+        h.run_for(1.0);
+        // Nothing of what's around it gets here in time.
+        h.game.world.chunks.clear();
+        assert!(!h.game.terrain_ready() && h.game.state.ride.is_some());
+        tap(&mut h);
+        let start = Instant::now();
+        while h.game.state.ride.is_some() {
+            assert!(start.elapsed().as_secs_f32() < 1.0, "it never opened");
+            h.game.world.chunks.clear();
+            h.frame();
+        }
+        assert!(h.game.state.parachuting);
+    }
+
+    #[test]
+    fn the_land_around_you_comes_first_however_fast_you_fly() {
+        let mut h = Harness::new();
+        h.game.conn.send(ClientMsg::SetViewDistance(ViewDistance { horizontal: 12, vertical: 6 }));
+        h.run_until("terrain", 40.0, |g| g.terrain_ready());
+        h.run_until("the ground", 10.0, |g| g.state.on_ground || g.state.in_water);
+        h.game.run_command("give parachute");
+        h.game.run_command("summon cannon");
+        h.run_until("getting in", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id: g.rides.nearest(g.state.pos).unwrap_or_default() }); false });
+        h.game.run_command("aim 270 84 100");
+        h.run_until("the aim", 3.0, |g| g.gun().is_some_and(|g| g.1.power == 100));
+        let cannon = h.game.state.ride.unwrap().ride;
+        h.input.key(KeyCode::Space, true, false);
+        h.frame();
+        h.input.key(KeyCode::Space, false, false);
+        h.run_until("a shot", 20.0, |g| g.state.ride.is_some_and(|s| s.ride != cannon));
+        h.run_for(3.0);
+        h.input.key(KeyCode::Space, true, false);
+        h.input.key(KeyCode::Space, false, false);
+        h.run_until("the parachute", 1.0, |g| g.state.parachuting);
+        // Or you'd hang there and wait for it.
+        h.run_until("land around it", 2.0, |g| g.terrain_ready());
+        let from = h.game.state.pos;
+        h.run_until("going on", 2.0, |g| g.state.pos.distance(from) > 4.0);
+    }
+
+    #[test]
+    fn a_bag_is_fired_with_a_key_from_beside_the_cannon() {
+        let (mut h, _) = Harness::on_a_platform(GameMode::Creative);
+        h.game.run_command("summon cannon");
+        h.run_until("a cannon", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
+        h.game.pitch = -0.3;
+        h.run_until("aiming at it", 5.0, |g| g.craft.is_some());
+        let id = h.game.craft.unwrap();
+        let tap = |h: &mut Harness| {
+            h.input.key(KeyCode::KeyB, true, false);
+            h.frame();
+            h.input.key(KeyCode::KeyB, false, false);
+            h.run_for(0.3);
+        };
+        h.game.run_command("give cargo_bag");
+        h.run_until("a bag in hand", 5.0, |g| g.inv.slots.iter().flatten().any(|s| s.item.def().name == "cargo_bag"));
+        // It has no bag, so there's nothing for the key to do.
+        assert!(!h.game.rides.has_bag(id));
+        tap(&mut h);
+        assert!(!h.game.rides.lit(id));
+        h.input.key(KeyCode::ControlLeft, true, false);
+        h.click(1);
+        h.input.key(KeyCode::ControlLeft, false, false);
+        h.run_until("its hold", 5.0, |g| matches!(g.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Hold(..))));
+        let slot = h.game.inv.slots.iter().position(|s| s.is_some_and(|s| s.item.def().name == "cargo_bag")).expect("a bag") as u8;
+        h.game.inv_do(InvAction::Click { slot: oc_core::SlotRef::Inv(slot), button: oc_core::inventory::Button::Left, shift: true });
+        h.run_until("a bag in it", 5.0, |g| g.rides.has_bag(id));
+        h.game.close_screen();
+        h.run_until("aiming at it again", 5.0, |g| g.craft == Some(id));
+        tap(&mut h);
+        h.run_until("the fuse", 2.0, |g| g.rides.lit(id));
+        h.run_until("the shot", 20.0, |g| !g.rides.has_bag(id) && !g.rides.lit(id));
+        assert!(h.game.state.ride.is_none());
+    }
+
+    #[test]
     fn a_balloon_is_boarded_climbs_smoothly_and_lets_you_out() {
         let (mut h, p) = Harness::on_a_platform(GameMode::Survival);
         h.game.run_command("summon balloon");
@@ -3243,6 +3378,56 @@ mod tests {
     }
 
     #[test]
+    fn a_cannon_hung_over_a_hole_snaps_to_a_beacon_far_below() {
+        let mut h = Harness::new();
+        h.run_until("terrain", 40.0, |g| g.is_idle());
+        // A beacon on the stony ground, and home right over it, with a hole
+        // dug through and a beam across that.
+        let ground = Stony::new(1234).height(8, 8);
+        h.game.run_command(&format!("tp 8 {} 8", ground + 3));
+        h.run_until("the ground below", 40.0, |g| g.is_idle() && g.state.pos.y < 400.0);
+        let beacon = IVec3::new(8, ground + 2, 8);
+        h.game.run_command(&format!("fill 6 {} 6 10 {} 10 stone", ground - 2, ground + 1));
+        h.game.run_command(&format!("fill 0 {} 0 16 {} 16 air", ground + 2, ground + 12));
+        h.game.run_command(&format!("setblock 8 {} 8 beacon", beacon.y));
+        h.run_until("the beacon", 10.0, |g| g.world.block(beacon) == Some(oc_core::blocks::BEACON));
+        let beam = IVec3::new(8, 960, 8);
+        h.game.run_command("tp 11.5 958 8.5");
+        h.run_until("the island", 40.0, |g| g.is_idle() && g.state.pos.y > 900.0);
+        for y in (860..970).step_by(30) {
+            h.game.run_command(&format!("fill 5 {y} 5 11 {} 11 air", y + 29));
+        }
+        h.game.run_command("fill 5 950 5 13 964 11 air");
+        h.game.run_command("fill 11 956 7 13 956 9 stone");
+        h.game.run_command("setblock 8 960 8 stone");
+        h.game.run_command("tp 11.5 957 8.5");
+        h.game.run_command("give cannon");
+        h.run_until("the beam", 10.0, |g| g.world.block(beam) == Some(oc_core::blocks::STONE) && g.state.pos.y < 957.5 && g.state.on_ground && g.inv.held().is_some());
+        // Looking up at the beam's underside.
+        let to = (beam.as_dvec3() + DVec3::new(0.7, 0.02, 0.5) - h.game.state.eye()).normalize();
+        h.game.set_look((-to.x).atan2(-to.z) as f32, to.y.asin() as f32);
+        h.run_for(0.2);
+        h.game.put_down_held();
+        h.run_until("a cannon", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
+        h.run_until("getting in", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id: g.rides.nearest(g.state.pos).unwrap_or_default() }); false });
+        assert!(h.game.gun().unwrap().1.hangs());
+        h.run_until("a way down to the beacon", 20.0, |g| g.sight.as_ref().is_some_and(|s| s.locks().iter().any(|l| l.beacon == beacon)));
+        let lock = *h.game.sight.as_ref().unwrap().locks().iter().find(|l| l.beacon == beacon).unwrap();
+        h.game.conn.send(ClientMsg::Aim(Aim { power: 40, ..lock.aim }));
+        h.run_until("the barrel on the beacon", 8.0, |g| g.gunner.as_ref().is_some_and(|g| g.locked() == Some(beacon) && g.aim() == lock.aim));
+        // And it lands there.
+        let cannon = h.game.state.ride.unwrap().ride;
+        h.input.key(KeyCode::Space, true, false);
+        h.run_for(0.1);
+        h.input.key(KeyCode::Space, false, false);
+        h.run_until("a shot", 20.0, |g| g.state.ride.is_some_and(|s| s.ride != cannon));
+        h.run_until("the landing", 60.0, |g| g.state.ride.is_none());
+        h.run_for(0.5);
+        let off = h.game.state.pos.distance(beacon.as_dvec3() + DVec3::new(0.5, 1.0, 0.5));
+        assert!(off < 6.0, "{off} blocks off, at {}", h.game.state.pos);
+    }
+
+    #[test]
     fn the_zoom_key_brings_things_nearer_while_it_is_held() {
         let mut h = Harness::new();
         h.run_for(0.2);
@@ -3309,7 +3494,7 @@ mod tests {
             h.frame();
             let dt = frame.elapsed().as_secs_f64();
             let Some(now) = h.game.rides.pose(shot) else { break };
-            assert!(now.pos.distance(last) < dt * 160.0 * 1.8 + 1.0, "from {last} to {} in {dt} s", now.pos);
+            assert!(now.pos.distance(last) < dt * oc_core::cannon::FASTEST * 1.8 + 2.0, "from {last} to {} in {dt} s", now.pos);
             last = now.pos;
         }
         assert!((last - shown).with_y(0.0).length() < 6.0 && (last.y - shown.y).abs() < 14.0, "it ended at {last}, not {shown}");
@@ -3370,7 +3555,7 @@ mod tests {
         h.run_until("a way to the second beacon", 20.0, |g| there(g).is_some());
         let lock = there(&h.game).unwrap();
         let other = |a: &Aim| a.along().angle_between(lock.aim.along()).min(a.along().angle_between(lock.dir)) > 0.15;
-        let aim = oc_core::cannon::aims_at(foot, at.as_dvec3() + DVec3::new(0.5, 1.0, 0.5)).into_iter().find(other).expect("another way");
+        let aim = oc_core::cannon::aims_at(foot, at.as_dvec3() + DVec3::new(0.5, 1.0, 0.5), false).into_iter().find(other).expect("another way");
         h.game.conn.send(ClientMsg::Aim(aim));
         h.run_until("the barrel on the second beacon", 8.0, |g| g.gunner.as_ref().is_some_and(|g| g.locked() == Some(at) && g.aim() == lock.aim));
     }

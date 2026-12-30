@@ -1633,7 +1633,6 @@ impl BlockId {
             _ if self == blocks::CACTUS => Some(IVec3::NEG_Y),
             Shape::Torch | Shape::Cross | Shape::Pad => Some(IVec3::NEG_Y),
             Shape::WallTorch(d) | Shape::Fitting(d, _) => Some(FACE_DIRS[d as usize]),
-            _ if self.family() == blocks::LADDER => Some(side_dir(self.def().variant)),
             _ if self.is_door() && !self.is_door_top() => Some(IVec3::NEG_Y),
             _ => None,
         }
@@ -1647,7 +1646,8 @@ impl BlockId {
         match self {
             blocks::TORCH if normal == IVec3::Y => Some(self),
             blocks::TORCH => wall.map(|s| self.with_variant(s + 1)),
-            blocks::LADDER => wall.map(|s| self.with_variant(s)),
+            // On the floor, or under something, it faces whoever puts it there.
+            blocks::LADDER => Some(self.with_variant(wall.unwrap_or(look))),
             // Fronts turn to whoever puts them down; stairs climb away.
             blocks::CHEST | blocks::FURNACE | blocks::DOOR | blocks::JACK_LANTERN => Some(self.with_variant(opposite(look))),
             blocks::BELLOWS => Some(self.with_variant(look)),
@@ -1925,14 +1925,16 @@ mod tests {
             assert_eq!(TORCH.placed_variant(n, 0), Some(w));
             for b in [w, LADDER.placed_variant(n, 0).unwrap()] {
                 // Placed on the face with normal n, so the wall is behind: -n.
-                assert_eq!(b.support(), Some(-n), "{}", b.def().name);
+                assert_eq!(b.support(), (b == w).then_some(-n), "{}", b.def().name);
                 let (lo, hi) = b.def().shape.bounds();
                 let d = -n;
                 let touches = (0..3).any(|a| (d[a] > 0 && hi[a] == 1.0) || (d[a] < 0 && lo[a] == 0.0));
                 assert!(touches, "{}", b.def().name);
             }
         }
-        assert_eq!(LADDER.placed_variant(IVec3::Y, 0), None);
+        // A ladder stands by itself, too.
+        assert_eq!(LADDER.placed_variant(IVec3::Y, 2), Some(LADDER.with_variant(2)));
+        assert!(LADDER.is_supported(|_| AIR));
         assert!(TORCH.is_supported(|d| if d == IVec3::NEG_Y { STONE } else { AIR }));
         assert!(!TORCH.is_supported(|d| if d == IVec3::NEG_Y { GLASS } else { STONE }));
         assert!(STONE.is_supported(|_| AIR));

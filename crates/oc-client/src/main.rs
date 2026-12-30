@@ -154,6 +154,10 @@ pub struct Args {
     /// Hold the zoom key once the world loads (for captures).
     #[arg(long, hide = true)]
     pub zoom: bool,
+    /// Put down the ride in hand where you look, so many seconds before the
+    /// screenshot (for captures).
+    #[arg(long, hide = true)]
+    pub put_down: Option<f32>,
     /// Tap jump whenever falling, to open a parachute (for captures).
     #[arg(long, hide = true)]
     pub parachute: bool,
@@ -349,6 +353,7 @@ fn play(args: &Args) -> Result<()> {
         hold_attack: args.hold_attack,
         hold_forward: args.hold_forward,
         zoom: args.zoom,
+        put_down: args.put_down,
         parachute: args.parachute,
         board: args.board,
         hold_look: args.board,

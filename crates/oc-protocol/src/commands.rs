@@ -203,7 +203,7 @@ fn build() -> Vec<CommandDef> {
             help: "Set the cannon you're at, in degrees and percent of its power",
             role: Role::Trusted,
             root: Node::lit("aim").then(Node::arg("turn", Int { min: 0, max: 359 }).then(
-                Node::arg("tilt", Int { min: 10, max: 89 }).then(Node::arg("power", Int { min: 0, max: oc_core::cannon::FULL as i64 }).exec()),
+                Node::arg("tilt", Int { min: 10, max: 90 }).then(Node::arg("power", Int { min: 0, max: oc_core::cannon::FULL as i64 }).exec()),
             )),
         },
         CommandDef {

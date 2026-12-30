@@ -2,7 +2,7 @@
 //! their fires, and moving them along with whoever is aboard.
 
 use glam::DVec3;
-use oc_core::cannon::{BAG, POWDER};
+use oc_core::cannon::{BAG, PERCH, POWDER};
 use oc_core::inventory::Slot;
 use oc_core::physics::{Aabb, any_solid, buttons};
 use oc_core::place::foul_air;
@@ -34,8 +34,12 @@ pub(crate) struct Ride {
     pub lit: bool,
     /// Ticks a cannon's fuse has left.
     pub fuse: u32,
+    /// Who lit it from beside it.
+    pub lighter: Option<String>,
     /// Whether a cannon stays the way it's set.
     pub locked: bool,
+    /// Where whoever is at one that hangs stood when they got in.
+    pub stood: Option<DVec3>,
     /// How well the grid runs that it's wired to, and whether it draws from
     /// that.
     pub wired: Option<f64>,
@@ -51,6 +55,8 @@ pub(crate) struct Ride {
     /// What clients see of it, besides where it is, has changed.
     pub changed: bool,
     told: Option<RideReport>,
+    /// Whether clients know of a bag in it.
+    bagged: bool,
 }
 
 /// How a ride is written down.
@@ -76,7 +82,9 @@ impl Ride {
             fire: 0.0,
             lit: false,
             fuse: 0,
+            lighter: None,
             locked: false,
+            stood: None,
             wired: None,
             fills: false,
             draws: 0.0,
@@ -87,7 +95,27 @@ impl Ride {
             going: false,
             changed: false,
             told: None,
+            bagged: false,
         }
+    }
+
+    /// A cannon that hangs upside down.
+    pub fn hung(mut self) -> Self {
+        if let More::Cannon(aim) = &mut self.more {
+            *aim = aim.over(true);
+        }
+        self.sent = self.pose();
+        self
+    }
+
+    pub fn hangs(&self) -> bool {
+        matches!(self.more, More::Cannon(aim) if aim.hangs())
+    }
+
+    /// Where the feet of somebody in it are.
+    pub fn seat(&self, place: u8) -> DVec3 {
+        let lower = if self.hangs() { PERCH } else { 0.0 };
+        self.kind.seat(self.body.pos, self.body.yaw, place) - DVec3::Y * lower
     }
 
     pub fn save(&self) -> SavedRide {
@@ -143,7 +171,12 @@ impl Ride {
     fn shown(&self) -> EntityKind {
         let lift = self.lift();
         let lit = self.lit || lift.is_some_and(|l| l.to.is_some());
-        EntityKind::Ride { kind: self.kind, yaw: self.body.yaw, pitch: cannon::pitch(&self.more), lit, winch: lift.map(|l| l.winch.y) }
+        EntityKind::Ride { kind: self.kind, yaw: self.body.yaw, pitch: cannon::pitch(&self.more), lit, bag: self.bag(), winch: lift.map(|l| l.winch.y) }
+    }
+
+    /// Whether it's a cannon with a bag in it.
+    fn bag(&self) -> bool {
+        self.kind.is_cannon() && self.hold[BAG].is_some()
     }
 
     /// Whether it's safe to step out of it.
@@ -183,7 +216,7 @@ impl Server {
     pub(crate) fn kept_seat(&self, name: &str) -> Option<(Seat, DVec3)> {
         self.rides.iter().find_map(|(&ride, r)| {
             let place = r.seats.iter().position(|s| s.as_deref() == Some(name))? as u8;
-            Some((Seat { ride, place }, r.kind.seat(r.body.pos, r.body.yaw, place)))
+            Some((Seat { ride, place }, r.seat(place)))
         })
     }
 
@@ -207,7 +240,8 @@ impl Server {
         self.note_seq(ci, seq);
         if let Some(at) = spot {
             let yaw = if kind == RideKind::Lift { 0.0 } else { self.clients[ci].yaw };
-            self.add_ride(Ride::new(kind, at, yaw));
+            let ride = Ride::new(kind, at, yaw);
+            self.add_ride(if kind.hangs_from(&self.world, hit, normal) { ride.hung() } else { ride });
             self.clients[ci].inv.consume_held(mode);
             self.show_swing(ci);
         }
@@ -269,7 +303,8 @@ impl Server {
         r.seats[place] = Some(c.name.clone());
         r.told = None;
         c.state.ride = Some(Seat { ride: id, place: place as u8 });
-        c.state.pos = r.kind.seat(r.body.pos, r.body.yaw, place as u8);
+        r.stood = (r.hangs() && !c.state.flying).then_some(c.state.pos);
+        c.state.pos = r.seat(place as u8);
         c.state.vel = DVec3::ZERO;
         c.state.parachuting = false;
         c.state.flying = false;
@@ -315,7 +350,10 @@ impl Server {
                 [0.0, 1.0, -1.0, -2.0].iter().map(|up| DVec3::new(at.x, from.y.floor() + up, at.z)).find(|p| room(*p) && !room(*p - DVec3::Y * 0.6))
             })
         };
-        let at = if landed { beside() } else { None };
+        // There may be nothing to stand on under one that hangs, but for where
+        // they came from.
+        let stood = self.rides.get(&id).filter(|r| r.hangs()).and_then(|r| r.stood).filter(|p| room(*p));
+        let at = if landed { stood.or_else(beside) } else { None };
         let c = &mut self.clients[ci];
         c.state.pos = at.unwrap_or(from);
         c.state.vel = if at.is_some() { DVec3::ZERO } else { vel };
@@ -386,7 +424,7 @@ impl Server {
                 c.teleport = true;
                 continue;
             };
-            c.state.pos = r.kind.seat(r.body.pos, r.body.yaw, seat.place);
+            c.state.pos = r.seat(seat.place);
             c.fall_from = c.state.pos.y;
         }
         self.report_rides();
@@ -477,6 +515,10 @@ impl Server {
 
     fn sync_rides(&mut self) {
         let tick = self.tick;
+        for r in self.rides.values_mut() {
+            let now = r.bag();
+            r.changed |= std::mem::replace(&mut r.bagged, now) != now;
+        }
         for c in &mut self.clients {
             let mut moves = Vec::new();
             for (&id, r) in &self.rides {

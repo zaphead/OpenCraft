@@ -735,6 +735,7 @@ impl Server {
             ClientMsg::GetOut => self.get_out(ci),
             ClientMsg::Aim(aim) => drop(self.set_aim(ci, aim)),
             ClientMsg::LockAim(locked) => self.lock_aim(ci, locked),
+            ClientMsg::Light { id } => self.light_cannon(ci, id),
             ClientMsg::SetViewDistance(v) => {
                 let v = self.view_for(self.clients[ci].flow.is_some(), v);
                 let c = &mut self.clients[ci];
