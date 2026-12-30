@@ -377,15 +377,22 @@ impl Server {
                 let at = c.state.pos + DVec3::new(-s * 3.0, 0.5, -z * 3.0);
                 if let Some(kind) = RideKind::ALL.into_iter().filter(|r| r.stands_alone()).find(|r| p.literals.first() == Some(&r.def().name)) {
                     if !kind.fits(&self.world, at) {
-                        return Err(format!("there's no room for a {} there", kind.def().name));
+                        return Err(format!("there's no room for {} there", kind.a()));
                     }
                     let mut ride = Ride::new(kind, at, c.yaw);
-                    let burns = if kind == RideKind::Cannon { "powder" } else { "coal" };
+                    let burns = match kind {
+                        RideKind::ElectricCannon => {
+                            ride.fire = oc_core::cannon::holds() as f64;
+                            ""
+                        }
+                        RideKind::Cannon => "powder",
+                        _ => "coal",
+                    };
                     if let Some(first) = ride.hold.first_mut() {
                         *first = ItemId::by_name(burns).map(|i| ItemStack::new(i, i.def().max_stack));
                     }
                     self.add_ride(ride);
-                    return Ok(Some(format!("Here is a {}", kind.def().name)));
+                    return Ok(Some(format!("Here is {}", kind.a())));
                 }
                 let kind = Animal::ALL.into_iter().find(|a| p.literals.first() == Some(&a.name())).ok_or("no such animal")?;
                 self.add_animal(kind, at, false);
@@ -397,7 +404,7 @@ impl Server {
                 if !self.set_aim(ci, |_| aim) {
                     return Err("you aren't at a cannon, or its fuse is lit".into());
                 }
-                Ok(Some(format!("Aimed {turn} degrees round and {tilt} up, with {charge} powder")))
+                Ok(Some(format!("Aimed {turn} degrees round and {tilt} up, at charge {charge}")))
             }
             "goto" => {
                 let place = p.literals.first().copied().unwrap_or("home");

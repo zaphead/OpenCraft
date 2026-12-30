@@ -9,7 +9,7 @@ use oc_core::place::foul_air;
 use oc_core::ride::{BalloonHelm, HOLD_FUEL, RideBody, burn_secs, step_balloon};
 use oc_core::world::BlockAccess;
 use oc_core::{ChunkPos, GameMode, ItemStack, RideKind, Seat, Window};
-use oc_protocol::{ChatKind, EntityId, EntityKind, RidePose, RideReport, ServerMsg};
+use oc_protocol::{ChatKind, EntityId, EntityKind, Load, RidePose, RideReport, ServerMsg};
 use serde::{Deserialize, Serialize};
 
 use crate::cannon::{self, More};
@@ -28,13 +28,18 @@ pub(crate) struct Ride {
     /// their place, and it waits for them.
     pub seats: Vec<Option<String>>,
     pub hold: Vec<Slot>,
-    /// Seconds what's on the fire has left, and whether it's lit.
+    /// Seconds what's on the fire has left, or the watt-hours in an electric
+    /// cannon, and whether it's lit.
     pub fire: f64,
     pub lit: bool,
     /// Ticks a cannon's fuse has left, and for how long each of its cranks
     /// has been turned which way.
     pub fuse: u32,
     pub cranks: [(i32, u32); 2],
+    /// How well the grid runs that it's wired to, and whether it draws from
+    /// that.
+    pub wired: Option<f64>,
+    pub fills: bool,
     pub more: More,
     pub trip: Trip,
     sent: RidePose,
@@ -69,6 +74,8 @@ impl Ride {
             lit: false,
             fuse: 0,
             cranks: [(0, 0); 2],
+            wired: None,
+            fills: false,
             sent: RidePose { pos, yaw, pitch: cannon::pitch(&more) },
             more,
             trip: Trip::default(),
@@ -139,8 +146,12 @@ impl Ride {
             return r;
         }
         match (self.kind, &self.more) {
-            (RideKind::Cannon, More::Cannon(aim)) => {
-                RideReport::Cannon { aim: *aim, powder: self.hold[POWDER].map_or(0, |s| s.count), bag: self.hold[BAG].is_some() }
+            (kind, More::Cannon(aim)) => {
+                let load = match kind {
+                    RideKind::ElectricCannon => Load::Charge { has: self.fire as f32, level: self.wired.map(|l| l as f32) },
+                    _ => Load::Powder(self.hold[POWDER].map_or(0, |s| s.count)),
+                };
+                RideReport::Cannon { aim: *aim, load, bag: self.hold[BAG].is_some() }
             }
             (RideKind::Shot, More::Flight(f)) => RideReport::Shot { over: f.over() },
             _ => RideReport::Balloon { fuel: self.fuel() as f32, landed: self.body.on_ground },
@@ -311,9 +322,13 @@ impl Server {
 
     pub(crate) fn tick_rides(&mut self) {
         let dt = 1.0 / TICK_RATE as f64;
+        self.sim.power.plugs.clear();
         for id in self.rides.keys().copied().collect::<Vec<_>>() {
             // What stands on a lift goes where that goes.
             if self.aloft.contains_key(&id) {
+                if let Some(r) = self.rides.get_mut(&id) {
+                    (r.wired, r.fills) = (None, false);
+                }
                 continue;
             }
             let mut r = self.rides.remove(&id).unwrap();
@@ -322,7 +337,7 @@ impl Server {
                     self.fly_balloon(&mut r, dt);
                     true
                 }
-                RideKind::Cannon => {
+                RideKind::Cannon | RideKind::ElectricCannon => {
                     self.work_cannon(id, &mut r, dt);
                     true
                 }
@@ -413,6 +428,10 @@ impl Server {
             let same = match (r.told, now) {
                 (Some(RideReport::Balloon { fuel: old, landed: was }), RideReport::Balloon { fuel, landed }) => {
                     was == landed && (old - fuel).abs() < 1.0 && (old == 0.0) == (fuel == 0.0)
+                }
+                (Some(RideReport::Cannon { aim: old, load: Load::Charge { has: had, level: at }, bag: was }), RideReport::Cannon { aim, load: Load::Charge { has, level }, bag }) => {
+                    let about = |a: f32, b: f32, by: f32| (a - b).abs() < by && (a == b || b < oc_core::cannon::holds());
+                    old == aim && was == bag && about(had, has, 2.0) && at.is_some() == level.is_some() && (at.unwrap_or(0.0) - level.unwrap_or(0.0)).abs() < 0.01
                 }
                 (old, _) => old == Some(now),
             };

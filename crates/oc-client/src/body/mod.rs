@@ -212,7 +212,7 @@ fn skin_box(center: Vec3, axes: [Vec3; 3], part: &Part, light: u32, skin: u32, f
 /// Where a held model goes: its grip (or, held flat, its centre) at the
 /// origin of `hand`, turned by `rot` and scaled to `scale` across.
 fn grip_frame(hand: Affine3A, rot: Quat, m: &ItemModel, scale: f32) -> Affine3A {
-    let anchor = if m.hold == Hold::Handle { m.grip } else { Vec3::ZERO };
+    let anchor = if matches!(m.hold, Hold::Handle | Hold::Grip) { m.grip } else { Vec3::ZERO };
     hand * Affine3A::from_quat(rot) * Affine3A::from_scale(Vec3::splat(scale)) * Affine3A::from_translation(-anchor)
 }
 
@@ -228,6 +228,7 @@ const TOOL_TILT: f32 = 0.15;
 /// Third-person sizes, in metres across the 16-pixel drawing.
 const TOOL_SIZE: f32 = 0.7;
 const FLAT_SIZE: f32 = 0.34;
+const GRIP_SIZE: f32 = 0.6;
 /// The fist, in the arm's pixels: where a held item's grip goes.
 const FIST: Vec3 = Vec3::new(0.0, -8.0, 0.0);
 
@@ -356,6 +357,8 @@ pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec
             let fist = joint(r.arm_r, FIST, Quat::IDENTITY);
             let frame = match m.hold {
                 Hold::Handle => grip_frame(fist, tool_rot(TOOL_TILT), m, TOOL_SIZE),
+                // Pointing on along the arm.
+                Hold::Grip => grip_frame(fist, tool_rot(TOOL_TILT), m, GRIP_SIZE),
                 // Held up beside the fist, face out.
                 Hold::Flat => grip_frame(fist * Affine3A::from_translation(Vec3::new(0.0, -1.5, -2.0) * PX), ry(FRAC_PI_2), m, FLAT_SIZE),
                 Hold::Block => joint(r.arm_r, Vec3::new(0.0, -9.5, -2.5), ry(0.6)) * Affine3A::from_scale(Vec3::splat(0.22)),
@@ -419,6 +422,8 @@ pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec
                     let lift = (TOOL_REACH - (m.tip.y - m.grip.y)).max(0.0) * VIEW_TOOL_SIZE * 0.8;
                     grip_frame(hand * Affine3A::from_translation(VIEW_GRIP + VIEW_TOOL_ROT * Vec3::Y * lift), VIEW_TOOL_ROT, m, VIEW_TOOL_SIZE)
                 }
+                // Pointing where you look, but for a little.
+                Hold::Grip => grip_frame(hand * Affine3A::from_translation(Vec3::new(0.36, -0.43, -0.62)), ry(-1.2) * rz(-0.08), m, VIEW_GRIP_SIZE),
                 // Held up in the corner, face to the eye.
                 Hold::Flat => grip_frame(hand * Affine3A::from_translation(VIEW_GRIP + Vec3::new(-0.06, 0.12, 0.0)), ry(-0.5), m, VIEW_FLAT_SIZE),
                 Hold::Block => hand * view_block(),
@@ -453,6 +458,7 @@ const VIEW_TOOL_SIZE: f32 = 0.4;
 /// A tool's grip to the top of its head, in item space (11 pixels).
 const TOOL_REACH: f32 = 11.0 / 16.0;
 const VIEW_FLAT_SIZE: f32 = 0.25;
+const VIEW_GRIP_SIZE: f32 = 0.42;
 
 #[cfg(test)]
 mod tests {

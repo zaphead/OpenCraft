@@ -377,8 +377,8 @@ impl Server {
         }
     }
 
-    /// Doors, gates, switches, bellows, lifts, trunks with resin, the hoe, and flint
-    /// and steel.
+    /// Doors, gates, switches, bellows, lifts, machines that hold something,
+    /// trunks with resin, the hoe, and flint and steel.
     pub(crate) fn handle_use(&mut self, ci: usize, seq: u32, pos: IVec3) {
         self.note_seq(ci, seq);
         let mode = self.clients[ci].state.mode;
@@ -390,6 +390,8 @@ impl Server {
         let hoe = held == Some(ToolKind::Hoe);
         if self.is_lift_part(pos) {
             self.use_lift(ci, pos);
+        } else if place::fills(b, self.clients[ci].inv.held().map(|s| s.item)) {
+            self.fill(ci, pos);
         } else if b.is_bellows() {
             self.pump(ci, pos, b);
         } else if held == Some(ToolKind::Lighter) && self.relight(ci, pos) {

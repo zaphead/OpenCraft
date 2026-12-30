@@ -90,6 +90,8 @@ impl Ride {
                 let turn = Quat::from_rotation_y(self.now.yaw) * Quat::from_rotation_x(self.now.pitch);
                 Some(self.now.pos + DVec3::Y * PIVOT + (turn * VENT).as_dvec3())
             }
+            // It has no fuse.
+            RideKind::ElectricCannon => None,
             RideKind::Shot | RideKind::Bag | RideKind::Lift => None,
         }
     }
@@ -298,8 +300,8 @@ impl Rides {
                     push_balloon(out, art, frame, light, r.lit);
                     &[(4.6, Vec3::new(1.4, 0.9, 1.4)), (0.5, Vec3::new(0.62, 0.42, 0.62))]
                 }
-                RideKind::Cannon => {
-                    push_cannon(out, art, frame, r.now.pitch, light);
+                RideKind::Cannon | RideKind::ElectricCannon => {
+                    push_cannon(out, art, frame, r.now.pitch, (r.kind == RideKind::ElectricCannon).then_some(r.lit), light);
                     &[(0.6, Vec3::new(0.5, 0.55, 0.45))]
                 }
                 RideKind::Bag => {
@@ -411,7 +413,8 @@ fn push_balloon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32
 /// how long, half and half.
 const STAVES: [(f32, f32, f32); 5] = [(0.42, 0.24, 0.06), (0.1, 0.34, 0.28), (-0.62, 0.28, 0.46), (-1.28, 0.24, 0.24), (-1.58, 0.31, 0.12)];
 
-fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32, light: u32) {
+/// `coils`: for an electric one, whether it's about to fire.
+fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32, coils: Option<bool>, light: u32) {
     let wood = art.faces(blocks::HARDWOOD_PLANKS)[2] as u32;
     let [steel, dark] = ["gunmetal", "dark"].map(|n| art.extra(n) as u32);
     let mut part = |frame: Affine3A, center: [f32; 3], half: [f32; 3], layer: u32| {
@@ -444,7 +447,18 @@ fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32,
     }
     part(barrel, [0.0, 0.0, 0.52], [0.09, 0.09, 0.05], steel);
     part(barrel, [0.0, 0.0, -1.69], [0.19, 0.19, 0.015], dark);
-    part(barrel, [0.0, 0.33, VENT.z], [0.04, 0.03, 0.04], dark);
+    let Some(about_to) = coils else {
+        part(barrel, [0.0, 0.33, VENT.z], [0.04, 0.03, 0.04], dark);
+        return;
+    };
+    // Copper wound round the barrel, which glows before a shot.
+    let (copper, light) = if about_to { (art.extra("charge") as u32, oc_core::pack_light(15, [15; 3]) as u32) } else { (art.faces(blocks::WIRE)[2] as u32, light) };
+    for z in [-0.4, -0.62, -0.84, -1.2] {
+        let r = if z < -1.1 { 0.27 } else { 0.31 };
+        for (x, y) in [(r, r * 0.62), (r * 0.62, r), (r * 0.87, r * 0.87)] {
+            push_part(out, barrel, Vec3::Z * z, Vec3::new(x, y, 0.05), copper, [0; 3], light);
+        }
+    }
 }
 
 fn push_bag(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
@@ -582,9 +596,10 @@ mod tests {
     #[test]
     fn rides_are_drawn_inside_the_boxes_they_bump_with() {
         let art = ItemArt::default();
-        let mut drawn: Vec<(RideKind, ModelBatch)> = [RideKind::Balloon, RideKind::Cannon, RideKind::Bag].map(|k| (k, ModelBatch::default())).into();
+        let mut drawn: Vec<(RideKind, ModelBatch)> = [RideKind::Balloon, RideKind::Cannon, RideKind::Bag, RideKind::ElectricCannon].map(|k| (k, ModelBatch::default())).into();
         push_balloon(&mut drawn[0].1, &art, Affine3A::IDENTITY, 0, false);
-        push_cannon(&mut drawn[1].1, &art, Affine3A::IDENTITY, 0.0, 0);
+        push_cannon(&mut drawn[1].1, &art, Affine3A::IDENTITY, 0.0, None, 0);
+        push_cannon(&mut drawn[3].1, &art, Affine3A::IDENTITY, 0.0, Some(false), 0);
         push_bag(&mut drawn[2].1, &art, Affine3A::IDENTITY, 0);
         for (kind, out) in drawn {
             let (lo, hi) = kind.around(DVec3::ZERO);
@@ -594,7 +609,7 @@ mod tests {
                 let r = u.abs() + v.abs() + w.abs();
                 let (min, mut max) = (Vec3::from(b.center) - r, Vec3::from(b.center) + r);
                 let mut min = min;
-                if kind == RideKind::Cannon {
+                if kind.is_cannon() {
                     // Only its barrel sticks out, over whatever is there.
                     (min.z, max.z) = (min.z.max(-0.7), max.z.min(0.7));
                 }

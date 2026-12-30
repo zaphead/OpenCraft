@@ -5,7 +5,7 @@
 use crate::ItemId;
 use crate::block::ToolKind;
 use crate::item::ItemKind;
-use crate::power::Role;
+use crate::power::{self, Role};
 use crate::recipe::{self, Recipe};
 
 /// (item, where it's found, what it's for). Either may be empty: then it's
@@ -32,7 +32,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("coal_ore", "Dark specks in rock, in cliffs and caves.", "Dig it for coal."),
     ("iron_ore", "A little under rusty patches on the islands, and far more in the stony world below.", "Dig it for raw iron."),
     ("copper_ore", "High in the stained terraces of the stony world, above the green streaks.", "Dig it for raw copper."),
-    ("emberstone", "The walls of the deep cracks. They glow at night. Takes a steel pickaxe.", "Hot for good. A warm light that never burns out."),
+    ("emberstone", "The walls of the deep cracks. They glow at night. Takes a steel pickaxe.", "Hot for good. It feeds a generator, and big batteries are made with it."),
     ("spring", "", "Wells up water without end. For creative builders."),
     ("azure_crystal", "Glows blue in deep caves.", "A cool light that never burns out."),
     ("rose_crystal", "Glows pink in deep caves.", "A soft light that never burns out."),
@@ -44,7 +44,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("ochre_rock", "The yellow bands of the Red Mesa.", "Building."),
     ("ice", "The frozen ponds and caves of Frostpeaks.", "Building. Light comes through it."),
     ("marble", "The white pillars of the Crystal Spires.", "Building, and marble bricks."),
-    ("sky_quartz", "The points that hang under the Crystal Spires, and geodes.", "Building."),
+    ("sky_quartz", "The points that hang under the Crystal Spires, and geodes.", "Solar panels."),
     ("dawn_quartz", "The points that hang under the Crystal Spires, and geodes.", "Building."),
     ("cloud", "Cloud Isle, higher than anything else.", "Building. It floats, and breaks any fall."),
     ("rose_cloud", "The pink parts of Cloud Isle.", "Building. It floats, and breaks any fall."),
@@ -90,10 +90,14 @@ const LORE: &[(&str, &str, &str)] = &[
     ("bellows", "", "Put it right beside a furnace that burns coal, and pump it: hot enough, iron turns to steel."),
     ("chest", "", "Keeps things safe at home. Holds 27 stacks."),
     ("water_wheel", "The old mill at home still has one.", "Turns in running water, and turns a generator through a line of logs. Set wheels 4 apart."),
+    ("windmill", "", "Turns a generator as a water wheel does. The higher up, the better. Clear 4 blocks round it."),
     ("wire", "", "Carries electricity. Lay it on any face of a block, or hang it between insulators."),
     ("insulator", "", "Holds up hung wire. Use wire on one, then on another within 32 blocks. Goes on fences too."),
-    ("generator", "", "Put it at the end of a water wheel's axle, or right against the wheel, and wire it up."),
+    ("generator", "", "Put it at the end of an axle of logs, with a water wheel or windmill at the other, and wire it up."),
+    ("solar_panel", "", "Put it under the open sky, and run a wire up to its foot. Rain leaves a quarter."),
+    ("emberstone_generator", "", "Use emberstone on it. It burns only for what the grid still needs, and never for batteries."),
     ("small_battery", "", "Takes up power that's left over, and gives it back when there's too little."),
+    ("big_battery", "", "Ten small ones in one, and quick enough for a lift at full speed."),
     ("electric_lamp", "", "A steady, clear light. Crops grow by it."),
     ("switch", "", "Goes in a line of wire. Off, it cuts everything beyond it."),
     ("timer", "", "A switch that keeps hours. Use it to choose night, day or evening."),
@@ -102,7 +106,8 @@ const LORE: &[(&str, &str, &str)] = &[
     ("pump", "", "Takes in the water that touches it and sends it down its pipes, uphill if need be."),
     ("pipe", "", "Leads water from a pump. It pours out wherever a pipe ends."),
     ("electric_furnace", "", "Smelts as well as a blown fire, steel too, with no fuel at all. It draws 150 W."),
-    ("lift_winch", "", "Hang a platform under it and put cable in. Needs a clear shaft 3 by 3, and up to 1000 W."),
+    ("tool_charger", "", "Use a drill or a saw on it to put it in, and use it again to take it out."),
+    ("lift_winch", "", "Hang a platform under it and put cable in. Needs a clear shaft 3 by 3, and up to 1 kW."),
     ("lift_landing", "", "Set it in the ground right below the winch. The lift stops on it, and comes when it's used."),
     ("beacon", "", "Set one where you mean to land. A cannon's sight shows the ground around it clearly."),
     ("tilled_soil", "Use a hoe on dirt or grass.", "Seeds go in it. Near water it stays damp, and things grow faster."),
@@ -118,7 +123,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("copper", "", "Soft and red. Wire, and everything electric."),
     ("sulfur", "Dig the yellow crust round steam vents.", "Burns fiercely. Half of what goes into powder."),
     ("powder", "", "Each piece in a cannon's charge makes the shot go faster."),
-    ("resin", "Use the oozing trunks of the Amberwood's broad trees. It gathers again in time.", "Sticky, and it keeps the wet out. Cable for a lift."),
+    ("resin", "Use the oozing trunks of the Amberwood's broad trees. It gathers again in time.", "Sticky, and it keeps the wet out. Cable for a lift, and big batteries."),
     ("cable", "", "Use it on a lift's winch. Each piece lets the platform 16 blocks further down."),
     ("leather", "Cows, goats and foxes.", "Bellows."),
     ("cloth", "", "Parachutes, balloons and cargo bags."),
@@ -135,11 +140,14 @@ const LORE: &[(&str, &str, &str)] = &[
     ("chicken", "Chickens.", "Cook it first."),
     ("egg", "Chickens lay them now and then.", "Fry it."),
     // Tools.
+    ("drill", "", "Digs stone and earth faster than steel, 500 blocks to a charge. Fill it in a tool charger."),
+    ("saw", "", "Cuts wood faster than steel, 500 blocks to a charge. Fill it in a tool charger."),
     ("shears", "", "Take a sheep's wool without hurting it, and leaves whole."),
     ("flint_and_steel", "", "Use it on a torch or lantern that is dim or out, and it burns like new."),
     ("parachute", "", "Jump in the air to open it, from any height. It lands you gently, and rising air lifts it."),
     ("balloon", "", "Set it down in the open and climb in. It goes up on a coal fire, and drifts with the wind."),
     ("cannon", "", "Fires you, or a bag of cargo, right up to the islands. Load it with powder, and mind the sight."),
+    ("electric_cannon", "", "A cannon that needs no powder, only a wire up to it. It charges in 20 seconds."),
     ("cargo_bag", "", "Load it into a cannon. It holds 27 stacks, and comes down by a parachute of its own."),
     ("lift_platform", "", "Use it on a winch to hang it there. It carries whatever stands on it, up and down."),
     ("bucket", "", "Scoops up a block's worth of water."),
@@ -162,7 +170,7 @@ pub fn about(item: ItemId) -> String {
             ToolKind::Axe => "Cuts wood.",
             ToolKind::Shovel => "Digs earth, sand and gravel.",
             ToolKind::Hoe => "Tills dirt near water for farming.",
-            ToolKind::Shears | ToolKind::Lighter => "",
+            _ => "",
         };
         let more = match (t.kind, t.tier) {
             (ToolKind::Pickaxe, 1) => " Too soft for iron or copper ore.",
@@ -211,11 +219,15 @@ pub fn burns(item: ItemId) -> Option<u32> {
 
 /// What something electric makes, draws or holds.
 pub fn electric(item: ItemId) -> Option<String> {
-    let r = item.block().filter(|_| item.def().kind == ItemKind::Block)?.rating()?;
+    let r = power::rating(item.def().name)?;
+    let watts = power::watts(r.watts);
     Some(match r.role {
-        Role::Source => format!("Makes up to {} W from {}", r.watts, r.runs_on),
-        Role::Device => format!("Draws {} W while {}", r.watts, r.draws_when),
-        Role::Battery => format!("Holds {} Wh, {} W in or out", r.capacity, r.most),
+        Role::Source => format!("Makes up to {watts} from {}", r.runs_on),
+        Role::Fuel => format!("Makes up to {watts}, and {} out of each piece of {}", power::watt_hours(r.capacity), r.runs_on),
+        Role::Device if r.capacity > 0.0 => format!("Draws {watts} while {}, and holds {}", r.draws_when, power::watt_hours(r.capacity)),
+        Role::Device => format!("Draws {watts} while {}", r.draws_when),
+        Role::Battery => format!("Holds {}, {} in or out", power::watt_hours(r.capacity), power::watts(r.most)),
+        Role::Tool => format!("Holds {}", power::watt_hours(r.capacity)),
     })
 }
 

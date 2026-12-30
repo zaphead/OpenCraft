@@ -32,7 +32,10 @@ pub fn faces(b: BlockId) -> u8 {
 
 /// Machines, joined by whatever wire touches them.
 pub fn is_body(b: BlockId) -> bool {
-    matches!(b.family(), GENERATOR | SMALL_BATTERY | PUMP | AUTO_DOOR | ELECTRIC_FURNACE | LIFT_WINCH)
+    matches!(
+        b.family(),
+        GENERATOR | SMALL_BATTERY | BIG_BATTERY | SOLAR_PANEL | EMBERSTONE_GENERATOR | PUMP | AUTO_DOOR | ELECTRIC_FURNACE | LIFT_WINCH | TOOL_CHARGER
+    )
 }
 
 pub fn is_electric(b: BlockId) -> bool {

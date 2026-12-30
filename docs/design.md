@@ -72,6 +72,8 @@ stay: it takes a lot of building and a kilowatt, and carries everything.
 | Machines | Small and few, for one person's workshop, not a factory. |
 | Copper and electricity | Copper makes wire, and wire makes grids. No lodestone. |
 | How does power work? | One rule for everything: a grid runs at supply over demand, never above 100%, and every device on it runs at that level. Nothing goes first and nothing trips. All figures are in one table. Batteries fill with what is spare and make up what is missing. |
+| What makes power? | Water and wind, by turning the same generator; the sun; and emberstone, which is burnt only for what the others leave wanting and never to fill a battery. Each is good somewhere: wheels at falls, mills up high and in storms, panels by day, emberstone wherever it's carried. |
+| Power tools | A drill and a saw, faster than steel. They go flat instead of wearing out, and are charged at home. |
 | Grids nobody is near | They stand still as a whole, so nothing runs flat or fills up behind your back. A lift on its way keeps its grid going. |
 | Wiring | Laid on faces by hand, or hung between insulators. What looks joined is joined. |
 | Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. Electric lamps never burn out, but need power. Crops need the sun or a good light. |
@@ -97,5 +99,4 @@ stay: it takes a lot of building and a kilowatt, and carries everything.
 
 ## Later
 
-Power from sun, wind and emberstone, a hover skiff, and one
-day outer space.
+A hover skiff, and one day outer space.

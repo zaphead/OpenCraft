@@ -1025,6 +1025,195 @@ fn pipe(x: u32, y: u32) -> Rgba {
     pal(&[0x96583A, 0xA76646, 0xB87552], patches(x, y, 833))
 }
 
+/// The hub, of old hard wood.
+fn windmill(x: u32, y: u32) -> Rgba {
+    shade(HARDWOOD, 0.84 + patches(x, y, 851) * 0.24)
+}
+
+/// Four sails round a hub, each a quarter turn on from the last.
+fn windmill_icon(x: u32, y: u32) -> Rgba {
+    let (mut u, mut v) = (x, y);
+    for _ in 0..4 {
+        match (u, v) {
+            (8, 0..=6) => return shade(HARDWOOD, 0.9),
+            (12, 0..=5) => return shade(HARDWOOD, 1.3),
+            (9..=11, 0..=5) => return if v % 2 == 1 { hex(0xBDB299) } else { mill_cloth(x, y) },
+            (7, 7) => return hex(0x4B525B),
+            _ => (u, v) = (15 - v, u),
+        }
+    }
+    [0.0; 4]
+}
+
+fn mill_cloth(x: u32, y: u32) -> Rgba {
+    pal(&[0xCFC5AE, 0xD6CDB8, 0xDDD5C2], patches(x, y, 871))
+}
+
+/// Dark cells of sky quartz behind glass, in a thin frame, with the sky in
+/// one corner of each.
+fn solar_panel(x: u32, y: u32) -> Rgba {
+    if x.min(y).min(15 - x).min(15 - y) == 0 {
+        return hex(0x8C929A);
+    }
+    // The rails at its foot show the same middle.
+    if matches!(x, 7 | 8) || matches!(y, 7 | 8) {
+        return hex(0x6A7684);
+    }
+    let (u, v) = ((x - 1) % 8, (y - 1) % 8);
+    match u + v {
+        3 => hex(0x4F7396),
+        4 => hex(0x46678A),
+        _ => pal(&[0x2B4260, 0x304968], patches(x, y, 853)),
+    }
+}
+
+fn solar_panel_side(x: u32, y: u32) -> Rgba {
+    pal(&[0x6F757D, 0x7F858E, 0x8C929A], patches(x, y, 855))
+}
+
+/// A steel case, banded, with two great posts on top.
+fn big_battery_side(x: u32, y: u32) -> Rgba {
+    match (x, y) {
+        (0 | 15, _) | (_, 0 | 15) => hex(0x343A44),
+        (_, 2 | 13) => hex(0xA8623E),
+        (_, 3 | 14) => hex(0x343A44),
+        _ => pal(&[0x4A5563, 0x525E6D, 0x5B6877], patches(x, y, 857)),
+    }
+}
+
+fn big_battery_top(x: u32, y: u32) -> Rgba {
+    let post = |cx: f32| (x as f32 - cx).hypot(y as f32 - 7.5);
+    match post(4.0).min(post(11.0)) {
+        d if d < 1.8 => hex(0xE0A077),
+        d if d < 2.9 => hex(0xA8623E),
+        d if d < 3.6 => hex(0x343A44),
+        _ => big_battery_side(x, if y == 0 || y == 15 { 0 } else { 6 }),
+    }
+}
+
+/// Its lights go up in a wide column.
+fn big_battery(x: u32, y: u32, full: u32) -> Rgba {
+    if !(4..12).contains(&x) || !(4..13).contains(&y) {
+        return big_battery_side(x, y);
+    }
+    if x == 4 || x == 11 || (y - 4).is_multiple_of(2) {
+        return hex(0x24282F);
+    }
+    hex(if (11 - y) / 2 < full { if full == 1 { 0xD08A45 } else { 0x86C06B } } else { 0x3D434C })
+}
+
+fn big_battery_0(x: u32, y: u32) -> Rgba {
+    big_battery(x, y, 0)
+}
+
+fn big_battery_1(x: u32, y: u32) -> Rgba {
+    big_battery(x, y, 1)
+}
+
+fn big_battery_2(x: u32, y: u32) -> Rgba {
+    big_battery(x, y, 2)
+}
+
+fn big_battery_3(x: u32, y: u32) -> Rgba {
+    big_battery(x, y, 3)
+}
+
+fn big_battery_4(x: u32, y: u32) -> Rgba {
+    big_battery(x, y, 4)
+}
+
+/// A hearth behind bars, under a row of rivets.
+fn ember_generator_at(x: u32, y: u32, lit: bool) -> Rgba {
+    if !(3..13).contains(&x) || !(5..13).contains(&y) {
+        return ember_generator_side(x, y);
+    }
+    if matches!(x, 3 | 12) || matches!(y, 5 | 12) {
+        return hex(0x2B2F36);
+    }
+    if matches!(x, 5 | 8 | 10) {
+        return hex(if lit { 0x5A3A2C } else { 0x3A3E45 });
+    }
+    let heat = (y as f32 - 5.0) / 7.0 + (rnd(x, y, 861) - 0.5) * 0.4;
+    if lit { pal(&[0x8A2F16, 0xD0601F, 0xF28C32, 0xFFC163], heat.clamp(0.0, 0.99)) } else { pal(&[0x17181C, 0x201F22, 0x2D2523], heat.clamp(0.0, 0.99)) }
+}
+
+fn ember_generator(x: u32, y: u32) -> Rgba {
+    ember_generator_at(x, y, false)
+}
+
+fn ember_generator_lit(x: u32, y: u32) -> Rgba {
+    ember_generator_at(x, y, true)
+}
+
+/// Dark steel plates, with a copper winding along the top.
+fn ember_generator_side(x: u32, y: u32) -> Rgba {
+    match (x, y) {
+        (0 | 15, _) | (_, 0 | 15) => hex(0x30353E),
+        (_, 2 | 3) => hex(if x % 2 == 0 { 0xC47650 } else { 0x9A5637 }),
+        (_, 1 | 4) => hex(0x3A4049),
+        (2 | 13, 14) => hex(0x7C8692),
+        _ => pal(&[0x434B57, 0x4B5461, 0x545E6B], patches(x, y, 863)),
+    }
+}
+
+/// A flue in the middle of it.
+fn ember_generator_top(x: u32, y: u32) -> Rgba {
+    match from_middle(x, y) {
+        d if d < 2.8 => if y % 2 == 0 { hex(0x17181C) } else { hex(0x3A4049) },
+        d if d < 4.2 => hex(0x7C8692),
+        _ => ember_generator_side(x, if y == 0 || y == 15 { 0 } else { 8 }),
+    }
+}
+
+/// A low case, of which only the lower nine rows are seen; `light` tells how
+/// it's doing.
+fn tool_charger_at(x: u32, y: u32, light: u32) -> Rgba {
+    match (x, y) {
+        (6..=9, 11 | 12) => hex(light),
+        (5..=10, 10..=13) => hex(0x2B2F36),
+        _ => tool_charger_side(x, y),
+    }
+}
+
+fn tool_charger(x: u32, y: u32) -> Rgba {
+    tool_charger_at(x, y, 0x4A4E55)
+}
+
+fn tool_charger_busy(x: u32, y: u32) -> Rgba {
+    tool_charger_at(x, y, 0xE0A045)
+}
+
+fn tool_charger_full(x: u32, y: u32) -> Rgba {
+    tool_charger_at(x, y, 0x86C06B)
+}
+
+fn tool_charger_side(x: u32, y: u32) -> Rgba {
+    match (x, y) {
+        (0 | 15, _) | (_, 7 | 15) => hex(0x474B52),
+        (_, 8) => hex(0x7F858E),
+        _ => pal(&CASING, patches(x, y, 865) * 0.8),
+    }
+}
+
+/// A dark mat to lay it on.
+fn tool_charger_top(x: u32, y: u32) -> Rgba {
+    if (2..14).contains(&x) && (2..14).contains(&y) { pal(&[0x33373E, 0x3A3E45], rnd(x, y, 867)) } else { casing(x, y) }
+}
+
+/// The cannon, with copper wound round its barrel.
+fn electric_cannon(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "           kkk", "          kbaak", "         krabbk", "        krrrbck", "       kbarrckk", "      krabbrk", "     krrrbck", "    kbarrckk", "    kaabrkwk", "    kcckwwwk", "    kkwwwwwwk",
+        "    kwvvvvvwk", "   kwwwwwwwwwk", "   kkkkkkkkkkk", "",
+    ];
+    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x7A838E), (b'b', 0x99A2AD), (b'c', 0x4B525B), (b'w', 0x8A5A3A), (b'v', 0x66402A), (b'r', 0xC47650)], x, y)
+}
+
+/// What sparks and coils glow with.
+fn charge(x: u32, y: u32) -> Rgba {
+    pal(&[0x9CCFE6, 0xBFE3F0, 0xE2F4F9], rnd(x, y, 869))
+}
+
 pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("iron_ore", iron_ore),
     ("copper_ore", copper_ore),
@@ -1148,4 +1337,27 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("lift_platform", lift_platform),
     ("warning", warning),
     ("cargo_bag", cargo_bag),
+    ("windmill", windmill),
+    ("windmill_icon", windmill_icon),
+    ("solar_panel", solar_panel),
+    ("solar_panel_side", solar_panel_side),
+    ("big_battery_top", big_battery_top),
+    ("big_battery_side", big_battery_side),
+    ("big_battery_0", big_battery_0),
+    ("big_battery_1", big_battery_1),
+    ("big_battery_2", big_battery_2),
+    ("big_battery_3", big_battery_3),
+    ("big_battery_4", big_battery_4),
+    ("ember_generator", ember_generator),
+    ("ember_generator_lit", ember_generator_lit),
+    ("ember_generator_side", ember_generator_side),
+    ("ember_generator_top", ember_generator_top),
+    ("tool_charger", tool_charger),
+    ("tool_charger_busy", tool_charger_busy),
+    ("tool_charger_full", tool_charger_full),
+    ("tool_charger_side", tool_charger_side),
+    ("tool_charger_top", tool_charger_top),
+    ("electric_cannon", electric_cannon),
+    ("charge", charge),
+    ("mill_cloth", mill_cloth),
 ];

@@ -382,6 +382,9 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                 if vol.kind[ci] != KIND_MODEL {
                     continue;
                 }
+                if b.charging().is_some() {
+                    out.turners.push(pack_emitter(x, y, z, b));
+                }
                 if crate::moving::turns_visibly(b) {
                     out.turners.push(pack_emitter(x, y, z, b));
                     continue;

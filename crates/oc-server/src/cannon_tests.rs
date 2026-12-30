@@ -8,7 +8,7 @@ use oc_core::cannon::{Aim, BAG, CARGO, NOTCHES, POWDER};
 use oc_core::physics::buttons;
 use oc_core::world::BlockAccess;
 use oc_core::{BlockId, ChunkPos, GameMode, InvAction, ItemStack, RideKind, Window};
-use oc_protocol::{ClientMsg, Connection, NOTHING, RideReport, SURVEY, ServerMsg};
+use oc_protocol::{ClientMsg, Connection, Load, NOTHING, RideReport, SURVEY, ServerMsg};
 
 use crate::cannon::More;
 use crate::play_tests::{Game, friend, heard, item, me_at, server};
@@ -37,16 +37,16 @@ fn set_down(g: &mut Game, c: IVec3) -> u64 {
     id
 }
 
-fn aim(g: &mut Game, id: u64, turn: u16, tilt: u16, charge: u8) {
+pub(crate) fn aim(g: &mut Game, id: u64, turn: u16, tilt: u16, charge: u8) {
     g.s.rides.get_mut(&id).unwrap().more = More::Cannon(Aim { turn: turn * NOTCHES, tilt: tilt * NOTCHES, charge });
 }
 
-fn load(g: &mut Game, id: u64, slot: usize, name: &str, n: u8) {
+pub(crate) fn load(g: &mut Game, id: u64, slot: usize, name: &str, n: u8) {
     g.s.rides.get_mut(&id).unwrap().hold[slot] = Some(ItemStack::new(item(name), n));
 }
 
 /// Lets time pass till something's so. Land takes real time to load.
-fn until(g: &mut Game, what: &str, ticks: usize, mut so: impl FnMut(&Game) -> bool) -> (usize, Vec<ServerMsg>) {
+pub(crate) fn until(g: &mut Game, what: &str, ticks: usize, mut so: impl FnMut(&Game) -> bool) -> (usize, Vec<ServerMsg>) {
     let mut news = Vec::new();
     for i in 0..ticks {
         if so(g) {
@@ -200,7 +200,7 @@ fn cranks_answer_whoever_sits_there_and_everyone_sees_it_fire() {
     g.c.send(ClientMsg::Charge(99));
     let news = g.tick(2);
     assert_eq!(set(&g).charge, 9);
-    assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Cannon { aim, powder: 0, bag: false }) if *aim == set(&g))));
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Cannon { aim, load: Load::Powder(0), bag: false }) if *aim == set(&g))));
     // Somebody else can load it, but not sit there or take it.
     let fi = g.s.clients.iter().position(|c| c.name == "f").unwrap();
     g.s.clients[fi].state.pos = c.as_dvec3() + DVec3::new(6.5, 0.0, 0.5);

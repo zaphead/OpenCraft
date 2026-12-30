@@ -2,7 +2,7 @@
 
 use glam::{DVec3, IVec3};
 use oc_core::blocks::*;
-use oc_core::power::{GridReading, Hours, PartReading};
+use oc_core::power::{GridReading, Hours, Idle, PartReading};
 use oc_core::world::BlockAccess;
 use oc_core::{BlockId, GameMode, wheel};
 use oc_protocol::{ClientMsg, Connection, ServerMsg};
@@ -12,34 +12,34 @@ use crate::play_tests::{Game, friend, heard, server};
 /// Wire on the floor, and small parts standing on it.
 const DOWN: u8 = 3;
 
-fn wire() -> BlockId {
+pub(crate) fn wire() -> BlockId {
     BlockId::wire(1 << DOWN)
 }
 
-fn on_floor(b: BlockId) -> BlockId {
+pub(crate) fn on_floor(b: BlockId) -> BlockId {
     b.with_variant(DOWN)
 }
 
-fn at(x: i32, y: i32, z: i32) -> IVec3 {
+pub(crate) fn at(x: i32, y: i32, z: i32) -> IVec3 {
     IVec3::new(x, y, z)
 }
 
-fn game() -> (Game, IVec3) {
+pub(crate) fn game() -> (Game, IVec3) {
     let mut g = Game::new();
     g.mode(GameMode::Creative);
     let c = g.floor();
     (g, c)
 }
 
-fn charge(g: &mut Game, p: IVec3, wh: f32) {
-    g.s.sim.power.parts.get_mut(&p).expect("a battery").charge = wh;
+pub(crate) fn charge(g: &mut Game, p: IVec3, wh: f32) {
+    g.s.sim.power.parts.get_mut(&p).expect("a battery").charge = wh as f64;
 }
 
-fn grid(g: &Game, p: IVec3) -> GridReading {
+pub(crate) fn grid(g: &Game, p: IVec3) -> GridReading {
     g.s.reading(p).expect("something electric").grid.expect("on a grid")
 }
 
-fn draws(g: &Game, p: IVec3) -> f32 {
+pub(crate) fn draws(g: &Game, p: IVec3) -> f32 {
     match g.s.reading(p).unwrap().part {
         PartReading::Device(w) => w,
         r => panic!("{r:?}"),
@@ -66,14 +66,14 @@ fn a_generator_brings_the_old_mill_back_to_life() {
     assert!(g.block(end).is_air(), "there's room for it at the end of the axle, not {}", g.block(end).def().name);
     g.build([(end, GENERATOR)]);
     g.tick(20 * 20);
-    let Some(PartReading::Source(Some((made, most)))) = g.s.reading(end).map(|r| r.part) else { panic!("it's turned by the wheel") };
+    let Some(PartReading::Source { makes: made, most }) = g.s.reading(end).map(|r| r.part) else { panic!("it's turned by the wheel") };
     println!("the mill makes {made} W; generator at {end}, wheel at {w}");
     assert!(made > 60.0 && most == 100.0, "{made}");
     // It says as much of the wheel, and nothing without its axle.
-    assert!(matches!(g.s.reading(w).unwrap().part, PartReading::Source(Some((m, _))) if m > 60.0));
+    assert!(matches!(g.s.reading(w).unwrap().part, PartReading::Source { makes, .. } if makes > 60.0));
     g.build([(end - inward, AIR)]);
     g.tick(40);
-    assert_eq!(g.s.reading(end).unwrap().part, PartReading::Source(None));
+    assert_eq!(g.s.reading(end).unwrap().part, PartReading::Idle(Idle::Alone));
 }
 
 #[test]

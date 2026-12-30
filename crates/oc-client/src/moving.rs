@@ -1,13 +1,13 @@
-//! Blocks that move: those falling from one place to another, and water
-//! wheels.
+//! Blocks that move: those falling from one place to another, water wheels
+//! and windmills. And tools in their chargers, which only lie there.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
 
-use glam::{DVec3, IVec3, Quat, Vec3};
+use glam::{Affine3A, DVec3, IVec3, Mat3, Quat, Vec3};
 use oc_core::world::{BlockAccess, VoxelWorld};
-use oc_core::block::RenderLayer;
-use oc_core::{BlockId, ChunkPos, blocks, wheel};
+use oc_core::block::{RenderLayer, ToolKind};
+use oc_core::{BlockId, ChunkPos, ColumnPos, ItemId, blocks, column_index, mill, wheel};
 use oc_core::rubble::{self, crumbled};
 use oc_protocol::{Fall, Piece};
 use rustc_hash::FxHashMap;
@@ -21,6 +21,8 @@ const RANGE: f64 = 140.0;
 /// quickly a wheel takes up a new speed.
 const FALLS: f32 = 1.4;
 const WEIGHT: f32 = 0.8;
+/// How fast a storm has a windmill go round, in radians a second.
+const STORM: f32 = 2.2;
 /// How long a landed block waits for the world to catch up.
 const LINGER: f32 = 0.3;
 
@@ -28,7 +30,8 @@ const LINGER: f32 = 0.3;
 pub struct Moving {
     falls: Vec<(Fall, Instant)>,
     rubble: Vec<Tumbling>,
-    /// The wheels of each loaded chunk, found while meshing.
+    /// The wheels, mills and tools that are charging in each loaded chunk,
+    /// found while meshing.
     wheels: FxHashMap<ChunkPos, Vec<Wheel>>,
 }
 
@@ -59,7 +62,7 @@ const DUST_RANGE: f64 = 48.0;
 
 /// Parts drawn here instead of in the chunk's mesh.
 pub fn turns_visibly(b: BlockId) -> bool {
-    b == blocks::WATER_WHEEL
+    matches!(b, blocks::WATER_WHEEL | blocks::WINDMILL)
 }
 
 /// How far down a block is after `t` (0..=1) of its fall.
@@ -92,14 +95,19 @@ impl Moving {
         self.wheels.remove(&pos);
     }
 
-    pub fn update(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, particles: &mut Particles, art: &ItemArt) {
+    pub fn update(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, storm: f32, particles: &mut Particles, art: &ItemArt) {
         self.update_rubble(dt, world, eye, particles, art);
         self.falls.retain(|(f, at)| {
             let over = at.elapsed().as_secs_f32() - secs(f);
             over < 0.0 || over < LINGER && world.block(f.to).is_some_and(|b| !b.def().solid)
         });
         for w in self.wheels.values_mut().flatten().filter(|w| (w.at.as_dvec3() + 0.5).distance_squared(eye) < RANGE * RANGE) {
-            w.speed += (wheel_speed(world, w.at) - w.speed) * (1.0 - (-dt * WEIGHT).exp());
+            let speed = match world.block(w.at) {
+                Some(blocks::WATER_WHEEL) => wheel_speed(world, w.at),
+                Some(blocks::WINDMILL) => mill::strength(world, w.at, storm, |p| open(world, p)).map_or(0.0, |s| s * STORM),
+                _ => 0.0,
+            };
+            w.speed += (speed - w.speed) * (1.0 - (-dt * WEIGHT).exp());
             w.turn = (w.turn + w.speed * dt).rem_euclid(TAU);
         }
     }
@@ -173,10 +181,22 @@ impl Moving {
             let mid = w.at.as_dvec3() + 0.5;
             if mid.distance_squared(eye) < RANGE * RANGE {
                 let d = Draw { at: (mid - eye).as_vec3(), light: light_at(world, mid) };
-                d.wheel(out, art, wheel::radius(world, w.at), wheel::axis(world, w.at).as_vec3(), w.turn);
+                let axis = wheel::axis(world, w.at).as_vec3();
+                match world.block(w.at) {
+                    Some(blocks::WINDMILL) => d.mill(out, art, axis, w.turn),
+                    Some(blocks::WATER_WHEEL) => d.wheel(out, art, wheel::radius(world, w.at), axis, w.turn),
+                    Some(b) => d.tool(out, art, b),
+                    None => {}
+                }
             }
         }
     }
+}
+
+/// Whether a cell is under the open sky.
+fn open(world: &VoxelWorld, p: IVec3) -> bool {
+    let col = world.columns.get(&ColumnPos::from_block(p.x, p.y, p.z));
+    col.is_none_or(|c| c.heights.top[column_index(p.x & 31, p.z & 31)] <= p.y)
 }
 
 fn secs(f: &Fall) -> f32 {
@@ -235,6 +255,46 @@ impl Draw {
     }
 }
 
+impl Draw {
+    /// Four sails of cloth on lattices, round an iron hub.
+    fn mill(&self, out: &mut ModelBatch, art: &ItemArt, axis: Vec3, turn: f32) {
+        let [hub, wood, dark] = [blocks::WINDMILL, blocks::PLANKS, blocks::HARDWOOD_PLANKS].map(|b| texture(art, b));
+        let plain = |n: &str| ModelInstance::pack_layers(art.extra(n), art.extra(n), art.extra(n));
+        let (cloth, iron) = (plain("mill_cloth"), plain("gunmetal"));
+        let across = axis.cross(Vec3::Y);
+        let ray = |a: f32| across * a.cos() + Vec3::Y * a.sin();
+        self.bar(out, iron, Vec3::ZERO, axis * 0.5, ray(turn) * 0.15, 0.15);
+        for i in 0..4 {
+            let a = turn + i as f32 * TAU / 4.0;
+            let (dir, tan) = (ray(a), ray(a + TAU / 4.0));
+            self.bar(out, hub, dir * 0.2, dir * 0.2, tan * 0.3, 0.3);
+            // The stock, the lattice's outer edge, and its rungs.
+            self.bar(out, dark, dir * 2.3, dir * 2.0, tan * 0.09, 0.09);
+            self.bar(out, wood, dir * 2.72 + tan * 1.1, dir * 1.58, tan * 0.05, 0.05);
+            for k in 0..6 {
+                self.bar(out, wood, dir * (1.2 + k as f32 * 0.6) + tan * 0.6, dir * 0.045, tan * 0.5, 0.05);
+            }
+            self.bar(out, cloth, dir * 2.7 + tan * 0.57, dir * 1.5, tan * 0.5, 0.02);
+        }
+    }
+
+    /// The tool that lies across a charger.
+    fn tool(&self, out: &mut ModelBatch, art: &ItemArt, b: BlockId) {
+        let name = match b.charging() {
+            Some(ToolKind::Saw) => "saw",
+            Some(_) => "drill",
+            None => return,
+        };
+        let Some(model) = ItemId::by_name(name).and_then(|i| art.model(i)) else { return };
+        // On its side, along the two rests.
+        let along = if b.def().variant % 4 < 2 { Vec3::Z } else { Vec3::X };
+        let turn = Mat3::from_cols(along, along.cross(Vec3::Y) * -1.0, Vec3::Y);
+        let turn = if turn.determinant() < 0.0 { Mat3::from_cols(-along, along.cross(Vec3::Y) * -1.0, Vec3::Y) } else { turn };
+        let frame = Affine3A::from_mat3_translation(turn * 0.95, self.at + Vec3::Y * 0.33);
+        model.push(&mut out.boxes, frame, self.light, 0);
+    }
+}
+
 /// One block of something that moves, as boxes; `at` is its lower corner,
 /// relative to the camera.
 pub fn push_block(out: &mut ModelBatch, art: &ItemArt, block: BlockId, at: Vec3, light: u32) {
@@ -269,10 +329,10 @@ mod tests {
         let world = VoxelWorld::new();
         m.fall(vec![Fall { from: IVec3::Y * 9, to: IVec3::ZERO, block: blocks::SAND, ticks: 2 }]);
         let (mut dust, art) = (Particles::default(), ItemArt::default());
-        m.update(0.01, &world, DVec3::ZERO, &mut dust, &art);
+        m.update(0.01, &world, DVec3::ZERO, 0.0, &mut dust, &art);
         assert_eq!(m.falls.len(), 1);
         std::thread::sleep(std::time::Duration::from_millis(150));
-        m.update(0.01, &world, DVec3::ZERO, &mut dust, &art);
+        m.update(0.01, &world, DVec3::ZERO, 0.0, &mut dust, &art);
         assert!(m.falls.is_empty(), "nothing lingers where the world isn't loaded");
     }
 
@@ -282,14 +342,14 @@ mod tests {
         let (world, art) = (VoxelWorld::new(), ItemArt::default());
         let mut dust = Particles::default();
         m.tumble(vec![Piece { block: blocks::GRASS, delay: 4, path: vec![IVec3::new(0, 9, 0), IVec3::new(1, 1, 0)] }]);
-        m.update(0.1, &world, DVec3::ZERO, &mut dust, &art);
+        m.update(0.1, &world, DVec3::ZERO, 0.0, &mut dust, &art);
         assert_eq!((dust.len(), m.rubble.len()), (0, 1), "it hasn't let go yet");
         for _ in 0..12 {
-            m.update(0.1, &world, DVec3::ZERO, &mut dust, &art);
+            m.update(0.1, &world, DVec3::ZERO, 0.0, &mut dust, &art);
         }
         assert!(dust.len() > 6 && m.rubble.is_empty());
         let shed = dust.len();
-        m.update(0.1, &world, DVec3::ZERO, &mut dust, &art);
+        m.update(0.1, &world, DVec3::ZERO, 0.0, &mut dust, &art);
         assert_eq!(dust.len(), shed);
     }
 
@@ -300,6 +360,13 @@ mod tests {
         let d = Draw { at: Vec3::ZERO, light: 0 };
         let art = ItemArt::default();
         d.wheel(&mut out, &art, 2.4, Vec3::X, 0.3);
+        for axis in [Vec3::X, Vec3::Z] {
+            let from = out.boxes.len();
+            d.mill(&mut out, &art, axis, 0.3);
+            // It stays in the room that's kept clear for it.
+            let far = |b: &BoxInstance| (Vec3::from(b.center) * (Vec3::ONE - axis)).length() + b.axes.map(|a| Vec3::new(a[0], a[1], a[2]).abs()).iter().sum::<Vec3>().max_element();
+            assert!(out.boxes[from..].iter().all(|b| far(b) < 5.8 && Vec3::from(b.center).dot(axis).abs() < 0.1));
+        }
         for b in &out.boxes {
             let [u, v, w] = b.axes.map(|a| Vec3::new(a[0], a[1], a[2]));
             assert!(u.cross(v).dot(w) > 0.0);

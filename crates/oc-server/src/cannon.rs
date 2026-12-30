@@ -7,10 +7,11 @@
 
 use glam::{DVec3, IVec3};
 use oc_core::blocks::{AIR, BEACON};
-use oc_core::cannon::{Aim, BAG, CARGO, FLOOR, LAST, OPENS, POWDER, Path, STEPS, as_a_fall, cranks};
+use oc_core::cannon::{Aim, BAG, CARGO, FLOOR, LAST, OPENS, POWDER, Path, STEPS, as_a_fall, cranks, holds, takes_charge};
 use oc_core::coords::{CHUNK_MASK, column_index};
 use oc_core::physics::{Aabb, any_solid, buttons};
 use oc_core::place::foul_air;
+use oc_core::power::{TICKS_PER_HOUR, rating};
 use oc_core::ride::{move_ride, step_bag};
 use oc_core::world::BlockAccess;
 use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, RideKind, Seat};
@@ -135,10 +136,32 @@ impl Server {
         false
     }
 
+    /// Fills an electric cannon from whatever wire runs up to it.
+    fn charge_cannon(&mut self, r: &mut Ride) {
+        // Right up against it will do.
+        let (lo, hi) = r.kind.around(r.body.pos + DVec3::Y * 0.01);
+        let (lo, hi) = (lo - DVec3::new(0.5, 0.0, 0.5), hi + DVec3::new(0.5, 0.0, 0.5));
+        let power = &mut self.sim.power;
+        let wire = power.wire_in(lo.floor().as_ivec3(), hi.with_y(lo.y).floor().as_ivec3());
+        r.wired = wire.map(|p| power.level_at(p) as f64);
+        let Some(p) = wire.filter(|_| r.fire < holds() as f64) else { return };
+        let watts = rating("electric_cannon").map_or(0.0, |r| r.watts);
+        // Its level counts it in from the tick after it's plugged in.
+        if r.fills {
+            r.fire = (r.fire + watts as f64 * power.level_at(p) as f64 / TICKS_PER_HOUR as f64).min(holds() as f64);
+        }
+        power.plugs.push((p, watts));
+    }
+
     /// A tick at a cannon: whoever sits there turns its cranks and lights
     /// it, and when the fuse has burnt down it fires.
     pub(crate) fn work_cannon(&mut self, id: EntityId, r: &mut Ride, dt: f64) {
         self.drop_ride(r, dt);
+        if r.kind == RideKind::ElectricCannon {
+            let before = self.sim.power.plugs.len();
+            self.charge_cannon(r);
+            r.fills = self.sim.power.plugs.len() > before;
+        }
         let More::Cannon(aim) = r.more else {
             r.more = More::Cannon(Aim::facing(r.body.yaw));
             return;
@@ -166,7 +189,7 @@ impl Server {
         }
         if struck {
             (r.lit, r.changed) = (false, true);
-            self.tell(ci, "You put the fuse out");
+            self.tell(ci, if r.kind == RideKind::ElectricCannon { "You let it be" } else { "You put the fuse out" });
             return;
         }
         r.fuse = r.fuse.saturating_sub(1);
@@ -186,11 +209,14 @@ impl Server {
         let powder = r.hold[POWDER].map_or(0, |s| s.count);
         let free = self.clients[ci].state.mode == GameMode::Creative;
         let blocked = path.follow(0, STEPS, |c| self.world.block(c).is_some_and(stops).then_some(())).is_some_and(|(s, _)| path.at(s).distance(path.from) < MUZZLE);
-        let why = if !free && powder < aim.charge {
+        let electric = r.kind == RideKind::ElectricCannon;
+        let why = if !free && electric && r.fire < takes_charge(aim.charge) as f64 {
+            format!("That takes {:.0} Wh, and there's {:.0} in it", takes_charge(aim.charge), r.fire.floor())
+        } else if !free && !electric && powder < aim.charge {
             format!("That takes {} powder, and there's {powder} in it", aim.charge)
         } else if blocked {
             "Something's right in front of the barrel".into()
-        } else if foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3()) {
+        } else if !electric && foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3()) {
             "No fire burns in this bad air".into()
         } else {
             return true;
@@ -200,7 +226,10 @@ impl Server {
     }
 
     fn fire(&mut self, ci: usize, id: EntityId, r: &mut Ride, aim: Aim, flight: Flight) {
-        if self.clients[ci].state.mode != GameMode::Creative {
+        let electric = r.kind == RideKind::ElectricCannon;
+        if self.clients[ci].state.mode != GameMode::Creative && electric {
+            r.fire = (r.fire - takes_charge(aim.charge) as f64).max(0.0);
+        } else if self.clients[ci].state.mode != GameMode::Creative {
             let left = r.hold[POWDER].filter(|s| s.count >= aim.charge);
             // Somebody took it out while the fuse burned.
             let Some(s) = left else {
@@ -212,7 +241,7 @@ impl Server {
         let from = ChunkPos::from_block(flight.path.from.floor().as_ivec3());
         let along = aim.along();
         for c in self.clients.iter_mut().filter(|c| c.sent.contains(&from)) {
-            c.send(ServerMsg::Bang { pos: flight.path.from, along: along.as_vec3() });
+            c.send(ServerMsg::Bang { pos: flight.path.from, along: along.as_vec3(), electric });
         }
         let kind = if r.hold[BAG].is_some() { RideKind::Bag } else { RideKind::Shot };
         let mut shot = Ride::new(kind, flight.path.from - middle(kind), r.body.yaw);
@@ -390,7 +419,7 @@ impl Server {
     }
 
     fn near_gunners(&self) -> FxHashSet<IVec3> {
-        self.rides.values().filter(|r| r.kind == RideKind::Cannon && r.seats[0].is_some()).flat_map(|r| self.beacons_near(r.body.pos)).collect()
+        self.rides.values().filter(|r| r.kind.is_cannon() && r.seats[0].is_some()).flat_map(|r| self.beacons_near(r.body.pos)).collect()
     }
 
     /// Shows whoever sits at a cannon the ground around the beacons near it,
@@ -400,7 +429,7 @@ impl Server {
             return;
         }
         for ci in 0..self.clients.len() {
-            let at = self.clients[ci].state.ride.and_then(|s| self.rides.get(&s.ride)).filter(|r| r.kind == RideKind::Cannon).map(|r| r.body.pos);
+            let at = self.clients[ci].state.ride.and_then(|s| self.rides.get(&s.ride)).filter(|r| r.kind.is_cannon()).map(|r| r.body.pos);
             let Some(at) = at else {
                 self.clients[ci].surveys = None;
                 continue;
@@ -461,7 +490,7 @@ pub(crate) fn pitch(more: &More) -> f32 {
 /// What there is to remember of a ride just made.
 pub(crate) fn starts(kind: RideKind, pos: DVec3, yaw: f32) -> More {
     match kind {
-        RideKind::Cannon => More::Cannon(Aim::facing(yaw)),
+        RideKind::Cannon | RideKind::ElectricCannon => More::Cannon(Aim::facing(yaw)),
         RideKind::Lift => More::Lift(Lift::new(pos.floor().as_ivec3() + IVec3::Y * oc_core::lift::HANGS)),
         _ => More::Nothing,
     }

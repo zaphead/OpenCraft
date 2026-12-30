@@ -6,7 +6,7 @@ use glam::{DVec3, IVec3};
 use crate::block::{face_of, side_dir};
 use crate::physics::{Aabb, PlayerState};
 use crate::world::BlockAccess;
-use crate::{BlockId, blocks, wire};
+use crate::{BlockId, ItemId, blocks, wire};
 
 /// How many cells of a bridge, rope or ladder you can add to the end of
 /// without going there.
@@ -112,6 +112,17 @@ pub fn overlaps(state: &PlayerState, p: IVec3, b: BlockId) -> bool {
 /// Whether the air at `p`, or right beside it, puts flames out.
 pub fn foul_air(world: &impl BlockAccess, p: IVec3) -> bool {
     std::iter::once(IVec3::ZERO).chain(crate::FACE_DIRS).any(|d| world.block(p + d) == Some(blocks::BAD_AIR))
+}
+
+/// Whether using a block with this in hand puts something into it, or takes
+/// it out again. Blocks in hand are for building with.
+pub fn fills(b: BlockId, held: Option<ItemId>) -> bool {
+    let tool = |i: ItemId| i.tool().is_some_and(|t| t.kind.is_charged());
+    match b.family() {
+        blocks::TOOL_CHARGER => held.is_some_and(tool) || b.charging().is_some() && held.is_none_or(|i| i.block().is_none()),
+        blocks::EMBERSTONE_GENERATOR => held.is_none_or(|i| i.def().name == "emberstone"),
+        _ => false,
+    }
 }
 
 /// What a hoe makes of the ground at `p`.

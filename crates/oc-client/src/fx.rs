@@ -44,6 +44,8 @@ pub enum Hold {
     /// Gripped by its handle, head up: tools, sticks and torches.
     #[default]
     Handle,
+    /// Gripped from below, pointing ahead: drills and saws.
+    Grip,
     /// Held up flat: materials such as coal.
     Flat,
     /// Carried like a small block: stairs, fences.
@@ -202,9 +204,9 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
 }
 
 /// Hides and cloth, for animals, sails and parachutes; and fire, and what it gives off.
-const EXTRA_NAMES: [&str; 26] = [
+const EXTRA_NAMES: [&str; 28] = [
     "flame_0", "smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool", "fox_hide",
-    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold", "gunmetal", "canvas", "warning",
+    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold", "gunmetal", "canvas", "warning", "charge", "mill_cloth",
 ];
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.
@@ -254,6 +256,7 @@ impl ItemArt {
                     None => match tool_art::by_icon(sprite) {
                         // Held in the fingers, not by a handle.
                         Some(tool) if i.tool().is_some_and(|t| t.kind == ToolKind::Lighter) => (t.layer(tool.model), tool.depth(), false, Hold::Flat),
+                        Some(tool) if i.tool().is_some_and(|t| t.kind.is_charged()) => (t.layer(tool.model), tool.depth(), false, Hold::Grip),
                         Some(tool) => (t.layer(tool.model), tool.depth(), false, Hold::Handle),
                         None => (t.layer(sprite), [1.0; 256], false, Hold::Flat),
                     },
@@ -374,7 +377,8 @@ impl ItemArt {
             let left = 1.0 - stack.damage as f32 / tool.durability as f32;
             let (bx, by, bw) = (x + s, y + size - 2.0 * s, size - 2.0 * s);
             ui.rect(bx, by, bw, 2.0 * s, [16, 16, 16, 255]);
-            let color = [((1.0 - left) * 255.0) as u8, (left * 230.0) as u8 + 25, 40, 255];
+            let worn = [((1.0 - left) * 255.0) as u8, (left * 230.0) as u8 + 25, 40, 255];
+            let color = if tool.kind.is_charged() { [118, 190, 224, 255] } else { worn };
             ui.rect(bx, by, (bw * left).max(s), s, color);
         }
         if stack.count > 1 {
@@ -891,8 +895,9 @@ impl Particles {
     }
 
     /// A cannon going off.
-    pub fn bang(&mut self, pos: DVec3, along: Vec3, art: &ItemArt) {
-        for i in 0..90 {
+    pub fn bang(&mut self, pos: DVec3, along: Vec3, electric: bool, art: &ItemArt) {
+        // One without powder only throws sparks.
+        for i in (0..90).step_by(if electric { 3 } else { 1 }) {
             let off = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5);
             let fire = i % 3 == 0;
             let fast = if fire { 9.0 + self.rand() * 8.0 } else { 1.5 + self.rand() * 7.0 };
@@ -902,7 +907,7 @@ impl Particles {
                 age: 0.0,
                 life: if fire { 0.25 + self.rand() * 0.35 } else { 1.6 + self.rand() * 2.2 },
                 size: if fire { 0.03 + self.rand() * 0.03 } else { 0.12 + self.rand() * 0.16 },
-                layer: art.extra(if fire { "spark" } else { "smoke" }),
+                layer: art.extra(if electric { "charge" } else if fire { "spark" } else { "smoke" }),
                 uv: self.patch(),
                 kind: if fire { Kind::Spark } else { Kind::Smoke },
             };

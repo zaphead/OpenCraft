@@ -23,7 +23,7 @@ pub struct ToolSpec {
     pub speed: f32,
     /// Harvest level; anything above zero can harvest `needs_tool` blocks.
     pub tier: u8,
-    /// Blocks it can break before wearing out.
+    /// Blocks it can break before it's worn out, or flat.
     pub durability: u16,
 }
 
@@ -71,6 +71,11 @@ const fn tool(name: &'static str, display: &'static str, kind: ToolKind, tier: u
         _ => (9.0, 1500),
     };
     ItemDef { kind: ItemKind::Tool(ToolSpec { kind, speed, tier, durability }), max_stack: 1, ..material(name, display) }
+}
+
+/// A tool with a charge in it: better than steel, till it's flat.
+const fn charged(name: &'static str, display: &'static str, kind: ToolKind) -> ItemDef {
+    ItemDef { kind: ItemKind::Tool(ToolSpec { kind, speed: 14.0, tier: 4, durability: 500 }), max_stack: 1, ..material(name, display) }
 }
 
 /// Strikes this many lights.
@@ -215,11 +220,15 @@ static ITEMS: &[ItemDef] = &[
     block("bellows", "Bellows"),
     block("chest", "Chest"),
     block("water_wheel", "Water Wheel"),
+    ItemDef { texture: "windmill_icon", ..block("windmill", "Windmill") },
     // Electric.
     ItemDef { texture: "wire_coil", ..block("wire", "Wire") },
     block("insulator", "Insulator"),
     block("generator", "Generator"),
+    block("solar_panel", "Solar Panel"),
+    block("emberstone_generator", "Emberstone Generator"),
     block("small_battery", "Small Battery"),
+    block("big_battery", "Big Battery"),
     block("electric_lamp", "Electric Lamp"),
     block("switch", "Switch"),
     block("timer", "Timer"),
@@ -228,6 +237,7 @@ static ITEMS: &[ItemDef] = &[
     block("pump", "Pump"),
     block("pipe", "Pipe"),
     block("electric_furnace", "Electric Furnace"),
+    block("tool_charger", "Tool Charger"),
     block("lift_winch", "Lift Winch"),
     block("lift_landing", "Lift Landing"),
     block("beacon", "Beacon"),
@@ -284,11 +294,14 @@ static ITEMS: &[ItemDef] = &[
     tool("steel_axe", "Steel Axe", ToolKind::Axe, 4),
     tool("steel_shovel", "Steel Shovel", ToolKind::Shovel, 4),
     tool("steel_hoe", "Steel Hoe", ToolKind::Hoe, 4),
+    charged("drill", "Drill", ToolKind::Drill),
+    charged("saw", "Saw", ToolKind::Saw),
     tool("shears", "Shears", ToolKind::Shears, 3),
     lighter("flint_and_steel", "Flint and Steel"),
     ItemDef { max_stack: 1, ..material("parachute", "Parachute") },
     ItemDef { max_stack: 1, ..material("balloon", "Balloon") },
     ItemDef { max_stack: 1, ..material("cannon", "Cannon") },
+    ItemDef { max_stack: 1, ..material("electric_cannon", "Electric Cannon") },
     ItemDef { max_stack: 16, ..material("cargo_bag", "Cargo Bag") },
     ItemDef { max_stack: 1, ..material("lift_platform", "Lift Platform") },
     bucket("bucket", "Bucket", false),
@@ -399,7 +412,7 @@ pub fn break_time(block: BlockId, tool: Option<ToolSpec>) -> Option<f32> {
     if d.hardness < 0.0 || !d.selectable {
         return None;
     }
-    let matching = tool.filter(|t| Some(t.kind) == d.tool);
+    let matching = tool.filter(|t| d.tool.is_some_and(|k| t.kind.digs(k)));
     let speed = matching.map_or(1.0, |t| t.speed);
     let factor = if can_harvest(block, tool) { 1.5 } else { 5.0 };
     Some(d.hardness * factor / speed)
@@ -408,7 +421,7 @@ pub fn break_time(block: BlockId, tool: Option<ToolSpec>) -> Option<f32> {
 /// Whether breaking `block` with `tool` yields its drop.
 pub fn can_harvest(block: BlockId, tool: Option<ToolSpec>) -> bool {
     let d = block.def();
-    !d.needs_tool || tool.is_some_and(|t| Some(t.kind) == d.tool && t.tier >= d.tier)
+    !d.needs_tool || tool.is_some_and(|t| d.tool.is_some_and(|k| t.kind.digs(k)) && t.tier >= d.tier)
 }
 
 /// The item dropped by breaking `block` with `tool` in survival, leaving
@@ -536,6 +549,14 @@ mod tests {
         assert_eq!(drop_for(IRON_ORE, stone_pick), ItemId::by_name("raw_iron"));
         assert_eq!(drop_for(FLOATSTONE, stone_pick), None);
         assert_eq!(drop_for(FLOATSTONE, ItemId::by_name("iron_pickaxe").unwrap().tool()), ItemId::by_name("floatstone"));
+        // A drill does for a pickaxe and a shovel, and beats steel at both.
+        let of = |n: &str| ItemId::by_name(n).unwrap().tool();
+        for (b, steel, charged) in [(STONE, "steel_pickaxe", "drill"), (DIRT, "steel_shovel", "drill"), (LOG, "steel_axe", "saw")] {
+            assert!(break_time(b, of(charged)) < break_time(b, of(steel)), "{}", b.def().name);
+        }
+        assert_eq!(drop_for(EMBERSTONE, of("drill")), ItemId::by_name("emberstone"));
+        assert_eq!(drop_for(EMBERSTONE, of("iron_pickaxe")), None);
+        assert_eq!(break_time(LOG, of("drill")), break_time(LOG, None));
         assert!(break_time(WATER, None).is_none() && break_time(AIR, None).is_none());
         assert!(break_time(LEAVES, None).unwrap() < break_time(DIRT, None).unwrap());
     }

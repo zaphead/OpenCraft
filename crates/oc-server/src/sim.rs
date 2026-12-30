@@ -30,7 +30,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 7;
+const SIM_VERSION: u8 = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -113,12 +113,15 @@ struct Later {
     rides: Vec<SavedRide>,
     /// Version 4: chests in fallen towers that have been opened.
     emptied: Vec<IVec3>,
-    /// Version 5: everything electric.
+    /// Version 5: everything electric. From version 8, sources keep the watts
+    /// they made.
     power: SavedPower,
     /// Version 6: what else there is to know of each ride, in the same order,
     /// and where beacons are. Version 7 has lifts among them.
     more: Vec<More>,
     beacons: Vec<IVec3>,
+    /// Version 8: fuel in generators, and tools in chargers.
+    holds: Vec<(IVec3, ItemStack)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,7 +153,7 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         bail!("it's of version {version}, which this version of the game doesn't know");
     }
     let (saved, mut rest) = postcard::take_from_bytes(body)?;
-    let later = Later {
+    let mut later = Later {
         fires: next(&mut rest, version >= 2)?,
         owners: next(&mut rest, version >= 3)?,
         rides: next(&mut rest, version >= 3)?,
@@ -158,7 +161,11 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         power: next(&mut rest, version >= 5)?,
         more: next(&mut rest, version >= 6)?,
         beacons: next(&mut rest, version >= 6)?,
+        holds: next(&mut rest, version >= 8)?,
     };
+    if version < 8 {
+        later.power.in_watts();
+    }
     if !rest.is_empty() {
         bail!("there's more in it than there should be");
     }
@@ -192,7 +199,7 @@ impl Server {
             looted: s.looted,
             emptied: later.emptied.into_iter().collect(),
             fires: later.fires.into_iter().collect(),
-            power: Power::load(later.power).context("this world has electric parts this version of the game doesn't know")?,
+            power: Power::load(later.power, later.holds.into_iter().filter_map(|(p, s)| Some((p, renamed(&map, s)?)))).context("this world has electric parts this version of the game doesn't know")?,
             beacons: later.beacons.into_iter().collect(),
             ..Default::default()
         };
@@ -237,6 +244,7 @@ impl Server {
             power: sim.power.save(),
             more: self.rides.values().map(|r| r.more.clone()).collect(),
             beacons: sim.beacons.iter().copied().collect(),
+            holds: sim.power.holds(),
         };
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
         // A struct is its fields one after another, so this can be read back

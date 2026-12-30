@@ -71,7 +71,7 @@ fn page(item: ItemId, way: usize) -> Page {
     p.lines.push((38.0, 5.0, gui::WHITE, item.def().display.into()));
     let mut facts = Vec::new();
     if let Some(t) = item.tool() {
-        facts.push(format!("Lasts {} uses", t.durability));
+        facts.push(if t.kind.is_charged() { format!("{} blocks to a charge", t.durability) } else { format!("Lasts {} uses", t.durability) });
     }
     if let Some(n) = item.food() {
         facts.push(format!("Fills {n} of 20"));
@@ -384,7 +384,8 @@ pub fn blurb(st: &ItemStack) -> Vec<(gui::Color, String)> {
     let mut lines = vec![(gui::WHITE, st.item.def().display.to_string())];
     lines.extend(wrap_text(&lore::about(st.item), 34).into_iter().map(|l| (gui::MUTED, l)));
     if let ItemKind::Tool(t) = st.item.def().kind {
-        lines.push((gui::ACCENT, format!("{} of {} uses left", t.durability - st.damage, t.durability)));
+        let left = t.durability - st.damage;
+        lines.push((gui::ACCENT, format!("{left} of {} {} left", t.durability, if t.kind.is_charged() { "blocks" } else { "uses" })));
     }
     if let Some(n) = st.item.food() {
         lines.push((gui::ACCENT, format!("Fills {n} of 20")));

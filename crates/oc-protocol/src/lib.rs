@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -171,7 +171,7 @@ pub enum ServerMsg {
     /// How the ride you're in is doing.
     Riding(RideReport),
     /// A cannon went off: where its barrel ends, and which way it points.
-    Bang { pos: DVec3, along: Vec3 },
+    Bang { pos: DVec3, along: Vec3, electric: bool },
     /// What the ground is like around the beacons near a cannon you're at.
     Beacons(Vec<Survey>),
     /// Where your things are lying, for the compass.
@@ -241,8 +241,7 @@ pub enum RideReport {
     },
     Cannon {
         aim: Aim,
-        /// Pieces of powder in it.
-        powder: u8,
+        load: Load,
         /// It has a bag to fire, rather than you.
         bag: bool,
     },
@@ -255,6 +254,16 @@ pub enum RideReport {
         level: f32,
         held: Option<LiftHeld>,
     },
+}
+
+/// What a cannon has to fire with.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Load {
+    /// Pieces of powder.
+    Powder(u8),
+    /// Watt-hours, and how well the grid it's wired to runs, if it's wired to
+    /// any.
+    Charge { has: f32, level: Option<f32> },
 }
 
 /// Why a lift hangs where it is.
@@ -629,12 +638,13 @@ mod tests {
             ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, pitch: 0.1, lit: true, winch: Some(-7) }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25, pitch: 1.0 })] },
             ServerMsg::Riding(RideReport::Balloon { fuel: 40.0, landed: true }),
-            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), powder: 9, bag: true }),
+            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Powder(9), bag: true }),
+            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Charge { has: 90.5, level: Some(0.4) }, bag: false }),
             ServerMsg::Riding(RideReport::Shot { over: true }),
             ServerMsg::Riding(RideReport::Lift { to: -40, level: 0.5, held: Some(LiftHeld::NoPower) }),
             ServerMsg::Loads { ride: 5, loads: vec![(9, DVec3::Y)] },
             ServerMsg::InTheWay(IVec3::NEG_ONE),
-            ServerMsg::Bang { pos: DVec3::ONE, along: Vec3::Y },
+            ServerMsg::Bang { pos: DVec3::ONE, along: Vec3::Y, electric: true },
             ServerMsg::Beacons(vec![Survey { beacon: IVec3::ONE, corner: IVec2::ZERO, tops: vec![(1000, BlockId(3)), (NOTHING, BlockId(0))] }]),
             ServerMsg::Lost(vec![DVec3::ONE]),
             ServerMsg::Spans { hung: vec![(IVec3::ONE, IVec3::X)], cut: vec![(IVec3::ZERO, IVec3::Z)] },

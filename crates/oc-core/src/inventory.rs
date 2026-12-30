@@ -29,7 +29,8 @@ pub const FURNACE_OUT: usize = 2;
 pub struct ItemStack {
     pub item: ItemId,
     pub count: u8,
-    /// Wear on tools; 0 for everything else.
+    /// Wear on tools, or how much of its charge one has used; 0 for
+    /// everything else.
     pub damage: u16,
 }
 
@@ -45,6 +46,11 @@ impl ItemStack {
     /// Whether `other` could be merged into this stack (ignoring room).
     pub fn stacks_with(&self, other: &ItemStack) -> bool {
         self.item == other.item && self.damage == 0 && other.damage == 0 && self.max_stack() > 1
+    }
+
+    /// Whether it's a tool with no charge left.
+    pub fn is_flat(&self) -> bool {
+        self.item.tool().is_some_and(|t| t.kind.is_charged() && self.damage >= t.durability)
     }
 
     pub fn room(&self) -> u8 {
@@ -182,8 +188,9 @@ impl Inventory {
         self.slots[self.selected as usize]
     }
 
+    /// The tool in hand. One that's flat is no better than none.
     pub fn held_tool(&self) -> Option<ToolSpec> {
-        self.held().and_then(|s| s.item.tool())
+        self.held().filter(|s| !s.is_flat()).and_then(|s| s.item.tool())
     }
 
     pub fn count(&self, item: ItemId) -> u32 {
@@ -373,7 +380,8 @@ impl Inventory {
         }
     }
 
-    /// Wears the held tool by one use; it breaks when worn out.
+    /// Wears the held tool by one use. It breaks when worn out, unless it's
+    /// only flat.
     pub fn damage_held(&mut self, mode: GameMode) {
         if mode != GameMode::Survival {
             return;
@@ -382,8 +390,8 @@ impl Inventory {
         if let Some(s) = &mut self.slots[i]
             && let Some(t) = s.item.tool()
         {
-            s.damage += 1;
-            if s.damage >= t.durability {
+            s.damage = (s.damage + 1).min(t.durability);
+            if s.damage >= t.durability && !t.kind.is_charged() {
                 self.slots[i] = None;
             }
         }
@@ -842,6 +850,16 @@ mod tests {
         assert!(inv.held().is_some(), "creative doesn't wear tools");
         inv.damage_held(GameMode::Survival);
         assert!(inv.held().is_none(), "worn-out tools break");
+
+        // What runs on a charge goes flat instead, and does no more than bare
+        // hands till it's filled again.
+        inv.slots[0] = Some(stack("drill", 1));
+        for _ in 0..item("drill").tool().unwrap().durability {
+            assert!(inv.held_tool().is_some());
+            inv.damage_held(GameMode::Survival);
+        }
+        inv.damage_held(GameMode::Survival);
+        assert!(inv.held().unwrap().is_flat() && inv.held_tool().is_none());
     }
 
     #[test]

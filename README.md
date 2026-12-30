@@ -68,7 +68,7 @@ Useful flags (`--help` for all):
 | G | field guide; over an item, its page |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
-| At a cannon | A/D turn it, W/S tilt it, 1–9 or the wheel set the powder, Space lights the fuse and puts it out, E loads it, R gets out |
+| At a cannon | A/D turn it, W/S tilt it, 1–9 or the wheel set the charge, Space fires it and stops it again, E loads it, R gets out |
 | On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
@@ -105,8 +105,9 @@ amberwood|mesa|frostpeaks|toadstool|crystal|cloud>` for the nearest of a kind,
 `goto <plains|terraces|vents|gloom|crater|cracks>` for the parts of the stony
 world,
 `weather <clear|rain|storm>` and
-`summon <cow|sheep|pig|chicken|fox|goat|snail|balloon|cannon>`. At a cannon,
-`aim <turn> <tilt> <charge>` sets it, in degrees and pieces of powder.
+`summon <cow|sheep|pig|chicken|fox|goat|snail|balloon|cannon|
+electric_cannon>`. At a cannon, `aim <turn> <tilt> <charge>` sets it, in
+degrees and a charge of 1 to 9.
 
 The grammar is one tree in `oc-protocol/src/commands.rs`: the server parses
 it and the client completes from it. A new command is one `CommandDef` in
@@ -289,6 +290,11 @@ What is in the game today:
   rock, with a ring where it ends and a map of the land there. The same
   settings always end in the same ring. A bag opens its own parachute near the
   ground, where only the wind can shift it, and you have to open yours.
+- **The electric cannon** (a cannon, copper, wire and a battery) needs no
+  powder and no fuse, and fires in bad air too. Run a wire up to its foot and
+  it fills itself at 500 W. It holds 200 Wh, one shot at the highest charge or
+  a few at lower ones, and fills in 20 seconds if the grid can keep up, or 50
+  on one small battery.
 - **Beacons** (copper, glass and sulfur) show in every cannon's sight, with the
   ground 32 blocks around them just as it is: trees, houses and all. The rest
   of the map is rough.
@@ -320,17 +326,33 @@ What is in the game today:
   only its generator. Wire is laid on any face and turns corners, or is hung
   between insulators up to 32 blocks apart: use wire on one, then the other.
   Whatever is joined by wire is one grid.
+- **More power**: a **windmill** (cloth, sticks and a log) turns a generator as
+  a wheel does. It makes 60 W on a low island, 150 W on the highest, 225 W in
+  rising air and 300 W in a storm. Its sails need 4 clear blocks all round and
+  open sky, and mills closer than 9 blocks share their wind. A **solar panel**
+  (glass and sky quartz) makes up to 400 W at noon, a quarter of that in heavy
+  rain, about 3 kWh on a fair day. An **emberstone generator** (steel and
+  emberstone) makes up to 3 kW. It burns only for what the others leave
+  wanting, never to fill a battery, and gets 5 kWh out of a piece. Use
+  emberstone on it to fill it.
 - **Power falls short evenly**: everything on a grid runs at what it's given
   over what it needs. At 60% lamps are dimmer, and pumps and doors slower, all
   by the same amount. Point at any part of it to read how it's doing. A small
-  battery (600 Wh, 200 W) takes what's left over and gives it back. A grid
+  battery (600 Wh, 200 W) takes what's left over and gives it back, and a big
+  one (resin, steel, emberstone and small batteries) holds 6 kWh and gives
+  1 kW, enough to run a lift at full speed. A grid
   stands still, batteries and all, while nobody is within 64 blocks of it and
   no lift on it is under way.
 - **What runs on it**: lamps (10 W), automatic doors (10 W while they move),
   pumps (50 W), which send water down pipes, uphill too, but never make any,
   the electric furnace (150 W while it smelts), which at full power is as good
-  as a fire kept hot, and the lift (1,000 W while it moves). Switches, timers (night, day or evening) and sensors go anywhere along
-  a wire. All the figures are in one table, `oc-core/src/power.rs`.
+  as a fire kept hot, and the lift (1,000 W while it moves). Switches, timers
+  (night, day or evening) and sensors go anywhere along a wire. All the
+  figures are in one table, `oc-core/src/power.rs`.
+- **Power tools**: a drill digs stone and earth, and a saw cuts wood, both
+  faster than steel. They never wear out, but go flat after 500 blocks. Lay
+  one in a tool charger (50 W) and it's full again in two hours of the game's
+  time.
 - **Animals**: cows, sheep, pigs and chickens live in herds, foxes in the
   woods, goats on the heights and giant snails among the toadstools. Feed two of a kind
   what they like and they have young. Shears take a sheep's wool, which makes
@@ -360,8 +382,7 @@ What is in the game today:
 - **Living**: health, food and air, and no enemies. If you die, a bag with
   your things waits where you fell, and the compass shows where.
 
-Not there yet: anything to make from resin or emberstone, a way to move where
-you wake without a command, and sound.
+Not there yet: a way to move where you wake without a command, and sound.
 
 ## Gameplay
 

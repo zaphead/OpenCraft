@@ -17,11 +17,11 @@ use oc_core::raycast::{RayHit, raycast};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{
     BlockId, Burn, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, RideKind, ToolKind, ViewDistance, Window, codec, item, light,
-    place, split_block,
+    place, power, split_block,
 };
 use oc_protocol::commands::SuggestContext;
 use oc_protocol::{
-    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, RidePose, RideReport, Role, ServerMsg, Weather, WorldTime,
+    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, Load, PROTOCOL_VERSION, PlayerId, RidePose, RideReport, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
 use oc_worldgen::stony::Stony;
@@ -737,7 +737,7 @@ impl Game {
             self.waters.relight(IVec2::new(c.0.x, c.0.z));
         }
         self.waters.update(dt, &self.world);
-        self.moving.update(dt, &self.world, self.state.pos, &mut self.particles, &self.art);
+        self.moving.update(dt, &self.world, self.state.pos, self.weather.wind, &mut self.particles, &self.art);
         let splashes = self.waters.splashes(self.state.pos, 40.0);
         // Wide falls share out what a narrow one makes.
         let share = (60.0 / splashes.len().max(1) as f32).min(1.0);
@@ -869,21 +869,36 @@ impl Game {
         // Falls don't hurt whoever can fly.
         let safe = endless || self.state.has_parachute;
         match self.rides.report {
-            Some(RideReport::Cannon { aim, powder, bag }) => {
+            Some(RideReport::Cannon { aim, load: has, bag }) => {
                 let lit = self.rides.fire(id).is_some();
                 let mut lines = vec![(gui::ACCENT, crate::sight::settings(aim))];
                 if let (Some((.., path)), Some(sight)) = (self.gun(), &self.sight) {
                     lines.push(sight.say(path, if bag { "a bag" } else { "you" }));
                 }
-                if !endless && powder < aim.charge {
-                    lines.push((gui::WARN, format!("Needs {} powder, and has {powder}", aim.charge)));
+                match has {
+                    _ if endless => {}
+                    Load::Powder(n) if n < aim.charge => lines.push((gui::WARN, format!("Needs {} powder, and has {n}", aim.charge))),
+                    Load::Powder(_) => {}
+                    Load::Charge { has, level } => {
+                        let (needs, holds) = (oc_core::cannon::takes_charge(aim.charge), oc_core::cannon::holds());
+                        let enough = has >= needs;
+                        let goes_in = power::rating("electric_cannon").map_or(0.0, |r| r.watts) * level.unwrap_or(0.0);
+                        let more = match level {
+                            _ if has >= holds => String::new(),
+                            None => ". Run a wire up to it".into(),
+                            Some(_) if goes_in < 0.5 => ". There's no power on its wire".into(),
+                            Some(_) => format!(", {} going in", power::watts(goes_in)),
+                        };
+                        let what = if enough { format!("Has {:.0} of {holds:.0} Wh", has.floor()) } else { format!("Needs {:.0} Wh, and has {:.0}", needs.ceil(), has.floor()) };
+                        lines.push((if enough { gui::MUTED } else { gui::WARN }, what + &more));
+                    }
                 }
                 if !bag && !safe {
                     lines.push((gui::WARN, "You have no parachute".into()));
                 }
                 if new {
                     let aims = [Action::Forward, Action::Left, Action::Back, Action::Right].map(|a| self.settings.binding(a).label()).join(" ");
-                    let fuse = if lit { "put it out" } else { "fire" };
+                    let fuse = if lit { "stop" } else { "fire" };
                     lines.push((gui::MUTED, format!("{aims}: aim   1-9: charge   {jump}: {fuse}   {load}: load   {out}: get out")));
                 }
                 lines
@@ -936,7 +951,7 @@ impl Game {
     fn gun(&self) -> Option<(EntityId, Aim, Path)> {
         let id = self.state.ride?.ride;
         let Some(RideReport::Cannon { aim, .. }) = self.rides.report else { return None };
-        (self.rides.kind(id)? == RideKind::Cannon).then_some(())?;
+        self.rides.kind(id)?.is_cannon().then_some(())?;
         Some((id, aim, aim.path(self.rides.pose(id)?.pos)))
     }
 
@@ -1224,7 +1239,7 @@ impl Game {
                         self.toast("That was the last of the fuel");
                     }
                 }
-                ServerMsg::Bang { pos, along } => self.particles.bang(pos, along, &self.art),
+                ServerMsg::Bang { pos, along, electric } => self.particles.bang(pos, along, electric, &self.art),
                 ServerMsg::Beacons(surveys) => self.open_sight().told(surveys),
                 ServerMsg::Lost(places) => self.lost = places,
                 ServerMsg::EntityMoves(moves) => {
@@ -1648,6 +1663,9 @@ impl Game {
         self.conn.send(ClientMsg::BreakBlock { seq, pos: hit.block });
         if self.state.mode == GameMode::Survival && hit.id.def().hardness > 0.0 && self.inv.held_tool().is_some() {
             self.predict_inv(seq, InvOp::Damage);
+            if let Some(s) = self.inv.held().filter(|s| s.is_flat()) {
+                self.toast(format!("Your {} is flat", s.item.def().display.to_lowercase()));
+            }
         }
         self.particles.burst(hit.block, hit.id, &self.art);
     }
@@ -1842,7 +1860,7 @@ impl Game {
             }
             let (lo, hi) = kind.around(DVec3::ZERO);
             let (wide, high) = ((hi.x - lo.x).ceil(), hi.y.ceil());
-            self.toast(format!("No room: a {} needs {wide:.0} blocks each way and {high:.0} up", kind.def().display.to_lowercase()));
+            self.toast(format!("No room: {} needs {wide:.0} blocks each way and {high:.0} up", kind.a()));
             return;
         }
         let seq = self.next_seq();
@@ -1868,7 +1886,8 @@ impl Game {
         let held = self.inv.held_tool().map(|t| t.kind);
         let tilled = if held == Some(ToolKind::Hoe) { place::tilled(&self.world, hit.block) } else { None };
         let relit = if held == Some(ToolKind::Lighter) { hit.id.relit() } else { None };
-        if tilled.is_none() && relit.is_none() && !hit.id.usable() {
+        let fills = place::fills(hit.id, self.inv.held().map(|s| s.item));
+        if tilled.is_none() && relit.is_none() && !fills && !hit.id.usable() {
             return false;
         }
         let seq = self.next_seq();
@@ -2077,7 +2096,7 @@ impl Game {
                 let sneak = key(Action::Sneak);
                 let mut lines = match kind {
                     RideKind::Bag => vec![format!("{use_}: open the bag")],
-                    RideKind::Cannon => vec![format!("{use_}: work the cannon"), format!("{sneak} + {use_}: load it")],
+                    RideKind::Cannon | RideKind::ElectricCannon => vec![format!("{use_}: work the cannon"), format!("{sneak} + {use_}: load it")],
                     RideKind::Lift => {
                         let way = if self.craft.is_some_and(|id| self.rides.sends_up(id)) { "up" } else { "down" };
                         vec![format!("{use_}: send it {way}"), format!("{sneak} + {use_}: cargo")]
@@ -2778,10 +2797,57 @@ mod tests {
         h.click(1);
         assert_eq!(h.game.wires.hanging, Some(b), "it goes on from there");
         h.settle();
-        h.run_until("what the lamp's on", 3.0, |g| g.wires.say(INSULATOR).is_some_and(|l| l.iter().any(|l| l.1.starts_with("Batteries: 0 of 600"))));
+        h.run_until("what the lamp's on", 3.0, |g| g.wires.say(INSULATOR).is_some_and(|l| l.iter().any(|l| l.1.starts_with("Batteries: flat"))));
         // With something else in hand you let go of it.
         h.game.inv_do(InvAction::CreativePick { item: ItemId::by_name("stone").unwrap() });
         h.run_until("letting go", 1.0, |g| g.wires.hanging.is_none());
+    }
+
+    #[test]
+    fn a_drill_is_charged_and_an_electric_cannon_tells_what_it_has() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Creative);
+        let [fire, charger, wire] = [IVec3::new(-1, 0, -2), IVec3::new(1, 0, -2), IVec3::new(0, 0, -2)].map(|d| p + d);
+        for (q, name) in [(fire, "emberstone_generator_02"), (charger, "tool_charger_02"), (wire, "wire_07")] {
+            h.game.run_command(&format!("setblock {} {} {} {name}", q.x, q.y, q.z));
+        }
+        h.run_until("the wire", 5.0, |g| g.world.block(wire).is_some_and(|b| b.family() == oc_core::blocks::WIRE));
+        h.game.run_command("give drill");
+        h.game.run_command("give emberstone 2");
+        h.run_until("the drill", 3.0, |g| g.inv.slots[1].is_some());
+        let look = |h: &mut Harness, at: IVec3| {
+            let to = at.as_dvec3() + DVec3::new(0.5, 0.4, 0.5) - h.game.state.eye();
+            (h.game.yaw, h.game.pitch) = ((-to.x).atan2(-to.z) as f32, (to.y / to.with_y(0.0).length()).atan() as f32);
+            h.frame();
+            assert_eq!(h.game.target.map(|t| t.block), Some(at));
+        };
+        let says = |g: &Game, what: &str| g.target.and_then(|t| g.wires.say(t.id)).is_some_and(|l| l.iter().any(|l| l.1.contains(what)));
+        look(&mut h, fire);
+        h.run_until("what it wants", 3.0, |g| says(g, "use emberstone on it"));
+        h.game.inv_do(InvAction::Swap { slot: oc_core::SlotRef::Inv(1), hotbar: 0 });
+        h.click(1);
+        h.run_until("the fuel", 3.0, |g| says(g, "10 kWh left"));
+        h.game.run_command("gamemode survival");
+        h.game.inv_do(InvAction::Swap { slot: oc_core::SlotRef::Inv(1), hotbar: 0 });
+        h.run_until("the drill in hand", 3.0, |g| g.state.mode == GameMode::Survival && g.inv.held_tool().is_some_and(|t| t.kind == ToolKind::Drill));
+        look(&mut h, charger);
+        h.click(1);
+        h.run_until("the drill laid in", 3.0, |g| g.inv.count(ItemId::by_name("drill").unwrap()) == 0 && g.world.block(charger).is_some_and(|b| b.charging().is_some()));
+        h.run_until("what's in it", 3.0, |g| says(g, "Drill: full"));
+        h.click(1);
+        h.run_until("the drill again", 3.0, |g| g.inv.count(ItemId::by_name("drill").unwrap()) == 1);
+
+        // Nothing but a wire up to it, and it fills.
+        h.game.run_command(&format!("tp {} {} {}", p.x as f64 + 0.5, p.y, p.z as f64 + 3.5));
+        (h.game.yaw, h.game.pitch) = (0.0, 0.0);
+        h.game.run_command("gamemode creative");
+        h.run_until("the way back", 3.0, |g| g.state.pos.z > p.z as f64 + 3.0 && g.state.mode == GameMode::Creative);
+        h.game.run_command("summon electric_cannon");
+        h.game.run_command("gamemode survival");
+        h.run_until("the cannon", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
+        let id = h.game.rides.nearest(h.game.state.pos).unwrap();
+        h.run_until("getting in", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id }); false });
+        let lines = |g: &Game| g.ride_lines(id, false).into_iter().map(|l| l.1).collect::<Vec<_>>();
+        h.run_until("how full it is", 3.0, |g| lines(g).contains(&"Has 200 of 200 Wh".to_string()));
     }
 
     #[test]

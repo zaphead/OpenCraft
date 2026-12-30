@@ -34,6 +34,8 @@ pub enum RideKind {
     /// The platform of a lift, on a cable under its winch (see
     /// [`crate::lift`]).
     Lift,
+    /// A cannon that fires on a charge instead of powder.
+    ElectricCannon,
 }
 
 /// A part of a ride that bumps into things: half as wide, and from how high
@@ -57,7 +59,7 @@ pub struct RideDef {
 }
 
 static BALLOON: RideDef = RideDef { name: "balloon", display: "Balloon", placed: true, seats: &[DVec3::new(0.0, 0.12, 0.0)], hull: &[(0.72, 0.0, 1.1), (1.7, 2.7, 6.4)], hold: 10, special: 1 };
-static CANNON: RideDef = RideDef {
+const CANNON: RideDef = RideDef {
     name: "cannon",
     display: "Cannon",
     placed: true,
@@ -66,6 +68,7 @@ static CANNON: RideDef = RideDef {
     hold: cannon::CARGO + CHEST,
     special: cannon::CARGO,
 };
+static ELECTRIC_CANNON: RideDef = RideDef { name: "electric_cannon", display: "Electric Cannon", ..CANNON };
 static SHOT: RideDef = RideDef { name: "shot", display: "Shot", placed: false, seats: &[DVec3::ZERO], hull: &[(0.3, 0.0, 1.8)], hold: 0, special: 0 };
 static CARGO_BAG: RideDef = RideDef { name: "cargo_bag", display: "Cargo Bag", placed: false, seats: &[], hull: &[(0.45, 0.0, 0.95)], hold: CHEST, special: 0 };
 static LIFT: RideDef = RideDef { name: "lift_platform", display: "Lift Platform", placed: true, seats: &lift::SEATS, hull: &[(1.5, 0.0, lift::FLOOR)], hold: CHEST, special: 0 };
@@ -93,16 +96,31 @@ pub fn burn_secs(item: ItemId) -> Option<f64> {
 }
 
 impl RideKind {
-    pub const ALL: [RideKind; 5] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag, RideKind::Lift];
+    pub const ALL: [RideKind; 6] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag, RideKind::Lift, RideKind::ElectricCannon];
 
     pub fn def(self) -> &'static RideDef {
         match self {
             RideKind::Balloon => &BALLOON,
-            RideKind::Cannon => &CANNON,
+            RideKind::Cannon => {
+                static POWDER_CANNON: RideDef = CANNON;
+                &POWDER_CANNON
+            }
             RideKind::Shot => &SHOT,
             RideKind::Bag => &CARGO_BAG,
             RideKind::Lift => &LIFT,
+            RideKind::ElectricCannon => &ELECTRIC_CANNON,
         }
+    }
+
+    /// "a balloon", or "an electric cannon".
+    pub fn a(self) -> String {
+        let name = self.def().display.to_lowercase();
+        format!("{} {name}", if name.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" })
+    }
+
+    /// Whether it's a cannon of either kind.
+    pub fn is_cannon(self) -> bool {
+        matches!(self, RideKind::Cannon | RideKind::ElectricCannon)
     }
 
     /// What's left of it once it's taken apart.
@@ -125,6 +143,7 @@ impl RideKind {
         match self {
             RideKind::Balloon => slot != HOLD_FUEL || recipe::fuel(item).is_some(),
             RideKind::Cannon => cannon::takes(slot, item),
+            RideKind::ElectricCannon => slot != cannon::POWDER && cannon::takes(slot, item),
             RideKind::Shot | RideKind::Bag | RideKind::Lift => true,
         }
     }
@@ -343,6 +362,7 @@ mod tests {
         assert!(takes(RideKind::Balloon, HOLD_FUEL, "coal") && !takes(RideKind::Balloon, HOLD_FUEL, "dirt"));
         assert!(takes(RideKind::Cannon, cannon::POWDER, "powder") && !takes(RideKind::Cannon, cannon::POWDER, "coal"));
         assert!(takes(RideKind::Cannon, cannon::BAG, "cargo_bag") && takes(RideKind::Cannon, cannon::CARGO, "dirt"));
+        assert!(takes(RideKind::ElectricCannon, cannon::BAG, "cargo_bag") && !takes(RideKind::ElectricCannon, cannon::POWDER, "powder"));
         assert_eq!(burn_secs(ItemId::by_name("coal").unwrap()), Some(20.0));
     }
 }

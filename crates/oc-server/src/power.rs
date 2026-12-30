@@ -9,10 +9,10 @@
 
 use glam::{DVec3, IVec3};
 use oc_core::blocks::*;
-use oc_core::power::{GridReading, PartReading, Reading, Role, Sums, TICKS_PER_HOUR, lamp_step, rating};
+use oc_core::power::{GridReading, Idle, PartReading, Reading, Role, Sums, TICKS_PER_HOUR, lamp_step, rating, sunlight};
 use oc_core::wire::{self, BODY, Node};
 use oc_core::world::BlockAccess;
-use oc_core::{BlockId, ChunkPos, FACE_DIRS, GameMode, ItemId, ItemStack, wheel};
+use oc_core::{BlockId, ChunkPos, FACE_DIRS, GameMode, ItemId, ItemStack, Slot, UPPER_LAYER_Y, mill, wheel};
 use oc_protocol::{ChatKind, ServerMsg};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -46,12 +46,15 @@ type Span = (IVec3, IVec3);
 pub(crate) struct Part {
     /// As it should look; blocks out of sight catch up when they're loaded.
     pub block: BlockId,
-    /// Watt-hours in a battery.
-    pub charge: f32,
-    /// How hard a source is driven, 0..=1, and whether anything is there to
-    /// do it.
-    pub strength: f32,
-    pub driven: bool,
+    /// Watt-hours in a battery, in the piece of fuel that's burning, or on
+    /// their way into a tool.
+    pub charge: f64,
+    /// Fuel, or a tool that's charging.
+    pub holds: Slot,
+    /// The watts a source makes now, and at best, and why it makes none.
+    pub makes: f32,
+    most: f32,
+    idle: Option<Idle>,
     /// How far a door is through a step, and ticks until it, or a sensor,
     /// forgets who was there.
     turned: f32,
@@ -64,8 +67,38 @@ pub(crate) struct Part {
 impl Part {
     /// One that's put there by command may have something in it already.
     fn new(block: BlockId) -> Self {
-        let charge = block.rating().map_or(0.0, |r| r.capacity) * block.gauge();
-        Self { block, charge, strength: 0.0, driven: false, turned: 0.0, waits: 0, busy: false }
+        let charge = (block.rating().map_or(0.0, |r| r.capacity) * block.gauge()) as f64;
+        Self { block, charge, holds: None, makes: 0.0, most: 0.0, idle: None, turned: 0.0, waits: 0, busy: false }
+    }
+
+    /// Watt-hours of fuel in it.
+    fn fuel(&self) -> f32 {
+        self.charge as f32 + self.holds.map_or(0.0, |s| s.count as f32) * self.piece()
+    }
+
+    fn piece(&self) -> f32 {
+        self.block.rating().filter(|r| r.role == Role::Fuel).map_or(0.0, |r| r.capacity)
+    }
+
+    /// Burns this many watt-hours, on the next piece if need be.
+    fn burn(&mut self, wh: f32) {
+        self.charge -= wh as f64;
+        while self.charge < 0.0 {
+            let Some(s) = &mut self.holds else {
+                self.charge = 0.0;
+                return;
+            };
+            s.count -= 1;
+            if s.count == 0 {
+                self.holds = None;
+            }
+            self.charge += self.piece() as f64;
+        }
+    }
+
+    /// How a charger looks with what's in it.
+    fn as_charger(&self) -> BlockId {
+        self.block.with_tool(self.holds.and_then(|s| Some((s.item.tool()?.kind, s.damage == 0))))
     }
 }
 
@@ -74,12 +107,15 @@ impl Part {
 struct Grid {
     nodes: Vec<Node>,
     sources: Vec<IVec3>,
+    /// Sources that burn something.
+    burners: Vec<IVec3>,
     batteries: Vec<IVec3>,
     lamps: Vec<IVec3>,
     /// Everything that draws only while it's at work.
     workers: Vec<IVec3>,
     doors: Vec<IVec3>,
     pumps: Vec<IVec3>,
+    chargers: Vec<IVec3>,
     /// Somebody is near, or on their way with its lift.
     runs: bool,
     now: GridReading,
@@ -107,6 +143,9 @@ pub(crate) struct Power {
     /// Timers and sensors.
     minders: FxHashSet<IVec3>,
     routes: FxHashMap<IVec3, Route>,
+    /// Things that aren't blocks but fill up from a grid: a place on it, and
+    /// the watts they draw.
+    pub plugs: Vec<(IVec3, f32)>,
 }
 
 /// Saved form: blocks by names of its own, for a cell may be out of reach of
@@ -114,9 +153,18 @@ pub(crate) struct Power {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct SavedPower {
     names: Vec<String>,
-    /// Which name, the charge, and the strength it was last driven with.
+    /// Which name, the charge, and the watts it last made.
     parts: Vec<(IVec3, u16, f32, f32)>,
     spans: Vec<Span>,
+}
+
+impl SavedPower {
+    /// Before there was anything but water wheels, it had the share of what
+    /// one makes.
+    pub fn in_watts(&mut self) {
+        let full = rating("water_wheel").map_or(0.0, |r| r.watts);
+        self.parts.iter_mut().for_each(|p| p.3 *= full);
+    }
 }
 
 impl Power {
@@ -128,20 +176,29 @@ impl Power {
                 out.names.push(part.block.def().name.into());
                 out.names.len() as u16 - 1
             });
-            out.parts.push((*p, i, part.charge, part.strength));
+            out.parts.push((*p, i, part.charge as f32, part.makes));
         }
         out.spans = self.spans();
         out
     }
 
+    pub fn holds(&self) -> Vec<(IVec3, ItemStack)> {
+        self.parts.iter().filter_map(|(p, part)| Some((*p, part.holds?))).collect()
+    }
+
     /// `None` if it has a part this version of the game doesn't know.
-    pub fn load(s: SavedPower) -> Option<Self> {
+    pub fn load(s: SavedPower, holds: impl Iterator<Item = (IVec3, ItemStack)>) -> Option<Self> {
         let blocks: Vec<BlockId> = s.names.iter().map(|n| BlockId::saved(n)).collect::<Option<_>>()?;
         let mut out = Self::default();
-        for (p, i, charge, strength) in s.parts {
+        for (p, i, charge, makes) in s.parts {
             let block = *blocks.get(i as usize)?;
             if wire::is_electric(block) {
-                out.add(p, Part { charge, strength, driven: strength > 0.0, ..Part::new(block) });
+                out.add(p, Part { charge: charge as f64, makes, ..Part::new(block) });
+            }
+        }
+        for (p, s) in holds {
+            if let Some(part) = out.parts.get_mut(&p) {
+                part.holds = Some(s);
             }
         }
         for (a, b) in s.spans {
@@ -189,12 +246,13 @@ impl Power {
     }
 
     /// A block has become another. Returns the hung wires that came down
-    /// with it.
-    fn note(&mut self, p: IVec3, new: BlockId) -> Vec<Span> {
+    /// with it, and what was in it.
+    fn note(&mut self, p: IVec3, new: BlockId) -> (Vec<Span>, Slot) {
         let old = self.parts.get(&p).copied();
+        let mut spilt = old.and_then(|o| o.holds);
         if !wire::is_electric(new) {
             if old.is_none() {
-                return Vec::new();
+                return Default::default();
             }
             self.parts.remove(&p);
             self.routes.remove(&p);
@@ -206,16 +264,17 @@ impl Power {
                 self.changed.insert(p);
             }
             self.parts.insert(p, Part { block: new, ..o });
+            spilt = None;
         } else {
             self.routes.remove(&p);
             self.add(p, Part::new(new));
         }
         if new.family() == INSULATOR {
-            return Vec::new();
+            return (Vec::new(), spilt);
         }
         let ends = self.hung.get(&p).cloned().unwrap_or_default();
         ends.iter().for_each(|e| self.unlink(p, *e));
-        ends.into_iter().map(|e| (p, e)).collect()
+        (ends.into_iter().map(|e| (p, e)).collect(), spilt)
     }
 
     fn block(&self, p: IVec3) -> BlockId {
@@ -270,12 +329,15 @@ impl Power {
             let (p, f) = n;
             g.nodes.push(n);
             let b = self.block(p);
-            if matches!(b.family(), PUMP | AUTO_DOOR | ELECTRIC_FURNACE | LIFT_WINCH) && !b.is_door_top() {
+            let role = b.rating().map(|r| r.role);
+            if role == Some(Role::Device) && b.family() != ELECTRIC_LAMP && !b.is_door_top() {
                 g.workers.push(p);
             }
             match b.family() {
-                GENERATOR => g.sources.push(p),
-                SMALL_BATTERY => g.batteries.push(p),
+                _ if role == Some(Role::Battery) => g.batteries.push(p),
+                _ if role == Some(Role::Fuel) => g.burners.push(p),
+                GENERATOR | SOLAR_PANEL => g.sources.push(p),
+                TOOL_CHARGER => g.chargers.push(p),
                 ELECTRIC_LAMP => g.lamps.push(p),
                 PUMP => g.pumps.push(p),
                 AUTO_DOOR if !b.is_door_top() => g.doors.push(p),
@@ -298,7 +360,18 @@ impl Power {
 
     /// The grid that any part of a block is on.
     fn grid_at(&self, p: IVec3) -> Option<&Grid> {
-        (0..=BODY).find_map(|f| self.of.get(&(p, f))).and_then(|i| self.grids.get(i))
+        self.grids.get(&self.id_at(p)?)
+    }
+
+    fn id_at(&self, p: IVec3) -> Option<u32> {
+        (0..=BODY).find_map(|f| self.of.get(&(p, f))).copied()
+    }
+
+    /// Somewhere in a box that a wire runs through, for what isn't a block to
+    /// draw from.
+    pub fn wire_in(&self, lo: IVec3, hi: IVec3) -> Option<IVec3> {
+        let cells = (lo.y..=hi.y).flat_map(|y| (lo.z..=hi.z).flat_map(move |z| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))));
+        cells.into_iter().find(|p| (0..BODY).any(|f| self.of.contains_key(&(*p, f))))
     }
 
     /// Something starts drawing power, or stops.
@@ -316,16 +389,19 @@ impl Power {
 
     /// Adds up one grid, and moves what goes into and out of its batteries.
     fn run(&mut self, id: u32) {
+        let plugged = self.plugs.iter().filter(|(p, _)| self.id_at(*p) == Some(id)).fold(0.0, |s, p| s + p.1);
         let Some(g) = self.grids.get_mut(&id) else { return };
-        let watts = |name: &str| rating(name).map_or(0.0, |r| r.watts);
         let parts = &mut self.parts;
-        let mut s = Sums { supply: g.sources.iter().fold(0.0, |s, p| s + parts[p].strength * watts("water_wheel")), ..Default::default() };
-        s.demand = g.lamps.len() as f32 * watts("electric_lamp");
+        let mut s = Sums { supply: g.sources.iter().fold(0.0, |s, p| s + parts[p].makes), ..Default::default() };
+        // What a generator could make of its fuel, over this one tick.
+        let burns = |b: &Part| b.block.rating().map_or(0.0, |r| r.watts.min(b.fuel() * TICKS_PER_HOUR));
+        s.fuel = g.burners.iter().fold(0.0, |s, p| s + burns(&parts[p]));
+        s.demand = plugged + g.lamps.len() as f32 * rating("electric_lamp").map_or(0.0, |r| r.watts);
         s.demand += g.workers.iter().map(|p| &parts[p]).filter(|p| p.busy).filter_map(|p| p.block.rating()).map(|r| r.watts).sum::<f32>();
         // What a battery could give, or take, over this one tick.
         let limits = |b: &Part| {
             let r = b.block.rating().filter(|r| r.role == Role::Battery);
-            r.map_or((0.0, 0.0, 0.0), |r| (r.most.min(b.charge * TICKS_PER_HOUR), r.most.min((r.capacity - b.charge) * TICKS_PER_HOUR).max(0.0), r.capacity))
+            r.map_or((0.0, 0.0, 0.0), |r| (r.most.min(b.charge as f32 * TICKS_PER_HOUR), r.most.min((r.capacity - b.charge as f32) * TICKS_PER_HOUR).max(0.0), r.capacity))
         };
         let mut now = GridReading::default();
         for p in &g.batteries {
@@ -339,9 +415,15 @@ impl Power {
             let part = parts.get_mut(p).expect("a grid has only parts there are");
             let (give, take, capacity) = limits(part);
             let flow = take * b.taking - give * b.giving;
-            part.charge = (part.charge + flow / TICKS_PER_HOUR).clamp(0.0, capacity);
+            part.charge = (part.charge + (flow / TICKS_PER_HOUR) as f64).clamp(0.0, capacity as f64);
             now.charging += flow;
-            now.stored += part.charge;
+            now.stored += part.charge as f32;
+        }
+        for p in &g.burners {
+            let part = parts.get_mut(p).expect("a grid has only parts there are");
+            part.makes = burns(part) * b.burning;
+            part.burn(part.makes / TICKS_PER_HOUR);
+            now.burnt += part.makes;
         }
         g.now = GridReading { supply: s.supply, demand: s.demand, level: b.level, ..now };
     }
@@ -379,7 +461,10 @@ impl Server {
         for e in edits {
             // It may have changed again since.
             let now = self.world.block(e.pos).unwrap_or(e.new);
-            let cut = self.sim.power.note(e.pos, now);
+            let (cut, spilt) = self.sim.power.note(e.pos, now);
+            if let Some(s) = spilt {
+                self.drop_block_item(e.pos, s);
+            }
             for (a, b) in &cut {
                 self.drop_wire(*a, wire::span_cost(*a, *b).unwrap_or(1));
             }
@@ -410,7 +495,7 @@ impl Server {
             self.look_at_grids(&people);
         }
         if self.tick.is_multiple_of(SECOND) {
-            self.look_at_wheels();
+            self.look_at_sources();
         }
         if self.tick.is_multiple_of(LAMPS) {
             self.mind(&people);
@@ -420,7 +505,7 @@ impl Server {
             self.sim.power.run(id);
             let Some(g) = self.sim.power.grids.get(&id) else { continue };
             let level = g.now.level;
-            let (doors, pumps) = (g.doors.clone(), g.pumps.clone());
+            let (doors, pumps, chargers) = (g.doors.clone(), g.pumps.clone(), g.chargers.clone());
             if self.tick.is_multiple_of(LAMPS) {
                 self.show_grid(id, level);
             }
@@ -429,6 +514,9 @@ impl Server {
             }
             for p in pumps {
                 self.move_water(p, level);
+            }
+            for p in chargers {
+                self.charge_tool(p, level);
             }
         }
         self.tell_readings();
@@ -444,8 +532,25 @@ impl Server {
         }
     }
 
-    /// How hard each generator is turned. One out of sight goes on as it was.
-    fn look_at_wheels(&mut self) {
+    /// What each source makes. One out of sight goes on as it was, but for the
+    /// sun, which shines on all of them alike.
+    fn look_at_sources(&mut self) {
+        let day = self.time().day_fraction(0.0) as f32;
+        let rain = self.sim.sky.now.rain;
+        let panels: Vec<IVec3> = self.sim.power.parts.iter().filter(|(_, p)| p.block == SOLAR_PANEL).map(|(p, _)| *p).collect();
+        for p in panels {
+            let covered = match self.world.block(p) {
+                Some(_) => !self.under_sky(p),
+                None => self.sim.power.parts[&p].idle == Some(Idle::NoSky),
+            };
+            // No rain gets down to the stony ground.
+            let sun = sunlight(day, if p.y < UPPER_LAYER_Y { 0.0 } else { rain });
+            let part = self.sim.power.parts.get_mut(&p).expect("it was just there");
+            part.most = part.block.rating().map_or(0.0, |r| r.watts);
+            part.makes = if covered { 0.0 } else { sun * part.most };
+            part.idle = if covered { Some(Idle::NoSky) } else { (sun < 0.005).then_some(Idle::Dark) };
+        }
+
         let sources: Vec<IVec3> = self.sim.power.parts.iter().filter(|(_, p)| p.block == GENERATOR).map(|(p, _)| *p).collect();
         let mut turned: Vec<(IVec3, Option<IVec3>)> = Vec::new();
         for p in sources {
@@ -457,28 +562,91 @@ impl Server {
         wheels.sort_unstable_by_key(|w| w.to_array());
         wheels.dedup();
         for (p, w) in &turned {
-            let to = w.map(|w| {
-                // Shared with the other generators on it, and the wheels
-                // that stand in the same water.
+            let (makes, most, idle) = w.map_or((0.0, 0.0, Some(Idle::Alone)), |w| {
+                // Shared with the other generators on it, and those of its
+                // kind that stand in the same water or wind.
+                let kind = self.world.block(w);
+                let apart = if kind == Some(WINDMILL) { mill::APART } else { wheel::APART };
                 let on_it = turned.iter().filter(|t| t.1 == Some(w)).count();
-                let close = wheels.iter().filter(|o| (**o - w).abs().max_element() < wheel::APART).count();
-                self.drive_of(w) / (on_it * close).max(1) as f32
+                let close = wheels.iter().filter(|o| (**o - w).abs().max_element() < apart && self.world.block(**o) == kind).count();
+                let (makes, most, idle) = self.drive_of(w);
+                (makes / (on_it * close).max(1) as f32, most, idle.map(|i| if i == Idle::Dry { Idle::Still } else { i }))
             });
             let part = self.sim.power.parts.get_mut(p).expect("it was just there");
-            part.driven = to.is_some();
-            part.strength = match to {
-                // Waves come and go; a wheel has some weight to it.
-                Some(to) if part.strength > 0.0 => part.strength + (to - part.strength) * 0.25,
-                Some(to) => to,
-                None => 0.0,
-            };
+            // Waves come and go; a wheel has some weight to it.
+            let slow = makes > 0.0 && part.makes > 0.0;
+            part.makes += (makes - part.makes) * if slow { 0.25 } else { 1.0 };
+            (part.most, part.idle) = (most, idle);
         }
     }
 
-    /// How hard the water drives a wheel.
-    fn drive_of(&self, w: IVec3) -> f32 {
-        let water = wheel::water_past(&self.world, &self.world.water, w, |x, z| self.sim.water.falling(x, z));
-        wheel::strength(water)
+    /// The watts a wheel or a mill makes by itself, and at best, and why it
+    /// makes none.
+    fn drive_of(&self, w: IVec3) -> (f32, f32, Option<Idle>) {
+        let b = self.world.block(w).unwrap_or(AIR);
+        let drive = if b == WINDMILL {
+            mill::strength(&self.world, w, self.sim.sky.now.wind, |p| self.under_sky(p))
+        } else {
+            let water = wheel::water_past(&self.world, &self.world.water, w, |x, z| self.sim.water.falling(x, z));
+            Some(wheel::strength(water)).filter(|s| *s > 0.0).ok_or(Idle::Dry)
+        };
+        let most = b.rating().map_or(0.0, |r| r.watts);
+        (drive.unwrap_or(0.0) * most, most, drive.err())
+    }
+
+    /// Fills the tool in a charger.
+    fn charge_tool(&mut self, p: IVec3, level: f32) {
+        let Some(part) = self.sim.power.parts.get_mut(&p) else { return };
+        let Some((t, s)) = part.holds.as_mut().and_then(|s| Some((s.item.tool()?, s))) else {
+            part.busy = false;
+            return;
+        };
+        // What one use of it takes.
+        let use_ = (rating(s.item.def().name).map_or(1.0, |r| r.capacity) / t.durability as f32) as f64;
+        if part.busy {
+            part.charge += (part.block.rating().map_or(0.0, |r| r.watts) * level / TICKS_PER_HOUR) as f64;
+            let uses = ((part.charge / use_) as u16).min(s.damage);
+            s.damage -= uses;
+            part.charge -= uses as f64 * use_;
+        }
+        part.busy = s.damage > 0;
+        if !part.busy {
+            part.charge = 0.0;
+        }
+    }
+
+    /// Puts fuel or a tool into a machine, or takes it out.
+    pub(crate) fn fill(&mut self, ci: usize, p: IVec3) {
+        let c = &mut self.clients[ci];
+        c.inv_dirty = true;
+        let at = c.inv.selected as usize;
+        let held = c.inv.held();
+        let Some(part) = self.sim.power.parts.get_mut(&p) else { return };
+        if part.block.family() == TOOL_CHARGER {
+            let out = part.holds.take();
+            part.charge = 0.0;
+            if held.is_some_and(|s| s.item.tool().is_some_and(|t| t.kind.is_charged())) {
+                part.holds = held;
+                c.inv.slots[at] = out;
+            } else if let Some(rest) = out.and_then(|s| c.inv.insert(s)) {
+                self.throw_items(ci, vec![rest]);
+            }
+        } else if let Some(s) = held {
+            let there = part.holds.map_or(0, |h| h.count);
+            let n = s.count.min(s.max_stack() - there);
+            if n > 0 {
+                part.holds = Some(ItemStack { count: there + n, ..s });
+            }
+            if c.state.mode != GameMode::Creative {
+                c.inv.slots[at] = Some(ItemStack { count: s.count - n, ..s }).filter(|s| s.count > 0);
+            }
+        } else {
+            c.inv.slots[at] = part.holds.take();
+        }
+        let part = self.sim.power.parts[&p];
+        if part.block.family() == TOOL_CHARGER {
+            self.show(&[(p, part.as_charger())]);
+        }
     }
 
     /// Timers and sensors turn themselves on and off.
@@ -518,11 +686,13 @@ impl Server {
         let power = &self.sim.power;
         let Some(g) = power.grids.get(&id) else { return };
         let mut now = Vec::new();
-        for p in g.lamps.iter().chain(&g.batteries) {
+        for p in g.lamps.iter().chain(&g.batteries).chain(&g.burners).chain(&g.chargers) {
             let part = power.parts[p];
-            let want = match part.block.lamp_step() {
-                Some(step) => part.block.with_lamp_step(lamp_step(level, step)),
-                None => part.block.with_charge(part.charge / part.block.rating().map_or(1.0, |r| r.capacity)),
+            let want = match (part.block.lamp_step(), part.block.family()) {
+                (Some(step), _) => part.block.with_lamp_step(lamp_step(level, step)),
+                (_, EMBERSTONE_GENERATOR) => part.block.at_work(part.makes > 0.5),
+                (_, TOOL_CHARGER) => part.as_charger(),
+                _ => part.block.with_charge(part.charge as f32 / part.block.rating().map_or(1.0, |r| r.capacity)),
             };
             if want != part.block || self.world.block(*p).is_some_and(|b| b != want && b.family() == want.family()) {
                 now.push((*p, want));
@@ -689,10 +859,11 @@ impl Server {
     }
 
     pub(crate) fn reading(&self, p: IVec3) -> Option<Reading> {
-        let full = rating("water_wheel")?.watts;
-        if self.world.block(p) == Some(WATER_WHEEL) {
+        let source = |makes, most, idle: Option<Idle>| idle.map_or(PartReading::Source { makes, most }, PartReading::Idle);
+        if matches!(self.world.block(p), Some(WATER_WHEEL | WINDMILL)) {
             // What it would make, for choosing where to build.
-            return Some(Reading { pos: p, part: PartReading::Source(Some((self.drive_of(p) * full, full))), grid: None });
+            let (makes, most, idle) = self.drive_of(p);
+            return Some(Reading { pos: p, part: source(makes, most, idle), grid: None });
         }
         let power = &self.sim.power;
         let part = power.parts.get(&p)?;
@@ -700,8 +871,14 @@ impl Server {
         let level = grid.map_or(0.0, |g| g.now.level);
         let draws = |busy: bool| if busy { part.block.rating().map_or(0.0, |r| r.watts) * level } else { 0.0 };
         let reads = match (part.block.family(), part.block.switched_on()) {
-            (GENERATOR, _) => PartReading::Source(part.driven.then_some((part.strength * full, full))),
-            (SMALL_BATTERY, _) => PartReading::Battery(part.charge),
+            (GENERATOR | SOLAR_PANEL, _) => source(part.makes, part.most, part.idle),
+            (EMBERSTONE_GENERATOR, _) if part.fuel() <= 0.0 => PartReading::Idle(Idle::NoFuel),
+            (EMBERSTONE_GENERATOR, _) => PartReading::Fuel { makes: part.makes, left: part.fuel() },
+            (TOOL_CHARGER, _) => {
+                let tool = part.holds.and_then(|s| Some((s.item, 1.0 - s.damage as f32 / s.item.tool()?.durability as f32)));
+                PartReading::Charger { draws: draws(part.busy), tool }
+            }
+            (SMALL_BATTERY | BIG_BATTERY, _) => PartReading::Battery(part.charge as f32),
             (ELECTRIC_LAMP, _) => PartReading::Device(draws(true)),
             (AUTO_DOOR, _) => {
                 let foot = if part.block.is_door_top() { p - IVec3::Y } else { p };
@@ -790,7 +967,7 @@ mod tests {
     /// at a height of its own.
     fn little_grid(p: &mut Power, y: i32) {
         put(p, IVec3::new(0, y, 0), GENERATOR);
-        p.parts.get_mut(&IVec3::new(0, y, 0)).unwrap().strength = 1.0;
+        p.parts.get_mut(&IVec3::new(0, y, 0)).unwrap().makes = 100.0;
         for x in 1..5 {
             put(p, IVec3::new(x, y, 0), floor());
         }
@@ -820,7 +997,7 @@ mod tests {
         p.link(IVec3::new(6, 0, 0), IVec3::new(6, 10, 0));
         assert_eq!(sums(&mut p), [(200.0, 20.0)]);
         // The insulator broken, the wire comes down.
-        assert_eq!(p.note(IVec3::new(6, 10, 0), AIR).len(), 1);
+        assert_eq!(p.note(IVec3::new(6, 10, 0), AIR).0.len(), 1);
         assert_eq!(sums(&mut p), [(100.0, 10.0); 2]);
         // Cut in the middle, the lamp is on its own.
         put(&mut p, IVec3::new(3, 0, 0), AIR);
@@ -855,7 +1032,7 @@ mod tests {
             p.rewire();
             if step % 50 == 0 {
                 let fresh = {
-                    let mut q = Power::load(p.save()).unwrap();
+                    let mut q = Power::load(p.save(), p.holds().into_iter()).unwrap();
                     q.rewire();
                     q
                 };
@@ -874,6 +1051,16 @@ mod tests {
     }
 
     #[test]
+    fn a_wheel_saved_as_a_share_of_its_best_goes_on_in_watts() {
+        let mut p = Power::default();
+        little_grid(&mut p, 0);
+        let mut old = p.save();
+        old.parts.iter_mut().for_each(|p| p.3 *= 0.005);
+        old.in_watts();
+        assert_eq!(Power::load(old, std::iter::empty()).unwrap().parts[&IVec3::ZERO].makes, 50.0);
+    }
+
+    #[test]
     fn a_battery_carries_a_grid_over() {
         let mut p = Power::default();
         little_grid(&mut p, 0);
@@ -884,19 +1071,19 @@ mod tests {
             for _ in 0..(h * TICKS_PER_HOUR) as usize {
                 p.run(id);
             }
-            (p.parts[&IVec3::new(2, 0, 1)].charge, p.grids[&id].now)
+            (p.parts[&IVec3::new(2, 0, 1)].charge as f32, p.grids[&id].now)
         };
         // 90 W over for two hours.
         let (charge, now) = hours(&mut p, 2.0);
         assert!((charge - 180.0).abs() < 1.0 && (now.charging - 90.0).abs() < 0.01, "{charge} {now:?}");
         // The river stops; one lamp has 18 hours of light in there.
-        p.parts.get_mut(&IVec3::ZERO).unwrap().strength = 0.0;
+        p.parts.get_mut(&IVec3::ZERO).unwrap().makes = 0.0;
         let (charge, now) = hours(&mut p, 10.0);
         assert!((charge - 80.0).abs() < 1.0 && now.level == 1.0, "{charge}");
         let (charge, now) = hours(&mut p, 9.0);
         assert_eq!((charge, now.level), (0.0, 0.0));
         // And it never takes more than it holds.
-        p.parts.get_mut(&IVec3::ZERO).unwrap().strength = 1.0;
+        p.parts.get_mut(&IVec3::ZERO).unwrap().makes = 100.0;
         assert_eq!(hours(&mut p, 9.0).0, 600.0);
     }
 

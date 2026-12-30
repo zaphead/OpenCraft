@@ -3,7 +3,7 @@
 
 use glam::IVec3;
 
-use crate::blocks::{GENERATOR, WATER_WHEEL, WATERFALL};
+use crate::blocks::{GENERATOR, WATER_WHEEL, WATERFALL, WINDMILL};
 use crate::block::side_dir;
 use crate::water::Surfaces;
 use crate::world::BlockAccess;
@@ -79,15 +79,15 @@ pub fn strength(water: f32) -> f32 {
     ((water - LEAST) / (FULL - LEAST)).clamp(0.0, 1.0)
 }
 
-/// The wheel that turns a generator, if any does: right beside it, or at the
-/// far end of a straight line of logs.
+/// The wheel or windmill that turns a generator, if any does: right beside
+/// it, or at the far end of a straight line of logs.
 pub fn driving(world: &impl BlockAccess, generator: IVec3) -> Option<IVec3> {
     (0..4)
         .filter_map(|s| {
             let d = side_dir(s);
             let far = (1..=AXLE).find(|i| !world.block(generator + d * *i).is_some_and(|b| b.is_log()))?;
             let p = generator + d * far;
-            (world.block(p) == Some(WATER_WHEEL) && axis(world, p) == d.abs()).then_some((far, p))
+            (matches!(world.block(p), Some(WATER_WHEEL | WINDMILL)) && axis(world, p) == d.abs()).then_some((far, p))
         })
         .min_by_key(|w| w.0)
         .map(|w| w.1)

@@ -159,7 +159,7 @@ impl InvScreen {
         let u = |v: f32| v * s;
         let ph = match self.kind {
             ScreenKind::Creative => 18.0 + PALETTE_ROWS as f32 * SLOT + 8.0 + SLOT + 7.0,
-            ScreenKind::Hold(_, RideKind::Cannon) => 167.0 + TALLER,
+            ScreenKind::Hold(_, RideKind::Cannon | RideKind::ElectricCannon) => 167.0 + TALLER,
             _ => 167.0,
         };
         let panel = Rect::new(((w - u(PANEL_W)) / 2.0).round(), ((h - u(ph)) / 2.0).round(), u(PANEL_W), u(ph));
@@ -230,13 +230,17 @@ impl InvScreen {
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), if electric { "Electric Furnace" } else { "Furnace" })
             }
-            ScreenKind::Hold(_, kind @ (RideKind::Cannon | RideKind::Bag)) => {
-                let (first, down) = if kind == RideKind::Cannon { (CARGO, TALLER) } else { (0, 0.0) };
-                if kind == RideKind::Cannon {
-                    targets.push((Target::Slot(SlotRef::Chest(POWDER as u8)), slot_rect(7.0, 17.0)));
-                    targets.push((Target::Slot(SlotRef::Chest(BAG as u8)), slot_rect(79.0, 17.0)));
-                    notes.push((px + u(29.0), py + u(22.0), "Powder"));
-                    notes.push((px + u(101.0), py + u(22.0), "Bag"));
+            ScreenKind::Hold(_, kind @ (RideKind::Cannon | RideKind::ElectricCannon | RideKind::Bag)) => {
+                let (first, down) = if kind.is_cannon() { (CARGO, TALLER) } else { (0, 0.0) };
+                if kind.is_cannon() {
+                    // An electric one takes no powder.
+                    let bag = if kind == RideKind::Cannon { 79.0 } else { 7.0 };
+                    if kind == RideKind::Cannon {
+                        targets.push((Target::Slot(SlotRef::Chest(POWDER as u8)), slot_rect(7.0, 17.0)));
+                        notes.push((px + u(29.0), py + u(22.0), "Powder"));
+                    }
+                    targets.push((Target::Slot(SlotRef::Chest(BAG as u8)), slot_rect(bag, 17.0)));
+                    notes.push((px + u(bag + 22.0), py + u(22.0), "Bag"));
                     notes.push((px + u(8.0), py + u(39.0), "Goes in the bag"));
                 }
                 for i in 0..CHEST {

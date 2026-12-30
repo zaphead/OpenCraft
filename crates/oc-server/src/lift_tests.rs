@@ -25,7 +25,7 @@ fn wire() -> BlockId {
 /// and then a landing in another floor, or with that left out. The player
 /// stands at the top, beside the hole. Batteries line the way to the winch:
 /// each gives 200 W.
-fn lift(g: &mut Game, deep: i32, batteries: usize) -> IVec3 {
+pub(crate) fn lift(g: &mut Game, deep: i32, batteries: usize) -> IVec3 {
     // Where no island is overhead.
     let land = g.s.world.generator();
     let islands = land.islands();
@@ -62,7 +62,7 @@ fn lift(g: &mut Game, deep: i32, batteries: usize) -> IVec3 {
 }
 
 /// Hangs a platform and puts cable in, by hand.
-fn hang(g: &mut Game, winch: IVec3, cable: u8) -> u64 {
+pub(crate) fn hang(g: &mut Game, winch: IVec3, cable: u8) -> u64 {
     g.hold("lift_platform", 1);
     g.place(winch, IVec3::X, 0);
     g.tick(2);
@@ -80,7 +80,7 @@ fn body(g: &Game, id: u64) -> (f64, f64, bool) {
     (r.body.pos.y, r.body.vel.y, r.lift().unwrap().to.is_some())
 }
 
-fn stand(g: &mut Game, ci: usize, id: u64, dx: f64, dz: f64) {
+pub(crate) fn stand(g: &mut Game, ci: usize, id: u64, dx: f64, dz: f64) {
     let at = g.s.rides[&id].body.pos + DVec3::new(dx, FLOOR, dz);
     g.s.teleport(ci, at);
 }
@@ -95,7 +95,7 @@ fn said(news: &[ServerMsg]) -> Vec<&str> {
 
 /// Ticks till it stands still again, checking on the way that nothing jolts.
 /// Returns the seconds it was under way, and what was heard.
-fn ride(g: &mut Game, id: u64) -> (f64, Vec<ServerMsg>) {
+pub(crate) fn ride(g: &mut Game, id: u64) -> (f64, Vec<ServerMsg>) {
     let (mut news, mut ticks) = (Vec::new(), 0);
     let mut before = body(g, id);
     for _ in 0..6000 {
@@ -143,7 +143,7 @@ fn a_thousand_blocks_take_34_seconds_with_everybody_aboard() {
     let thing = *g.s.items.map.iter().find(|(_, e)| e.stack.item == item("egg")).expect("an egg").0;
     let rest = [g.s.animals[&cow].body.pos, g.s.items.map[&thing].body.pos, g.s.bags.values().next().unwrap().pos, g.s.rides[&cargo].body.pos];
     assert!(rest.iter().all(|p| (p.y - top.y - FLOOR).abs() < 1e-3), "all of it lies on the platform: {rest:?} {top}");
-    let used = g.s.sim.power.parts.values().map(|p| p.charge).sum::<f32>();
+    let used = g.s.sim.power.parts.values().map(|p| p.charge as f32).sum::<f32>();
 
     g.s.send_lift(0, id);
     let mut worst: f64 = 0.0;
@@ -182,7 +182,7 @@ fn a_thousand_blocks_take_34_seconds_with_everybody_aboard() {
     assert!((33.0..35.0).contains(&secs), "it took {secs} seconds");
     assert!(worst < 1e-6, "something slipped by {worst}");
     // A kilowatt for as long as that: an hour is 50 seconds.
-    let used = used - g.s.sim.power.parts.values().map(|p| p.charge).sum::<f32>();
+    let used = used - g.s.sim.power.parts.values().map(|p| p.charge as f32).sum::<f32>();
     assert!((used - 1000.0 * secs as f32 / 50.0).abs() < 30.0, "it used {used} Wh");
     // They stand on the ground floor, on their own feet, and can walk off.
     let y = winch.y as f64 - 1004.0;
@@ -228,7 +228,7 @@ fn at_half_power_it_takes_a_minute_and_with_none_it_holds() {
     assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Lift { level, .. }) if (*level - 0.5).abs() < 0.01)));
 
     // Halfway up again, the batteries run out.
-    let full = |g: &mut Game, wh: f32| g.s.sim.power.parts.values_mut().filter(|p| p.block.family() == SMALL_BATTERY).for_each(|p| p.charge = wh);
+    let full = |g: &mut Game, wh: f64| g.s.sim.power.parts.values_mut().filter(|p| p.block.family() == SMALL_BATTERY).for_each(|p| p.charge = wh);
     full(&mut g, 600.0);
     g.s.send_lift(0, id);
     while body(&g, id).0 < winch.y as f64 - 500.0 {
@@ -424,7 +424,7 @@ fn an_electric_furnace_makes_steel_with_no_fire() {
     g.s.set_blocks(&[(stove, ELECTRIC_FURNACE), (stove + IVec3::X, wire()), (battery, SMALL_BATTERY)]);
     g.tick(2);
     let put = |g: &mut Game, name: &str, wh: f32| {
-        g.s.sim.power.parts.get_mut(&battery).unwrap().charge = wh;
+        g.s.sim.power.parts.get_mut(&battery).unwrap().charge = wh as f64;
         g.act(InvAction::Open(Window::ElectricFurnace(stove)));
         assert_eq!(g.s.clients[0].inv.window, Window::ElectricFurnace(stove));
         g.hold(name, 9);

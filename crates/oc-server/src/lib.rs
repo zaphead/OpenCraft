@@ -26,6 +26,8 @@ mod cannon_tests;
 #[cfg(test)]
 mod power_tests;
 #[cfg(test)]
+mod big_power_tests;
+#[cfg(test)]
 mod land_tests;
 #[cfg(test)]
 mod play_tests;

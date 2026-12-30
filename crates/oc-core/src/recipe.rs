@@ -77,7 +77,11 @@ static RECIPES: &[RecipeDef] = &[
     shapeless(&["glass", "stick"], "insulator", 4),
     shaped(&["PSP", "SLS", "PSP"], &[('P', "#planks"), ('S', "stick"), ('L', "#log")], "water_wheel", 1),
     shaped(&["IWI", "WCW", "IWI"], &[('I', "iron"), ('W', "wire"), ('C', "copper")], "generator", 1),
+    shaped(&["CSC", "SLS", "CSC"], &[('C', "cloth"), ('S', "stick"), ('L', "#log")], "windmill", 1),
+    shaped(&["GGG", "QQQ", "WCW"], &[('G', "glass"), ('Q', "sky_quartz"), ('W', "wire"), ('C', "copper")], "solar_panel", 1),
+    shaped(&["SCS", "EGE", "SCS"], &[('S', "steel"), ('C', "copper"), ('E', "emberstone"), ('G', "generator")], "emberstone_generator", 1),
     shaped(&["WIW", "CSC", "CIC"], &[('W', "wire"), ('I', "iron"), ('C', "copper"), ('S', "sulfur")], "small_battery", 1),
+    shaped(&["RSR", "BEB", "RSR"], &[('R', "resin"), ('S', "steel"), ('B', "small_battery"), ('E', "emberstone")], "big_battery", 1),
     shapeless(&["glass", "wire", "copper"], "electric_lamp", 2),
     shapeless(&["stick", "wire", "copper"], "switch", 1),
     shapeless(&["switch", "iron", "glass"], "timer", 1),
@@ -86,6 +90,11 @@ static RECIPES: &[RecipeDef] = &[
     shaped(&["III"], &[('I', "copper")], "pipe", 6),
     shaped(&["IPI", "WCW", "IPI"], &[('I', "iron"), ('P', "pipe"), ('W', "wire"), ('C', "copper")], "pump", 1),
     shaped(&["SCS", "WFW", "SCS"], &[('S', "steel"), ('C', "copper"), ('W', "wire"), ('F', "furnace")], "electric_furnace", 1),
+    shaped(&["I I", "WCW", "III"], &[('I', "iron"), ('W', "wire"), ('C', "copper")], "tool_charger", 1),
+    // A motor is a generator the other way round.
+    shaped(&["SSG", "  B"], &[('S', "steel"), ('G', "generator"), ('B', "small_battery")], "drill", 1),
+    shaped(&["SSG", "S B"], &[('S', "steel"), ('G', "generator"), ('B', "small_battery")], "saw", 1),
+    shaped(&["CCC", "WKW", " B "], &[('C', "copper"), ('W', "wire"), ('K', "cannon"), ('B', "small_battery")], "electric_cannon", 1),
     // The lift.
     shaped(&["HFH", "SGS", "HCH"], &[('H', "hardwood_log"), ('F', "floatstone"), ('S', "steel"), ('G', "generator"), ('C', "copper")], "lift_winch", 1),
     shaped(&["S S", "HHH", "HHH"], &[('S', "steel"), ('H', "hardwood_planks")], "lift_platform", 1),
@@ -380,7 +389,7 @@ mod tests {
             let easy = !b.def().needs_tool;
             have.extend(crate::item::drop_for(b, None).filter(|_| easy && !matches!(b.def().name, "wool" | "tilled_soil")));
         }
-        for n in ["cobblestone", "raw_iron", "raw_copper", "sulfur", "leather", "wool", "wheat", "flint", "floatstone", "resin"] {
+        for n in ["cobblestone", "raw_iron", "raw_copper", "sulfur", "leather", "wool", "wheat", "flint", "floatstone", "resin", "emberstone", "sky_quartz"] {
             have.push(ItemId::by_name(n).unwrap());
         }
         for i in have.clone() {

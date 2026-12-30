@@ -106,6 +106,25 @@ pub enum ToolKind {
     Shears,
     /// Strikes a light rather than digging anything.
     Lighter,
+    /// These two work as long as they have a charge.
+    Drill,
+    Saw,
+}
+
+impl ToolKind {
+    /// Whether it's good for what's dug with a `wanted`.
+    pub fn digs(self, wanted: ToolKind) -> bool {
+        match self {
+            ToolKind::Drill => matches!(wanted, ToolKind::Pickaxe | ToolKind::Shovel),
+            ToolKind::Saw => wanted == ToolKind::Axe,
+            _ => self == wanted,
+        }
+    }
+
+    /// Whether it runs flat instead of wearing out.
+    pub fn is_charged(self) -> bool {
+        matches!(self, ToolKind::Drill | ToolKind::Saw)
+    }
 }
 
 /// How far down a light that burns up its fuel is.
@@ -515,7 +534,7 @@ const GAUGES: [&str; 5] = ["battery_0", "battery_1", "battery_2", "battery_3", "
 
 /// Electric parts have too many forms to list one by one. Each is a run of
 /// ids after those of the heaps: its name, how many, and which is which.
-const RUNS: [(&str, usize); 9] = [
+const RUNS: [(&str, usize); 12] = [
     // By the faces it's on.
     ("wire", 63),
     // By face, and then by brightness, whether they're on, and hours.
@@ -530,7 +549,14 @@ const RUNS: [(&str, usize); 9] = [
     ("small_battery", 4 * 5),
     // By side, and whether it's at work.
     ("electric_furnace", 4 * 2),
+    ("big_battery", 4 * 5),
+    ("emberstone_generator", 4 * 2),
+    // By side, and what's in it: nothing, a drill, a full one, or a saw, or a
+    // full one of those.
+    ("tool_charger", 4 * 5),
 ];
+const BIG_GAUGES: [&str; 5] = ["big_battery_0", "big_battery_1", "big_battery_2", "big_battery_3", "big_battery_4"];
+const CHARGERS: [&str; 3] = ["tool_charger", "tool_charger_busy", "tool_charger_full"];
 
 const fn run_form(run: usize, v: u8) -> BlockDef {
     let (face, on) = (v % 6, v / 6 % 2);
@@ -547,6 +573,16 @@ const fn run_form(run: usize, v: u8) -> BlockDef {
         5 => fitting(if on == 1 { "sensor_on" } else { "sensor" }, face, &SENSOR_BOXES),
         6 => shaped(if v < 8 { "auto_door_lower" } else { "auto_door_upper" }, &LEAF_BOXES[v as usize % 2][v as usize / 2 % 4]).mined(2.0, PICK, false),
         7 => cube(faces("battery_top", "battery_top", "battery_side").front(v % 4, GAUGES[v as usize / 4])).mined(2.0, PICK, false),
+        9 => cube(faces("big_battery_top", "big_battery_top", "big_battery_side").front(v % 4, BIG_GAUGES[v as usize / 4])).mined(3.0, PICK, false),
+        10 => {
+            let b = cube(faces("ember_generator_top", "ember_generator_top", "ember_generator_side").front(v % 4, if v < 4 { "ember_generator" } else { "ember_generator_lit" }));
+            b.mined(3.0, PICK, false).glows(if v < 4 { [0; 3] } else { [11, 6, 2] })
+        }
+        11 => {
+            let front = CHARGERS[if v < 4 { 0 } else { 2 - v as usize / 4 % 2 }];
+            let textures = faces("tool_charger_top", "electric_furnace_side", "tool_charger_side").front(v % 4, front);
+            BlockDef { textures, ..shaped("tool_charger_side", &CHARGER_BOXES[v as usize % 4 / 2]) }.mined(2.0, PICK, false)
+        }
         _ => {
             let b = cube(faces("electric_furnace_top", "electric_furnace_top", "electric_furnace_side").front(v % 4, if v < 4 { "electric_furnace" } else { "electric_furnace_lit" }));
             b.mined(2.0, PICK, false).glows(if v < 4 { [0; 3] } else { [10, 7, 4] })
@@ -567,8 +603,8 @@ const fn run_start(run: usize) -> usize {
 const RUN_FORMS: usize = run_start(RUNS.len());
 
 /// "wire" for the first of a run, then "wire_01" and so on.
-static RUN_NAMES: [([u8; 20], usize); RUN_FORMS] = {
-    let mut out = [([0; 20], 0); RUN_FORMS];
+static RUN_NAMES: [([u8; 24], usize); RUN_FORMS] = {
+    let mut out = [([0; 24], 0); RUN_FORMS];
     let (mut run, mut i) = (0, 0);
     while run < RUNS.len() {
         let name = RUNS[run].0.as_bytes();
@@ -627,6 +663,9 @@ mod runs {
     pub const AUTO_DOOR: BlockId = run_id(6);
     pub const SMALL_BATTERY: BlockId = run_id(7);
     pub const ELECTRIC_FURNACE: BlockId = run_id(8);
+    pub const BIG_BATTERY: BlockId = run_id(9);
+    pub const EMBERSTONE_GENERATOR: BlockId = run_id(10);
+    pub const TOOL_CHARGER: BlockId = run_id(11);
 }
 
 /// Defines the table and a constant per block, numbered in order.
@@ -903,6 +942,9 @@ registry! {
     BELLOWS_DOWN_S = "bellows_down_s", bellows_of("bellows_down", &BELLOWS_BOXES[6]).mined(1.5, AXE, false).variant(6);
     BELLOWS_DOWN_N = "bellows_down_n", bellows_of("bellows_down", &BELLOWS_BOXES[7]).mined(1.5, AXE, false).variant(7);
     WATER_WHEEL = "water_wheel", shaped("water_wheel", &WHEEL_BOXES).no_body().mined(1.0, AXE, false);
+    /// The hub of one; its sails are far bigger than it is.
+    WINDMILL = "windmill", shaped("windmill", &MILL_BOXES).no_body().mined(1.0, AXE, false);
+    SOLAR_PANEL = "solar_panel", BlockDef { textures: faces("solar_panel", "solar_panel_side", "solar_panel_side"), ..shaped("solar_panel", &PANEL_BOXES) }.mined(1.0, PICK, false);
     /// Turned by the axle that runs into it. The other electric parts are in
     /// [`RUNS`].
     GENERATOR = "generator", cube(faces("generator_top", "generator_top", "generator")).mined(2.0, PICK, false);
@@ -1171,6 +1213,15 @@ const fn bellows(top: u8) -> [SubBox; 5] {
 const UP: [[SubBox; 5]; 4] = four(bellows(11));
 const DOWN: [[SubBox; 5]; 4] = four(bellows(5));
 static BELLOWS_BOXES: [[SubBox; 5]; 8] = [UP[0], UP[1], UP[2], UP[3], DOWN[0], DOWN[1], DOWN[2], DOWN[3]];
+/// A boss, and the roots of four sails.
+static MILL_BOXES: [SubBox; 4] = [([4, 4, 4], [12, 12, 12]), ([6, 0, 6], [10, 16, 10]), ([6, 6, 0], [10, 10, 16]), ([0, 6, 6], [16, 10, 10])];
+/// Two rails to join it to wire on any side, a post, and the panel.
+static PANEL_BOXES: [SubBox; 4] = [([0, 0, 7], [16, 2, 9]), ([7, 0, 0], [9, 2, 16]), ([6, 2, 6], [10, 10, 10]), ([0, 10, 0], [16, 13, 16])];
+/// A low case, with two rests on it for a tool to lie across.
+static CHARGER_BOXES: [[SubBox; 3]; 2] = [
+    [([0, 0, 0], [16, 9, 16]), ([5, 9, 2], [11, 12, 4]), ([5, 9, 12], [11, 12, 14])],
+    [([0, 0, 0], [16, 9, 16]), ([2, 9, 5], [4, 12, 11]), ([12, 9, 5], [14, 12, 11])],
+];
 static WHEEL_BOXES: [SubBox; 8] = [
     ([5, 5, 5], [11, 11, 11]),
     ([7, 0, 0], [9, 16, 3]),
@@ -1341,7 +1392,27 @@ impl BlockId {
 
     /// How much a battery's gauge shows, 0..=1.
     pub fn gauge(self) -> f32 {
-        if self.family() == blocks::SMALL_BATTERY { (self.def().variant / 4) as f32 / 4.0 } else { 0.0 }
+        if matches!(self.family(), blocks::SMALL_BATTERY | blocks::BIG_BATTERY) { (self.def().variant / 4) as f32 / 4.0 } else { 0.0 }
+    }
+
+    /// A generator that burns something, at it or not.
+    pub fn at_work(self, busy: bool) -> BlockId {
+        self.with_variant(self.def().variant % 4 + busy as u8 * 4)
+    }
+
+    /// A charger with this in it, and whether that's full.
+    pub fn with_tool(self, tool: Option<(ToolKind, bool)>) -> BlockId {
+        let holds = tool.map_or(0, |(k, full)| if k == ToolKind::Saw { 3 } else { 1 } + full as u8);
+        self.with_variant(self.def().variant % 4 + holds * 4)
+    }
+
+    /// What lies on a charger.
+    pub fn charging(self) -> Option<ToolKind> {
+        match (self.family() == blocks::TOOL_CHARGER, self.def().variant / 4) {
+            (false, _) | (_, 0) => None,
+            (_, 1 | 2) => Some(ToolKind::Drill),
+            _ => Some(ToolKind::Saw),
+        }
     }
 
     // --- lights that burn down -----------------------------------------------
@@ -1566,7 +1637,7 @@ impl BlockId {
             blocks::CHEST | blocks::FURNACE | blocks::DOOR | blocks::JACK_LANTERN => Some(self.with_variant(opposite(look))),
             blocks::BELLOWS => Some(self.with_variant(look)),
             blocks::GATE | blocks::ROPE_BRIDGE | blocks::AUTO_DOOR => Some(self.with_variant(look / 2)),
-            blocks::SMALL_BATTERY | blocks::ELECTRIC_FURNACE => Some(self.with_variant(opposite(look))),
+            blocks::SMALL_BATTERY | blocks::BIG_BATTERY | blocks::ELECTRIC_FURNACE | blocks::EMBERSTONE_GENERATOR | blocks::TOOL_CHARGER => Some(self.with_variant(opposite(look))),
             blocks::WIRE => Some(BlockId::wire(1 << face_of(-normal)?)),
             _ if self.fixed_to().is_some() => Some(self.with_variant(face_of(-normal)?)),
             _ if self.is_stairs() => Some(self.with_variant(look)),
@@ -1880,6 +1951,13 @@ mod tests {
         assert!((0..8).all(|s| light(s) < light(s + 1)) && light(0) == 0 && light(8) == 15);
         let b = SMALL_BATTERY.with_variant(2);
         assert_eq!([0.0, 0.1, 0.5, 1.0].map(|c| b.with_charge(c).def().variant), [2, 6, 10, 18]);
+        let c = TOOL_CHARGER.with_variant(1);
+        for tool in [None, Some((ToolKind::Drill, false)), Some((ToolKind::Drill, true)), Some((ToolKind::Saw, false)), Some((ToolKind::Saw, true))] {
+            let with = c.with_tool(tool);
+            assert_eq!((with.charging(), with.def().variant % 4, with.with_tool(None)), (tool.map(|t| t.0), 1, c));
+            let front = with.def().textures.face();
+            assert_eq!(front, tool.map_or("tool_charger", |t| if t.1 { "tool_charger_full" } else { "tool_charger_busy" }));
+        }
         assert!(INSULATOR.with_variant(3).is_supported(|d| if d == IVec3::NEG_Y { FENCE } else { AIR }));
     }
 

@@ -8,6 +8,7 @@ use glam::{DVec3, IVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::item::ItemId;
+use crate::power::rating;
 
 /// What pulls on something fired. It's gentler than on somebody jumping, or
 /// a shot up to the islands would be over in a blink.
@@ -151,6 +152,16 @@ impl Path {
         }
         None
     }
+}
+
+/// Watt-hours an electric cannon holds, and what a shot takes of them: all of
+/// it at the highest charge, and an even part of that for each below.
+pub fn holds() -> f32 {
+    rating("electric_cannon").map_or(0.0, |r| r.capacity)
+}
+
+pub fn takes_charge(charge: u8) -> f32 {
+    holds() * charge as f32 / CHARGES as f32
 }
 
 /// How far a crank goes in a tick, held for so many: a tap is one notch, and
