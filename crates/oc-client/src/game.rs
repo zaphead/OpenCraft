@@ -37,7 +37,7 @@ use crate::body::{self, Animator, Held};
 use crate::camera::{self, CameraMode, CameraRig};
 use crate::render::{Camera, FrameInput, HeldLight, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
 use crate::fx::{DroppedItems, Flames, ItemArt, Particles, push_crack};
-use crate::far::FarWatch;
+use crate::far::{FarChunk, FarNews, FarWatch};
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
 use crate::creatures::Creatures;
@@ -48,6 +48,8 @@ use crate::vitals_hud::Condition;
 pub trait MeshSink {
     fn upload_mesh(&mut self, pos: ChunkPos, mesh: &MeshData);
     fn remove_mesh(&mut self, pos: ChunkPos);
+    fn upload_far(&mut self, chunk: FarChunk, mesh: &MeshData);
+    fn remove_far(&mut self, chunk: FarChunk);
 }
 
 impl MeshSink for Renderer {
@@ -56,6 +58,12 @@ impl MeshSink for Renderer {
     }
     fn remove_mesh(&mut self, pos: ChunkPos) {
         Renderer::remove_mesh(self, pos);
+    }
+    fn upload_far(&mut self, chunk: FarChunk, mesh: &MeshData) {
+        Renderer::upload_far(self, chunk, mesh);
+    }
+    fn remove_far(&mut self, chunk: FarChunk) {
+        Renderer::remove_far(self, chunk);
     }
 }
 
@@ -200,6 +208,9 @@ pub struct Game {
     step_lag: f64,
     /// The land beyond the loaded chunks.
     far: Option<FarWatch>,
+    /// How much of the view has been meshed, for far land to stand in for the
+    /// rest.
+    ready: Ready,
     last_break: Option<Instant>,
     last_place: Option<Instant>,
     /// The last go with a bucket the server hasn't answered, and whether it
@@ -301,6 +312,7 @@ impl Game {
             ambience: Default::default(),
             step_lag: 0.0,
             far: None,
+            ready: Ready::default(),
             last_break: None,
             last_place: None,
             pending_bucket: None,
@@ -631,7 +643,11 @@ impl Game {
         }
         self.step_lag *= (-dt as f64 * 13.0).exp();
         if let Some(far) = &mut self.far {
-            far.update(self.state.pos);
+            far.update(self.state.pos, reach_of(self.view), |news| match news {
+                FarNews::Made(c, mesh) => renderer.upload_far(c, &mesh),
+                FarNews::Gone(c) => renderer.remove_far(c),
+                FarNews::Land(_) => {}
+            });
         }
         let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
         if let Some(land) = land.filter(|_| !self.state.is_spectator()) {
@@ -649,6 +665,7 @@ impl Game {
             }
         }
         self.schedule_meshes(renderer);
+        self.ready.update(dt, self.view, self.player_chunk());
         let now = Instant::now();
         while self.toasts.front().is_some_and(|(_, t)| now - *t > TOAST_TIME) {
             self.toasts.pop_front();
@@ -801,7 +818,7 @@ impl Game {
         }
         FrameInput {
             far: self.far.as_ref().and_then(|f| f.land()).map(|l| &**l),
-            loaded: Vec3::new((self.view.horizontal as f32 - 1.0) * 32.0, (self.view.vertical as f32 - 0.5) * 32.0, 0.0),
+            loaded: self.ready.reach(self.view),
             camera: cam,
             sky,
             selection: if self.state.is_spectator() || self.hud_hidden {
@@ -852,7 +869,7 @@ impl Game {
             };
             match msg {
                 ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time } => {
-                    self.far = Some(FarWatch::new(seed));
+                    self.far = Some(FarWatch::new(seed, self.workers.table()));
                     self.my_id = player;
                     self.joined = true;
                     self.state = state;
@@ -974,6 +991,7 @@ impl Game {
             return;
         }
         renderer.remove_mesh(pos);
+        self.ready.meshed.remove(&pos);
         self.waters.look(IVec2::new(pos.0.x, pos.0.z));
         self.moving.forget(pos);
         self.flames.forget(pos);
@@ -1018,6 +1036,7 @@ impl Game {
                     self.meshing.remove(&pos);
                     self.mesh_micros = self.mesh_micros * 0.95 + micros as f32 * 0.05;
                     if self.world.has_chunk(pos) {
+                        self.ready.meshed.insert(pos);
                         renderer.upload_mesh(pos, &mesh);
                         self.flames.set(pos, &mesh.emitters);
                         let base = pos.origin();
@@ -1542,6 +1561,7 @@ impl Game {
         }
         for pos in empty {
             self.dirty.remove(&pos);
+            self.ready.meshed.insert(pos);
             renderer.remove_mesh(pos);
         }
         candidates.sort_unstable_by_key(|c| (c.0, c.1));
@@ -1827,7 +1847,7 @@ impl Game {
             self.weather.rain,
             self.weather.wind,
             self.creatures.len(),
-            self.far.as_ref().and_then(|f| f.land()).map_or("not made yet".into(), |l| format!("{:.0}k quads", l.indices.len() as f64 / 6e3))
+            format_args!("{} chunks from {:.0}% of view", self.last_render.far_meshes, self.ready.share * 100.0)
         ));
         if let Some(d) = self.dig {
             lines.push(format!("Mining {:.0}%", d.progress * 100.0));
@@ -1858,6 +1878,58 @@ fn screen_of(b: BlockId, pos: IVec3) -> Option<ScreenKind> {
 
 fn view_of(s: &Settings) -> ViewDistance {
     ViewDistance { horizontal: s.view_distance, vertical: s.view_vertical }.clamped()
+}
+
+/// Radius and half height of what a view surely takes in, wherever in its
+/// chunk you are.
+fn reach_of(view: ViewDistance) -> (f32, f32) {
+    ((view.horizontal as f32 - 1.0) * 32.0, (view.vertical as f32 - 0.5) * 32.0)
+}
+
+/// Keeps track of how far out everything around you has been meshed.
+#[derive(Default)]
+struct Ready {
+    meshed: FxHashSet<ChunkPos>,
+    /// The chunks in view as offsets, those that hold the reach back soonest
+    /// first, each with the share of it that's left without that chunk.
+    order: Vec<(f32, IVec3)>,
+    of: Option<(ViewDistance, ChunkPos)>,
+    /// How many of those are there.
+    done: usize,
+    /// The share of the view that's drawn. It grows gently and shrinks at once.
+    share: f32,
+}
+
+impl Ready {
+    /// Below this share it's better to see things appear than nothing: far
+    /// land doesn't go any further in (`far::INNER`).
+    const LEAST: f32 = crate::far::INNER + 0.05;
+
+    fn update(&mut self, dt: f32, view: ViewDistance, center: ChunkPos) {
+        if self.of.is_none_or(|(v, _)| v != view) {
+            let (across, up) = reach_of(view);
+            let share = |d: IVec3| {
+                let flat = Vec3::new(d.x as f32, 0.0, d.z as f32).abs() - Vec3::new(1.0, 0.0, 1.0);
+                (flat.max(Vec3::ZERO).length() * 32.0 / across).max((d.y.abs() as f32 - 1.0) * 32.0 / up)
+            };
+            self.order = view.positions_by_distance(ChunkPos::default()).into_iter().map(|p| (share(p.0), p.0)).filter(|(s, _)| *s < 1.0).collect();
+            self.order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        if self.of != Some((view, center)) {
+            self.of = Some((view, center));
+            self.done = 0;
+        }
+        while self.order.get(self.done).is_some_and(|(_, d)| self.meshed.contains(&center.offset(*d))) {
+            self.done += 1;
+        }
+        let there = self.order.get(self.done).map_or(1.0, |(s, _)| *s).max(Self::LEAST);
+        self.share = (self.share.max(Self::LEAST) + dt * 0.8).min(there);
+    }
+
+    fn reach(&self, view: ViewDistance) -> (f32, f32) {
+        let (across, up) = reach_of(view);
+        (across * self.share, up * self.share)
+    }
 }
 
 /// Sky colours, sun and fog for a time of day (0 = sunrise, 0.25 = noon) and
@@ -1931,6 +2003,8 @@ mod tests {
     impl MeshSink for NullSink {
         fn upload_mesh(&mut self, _: ChunkPos, _: &MeshData) {}
         fn remove_mesh(&mut self, _: ChunkPos) {}
+        fn upload_far(&mut self, _: FarChunk, _: &MeshData) {}
+        fn remove_far(&mut self, _: FarChunk) {}
     }
 
     struct Harness {

@@ -142,6 +142,9 @@ fn light_on(frag: vec2<f32>, rel: vec3<f32>, light: vec4<f32>) -> Lit {
 
 @fragment
 fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
+    if dissolved(in.clip.xy, in.rel, 1.0) {
+        discard;
+    }
     let dist = length(in.rel);
     let up = normalize(vec3<f32>(-in.lean.x, 1.0, -in.lean.y));
     let l = light_on(in.clip.xy, in.rel, in.light);
@@ -206,6 +209,9 @@ fn vs_curtain(
 
 @fragment
 fn fs_curtain(in: CurtainOut) -> @location(0) vec4<f32> {
+    if dissolved(in.clip.xy, in.rel, 1.0) {
+        discard;
+    }
     let q = floor(in.st * 16.0) / 16.0;
     // Neither end is cut off straight.
     let ragged = cell_noise(vec2<f32>(q.x * 2.0, 3.0)) * 1.4;

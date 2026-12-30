@@ -206,7 +206,7 @@ What is in the game today:
   underneath, with coal and a little iron.
 - **Beyond**: islands without end, from a few blocks across to bigger than
   home. Iron gets richer further out. Rope bridges reach the near ones, and a
-  glider the rest. Land out to 1,500 blocks is drawn as a simple far mesh.
+  glider the rest. Land shows out to 1,500 blocks, where the haze takes it.
 - **Eight kinds of country**, each at its own height, and every kind is next to
   home. Four natural ones besides the meadow: Wildwood (old forest cut by
   gorges, low down), Amberwood (autumn woods on giant steps), Red Mesa
@@ -384,6 +384,11 @@ is a new `Connection` impl, not a redesign.
 - Rendering uses reverse-Z with an infinite far plane and camera-relative
   coordinates (f64 world positions, so there is no precision loss far from
   the origin). Culling is per chunk (frustum) and per face direction.
+- Land beyond the loaded chunks is drawn as chunks too, of cells 1, 2, 4 and
+  then 8 blocks a side the further off it is. They come from the same terrain
+  generator, mesher and shaders, so textures, light and shadows carry on.
+  Neighbouring sizes dissolve into each other. A few background threads make
+  only what's new as you travel (`far.rs`).
 
 ## Performance (M1 Pro, release)
 

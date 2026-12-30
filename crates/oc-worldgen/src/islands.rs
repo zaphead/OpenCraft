@@ -25,6 +25,7 @@ use crate::{builders, hash3};
 
 mod deep;
 mod shape;
+pub mod sketch;
 
 use deep::Hall;
 use shape::{Form, Gaps, NO_GAPS, Side, Zone};
@@ -1534,33 +1535,6 @@ impl Islands {
         })
     }
 
-    /// What stands on an island, as boxes to be seen from far off: the middle
-    /// of each, half its size, and what it's made of.
-    pub fn skyline(&self, isle: &Arc<Isle>) -> Vec<(DVec3, DVec3, BlockId)> {
-        let isles = std::slice::from_ref(isle);
-        let cells = |size: i32| {
-            let reach = isle.radius * 1.36;
-            let of = |v: f64| (v / size as f64).floor() as i32;
-            let (x, z) = (of(isle.center.x - reach)..=of(isle.center.x + reach), of(isle.center.y - reach)..=of(isle.center.y + reach));
-            z.flat_map(move |cz| x.clone().map(move |cx| (cx, cz)))
-        };
-        let mut out: Vec<_> = cells(GIANT_CELL).filter_map(|(cx, cz)| self.giant_at(isles, cx, cz)).flat_map(|g| g.sketch()).collect();
-        out.extend(cells(TREE_CELL).filter_map(|(cx, cz)| self.tree_at(isles, cx, cz)).map(|t| {
-            let (r, half, leaf) = match t.kind {
-                TreeKind::GreatOak => (4.2, 2.8, LEAVES),
-                TreeKind::Blossom => (3.2, 1.6, BLOSSOM_LEAVES),
-                TreeKind::Hardwood => (2.8, 3.2, HARDWOOD_LEAVES),
-                TreeKind::Fir => (1.9, 4.5, NEEDLES),
-                TreeKind::SnowFir => (1.9, 4.5, SNOWY_NEEDLES),
-                TreeKind::Amber => (2.6, 2.6, t.autumn()),
-                TreeKind::Oak | TreeKind::Pale | TreeKind::Fruit => (2.4, 2.2, LEAVES),
-            };
-            let up = if matches!(t.kind, TreeKind::Fir | TreeKind::SnowFir) { t.height as f64 * 0.75 } else { t.height as f64 };
-            (t.root.as_dvec3() + DVec3::new(0.5, 1.0 + up, 0.5), DVec3::new(r, half, r), leaf)
-        }));
-        out
-    }
-
     /// An island's falls: the middle of each, its half width, and the height
     /// it starts from.
     pub fn falls<'a>(&'a self, isle: &'a Isle) -> impl Iterator<Item = (DVec3, f64)> + 'a {
@@ -1617,11 +1591,6 @@ impl Islands {
     /// springs; for tests and measuring.
     pub fn home_lakes(&self) -> Vec<(IVec3, bool)> {
         self.great(0, 0).lakes.iter().map(|l| (whole(l.center, l.level), l.spring)).collect()
-    }
-
-    /// How wooded an island looks from far away, 0 to 1.
-    pub fn greenery(&self, isle: &Isle, x: f64, z: f64) -> f64 {
-        self.wooded(self.zone(isle, DVec2::new(x, z)).kind, x as i32, z as i32)
     }
 
     // -- the stony world -------------------------------------------------------------------

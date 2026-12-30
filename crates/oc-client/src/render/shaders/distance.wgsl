@@ -1,5 +1,4 @@
-// What is too far off to be loaded: other islands with their falls and the
-// stony ground below. And rain.
+// Falls too far off to be loaded, rising air and rain.
 
 @group(0) @binding(1) var block_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var block_sampler: sampler;
@@ -13,45 +12,7 @@ const QUAD = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
 );
 
-// --- far away ---------------------------------------------------------------------
-
-// Real blocks are there instead.
-fn is_loaded(rel: vec3<f32>) -> bool {
-    return length(rel.xz) < g.loaded.x && abs(rel.y) < g.loaded.y;
-}
-
-struct FarOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) rel: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
-};
-
-@vertex
-fn vs_far(@location(0) pos: vec3<f32>, @location(1) normal: vec4<f32>, @location(2) color: vec4<f32>) -> FarOut {
-    var out: FarOut;
-    out.rel = pos + g.far_origin.xyz;
-    out.clip = g.view_proj * vec4<f32>(out.rel, 1.0);
-    out.normal = normal.xyz;
-    out.color = pow(color.rgb, vec3<f32>(2.2));
-    return out;
-}
-
-@fragment
-fn fs_far(in: FarOut) -> @location(0) vec4<f32> {
-    if is_loaded(in.rel) {
-        discard;
-    }
-    let n = normalize(in.normal);
-    // Undersides see only the sky below (`UNDER_LIGHT` where loaded).
-    let open = mix(light_curve(11.0 / 15.0), 1.0, smoothstep(-0.4, 0.1, n.y));
-    let l = g.ambient.rgb * open * ambient_shade(n) + g.light_color.rgb * max(dot(n, g.light_dir.xyz), 0.0);
-    if g.fog.w > 0.5 {
-        return vec4<f32>(fog_color(in.rel), 1.0);
-    }
-    let f = smoothstep(g.fog.x, g.fog.y, length(in.rel));
-    return vec4<f32>(mix(in.color * l, fog_color(in.rel), f), 1.0);
-}
+// --- falls ------------------------------------------------------------------------
 
 struct FallOut {
     @builtin(position) clip: vec4<f32>,
@@ -79,7 +40,7 @@ fn vs_fall(@builtin(vertex_index) vi: u32, @location(0) top: vec3<f32>, @locatio
 
 @fragment
 fn fs_fall(in: FallOut) -> @location(0) vec4<f32> {
-    if is_loaded(in.rel) || g.fog.w > 0.5 {
+    if loaded_edge(in.rel) + ign(floor(in.clip.xy)) < 0.0 || g.fog.w > 0.5 {
         discard;
     }
     let c = shade_fall(in.clip.xyz, in.rel, vec3<f32>(-normalize(in.rel).x, 0.05, -normalize(in.rel).z), Lit(open_light(), 1.0), in.st, 99.0, false);

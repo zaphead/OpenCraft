@@ -578,7 +578,7 @@ impl App {
                     water: None,
                     held_light: None,
                     far: None,
-                    loaded: glam::Vec3::ZERO,
+                    loaded: (0.0, 0.0),
                 };
                 gfx.renderer.render(&frame)?;
             }

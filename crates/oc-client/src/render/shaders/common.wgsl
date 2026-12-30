@@ -54,9 +54,10 @@ struct Globals {
     // x: wind and y: rain, 0..1; z: texture layer of still water, w: of
     // falling water
     weather: vec4<f32>,
-    // x: radius and y: half height of the loaded chunks; z: overcast 0..1
+    // x: radius and y: half height of the loaded chunks; z: overcast 0..1;
+    // w: whether there's far land to take over from them (0/1)
     loaded: vec4<f32>,
-    // The middle of the distant land relative to the camera
+    // Where distant falls and rising air are placed from, relative to the camera
     far_origin: vec4<f32>,
 };
 
@@ -184,6 +185,12 @@ fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+// What haze turns into in some direction: the sky there, so that whatever is
+// lost in it leaves no outline.
+fn haze(rel: vec3<f32>) -> vec3<f32> {
+    return sky_base(normalize(rel));
+}
+
 fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let d = length(rel);
     if d <= g.fog.x && g.fog.w < 0.5 {
@@ -196,7 +203,7 @@ fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
         let tint = mix(vec3<f32>(1.0), vec3<f32>(0.62, 0.9, 1.0), smoothstep(2.0, 24.0, d));
         return mix(c * tint, fog_color(rel), f);
     }
-    return mix(c, fog_color(rel), f);
+    return mix(c, haze(rel), f);
 }
 
 // ---------------------------------------------------------------------------
@@ -497,7 +504,10 @@ fn trace_sky_light(p: vec3<f32>, n: vec3<f32>, d: vec3<f32>) -> f32 {
         return 0.0;
     }
     if r.left {
-        return trace_heights(o, d, r.t, 900.0);
+        // Far land is only about as high as the real ground, so its rays
+        // start clear of that.
+        let clear = max(length(p - g.cam_frac.xyz) - 110.0, 0.0) / 110.0;
+        return trace_heights(o + (n + vec3<f32>(0.0, 1.0, 0.0)) * clear, d, r.t, 900.0);
     }
     return 1.0;
 }
@@ -661,6 +671,44 @@ fn flame_frame(phase: f32) -> u32 {
 // Interleaved gradient noise, for dithering ray-march offsets.
 fn ign(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// ---------------------------------------------------------------------------
+// Handing over from the loaded chunks to far land, and from each size of its
+// cells to the next (see far.rs)
+// ---------------------------------------------------------------------------
+
+// How far off cells of 1, 2 and 4 blocks give way to the next size, and over
+// what share of that distance (`SIZES` and `BLUR` in far.rs).
+const SIZES = vec3<f32>(220.0, 480.0, 960.0);
+const BLUR: f32 = 0.07;
+// Over how many blocks, across and up, the loaded chunks give way.
+const EDGE = vec2<f32>(56.0, 28.0);
+
+// Below -1 where the loaded chunks are all there is, above 0 beyond them.
+fn loaded_edge(rel: vec3<f32>) -> f32 {
+    return max((length(rel.xz) - g.loaded.x) / EDGE.x, (abs(rel.y) - g.loaded.y) / EDGE.y);
+}
+
+// Whether a pixel is left to whatever takes over there. `note` is positive on
+// loaded chunks; on far land its negative holds the size of the cells and, in
+// what's after the point, half of how much is yet to appear. Both sides go by
+// the same noise, and keep a little more than their share so that no gap shows
+// where their surfaces don't quite meet.
+fn dissolved(frag: vec2<f32>, rel: vec3<f32>, note: f32) -> bool {
+    if g.loaded.w < 0.5 {
+        return false;
+    }
+    let n = ign(floor(frag));
+    let edge = loaded_edge(rel) + n;
+    if note >= 0.0 {
+        return edge > 0.05;
+    }
+    let cell = floor(-note);
+    let d = length(rel) / (1.0 + BLUR * (n * 2.0 - 1.0));
+    let nearest = select(select(SIZES.z, SIZES.y, cell < 7.0), SIZES.x, cell < 3.0);
+    let furthest = select(select(SIZES.z, SIZES.y, cell < 3.0), SIZES.x, cell < 1.5);
+    return edge < -0.05 || n < 2.0 * fract(-note) || (cell > 1.5 && d < nearest - cell) || (cell < 7.0 && d > furthest + 2.0 * cell);
 }
 
 // Reconstructs a camera-relative position from a pixel and its depth.
