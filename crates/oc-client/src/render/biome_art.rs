@@ -296,16 +296,29 @@ fn pumpkin_top(x: u32, y: u32) -> Rgba {
     pal(&PUMPKIN, if a < 0.22 { 0.0 } else { 0.35 + a * 0.4 })
 }
 
-fn jack_lantern(x: u32, y: u32) -> Rgba {
+/// `glow`: what shows through the holes.
+fn jack_lantern_with(glow: &[u32; 3], x: u32, y: u32) -> Rgba {
     let rows = [
         "", "", "", "", "   ##      ##", "  ####    ####", "  ####    ####", "", "       ##", "", "  #          #", "  ###  ##  ###", "   ####  ####", "    ########", "",
         "",
     ];
     if picture(&rows, &[(b'#', 0)], x, y)[3] > 0.0 {
-        return pal(&[0xF6B64A, 0xFCD070, 0xFFE79C], value_noise(x, y, 4, 645));
+        return pal(glow, value_noise(x, y, 4, 645));
     }
     let c = pumpkin_side(x, y);
     [c[0] * 0.92, c[1] * 0.92, c[2] * 0.92, 1.0]
+}
+
+fn jack_lantern(x: u32, y: u32) -> Rgba {
+    jack_lantern_with(&[0xF6B64A, 0xFCD070, 0xFFE79C], x, y)
+}
+
+fn jack_lantern_low(x: u32, y: u32) -> Rgba {
+    jack_lantern_with(&[0x9C4E1C, 0xBC6A26, 0xD98A38], x, y)
+}
+
+fn jack_lantern_out(x: u32, y: u32) -> Rgba {
+    jack_lantern_with(&[0x2A170C, 0x351E10, 0x412716], x, y)
 }
 
 pub(super) const GENERATORS: &[(&str, Painter)] = &[
@@ -348,4 +361,6 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("pumpkin_side", pumpkin_side),
     ("pumpkin_top", pumpkin_top),
     ("jack_lantern", jack_lantern),
+    ("jack_lantern_low", jack_lantern_low),
+    ("jack_lantern_out", jack_lantern_out),
 ];

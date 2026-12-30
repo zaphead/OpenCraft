@@ -9,6 +9,7 @@ mod animals;
 mod bodies;
 mod commands;
 mod entities;
+mod fires;
 mod furnace;
 mod growth;
 mod interact;
@@ -31,6 +32,7 @@ mod weather;
 mod works;
 mod world;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -41,7 +43,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
-use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, InvAction, Inventory, ViewDistance, Window};
+use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, InvAction, Inventory, ItemId, ViewDistance, Window};
 use oc_protocol::{
     ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, OldIsle, OldLand, PROTOCOL_VERSION, PlayerId, Role, ServerEndpoint, ServerMsg, Vitals,
     WorldTime, local_pair,
@@ -281,6 +283,8 @@ struct Client {
     mode_before_spectator: GameMode,
     known_entities: FxHashSet<EntityId>,
     vitals: Vitals,
+    /// Everything they've ever held.
+    found: BTreeSet<ItemId>,
     vitals_dirty: bool,
     /// Height the current fall began at.
     fall_from: f64,
@@ -323,6 +327,7 @@ impl Client {
             inventory: Vec::new(),
             selected: 0,
             vitals: [self.vitals.health, self.vitals.food, self.vitals.air],
+            found: self.found.iter().map(|i| i.def().name.to_string()).collect(),
         };
         saved.store_inventory(&inv);
         saved
@@ -611,10 +616,12 @@ impl Server {
             known_bodies: FxHashSet::default(),
             old_looks_left: None,
             shown: Default::default(),
+            found: saved.iter().flat_map(|p| &p.found).filter_map(|n| ItemId::saved(n)).collect(),
         };
         client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
         client.state.wind = (self.sim.sky.now.wind * 255.0) as u8;
         client.send(ServerMsg::Weather(self.sim.sky.now));
+        client.send(ServerMsg::Found(client.found.iter().copied().collect()));
         tracing::info!(player = id, %name, "player joined");
         self.clients.push(client);
         if let Some(s) = &self.shared {
@@ -1020,13 +1027,13 @@ mod tests {
             let spawn = c.welcome.unwrap();
             // Place a block next to the player's head and expect an update + ack.
             edit_pos = spawn.pos.floor().as_ivec3() + IVec3::new(2, 1, 0);
-            let lamp = oc_core::ItemId::for_block(LAMP).unwrap();
+            let lamp = oc_core::ItemId::for_block(LANTERN).unwrap();
             c.conn.send(ClientMsg::Inventory { seq: 1, action: InvAction::CreativePick { item: lamp } });
             let below = edit_pos - IVec3::Y;
             c.conn.send(ClientMsg::Command(format!("setblock {} {} {} stone", below.x, below.y, below.z)));
             c.conn.send(ClientMsg::PlaceBlock { seq: 1, hit: below, normal: IVec3::Y, look: 0 });
             c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&1));
-            assert!(c.updates.contains(&(edit_pos, LAMP)), "edit was not applied: {:?}", c.updates);
+            assert!(c.updates.contains(&(edit_pos, LANTERN)), "edit was not applied: {:?}", c.updates);
             // Out-of-reach edits are rejected.
             c.conn.send(ClientMsg::BreakBlock { seq: 2, pos: edit_pos + IVec3::new(50, 0, 0) });
             c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&2));
@@ -1197,7 +1204,9 @@ mod tests {
         let before = c.updates.len();
         c.conn.send(ClientMsg::PlaceBlock { seq: 23, hit: feet - IVec3::Y, normal: IVec3::Y, look: 0 });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&23));
-        assert!(c.updates[before..].iter().all(|(p, _)| *p == feet - IVec3::Y));
+        // The river nearby sends changes of its own.
+        let placed: Vec<_> = c.updates[before..].iter().filter(|(p, b)| *p != feet - IVec3::Y && !b.is_water()).collect();
+        assert!(placed.is_empty(), "{placed:?}");
 
         // Torches: a wall torch needs its wall, and falls when it's broken.
         let wall = head + IVec3::X * 2;

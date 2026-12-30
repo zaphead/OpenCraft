@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use glam::{DVec3, IVec3, Quat, Vec3};
 use glam::Affine3A;
-use oc_core::block::{Boxes, Shape, SubBox};
+use oc_core::block::{Boxes, Shape, SubBox, ToolKind};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{BlockId, CHUNK_SIZE, ChunkPos, ItemId, ItemStack, blocks};
 use oc_protocol::EntityId;
@@ -245,6 +245,8 @@ impl ItemArt {
                     Some(b) if b.def().shape == Shape::Cube => return ItemModel::default(),
                     Some(b) => return part_model(b, block_faces[b.0 as usize]),
                     None => match tool_art::by_icon(sprite) {
+                        // Held in the fingers, not by a handle.
+                        Some(tool) if i.tool().is_some_and(|t| t.kind == ToolKind::Lighter) => (t.layer(tool.model), tool.depth(), false, Hold::Flat),
                         Some(tool) => (t.layer(tool.model), tool.depth(), false, Hold::Handle),
                         None => (t.layer(sprite), [1.0; 256], false, Hold::Flat),
                     },
@@ -831,6 +833,26 @@ impl Particles {
         }
     }
 
+    /// A light at `pos` going out in a puff of smoke, or struck in a shower
+    /// of sparks.
+    pub fn kindle(&mut self, pos: DVec3, lit: bool, art: &ItemArt) {
+        for _ in 0..if lit { 9 } else { 7 } {
+            let off = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5);
+            let out = off.with_y(0.0);
+            let p = Particle {
+                pos: pos + (off * 0.18).as_dvec3(),
+                vel: if lit { out * 3.4 + Vec3::Y * (0.8 + self.rand() * 1.4) } else { out * 0.35 + Vec3::Y * (0.25 + self.rand() * 0.4) },
+                age: 0.0,
+                life: if lit { 0.25 + self.rand() * 0.4 } else { 1.2 + self.rand() * 1.2 },
+                size: if lit { 0.012 + self.rand() * 0.008 } else { 0.03 + self.rand() * 0.035 },
+                layer: art.extra(if lit { "spark" } else { "smoke" }),
+                uv: self.patch(),
+                kind: if lit { Kind::Spark } else { Kind::Smoke },
+            };
+            self.push(p);
+        }
+    }
+
     /// What a flame at `pos` gives off in `dt` seconds: smoke, and now and
     /// then a spark.
     fn burn(&mut self, pos: DVec3, dt: f32, art: &ItemArt) {
@@ -998,7 +1020,7 @@ mod tests {
         use crate::mesher::pack_emitter;
         let mut f = Flames::default();
         let c = ChunkPos::new(0, 0, 0);
-        f.set(c, &[pack_emitter(3, 3, 3, WALL_TORCH_PX), pack_emitter(9, 3, 3, LAMP)]);
+        f.set(c, &[pack_emitter(3, 3, 3, WALL_TORCH_PX), pack_emitter(9, 3, 3, LANTERN)]);
         let burn = |f: &Flames, eye: DVec3| {
             let mut ps = Particles::default();
             let (mut smoke, mut sparks, mut most) = (0, 0, 0);

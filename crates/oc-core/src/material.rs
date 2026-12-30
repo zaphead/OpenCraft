@@ -50,7 +50,7 @@ impl BlockId {
             // Clouds float, and hold up whatever stands on them.
             CLOUD | ROSE_CLOUD | DUSK_CLOUD => m(0.1, 255, 255, 1e9),
             MUSHROOM_STEM | RED_CAP | VIOLET_CAP | GLOWCAP => m(0.4, 6, 6, 40.0),
-            GLASS | LAMP | ICE | SKY_QUARTZ | DAWN_QUARTZ => m(2.4, 2, 2, 4.0),
+            GLASS | ICE | SKY_QUARTZ | DAWN_QUARTZ => m(2.4, 2, 2, 4.0),
             // Stone: poor flat, good as an arch, strong upright.
             RED_ROCK | OCHRE_ROCK | MARBLE | RED_BRICKS | MARBLE_BRICKS | RED_BRICK_SLAB | MARBLE_BRICK_SLAB | RED_BRICK_STAIRS
             | MARBLE_BRICK_STAIRS | STONE | COBBLESTONE | MOSSY_STONE | STONE_BRICKS | BRICKS | OLD_BRICK | COBBLESTONE_SLAB | STONE_BRICK_SLAB | BRICK_SLAB

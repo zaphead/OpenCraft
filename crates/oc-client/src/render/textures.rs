@@ -5,6 +5,9 @@ use rustc_hash::FxHashMap;
 
 pub const TEX_SIZE: u32 = 16;
 pub const MIP_LEVELS: u32 = 5;
+/// The most textures there can be: models keep a layer in 10 bits. Asked of
+/// the GPU, as it needn't offer more than 256 otherwise.
+pub const MAX_LAYERS: u32 = 1024;
 
 pub struct TextureSet {
     pub names: Vec<&'static str>,
@@ -48,7 +51,7 @@ pub(super) fn value_noise(x: u32, y: u32, cell: u32, salt: u32) -> f32 {
 pub(super) type Rgba = [f32; 4];
 
 use super::biome_art;
-use super::nature_art::{self, cobblestone, deepstone, dirt, grass_side, grass_top, gravel, hex, pal, patches, planks, sand, snow, stone};
+use super::nature_art::{self, cobblestone, deepstone, dirt, grass_side, grass_top, gravel, hex, pal, planks, sand, snow, stone};
 use super::made_art;
 use super::tool_art::ToolTexture;
 
@@ -74,14 +77,6 @@ fn glass(x: u32, y: u32) -> Rgba {
     }
 }
 
-fn lamp(x: u32, y: u32) -> Rgba {
-    let frame = x == 0 || y == 0 || x == 15 || y == 15 || x == 8 || y == 8;
-    if frame {
-        hex(if x == 0 || y == 0 { 0x8A6C46 } else { 0x614A2F })
-    } else {
-        pal(&[0xF2CE7C, 0xFBDD95, 0xFFEBB4], patches(x, y, 131))
-    }
-}
 
 fn coal_ore(x: u32, y: u32) -> Rgba {
     super::made_art::ore(x, y, stone(x, y), 151, &[0x1F1E20, 0x2C2B2D, 0x3E3D40])
@@ -105,8 +100,16 @@ const FLAMES: [[&[u8; 8]; 8]; 4] = [
     [b"...r....", b"....r...", b"..r.rr..", b"..rror..", b".rowyor.", b".rowwyr.", b"..oywo..", b"...oo..."],
 ];
 
-fn flame_px(frame: usize, x: u32, y: u32) -> Rgba {
-    match FLAMES[frame][y as usize][x as usize] {
+/// The same when there's hardly anything left to burn.
+const LOW_FLAMES: [[&[u8; 8]; 8]; 4] = [
+    [b"........", b"........", b"........", b"........", b"........", b"...r....", b"...or...", b"...oo..."],
+    [b"........", b"........", b"........", b"........", b"....r...", b"...or...", b"...yo...", b"...oo..."],
+    [b"........", b"........", b"........", b"........", b"........", b"....r...", b"...ro...", b"...oo..."],
+    [b"........", b"........", b"........", b"........", b"...r....", b"...ro...", b"...oy...", b"...oo..."],
+];
+
+fn flame_px(frame: &[&[u8; 8]; 8], x: u32, y: u32) -> Rgba {
+    match frame[y as usize][x as usize] {
         b'r' => [0.93, 0.40, 0.09, 1.0],
         b'o' => [0.98, 0.58, 0.16, 1.0],
         b'y' => [1.0, 0.80, 0.33, 1.0],
@@ -116,7 +119,11 @@ fn flame_px(frame: usize, x: u32, y: u32) -> Rgba {
 }
 
 fn flame<const F: usize>(x: u32, y: u32) -> Rgba {
-    flame_px(F, x / 2, y / 2)
+    flame_px(&FLAMES[F], x / 2, y / 2)
+}
+
+fn low_flame<const F: usize>(x: u32, y: u32) -> Rgba {
+    flame_px(&LOW_FLAMES[F], x / 2, y / 2)
 }
 
 /// A torch's wood and head, `up` rows from its foot: a knotty stick, then a
@@ -146,13 +153,36 @@ fn torch_top(x: u32, y: u32) -> Rgba {
     if rnd(x, y, 143) > 0.55 { [0.97, 0.52, 0.14, 1.0] } else { [0.16, 0.12, 0.10, 1.0] }
 }
 
+/// Burnt out: ash for a head, and the stick scorched below it.
+fn spent_wood(x: u32, up: u32) -> Rgba {
+    let r = rnd(x, up, 147);
+    match up {
+        0..5 => torch_wood(x, up),
+        5..8 => shade([0.22, 0.17, 0.13], 0.7 + r * 0.4),
+        _ if r > 0.75 => shade([0.42, 0.40, 0.38], 0.8 + r * 0.2),
+        _ => shade([0.13, 0.12, 0.11], 0.7 + r * 0.6),
+    }
+}
+
+fn torch_out_side(x: u32, y: u32) -> Rgba {
+    spent_wood(x, 15 - y)
+}
+
+fn wall_torch_out_side(x: u32, y: u32) -> Rgba {
+    spent_wood(x, 13u32.saturating_sub(y))
+}
+
+fn torch_out_top(x: u32, y: u32) -> Rgba {
+    spent_wood(x + y * 16, 9)
+}
+
 /// The row a torch's head starts on in its drawing, under the flame.
 pub const TORCH_HEAD: u32 = 6;
 
 /// The torch as an item, alight. Its 3D model is extruded from the wood.
 fn torch(x: u32, y: u32) -> Rgba {
     let half = match y {
-        0..TORCH_HEAD => return if (4..12).contains(&x) { flame_px(0, x - 4, y + 1) } else { [0.0; 4] },
+        0..TORCH_HEAD => return if (4..12).contains(&x) { flame_px(&FLAMES[0], x - 4, y + 1) } else { [0.0; 4] },
         TORCH_HEAD..9 => 2,
         _ => 1,
     };
@@ -309,8 +339,9 @@ fn missing(x: u32, y: u32) -> Rgba {
 
 /// Textures whose alpha is a hard mask (rendered with alpha test).
 fn is_cutout(name: &str) -> bool {
-    matches!(name, "glass" | "lantern" | "torch")
+    matches!(name, "glass" | "lantern" | "lantern_low" | "lantern_out" | "torch")
         || name.starts_with("flame_")
+        || name.starts_with("low_flame_")
         || oc_core::BlockId::all().any(|b| (b.def().shape.is_flat() || b.is_leaves()) && b.def().textures.side == name)
         || super::tool_art::TOOL_TEXTURES.iter().any(|t| t.model == name)
         || oc_core::ItemId::all().any(|i| i.def().kind != oc_core::item::ItemKind::Block && i.def().texture == name)
@@ -336,7 +367,6 @@ pub fn generate() -> TextureSet {
         ("glass", glass),
         ("cobblestone", cobblestone),
         ("snow", snow),
-        ("lamp", lamp),
         ("bricks", bricks),
         ("table_top", table_top),
         ("table_side", table_side),
@@ -346,6 +376,13 @@ pub fn generate() -> TextureSet {
         ("flame_1", flame::<1>),
         ("flame_2", flame::<2>),
         ("flame_3", flame::<3>),
+        ("low_flame_0", low_flame::<0>),
+        ("low_flame_1", low_flame::<1>),
+        ("low_flame_2", low_flame::<2>),
+        ("low_flame_3", low_flame::<3>),
+        ("torch_out_side", torch_out_side),
+        ("wall_torch_out_side", wall_torch_out_side),
+        ("torch_out_top", torch_out_top),
         ("torch_side", torch_side),
         ("wall_torch_side", wall_torch_side),
         ("torch_top", torch_top),
@@ -480,6 +517,29 @@ fn downsample(img: &[[f32; 4]], size: u32, cutout: bool) -> Vec<[f32; 4]> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn everything_has_a_texture_and_they_all_fit() {
+        let t = super::generate();
+        assert!(t.names.len() <= super::MAX_LAYERS as usize, "{} textures", t.names.len());
+        for b in oc_core::BlockId::all() {
+            for face in 0..6 {
+                let n = b.def().textures.for_face(face);
+                assert!(t.index.contains_key(n), "missing {n}");
+            }
+        }
+        for i in oc_core::ItemId::all() {
+            let n = i.def().texture;
+            assert!(n.is_empty() || t.index.contains_key(n), "missing {n}");
+        }
+        let mut names = t.names.clone();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), t.names.len(), "two textures share a name");
+    }
 }
 
 #[cfg(test)]

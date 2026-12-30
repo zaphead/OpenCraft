@@ -53,8 +53,10 @@ static RECIPES: &[RecipeDef] = &[
     // Light and heat.
     shaped(&["C", "S"], &[('C', "#coal"), ('S', "stick")], "torch", 4),
     shapeless(&["torch", "glass"], "lantern", 1),
-    shaped(&[" G ", "GTG", " G "], &[('G', "glass"), ('T', "torch")], "lamp", 2),
     shaped(&["P", "T"], &[('P', "pumpkin"), ('T', "torch")], "jack_lantern", 1),
+    // Iron strikes a spark as well as steel does.
+    shapeless(&["flint", "iron"], "flint_and_steel", 1),
+    shapeless(&["flint", "steel"], "flint_and_steel", 1),
     shaped(&["V", "V", "V"], &[('V', "vine")], "rope", 2),
     shaped(&["CCC", "C C", "CCC"], &[('C', "cobblestone")], "furnace", 1),
     shaped(&["PPP", "LLL", "PIP"], &[('P', "#planks"), ('L', "leather"), ('I', "iron")], "bellows", 1),
@@ -108,20 +110,34 @@ fn choices(name: &'static str) -> &'static [&'static str] {
     }
 }
 
-type Ingredient = Vec<ItemId>;
+/// Any one of these will do.
+pub type Ingredient = Vec<ItemId>;
 
 /// A recipe resolved to item ids.
-struct Recipe {
-    w: usize,
-    h: usize,
+#[derive(Debug)]
+pub struct Recipe {
+    pub w: usize,
+    pub h: usize,
     /// Row-major cells for shaped recipes.
-    cells: Vec<Option<Ingredient>>,
+    pub cells: Vec<Option<Ingredient>>,
     /// Sorted ingredients for shapeless recipes.
-    ingredients: Vec<ItemId>,
-    result: ItemStack,
+    pub ingredients: Vec<ItemId>,
+    pub result: ItemStack,
 }
 
-fn recipes() -> &'static [Recipe] {
+impl Recipe {
+    /// Whether it takes this.
+    pub fn uses(&self, item: ItemId) -> bool {
+        self.ingredients.contains(&item) || self.cells.iter().flatten().any(|c| c.contains(&item))
+    }
+
+    /// Whether somebody who has seen only these things could make it.
+    pub fn within(&self, seen: impl Fn(ItemId) -> bool) -> bool {
+        self.ingredients.iter().all(|i| seen(*i)) && self.cells.iter().flatten().all(|c| c.iter().any(|i| seen(*i)))
+    }
+}
+
+pub fn recipes() -> &'static [Recipe] {
     static R: OnceLock<Vec<Recipe>> = OnceLock::new();
     R.get_or_init(|| {
         let item = |name: &str| ItemId::by_name(name).unwrap_or_else(|| panic!("recipe uses unknown item {name}"));
@@ -335,7 +351,7 @@ mod tests {
             let easy = !b.def().needs_tool;
             have.extend(crate::item::drop_for(b, None).filter(|_| easy && !matches!(b.def().name, "wool" | "tilled_soil")));
         }
-        for n in ["cobblestone", "raw_iron", "leather", "wool", "wheat"] {
+        for n in ["cobblestone", "raw_iron", "leather", "wool", "wheat", "flint"] {
             have.push(ItemId::by_name(n).unwrap());
         }
         for i in have.clone() {
@@ -346,17 +362,12 @@ mod tests {
         have.push(steel.result);
         for _ in 0..4 {
             for r in recipes() {
-                let ok = if r.cells.is_empty() {
-                    r.ingredients.iter().all(|i| have.contains(i))
-                } else {
-                    r.cells.iter().flatten().all(|c| c.iter().any(|i| have.contains(i)))
-                };
-                if ok && !have.contains(&r.result.item) {
+                if r.within(|i| have.contains(&i)) && !have.contains(&r.result.item) {
                     have.push(r.result.item);
                 }
             }
         }
-        for want in ["steel_pickaxe", "glider", "bucket", "bellows", "rope_bridge", "door", "gate", "lamp", "brick_stairs", "bread"] {
+        for want in ["steel_pickaxe", "glider", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
             assert!(have.contains(&ItemId::by_name(want).unwrap()), "no way to make {want}");
         }
         assert!(!have.contains(&ItemId::by_name("spring").unwrap()), "springs are for creative builders");

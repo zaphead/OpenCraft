@@ -73,6 +73,13 @@ const fn tool(name: &'static str, display: &'static str, kind: ToolKind, tier: u
     ItemDef { kind: ItemKind::Tool(ToolSpec { kind, speed, tier, durability }), max_stack: 1, ..material(name, display) }
 }
 
+/// Strikes this many lights.
+const LIGHTER_STRIKES: u16 = 120;
+
+const fn lighter(name: &'static str, display: &'static str) -> ItemDef {
+    ItemDef { kind: ItemKind::Tool(ToolSpec { kind: ToolKind::Lighter, speed: 1.0, tier: 0, durability: LIGHTER_STRIKES }), max_stack: 1, ..material(name, display) }
+}
+
 const fn bucket(name: &'static str, display: &'static str, full: bool) -> ItemDef {
     ItemDef { kind: ItemKind::Bucket { full }, max_stack: 1, ..material(name, display) }
 }
@@ -167,7 +174,6 @@ static ITEMS: &[ItemDef] = &[
     block("thatch", "Thatch"),
     block("wool", "Wool"),
     block("glass", "Glass"),
-    block("lamp", "Lamp"),
     block("plank_slab", "Plank Slab"),
     block("pale_slab", "Pale Slab"),
     block("hardwood_slab", "Hardwood Slab"),
@@ -207,6 +213,7 @@ static ITEMS: &[ItemDef] = &[
     material("stick", "Stick"),
     material("coal", "Coal"),
     material("charcoal", "Charcoal"),
+    material("flint", "Flint"),
     material("raw_iron", "Raw Iron"),
     material("iron", "Iron"),
     material("steel", "Steel"),
@@ -249,6 +256,7 @@ static ITEMS: &[ItemDef] = &[
     tool("steel_shovel", "Steel Shovel", ToolKind::Shovel, 4),
     tool("steel_hoe", "Steel Hoe", ToolKind::Hoe, 4),
     tool("shears", "Shears", ToolKind::Shears, 3),
+    lighter("flint_and_steel", "Flint and Steel"),
     ItemDef { max_stack: 1, ..material("glider", "Glider") },
     bucket("bucket", "Bucket", false),
     bucket("water_bucket", "Water Bucket", true),
@@ -286,7 +294,7 @@ fn tables() -> &'static Tables {
 
 /// Items that have been renamed or taken out, as for blocks. One that is gone
 /// for good needs something to stand in for it.
-const RENAMED: &[(&str, &str)] = &[];
+const RENAMED: &[(&str, &str)] = &[("lamp", "lantern")];
 
 impl ItemId {
     pub const COUNT: usize = ITEMS.len();
@@ -387,11 +395,20 @@ pub fn drop_for(block: BlockId, tool: Option<ToolSpec>) -> Option<ItemId> {
     }
 }
 
+/// How much of the gravel dug up turns out to be flint.
+const FLINT_CHANCE: f32 = 0.14;
+
 /// Everything breaking `block` yields; `roll` gives even chances in 0..1.
 pub fn drops(block: BlockId, tool: Option<ToolSpec>, mut roll: impl FnMut() -> f32) -> Vec<ItemStack> {
     let some = |name: &str, n: u8| ItemStack::new(ItemId::by_name(name).expect("a known item"), n);
     let mut out: Vec<ItemStack> = drop_for(block, tool).map(|i| ItemStack::new(i, 1)).into_iter().collect();
     match block {
+        // Now and then there's a flint among the stones.
+        _ if block.family() == blocks::GRAVEL && !out.is_empty() => {
+            if roll() < FLINT_CHANCE {
+                out[0] = some("flint", 1);
+            }
+        }
         blocks::WHEAT_3 => {
             out[0].count += (roll() * 3.0) as u8;
             out.push(some("wheat", 1));
@@ -484,6 +501,20 @@ mod tests {
         assert_eq!(drop_for(FLOATSTONE, ItemId::by_name("iron_pickaxe").unwrap().tool()), ItemId::by_name("floatstone"));
         assert!(break_time(WATER, None).is_none() && break_time(AIR, None).is_none());
         assert!(break_time(LEAVES, None).unwrap() < break_time(DIRT, None).unwrap());
+    }
+
+    #[test]
+    fn gravel_hides_flint_and_spent_lights_leave_what_didnt_burn() {
+        let name = |b, r: f32| drops(b, None, || r)[0].item.def().name;
+        assert_eq!((name(GRAVEL, 0.0), name(GRAVEL, 0.9)), ("flint", "gravel"));
+        for (b, whole, left) in [(TORCH, "torch", "stick"), (WALL_TORCH_NZ, "torch", "stick"), (LANTERN, "lantern", "glass"), (JACK_LANTERN_S, "jack_lantern", "pumpkin")] {
+            use crate::block::Burn;
+            assert_eq!([Burn::Bright, Burn::Low, Burn::Out].map(|how| name(b.burning(how), 0.5)), [whole, whole, left]);
+        }
+        let lighter = ItemId::by_name("flint_and_steel").unwrap().tool();
+        assert_eq!(break_time(STONE, lighter), break_time(STONE, None), "it digs no better than a hand");
+        // The lamp of older worlds.
+        assert_eq!((ItemId::saved("lamp"), BlockId::saved("lamp")), (ItemId::by_name("lantern"), Some(LANTERN)));
     }
 
     #[test]

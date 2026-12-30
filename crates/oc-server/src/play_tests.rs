@@ -789,3 +789,104 @@ fn islands_have_animals_of_their_own() {
         assert!(g.s.animals.values().all(|b| natives.contains(&b.kind)));
     }
 }
+
+/// Lights, as seen by the one who put them up and a friend beside them.
+#[test]
+fn lights_burn_down_and_one_strike_brings_them_back() {
+    let mut g = Game::new();
+    let c = g.floor();
+    let (friend, end) = local_pair();
+    g.s.handshaking.push((crate::Arrival { conn: end, guest: None }, std::time::Instant::now()));
+    friend.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "friend".into(), view: ViewDistance { horizontal: 2, vertical: 2 } });
+    g.tick(1);
+    assert_eq!(g.s.clients.len(), 2);
+    let sees = |g: &mut Game, p: IVec3, b: BlockId, ticks: usize| {
+        for _ in 0..ticks {
+            g.tick(1);
+            while let Ok(Some(m)) = friend.try_recv() {
+                if let ServerMsg::BlockUpdates(u) = m
+                    && u.contains(&(p, b))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    g.s.teleport(1, c.as_dvec3() + DVec3::new(1.5, 0.0, 1.5));
+    g.tick(100);
+    // One of the ruins', and three put up by hand.
+    let (old, torch, lantern) = (c + IVec3::new(4, 0, 0), c + IVec3::new(2, 0, 0), c + IVec3::new(2, 0, 2));
+    g.s.set_blocks(&[(old, TORCH)]);
+    g.hold("torch", 2);
+    g.place(torch - IVec3::Y, IVec3::Y, 0);
+    g.hold("lantern", 1);
+    g.place(lantern - IVec3::Y, IVec3::Y, 0);
+    assert_eq!((g.block(torch), g.block(lantern)), (TORCH, LANTERN));
+    assert_eq!((g.s.sim.fires[&torch], g.s.sim.fires[&lantern]), (600, 2400));
+    g.tick(20 * 10);
+    assert_eq!((g.s.sim.fires[&torch], g.block(torch)), (590, TORCH), "a second for every second");
+
+    // Its last minute, and then none.
+    g.s.sim.fires.insert(torch, 61);
+    assert!(sees(&mut g, torch, TORCH_LOW, 25));
+    g.s.sim.fires.insert(torch, 1);
+    assert!(sees(&mut g, torch, TORCH_OUT, 25), "a friend sees it go out");
+    assert!(!g.s.sim.fires.contains_key(&torch));
+    assert_eq!((g.block(old), g.block(lantern)), (TORCH, LANTERN));
+
+    // Struck once, it's as good as new; a bright one is left alone.
+    g.hold("flint_and_steel", 1);
+    let strike = |g: &mut Game, p: IVec3| {
+        g.seq += 1;
+        g.s.handle_use(0, g.seq, p);
+        g.s.clients[0].inv.held().map(|h| h.damage)
+    };
+    assert_eq!(strike(&mut g, lantern), Some(0));
+    assert_eq!(strike(&mut g, torch), Some(1));
+    assert_eq!((g.block(torch), g.s.sim.fires[&torch]), (TORCH, 600));
+    assert!(sees(&mut g, torch, TORCH, 3));
+
+    // Nobody near, nothing burns.
+    g.go(c.as_dvec3() + DVec3::new(90.5, 40.0, 0.5));
+    g.s.teleport(1, c.as_dvec3() + DVec3::new(90.5, 40.0, 0.5));
+    let left = g.s.sim.fires[&torch];
+    g.tick(20 * 5);
+    assert_eq!(g.s.sim.fires[&torch], left);
+
+    // Taken down, it's forgotten. Creative builders' lights last.
+    g.s.set_blocks(&[(torch, AIR)]);
+    g.go(c.as_dvec3() + DVec3::new(0.5, 0.0, 0.5));
+    g.tick(25);
+    assert!(!g.s.sim.fires.contains_key(&torch));
+    g.mode(GameMode::Creative);
+    g.hold("torch", 2);
+    g.place(torch - IVec3::Y, IVec3::Y, 0);
+    assert_eq!((g.block(torch), g.s.sim.fires.len()), (TORCH, 1));
+}
+
+#[test]
+fn lights_and_the_field_guide_are_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Game::join(server(dir.path()), None);
+    let c = g.floor();
+    let torch = c + IVec3::X * 2;
+    g.hold("torch", 2);
+    g.place(torch - IVec3::Y, IVec3::Y, 0);
+    let news = g.tick(2);
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::Found(f) if f[..] == [item("torch")])));
+    assert!(!g.tick(20).iter().any(|m| matches!(m, ServerMsg::Found(_))), "it's only new once");
+    g.s.sim.fires.insert(torch, 77);
+    g.s.clients[0].inv.slots = Default::default();
+    g.s.save(true);
+    drop(g);
+    let mut s = server(dir.path());
+    assert_eq!(s.sim.fires[&torch], 77);
+    s.tick_once();
+    let (c, end) = local_pair();
+    s.handshaking.push((crate::Arrival { conn: end, guest: None }, std::time::Instant::now()));
+    c.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "t".into(), view: ViewDistance { horizontal: 2, vertical: 2 } });
+    s.tick_once();
+    let told = std::iter::from_fn(|| c.try_recv().ok().flatten()).find_map(|m| if let ServerMsg::Found(f) = m { Some(f) } else { None });
+    assert_eq!(told, Some(vec![item("torch")]), "what was found is remembered, though it's gone from the pack");
+}

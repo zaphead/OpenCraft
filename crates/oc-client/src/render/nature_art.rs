@@ -458,12 +458,25 @@ fn reeds(x: u32, y: u32) -> Rgba {
 }
 
 
-fn lantern(x: u32, y: u32) -> Rgba {
+/// `glow`: what's behind the glass, from its edges to its heart.
+fn lantern_with(glow: [u32; 3], x: u32, y: u32) -> Rgba {
     let rows = [
         "       ii", "       ii", "       ii", "       ii", "       ii", "       ii", "      iIIi", "      IIIi", "     IIIIIi", "     Iyyyyi", "     Iywwyi",
         "     Iywwyi", "     Iyyyyi", "     Iooooi", "     IIIIIi", "     iiiiii",
     ];
-    picture(&rows, &[(b'i', 0x3A3733), (b'I', 0x57524B), (b'y', 0xFFD983), (b'w', 0xFFF4CF), (b'o', 0xF2A94A)], x, y)
+    picture(&rows, &[(b'i', 0x3A3733), (b'I', 0x57524B), (b'y', glow[1]), (b'w', glow[2]), (b'o', glow[0])], x, y)
+}
+
+fn lantern(x: u32, y: u32) -> Rgba {
+    lantern_with([0xF2A94A, 0xFFD983, 0xFFF4CF], x, y)
+}
+
+fn lantern_low(x: u32, y: u32) -> Rgba {
+    lantern_with([0xB86A2C, 0x8A5A34, 0xD98F3F], x, y)
+}
+
+fn lantern_out(x: u32, y: u32) -> Rgba {
+    lantern_with([0x2B2A29, 0x4B5257, 0x5F696F], x, y)
 }
 
 /// A young tree: a thin stem and a small crown.
@@ -617,4 +630,6 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("lily_pad", lily_pad),
     ("reeds", reeds),
     ("lantern", lantern),
+    ("lantern_low", lantern_low),
+    ("lantern_out", lantern_out),
 ];

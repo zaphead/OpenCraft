@@ -589,6 +589,7 @@ impl Renderer {
         let limits = wgpu::Limits {
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size.min(256 << 20),
             max_buffer_size: adapter_limits.max_buffer_size.min(1 << 30),
+            max_texture_array_layers: adapter_limits.max_texture_array_layers.min(textures::MAX_LAYERS),
             ..wgpu::Limits::default()
         };
         let (device, queue) = adapter

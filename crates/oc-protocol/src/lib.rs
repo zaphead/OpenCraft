@@ -16,7 +16,7 @@ use oc_core::physics::{InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -162,6 +162,9 @@ pub enum ServerMsg {
     Vitals(Vitals),
     /// You died.
     Died { reason: String },
+    /// Things you've held for the first time, for the field guide: all there
+    /// have been as you join, then each as it comes.
+    Found(Vec<ItemId>),
     /// Blocks are about to give way.
     Creak(Vec<IVec3>),
     /// Blocks on their way down. They are gone from `from` already.
@@ -532,6 +535,7 @@ mod tests {
             ServerMsg::EntitySpawn { id: 9, kind: EntityKind::Animal { kind: Animal::Cow, young: true, shorn: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::Vitals(Vitals { health: 12.5, ..Vitals::FULL }),
             ServerMsg::Died { reason: "fell".into() },
+            ServerMsg::Found(vec![stack.item]),
             ServerMsg::Creak(vec![IVec3::ONE]),
             ServerMsg::EntitySpawn { id: 8, kind: EntityKind::Bag { chest: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::Role(Role::Owner),

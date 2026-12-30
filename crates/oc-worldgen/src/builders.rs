@@ -143,7 +143,7 @@ pub fn lighthouse(q: IVec3) -> Option<BlockId> {
         19 if r2 > 18 => (r2 <= 27).then_some(OLD_BRICK_SLAB),
         19..=21 if round => Some(match r2 {
             8 => HARDWOOD_LOG,
-            0 if q.y == 19 => LAMP,
+            0 if q.y == 19 => LANTERN,
             9.. if q.y > 19 || (q.x, q.z) != (0, 3) => if (q.x, q.z) == (0, 3) { AIR } else { GLASS },
             _ => AIR,
         }),

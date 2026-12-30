@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use oc_core::block::Shape;
-use oc_core::{BlockId, BlockStorage, blocks, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, Light, LightStorage, RenderLayer, local_index};
+use oc_core::{BlockId, BlockStorage, Burn, blocks, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, Light, LightStorage, RenderLayer, local_index};
 
 const N: i32 = CHUNK_SIZE;
 const P: i32 = N + 2;
@@ -92,8 +92,8 @@ pub struct BlockTable {
     marks: Vec<[Key; 2]>,
     /// Fine-quad flags that depend only on the block.
     fine: Vec<u32>,
-    /// The first of a flame's frames.
-    flame: u16,
+    /// The first of a flame's frames, burning well and burning low.
+    flames: [u16; 2],
     /// What the steps of a slope of turf show, by the turf.
     runs: [(BlockId, u16); 3],
 }
@@ -107,7 +107,7 @@ impl BlockTable {
             textures: Vec::new(),
             marks: Vec::new(),
             fine: Vec::new(),
-            flame: texture_layer("flame_0"),
+            flames: [texture_layer("flame_0"), texture_layer("low_flame_0")],
             runs: Default::default(),
         };
         // Turf whose sides show earth, and what they show down a slope.
@@ -396,8 +396,9 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                     Shape::WallTorch(d) => ((d as u32 % 4 + d as u32 / 4 * 2) << 30, 1 << 31),
                     _ => (0, 0),
                 };
-                if let Shape::Torch | Shape::WallTorch(_) = def.shape {
-                    flame([x, y, z], def.shape.boxes()[1], table.flame, (lean0, lean1), l, out);
+                if let (Shape::Torch | Shape::WallTorch(_), true) = (def.shape, def.emits()) {
+                    let tex = table.flames[(b.burn() == Some(Burn::Low)) as usize];
+                    flame([x, y, z], def.shape.boxes()[1], tex, (lean0, lean1), l, out);
                 }
                 for &(lo, hi) in b.boxes_at(near).iter() {
                     for face in 0..6 {
@@ -685,6 +686,14 @@ mod tests {
         let mut e: Vec<_> = m.emitters.iter().map(|&e| unpack_emitter(e)).collect();
         e.sort_by_key(|(p, _)| p.x);
         assert_eq!(e, [(glam::IVec3::new(4, 5, 5), WALL_TORCH_PX), (glam::IVec3::new(5, 6, 5), TORCH)]);
+    }
+
+    #[test]
+    fn a_torch_that_has_gone_out_is_only_a_stick() {
+        let m = mesh_chunk(&input_with(|b| b.set(local_index(5, 6, 5), TORCH.burning(Burn::Out))), &table());
+        assert!(m.emitters.is_empty());
+        assert_eq!(m.groups[GROUP_CUTOUT].len(), 6 + 6);
+        assert!(m.groups[GROUP_CUTOUT].iter().all(|q| q[1] >> 25 & 1 == 0), "nothing on it glows");
     }
 
     #[test]

@@ -140,7 +140,7 @@ struct Cell {
 }
 
 /// Whether this light is a naked flame, which flickers: far more red than
-/// green, and more green than blue. Lanterns, lamps and crystals are steady.
+/// green, and more green than blue. Lanterns and crystals are steady.
 fn burns(e: [u8; 3]) -> bool {
     e[0] >= e[1] + 4 && e[1] > e[2]
 }
@@ -171,12 +171,12 @@ pub fn held_light(pos: Vec3, emission: [u8; 3], secs: f32) -> PointLight {
 mod tests {
     use super::*;
     use crate::mesher::pack_emitter;
-    use oc_core::blocks::{AZURE_CRYSTAL, FURNACE_LIT, LAMP, LANTERN, ROSE_CRYSTAL, TORCH, VERDANT_CRYSTAL};
+    use oc_core::blocks::{AZURE_CRYSTAL, FURNACE_LIT, JACK_LANTERN, LANTERN, ROSE_CRYSTAL, TORCH, VERDANT_CRYSTAL};
 
     #[test]
     fn gathers_nearest_within_radius() {
         let mut e = Emitters::default();
-        e.set(ChunkPos(IVec3::ZERO), &[pack_emitter(1, 1, 1, TORCH), pack_emitter(20, 1, 1, LAMP)]);
+        e.set(ChunkPos(IVec3::ZERO), &[pack_emitter(1, 1, 1, TORCH), pack_emitter(20, 1, 1, JACK_LANTERN)]);
         e.set(ChunkPos(IVec3::new(5, 0, 0)), &[pack_emitter(0, 0, 0, TORCH)]);
         let mut out = Vec::new();
         let sure = e.gather(DVec3::new(0.5, 1.5, 0.5), IVec3::new(0, 1, 0), 40.0, 8, 0.0, &mut out);
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         // Torch first, at its flame (block centre-top) relative to cam_floor.
         assert!((out[0].pos[0] - 1.5).abs() < 1e-4 && out[0].pos[1] > 0.5 && out[0].pos[1] < 1.0);
-        assert_eq!(out[0].color[3], 14.0);
+        assert_eq!(out[0].color[3], 12.0);
         assert_eq!(out[1].pos[3], 0.5);
         let sure = e.gather(DVec3::new(0.5, 1.5, 0.5), IVec3::new(0, 1, 0), 40.0, 1, 0.0, &mut out);
         assert!(sure < 0.0, "a light had to be left out: {sure}");
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn only_fires_flicker_gently_and_never_strobe() {
-        for (b, fire) in [(TORCH, true), (FURNACE_LIT, true), (LANTERN, false), (LAMP, false), (AZURE_CRYSTAL, false), (ROSE_CRYSTAL, false), (VERDANT_CRYSTAL, false)] {
+        for (b, fire) in [(TORCH, true), (FURNACE_LIT, true), (LANTERN, false), (JACK_LANTERN, true), (AZURE_CRYSTAL, false), (ROSE_CRYSTAL, false), (VERDANT_CRYSTAL, false)] {
             assert_eq!(burns(b.def().emission), fire, "{}", b.def().name);
         }
         for phase in [0.0, 1.3, 47.0, 2900.0] {
@@ -221,14 +221,14 @@ mod tests {
         let mut e = Emitters::default();
         // A 4x1x4 patch of torches: four 2x2 cells.
         let torches: Vec<_> = (0..4).flat_map(|x| (0..4).map(move |z| pack_emitter(x, 1, z, TORCH))).collect();
-        // Two lamps side by side in one cell, and one torch beside them.
+        // Two pumpkin lanterns side by side in one cell, and one torch beside them.
         let mut list = torches.clone();
-        list.extend([pack_emitter(10, 1, 10, LAMP), pack_emitter(11, 1, 10, LAMP), pack_emitter(10, 1, 11, TORCH)]);
+        list.extend([pack_emitter(10, 1, 10, JACK_LANTERN), pack_emitter(11, 1, 10, JACK_LANTERN), pack_emitter(10, 1, 11, TORCH)]);
         e.set(ChunkPos(IVec3::ZERO), &list);
         let mut out = Vec::new();
         e.gather(DVec3::new(2.0, 2.0, 2.0), IVec3::ZERO, 40.0, 64, 0.0, &mut out);
         assert_eq!(out.len(), 4 + 2, "{out:?}");
-        let flames: Vec<_> = out.iter().filter(|l| l.color[3] == 14.0 && l.pos[3] < 0.0).collect();
+        let flames: Vec<_> = out.iter().filter(|l| l.color[3] == 12.0 && l.pos[3] < 0.0).collect();
         assert_eq!(flames.len(), 4);
         // Each 2x2 group spans half a block either side of its centre.
         assert!(flames.iter().all(|l| (l.pos[3] + 0.5).abs() < 1e-5));

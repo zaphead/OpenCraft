@@ -12,6 +12,7 @@ mod camera;
 mod console;
 mod creatures;
 mod far;
+mod field_guide;
 mod fx;
 mod game;
 mod gui;

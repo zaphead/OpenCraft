@@ -11,6 +11,7 @@ pub mod entity;
 pub mod inventory;
 pub mod item;
 pub mod light;
+pub mod lore;
 pub mod material;
 pub mod physics;
 pub mod place;
@@ -22,7 +23,7 @@ pub mod view;
 pub mod water;
 pub mod world;
 
-pub use block::{BlockId, RenderLayer, ToolKind, blocks};
+pub use block::{BlockId, Burn, RenderLayer, ToolKind, blocks};
 pub use inventory::{InvAction, Inventory, ItemStack, Slot, SlotRef, Window};
 pub use item::ItemId;
 pub use physics::GameMode;

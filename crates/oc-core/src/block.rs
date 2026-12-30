@@ -103,6 +103,18 @@ pub enum ToolKind {
     Shovel,
     Hoe,
     Shears,
+    /// Strikes a light rather than digging anything.
+    Lighter,
+}
+
+/// How far down a light that burns up its fuel is.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Burn {
+    Bright,
+    /// Nearly out.
+    Low,
+    /// Dark, until somebody lights it again.
+    Out,
 }
 
 /// What breaking a block yields (when it is harvestable).
@@ -342,7 +354,21 @@ const fn water() -> BlockDef {
 
 /// A small light-emitting stick: no collision, breaks instantly.
 const fn torch(shape: Shape, side: &'static str) -> BlockDef {
-    BlockDef { layer: RenderLayer::Cutout, solid: false, opacity: 0, shape, ..cube(faces("torch_top", "torch_side", side)) }.mined(0.0, None, false).glows([14, 9, 4])
+    BlockDef { layer: RenderLayer::Cutout, solid: false, opacity: 0, shape, ..cube(faces("torch_top", "torch_side", side)) }.mined(0.0, None, false).glows([12, 7, 2])
+}
+
+/// A torch about to go out.
+const fn low_torch(shape: Shape, side: &'static str) -> BlockDef {
+    torch(shape, side).glows([7, 3, 1])
+}
+
+/// A torch that has: only its stick is any good.
+const fn dead_torch(shape: Shape, side: &'static str) -> BlockDef {
+    BlockDef { textures: faces("torch_out_top", "torch_out_side", side), ..torch(shape, side) }.glows([0; 3]).drops(Drops::Item("stick"))
+}
+
+const fn lantern(texture: &'static str) -> BlockDef {
+    shaped(texture, &LANTERN_BOXES).mined(0.3, None, false).no_body()
 }
 
 /// Something growing: no collision, gone at a touch.
@@ -367,8 +393,20 @@ const fn glass() -> BlockDef {
     BlockDef { layer: RenderLayer::Cutout, opacity: 0, cull_same: true, ..cube(all("glass")) }.mined(0.3, None, false)
 }
 
-const fn jack_lantern(side: u8) -> BlockDef {
-    cube(faces("pumpkin_top", "pumpkin_top", "pumpkin_side").front(side, "jack_lantern")).mined(1.0, AXE, false).glows([14, 10, 4]).variant(side)
+const fn jack_lantern(side: u8, face: &'static str) -> BlockDef {
+    cube(faces("pumpkin_top", "pumpkin_top", "pumpkin_side").front(side, face)).mined(1.0, AXE, false).variant(side)
+}
+
+const fn lit_jack(side: u8) -> BlockDef {
+    jack_lantern(side, "jack_lantern").glows([12, 8, 3])
+}
+
+const fn low_jack(side: u8) -> BlockDef {
+    jack_lantern(side, "jack_lantern_low").glows([7, 3, 1]).variant(side + 4)
+}
+
+const fn dead_jack(side: u8) -> BlockDef {
+    jack_lantern(side, "jack_lantern_out").drops(Drops::Item("pumpkin")).variant(side + 8)
 }
 
 /// Glowing crystal: a coloured light source found in deep caves.
@@ -523,11 +561,19 @@ registry! {
     VINE = "vine", plant("vine", Shape::Cross).mined(0.2, None, false);
     CACTUS = "cactus", shaped("cactus", &CACTUS_BOXES).mined(0.5, None, false);
     PUMPKIN = "pumpkin", cube(faces("pumpkin_top", "pumpkin_top", "pumpkin_side")).mined(1.0, AXE, false);
-    /// Carved, with a candle in it.
-    JACK_LANTERN = "jack_lantern", jack_lantern(0);
-    JACK_LANTERN_W = "jack_lantern_w", jack_lantern(1);
-    JACK_LANTERN_S = "jack_lantern_s", jack_lantern(2);
-    JACK_LANTERN_N = "jack_lantern_n", jack_lantern(3);
+    /// Carved, with a torch in it. Burns down as torches do.
+    JACK_LANTERN = "jack_lantern", lit_jack(0);
+    JACK_LANTERN_W = "jack_lantern_w", lit_jack(1);
+    JACK_LANTERN_S = "jack_lantern_s", lit_jack(2);
+    JACK_LANTERN_N = "jack_lantern_n", lit_jack(3);
+    JACK_LANTERN_LOW = "jack_lantern_low", low_jack(0);
+    JACK_LANTERN_LOW_W = "jack_lantern_low_w", low_jack(1);
+    JACK_LANTERN_LOW_S = "jack_lantern_low_s", low_jack(2);
+    JACK_LANTERN_LOW_N = "jack_lantern_low_n", low_jack(3);
+    JACK_LANTERN_OUT = "jack_lantern_out", dead_jack(0);
+    JACK_LANTERN_OUT_W = "jack_lantern_out_w", dead_jack(1);
+    JACK_LANTERN_OUT_S = "jack_lantern_out_s", dead_jack(2);
+    JACK_LANTERN_OUT_N = "jack_lantern_out_n", dead_jack(3);
     /// Farming. Crops ripen from stage 0 to 3.
     TILLED_SOIL = "tilled_soil", cube(faces("tilled_soil", "dirt", "dirt")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt"));
     WET_SOIL = "wet_soil", cube(faces("wet_soil", "dirt", "dirt")).mined(0.6, SHOVEL, false).drops(Drops::Item("dirt")).variant(1);
@@ -555,7 +601,6 @@ registry! {
     THATCH = "thatch", cube(all("thatch")).mined(0.4, None, false);
     WOOL = "wool", cube(all("wool")).mined(0.6, None, false);
     GLASS = "glass", glass();
-    LAMP = "lamp", cube(all("lamp")).mined(0.3, None, false).glows([15, 14, 12]);
     /// Half blocks and stairs, in the same order.
     PLANK_SLAB = "plank_slab", shaped("planks", &SLAB_BOXES).mined(1.2, AXE, false);
     PALE_SLAB = "pale_slab", shaped("pale_planks", &SLAB_BOXES).mined(1.2, AXE, false);
@@ -644,7 +689,20 @@ registry! {
     WALL_TORCH_NX = "wall_torch_nx", torch(Shape::WallTorch(1), "wall_torch_side").variant(2);
     WALL_TORCH_PZ = "wall_torch_pz", torch(Shape::WallTorch(4), "wall_torch_side").variant(3);
     WALL_TORCH_NZ = "wall_torch_nz", torch(Shape::WallTorch(5), "wall_torch_side").variant(4);
-    LANTERN = "lantern", shaped("lantern", &LANTERN_BOXES).mined(0.3, None, false).no_body().glows([15, 13, 10]);
+    /// The same five, burning low and then out (see [`Burn`]).
+    TORCH_LOW = "torch_low", low_torch(Shape::Torch, "torch_side").variant(5);
+    WALL_TORCH_LOW_PX = "wall_torch_low_px", low_torch(Shape::WallTorch(0), "wall_torch_side").variant(6);
+    WALL_TORCH_LOW_NX = "wall_torch_low_nx", low_torch(Shape::WallTorch(1), "wall_torch_side").variant(7);
+    WALL_TORCH_LOW_PZ = "wall_torch_low_pz", low_torch(Shape::WallTorch(4), "wall_torch_side").variant(8);
+    WALL_TORCH_LOW_NZ = "wall_torch_low_nz", low_torch(Shape::WallTorch(5), "wall_torch_side").variant(9);
+    TORCH_OUT = "torch_out", dead_torch(Shape::Torch, "torch_out_side").variant(10);
+    WALL_TORCH_OUT_PX = "wall_torch_out_px", dead_torch(Shape::WallTorch(0), "wall_torch_out_side").variant(11);
+    WALL_TORCH_OUT_NX = "wall_torch_out_nx", dead_torch(Shape::WallTorch(1), "wall_torch_out_side").variant(12);
+    WALL_TORCH_OUT_PZ = "wall_torch_out_pz", dead_torch(Shape::WallTorch(4), "wall_torch_out_side").variant(13);
+    WALL_TORCH_OUT_NZ = "wall_torch_out_nz", dead_torch(Shape::WallTorch(5), "wall_torch_out_side").variant(14);
+    LANTERN = "lantern", lantern("lantern").glows([15, 13, 10]);
+    LANTERN_LOW = "lantern_low", lantern("lantern_low").glows([9, 7, 5]).variant(1);
+    LANTERN_OUT = "lantern_out", lantern("lantern_out").drops(Drops::Item("glass")).variant(2);
     /// Things you use.
     CRAFTING_TABLE = "crafting_table", cube(faces("table_top", "planks", "table_side")).mined(2.5, AXE, false);
     CHEST = "chest", cube(faces("chest_top", "planks", "chest_side").front(0, "chest_front")).mined(2.0, AXE, false).variant(0);
@@ -948,6 +1006,47 @@ impl BlockId {
         self.family() == blocks::ROPE_BRIDGE
     }
 
+    // --- lights that burn down -----------------------------------------------
+
+    /// How many ways round a light that burns down can be placed.
+    fn burn_ways(self) -> Option<u8> {
+        match self.family() {
+            blocks::TORCH => Some(5),
+            blocks::LANTERN => Some(1),
+            blocks::JACK_LANTERN => Some(4),
+            _ => None,
+        }
+    }
+
+    /// How a light that burns down is doing; `None` for everything else.
+    pub fn burn(self) -> Option<Burn> {
+        let ways = self.burn_ways()?;
+        Some([Burn::Bright, Burn::Low, Burn::Out][(self.def().variant / ways) as usize])
+    }
+
+    /// The same light, the same way round, burning like this.
+    pub fn burning(self, how: Burn) -> BlockId {
+        match self.burn_ways() {
+            Some(ways) => self.with_variant(self.def().variant % ways + how as u8 * ways),
+            None => self,
+        }
+    }
+
+    /// Seconds a light burns once somebody has put it up.
+    pub fn burn_secs(self) -> Option<u32> {
+        match self.family() {
+            blocks::TORCH => Some(10 * 60),
+            blocks::JACK_LANTERN => Some(20 * 60),
+            blocks::LANTERN => Some(40 * 60),
+            _ => None,
+        }
+    }
+
+    /// What it becomes under flint and steel, if there's any need.
+    pub fn relit(self) -> Option<BlockId> {
+        self.burn().filter(|b| *b != Burn::Bright).map(|_| self.burning(Burn::Bright))
+    }
+
     /// How ripe a crop is (0..=3), if this is one.
     pub fn crop_stage(self) -> Option<u8> {
         matches!(self.family(), blocks::WHEAT | blocks::CARROTS | blocks::POTATOES).then(|| self.def().variant)
@@ -1232,7 +1331,10 @@ pub fn registry_names() -> Vec<String> {
 /// Blocks that have been renamed or taken out: the name saves may hold, and
 /// what it's read as today. No block may leave the list without a line here,
 /// even if that only says "air": worlds with unknown blocks don't open.
-const RENAMED: &[(&str, &str)] = &[];
+const RENAMED: &[(&str, &str)] = &[
+    // Glass lamps gave the best light there was for next to nothing.
+    ("lamp", "lantern"),
+];
 
 /// Follows a saved name to the one it goes by today.
 pub(crate) fn todays_name<'a>(renamed: &[(&'a str, &'a str)], mut name: &'a str) -> &'a str {
@@ -1312,6 +1414,22 @@ mod tests {
         for b in BlockId::all().filter(|b| b.is_slab()) {
             assert_eq!(b.doubled().unwrap().def().textures.side, b.def().textures.side);
         }
+    }
+
+    #[test]
+    fn lights_burn_down_where_they_are() {
+        for b in [TORCH, WALL_TORCH_PX, WALL_TORCH_NX, WALL_TORCH_PZ, WALL_TORCH_NZ, LANTERN, JACK_LANTERN, JACK_LANTERN_N] {
+            let bright = |b: BlockId| b.def().emission.iter().map(|e| *e as u32).sum::<u32>();
+            let (low, out) = (b.burning(Burn::Low), b.burning(Burn::Out));
+            assert_eq!((b.burn(), low.burn(), out.burn()), (Some(Burn::Bright), Some(Burn::Low), Some(Burn::Out)));
+            assert!(bright(b) > bright(low) && bright(low) > 0 && bright(out) == 0, "{}", b.def().name);
+            for d in [low, out] {
+                assert_eq!((d.family(), d.def().shape, d.support(), d.def().textures.front.map(|f| f.0)), (b.family(), b.def().shape, b.support(), b.def().textures.front.map(|f| f.0)));
+                assert_eq!(d.relit(), Some(b), "{}", d.def().name);
+            }
+            assert_eq!(b.relit(), None);
+        }
+        assert!(STONE.burn().is_none() && FURNACE_LIT.burn().is_none() && AZURE_CRYSTAL.burn_secs().is_none());
     }
 
     #[test]

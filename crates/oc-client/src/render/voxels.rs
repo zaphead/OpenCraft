@@ -116,8 +116,9 @@ impl Cast {
             (Shape::Cube, RenderLayer::Opaque) => Cast::Solid,
             (Shape::Cube, RenderLayer::Cutout) if d.opacity > 0 => Cast::Leaves,
             (Shape::Cube, _) => Cast::Nothing,
-            // Small plants would only make noise, and a lamp or torch would
-            // stand in its own light.
+            // Small plants would only make noise, and a light would stand in
+            // its own. A torch is a mere stick even when it's out.
+            (Shape::Torch | Shape::WallTorch(_), _) => Cast::Nothing,
             (s, _) if s.is_flat() || d.emission != [0; 3] => Cast::Nothing,
             _ => Cast::Boxes,
         }
@@ -592,7 +593,7 @@ mod tests {
         let mut shapes = Shapes::default();
         for b in BlockId::all() {
             let d = b.def();
-            let small = d.shape != Shape::Cube && !d.shape.is_flat() && d.emission == [0; 3];
+            let small = !matches!(d.shape, Shape::Cube | Shape::Torch | Shape::WallTorch(_)) && !d.shape.is_flat() && d.emission == [0; 3];
             assert_eq!(Cast::of(b) == Cast::Boxes, small, "{}", d.name);
             if small {
                 let boxes: Vec<u32> = b.boxes_at(|_| AIR).iter().filter_map(|s| pack(*s, 0)).collect();

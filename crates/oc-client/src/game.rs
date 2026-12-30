@@ -15,7 +15,7 @@ use oc_core::physics::{self, InputCmd, PlayerState, buttons};
 use oc_core::raycast::{RayHit, raycast};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{
-    BlockId, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, ToolKind, ViewDistance, Window, codec, item, light,
+    BlockId, Burn, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, ToolKind, ViewDistance, Window, codec, item, light,
     place, split_block,
 };
 use oc_protocol::commands::SuggestContext;
@@ -38,6 +38,7 @@ use crate::camera::{self, CameraMode, CameraRig};
 use crate::render::{Camera, FrameInput, HeldLight, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
 use crate::fx::{DroppedItems, Flames, ItemArt, Particles, push_crack};
 use crate::far::{FarChunk, FarNews, FarWatch};
+use crate::field_guide::FieldGuide;
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
 use crate::others::Others;
@@ -214,6 +215,7 @@ pub struct Game {
     furnace: FurnaceState,
     moving: Moving,
     guide: crate::guide::Guide,
+    book: FieldGuide,
     ambience: crate::ambience::Ambience,
     /// Height still to be made up after stepping onto a ledge, so the view
     /// glides up instead of jumping.
@@ -323,6 +325,7 @@ impl Game {
             furnace: FurnaceState::default(),
             moving: Moving::default(),
             guide: Default::default(),
+            book: Default::default(),
             ambience: Default::default(),
             step_lag: 0.0,
             far: None,
@@ -475,7 +478,7 @@ impl Game {
         if self.inv.window == Window::None
             && self.pending_inv.iter().all(|(_, op)| !matches!(op, InvOp::Action(InvAction::Open(_))))
             && let Some(sc) = &self.screen
-            && sc.kind != ScreenKind::Creative
+            && sc.kind.is_window()
         {
             self.screen = None;
         }
@@ -490,7 +493,7 @@ impl Game {
                 self.furnace = FurnaceState::default();
                 self.inv_do(InvAction::Open(Window::Furnace(pos)));
             }
-            ScreenKind::Creative => {
+            ScreenKind::Creative | ScreenKind::Guide => {
                 if self.inv.window != Window::None {
                     self.inv_do(InvAction::Close);
                 }
@@ -499,17 +502,24 @@ impl Game {
         self.screen = Some(InvScreen::new(kind));
     }
 
-    /// Opens a screen by name (for captures): inventory, creative, or
-    /// table, chest or furnace (the one in view). False while it can't open yet.
+    /// Opens a screen by name (for captures): inventory, creative, guide (or
+    /// guide:item for its page), or table, chest or furnace (the one in
+    /// view). False while it can't open yet.
     pub fn open_named_screen(&mut self, name: &str) -> bool {
         match name {
             "inventory" => self.open_screen(ScreenKind::Inventory),
             "creative" => self.open_screen(ScreenKind::Creative),
+            name if name == "guide" || name.starts_with("guide:") => {
+                if let Some(i) = name.strip_prefix("guide:").and_then(ItemId::by_name) {
+                    self.book.open(i);
+                }
+                self.open_screen(ScreenKind::Guide);
+            }
             "table" | "chest" | "furnace" => {
                 let Some(kind) = self.target.and_then(|t| screen_of(t.id, t.block)) else { return false };
                 self.open_screen(kind);
             }
-            other => tracing::warn!("unknown screen '{other}' (inventory, creative, table, chest, furnace)"),
+            other => tracing::warn!("unknown screen '{other}' (inventory, creative, guide, table, chest, furnace)"),
         }
         true
     }
@@ -617,12 +627,23 @@ impl Game {
             && !console_was_open
             && let Some(screen) = &mut self.screen
         {
-            let outs = screen.handle(input, &self.settings, &self.inv, self.state.mode, ui.0, ui.1, ui.2);
+            let (st, mode) = (&self.settings, self.state.mode);
+            let outs = if screen.kind == ScreenKind::Guide {
+                self.book.handle(input, st, mode, self.started.elapsed().as_secs_f32(), ui.0, ui.1, ui.2)
+            } else {
+                screen.handle(input, st, &self.inv, mode, ui.0, ui.1, ui.2)
+            };
             for o in outs {
                 match o {
                     ScreenOut::Inv(a) => self.inv_do(a),
                     ScreenOut::Close => self.close_screen(),
                     ScreenOut::Switch(kind) => self.open_screen(kind),
+                    ScreenOut::LookUp(item) => {
+                        if let Some(i) = item {
+                            self.book.open(i);
+                        }
+                        self.open_screen(ScreenKind::Guide);
+                    }
                 }
             }
         }
@@ -721,6 +742,7 @@ impl Game {
         let toggle_fly = input.action_double_tapped(st, Action::Jump) || input.action_pressed(st, Action::ToggleFly);
         let toggle_spectator = input.action_pressed(st, Action::ToggleSpectator);
         let open_inventory = input.action_pressed(st, Action::Inventory);
+        let open_guide = input.action_pressed(st, Action::Guide);
         let drop = input.action_pressed(st, Action::Drop);
         if toggle_spectator {
             self.send_command("spectator");
@@ -734,6 +756,10 @@ impl Game {
                 GameMode::Creative => self.open_screen(ScreenKind::Creative),
                 GameMode::Spectator => {}
             }
+            return;
+        }
+        if open_guide {
+            self.open_screen(ScreenKind::Guide);
             return;
         }
         if drop && !self.state.is_spectator() {
@@ -980,6 +1006,11 @@ impl Game {
                     self.weather_told = w;
                 }
                 ServerMsg::Furnace(f) => self.furnace = f,
+                ServerMsg::Found(items) => {
+                    if self.book.learn(items) {
+                        self.toast(format!("Press {} to read about what you find", self.settings.binding(Action::Guide).label()));
+                    }
+                }
                 ServerMsg::Vitals(v) => self.you.set_vitals(v),
                 ServerMsg::Died { reason } => {
                     self.screen = None;
@@ -1497,9 +1528,10 @@ impl Game {
             self.open_screen(kind);
             return true;
         }
-        let hoe = self.inv.held_tool().is_some_and(|t| t.kind == ToolKind::Hoe);
-        let tilled = if hoe { place::tilled(&self.world, hit.block) } else { None };
-        if tilled.is_none() && !hit.id.usable() {
+        let held = self.inv.held_tool().map(|t| t.kind);
+        let tilled = if held == Some(ToolKind::Hoe) { place::tilled(&self.world, hit.block) } else { None };
+        let relit = if held == Some(ToolKind::Lighter) { hit.id.relit() } else { None };
+        if tilled.is_none() && relit.is_none() && !hit.id.usable() {
             return false;
         }
         let seq = self.next_seq();
@@ -1507,6 +1539,10 @@ impl Game {
             self.predict_edit(seq, hit.block, soil, changes);
             self.predict_inv(seq, InvOp::Damage);
             self.particles.chips(hit.block, IVec3::Y, hit.id, &self.art);
+        } else if let Some(lit) = relit {
+            self.predict_edit(seq, hit.block, lit, changes);
+            self.predict_inv(seq, InvOp::Damage);
+            self.particles.kindle(light_of(hit.block, lit), true, &self.art);
         } else if let Some(turned) = hit.id.toggled() {
             self.predict_edit(seq, hit.block, turned, changes);
             // Both halves of a door go together.
@@ -1554,9 +1590,17 @@ impl Game {
             // Nothing in the chunk's mesh looks any different.
             self.world.set_block(pos, block, &mut LightChanges::default());
             self.waters.touch(pos);
-        } else if self.world.set_block(pos, block, changes).is_some() {
+        } else if let Some(old) = self.world.set_block(pos, block, changes) {
             self.mark_urgent(pos);
             self.waters.touch(pos);
+            // A light went out, or somebody else lit it.
+            if let (Some(was), Some(now)) = (old.burn(), block.burn())
+                && was != now
+                && now != Burn::Low
+                && old.family() == block.family()
+            {
+                self.particles.kindle(light_of(pos, block), now == Burn::Bright, &self.art);
+            }
         }
     }
 
@@ -1733,7 +1777,11 @@ impl Game {
         }
         crate::vitals_hud::overlays(ui, &self.you, s, w, h);
         if let Some(screen) = &self.screen {
-            screen.draw(ui, &self.inv, &self.furnace, self.state.mode, &self.art, cursor, s, w, h);
+            if screen.kind == ScreenKind::Guide {
+                self.book.draw(ui, self.state.mode, &self.art, cursor, self.started.elapsed().as_secs_f32(), s, w, h);
+            } else {
+                screen.draw(ui, &self.inv, &self.furnace, self.state.mode, &self.art, cursor, s, w, h);
+            }
         }
 
         if !self.terrain_ready() {
@@ -1924,6 +1972,11 @@ impl Game {
         }
         lines
     }
+}
+
+/// Where the flame of the light at `pos` is.
+fn light_of(pos: IVec3, b: BlockId) -> DVec3 {
+    pos.as_dvec3() + b.def().shape.light_origin().as_dvec3()
 }
 
 /// The screen that using a block opens.

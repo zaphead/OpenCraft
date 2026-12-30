@@ -35,6 +35,60 @@ pub enum ScreenKind {
     Furnace(IVec3),
     /// The creative item palette.
     Creative,
+    /// The field guide, which looks after itself: see `field_guide`.
+    Guide,
+}
+
+impl ScreenKind {
+    /// Whether it shows what's in your pack, which the server keeps open.
+    pub fn is_window(self) -> bool {
+        !matches!(self, ScreenKind::Creative | ScreenKind::Guide)
+    }
+}
+
+/// A tab above a screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tab {
+    pub kind: ScreenKind,
+    label: &'static str,
+}
+
+/// The tabs over a panel. Creative players have the palette besides.
+pub fn tabs(mode: GameMode, panel: &Rect, s: f32) -> Vec<(Tab, Rect)> {
+    let all = [(ScreenKind::Creative, "Items"), (ScreenKind::Inventory, "Pack"), (ScreenKind::Guide, "Guide")];
+    let mut x = panel.x;
+    let shown = all.into_iter().filter(|(k, _)| *k != ScreenKind::Creative || mode == GameMode::Creative);
+    shown
+        .map(|(kind, label)| {
+            let r = Rect::new(x, panel.y - 15.0 * s, UiBatch::text_width(label, s) + 14.0 * s, 14.0 * s);
+            x += r.w + 2.0 * s;
+            (Tab { kind, label }, r)
+        })
+        .collect()
+}
+
+pub fn draw_tabs(ui: &mut UiBatch, open: ScreenKind, mode: GameMode, panel: &Rect, s: f32) {
+    for (tab, r) in tabs(mode, panel, s) {
+        let active = tab.kind == open;
+        ui.rect(r.x, r.y, r.w, r.h, if active { [58, 64, 78, 250] } else { [30, 34, 44, 230] });
+        ui.label(r.x + 7.0 * s, r.y + 3.0 * s, s, if active { gui::TEXT } else { gui::MUTED }, tab.label);
+    }
+}
+
+/// Dims the world, and draws a screen's panel over it.
+pub fn back_drop(ui: &mut UiBatch, p: &Rect, s: f32, w: f32, h: f32) {
+    ui.rect(0.0, 0.0, w, h, [4, 6, 10, 150]);
+    ui.rect(p.x - s, p.y - s, p.w + 2.0 * s, p.h + 2.0 * s, [12, 14, 20, 255]);
+    ui.gradient(p.x, p.y, p.w, p.h, [58, 64, 78, 250], [42, 46, 58, 250]);
+    ui.rect(p.x, p.y, p.w, s, [255, 255, 255, 30]);
+}
+
+/// A bar beside `shown` of `total` rows, scrolled down by `scroll`.
+pub fn scrollbar(ui: &mut UiBatch, r: &Rect, scroll: usize, shown: usize, total: usize) {
+    ui.rect(r.x, r.y, r.w, r.h, [20, 22, 30, 255]);
+    let th = r.h * shown as f32 / total as f32;
+    let ty = r.y + (r.h - th) * scroll as f32 / total.saturating_sub(shown).max(1) as f32;
+    ui.rect(r.x, ty, r.w, th, [150, 160, 180, 255]);
 }
 
 /// What a screen asks the game to do.
@@ -43,13 +97,15 @@ pub enum ScreenOut {
     Inv(InvAction),
     Close,
     Switch(ScreenKind),
+    /// Look something up in the field guide, or just open it.
+    LookUp(Option<ItemId>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     Slot(SlotRef),
     Palette(ItemId),
-    Tab(ScreenKind),
+    Tab(Tab),
 }
 
 struct Layout {
@@ -176,17 +232,16 @@ impl InvScreen {
                 }
                 (px + u(8.0), py + u(6.0), "Items")
             }
+            ScreenKind::Guide => (px, py, ""),
         };
-        // Creative players can flip between the palette and their inventory.
-        if mode == GameMode::Creative && !matches!(self.kind, ScreenKind::Table(_) | ScreenKind::Chest(_) | ScreenKind::Furnace(_)) {
-            let tab_w = u(80.0);
-            let tabs = [(ScreenKind::Creative, 0.0), (ScreenKind::Inventory, 1.0)];
-            for (kind, i) in tabs {
-                let r = Rect::new(px + i * (tab_w + u(2.0)), py - u(15.0), tab_w, u(14.0));
-                targets.push((Target::Tab(kind), r));
-            }
+        if self.has_tabs() {
+            targets.extend(tabs(mode, &panel, s).into_iter().map(|(t, r)| (Target::Tab(t), r)));
         }
         Layout { panel, title, targets, arrow, flame, inv_label, palette_rows, scrollbar }
+    }
+
+    fn has_tabs(&self) -> bool {
+        matches!(self.kind, ScreenKind::Creative | ScreenKind::Inventory)
     }
 
     /// Slots things only come out of.
@@ -207,6 +262,10 @@ impl InvScreen {
 
         if input.action_pressed(st, Action::Inventory) && self.drag.is_none() {
             out.push(ScreenOut::Close);
+            return out;
+        }
+        if input.action_pressed(st, Action::Guide) && self.drag.is_none() {
+            out.push(ScreenOut::LookUp(hover_stack(inv, hover).map(|s| s.item)));
             return out;
         }
         if self.kind == ScreenKind::Creative && input.scroll != 0.0 {
@@ -265,9 +324,9 @@ impl InvScreen {
             }
             let shift = input.modifiers.shift;
             match hover {
-                Some(Target::Tab(kind)) => {
-                    if kind != self.kind {
-                        out.push(ScreenOut::Switch(kind));
+                Some(Target::Tab(tab)) => {
+                    if tab.kind != self.kind {
+                        out.push(ScreenOut::Switch(tab.kind));
                     }
                 }
                 Some(Target::Palette(item)) => {
@@ -306,24 +365,17 @@ impl InvScreen {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&self, ui: &mut UiBatch, inv: &Inventory, furnace: &FurnaceState, mode: GameMode, art: &ItemArt, cursor: (f32, f32), s: f32, w: f32, h: f32) {
         let layout = self.layout(s, w, h, mode);
-        ui.rect(0.0, 0.0, w, h, [4, 6, 10, 150]);
-        let p = layout.panel;
-        ui.rect(p.x - s, p.y - s, p.w + 2.0 * s, p.h + 2.0 * s, [12, 14, 20, 255]);
-        ui.gradient(p.x, p.y, p.w, p.h, [58, 64, 78, 250], [42, 46, 58, 250]);
-        ui.rect(p.x, p.y, p.w, s, [255, 255, 255, 30]);
+        back_drop(ui, &layout.panel, s, w, h);
+        if self.has_tabs() {
+            draw_tabs(ui, self.kind, mode, &layout.panel, s);
+        }
         let (tx, ty, title) = layout.title;
         ui.label(tx, ty, s, gui::TEXT, title);
         if let Some((x, y)) = layout.inv_label {
             ui.label(x, y, s, gui::MUTED, "Inventory");
         }
         if let Some((x, y)) = layout.arrow {
-            // A chunky right-pointing arrow.
-            let c = [200, 206, 220, 255];
-            ui.rect(x, y + 3.0 * s, 10.0 * s, 3.0 * s, c);
-            for i in 0..5 {
-                let fi = i as f32;
-                ui.rect(x + (10.0 + fi) * s, y + fi * s - s, s, (10.0 - 2.0 * fi) * s + s, c);
-            }
+            crate::field_guide::arrow(ui, x, y, s);
         }
         if let (Some((x, y)), Some((ax, ay))) = (layout.flame, layout.arrow) {
             // How far along it is, under the arrow.
@@ -349,16 +401,7 @@ impl InvScreen {
         let dragging: &[SlotRef] = self.drag.as_ref().map_or(&[], |d| &d.slots);
         for (target, r) in &layout.targets {
             match target {
-                Target::Tab(kind) => {
-                    let active = *kind == self.kind;
-                    let bg = if active { [58, 64, 78, 250] } else { [30, 34, 44, 230] };
-                    ui.rect(r.x, r.y, r.w, r.h, bg);
-                    let label = if *kind == ScreenKind::Creative { "Items" } else { "Inventory" };
-                    let tw = UiBatch::text_width(label, s);
-                    let color = if active { gui::TEXT } else { gui::MUTED };
-                    ui.label(r.x + (r.w - tw) / 2.0, r.y + 3.0 * s, s, color, label);
-                    continue;
-                }
+                Target::Tab(_) => continue,
                 Target::Slot(slot) if self.is_output(*slot) => {
                     // The output slot is a little larger and framed.
                     ui.rect(r.x - 3.0 * s, r.y - 3.0 * s, r.w + 6.0 * s, r.h + 6.0 * s, [24, 26, 34, 255]);
@@ -380,29 +423,26 @@ impl InvScreen {
             }
         }
         if let Some(sb) = layout.scrollbar {
-            ui.rect(sb.x, sb.y, sb.w, sb.h, [20, 22, 30, 255]);
-            let total = layout.palette_rows as f32;
-            let th = sb.h * PALETTE_ROWS as f32 / total;
-            let ty = sb.y + (sb.h - th) * self.scroll as f32 / (total - PALETTE_ROWS as f32).max(1.0);
-            ui.rect(sb.x, ty, sb.w, th, [150, 160, 180, 255]);
+            scrollbar(ui, &sb, self.scroll, PALETTE_ROWS, layout.palette_rows);
         }
 
         // Tooltip for the hovered stack, when not carrying anything.
-        if inv.cursor.is_none() {
-            let hovered_stack = match hover {
-                Some(Target::Slot(slot)) => slot_stack(inv, slot),
-                Some(Target::Palette(item)) => Some(ItemStack::new(item, 1)),
-                _ => None,
-            };
-            if let Some(st) = hovered_stack {
-                tooltip(ui, &st, cursor, s, w);
-            }
+        if let (None, Some(st)) = (inv.cursor, hover_stack(inv, hover)) {
+            tooltip_text(ui, &crate::field_guide::blurb(&st), cursor, s, w, h);
         }
         // The carried stack follows the mouse.
         if let Some(c) = inv.cursor {
             let size = 16.0 * s;
             art.stack(ui, cursor.0 - size / 2.0, cursor.1 - size / 2.0, size, s, &c);
         }
+    }
+}
+
+fn hover_stack(inv: &Inventory, hover: Option<Target>) -> Option<ItemStack> {
+    match hover {
+        Some(Target::Slot(slot)) => slot_stack(inv, slot),
+        Some(Target::Palette(item)) => Some(ItemStack::new(item, 1)),
+        _ => None,
     }
 }
 
@@ -423,23 +463,16 @@ pub fn slot_frame(ui: &mut UiBatch, r: &Rect, s: f32) {
     ui.rect(r.x + s, r.y + r.h - 2.0 * s, r.w - 2.0 * s, s, [96, 104, 122, 255]);
 }
 
-fn tooltip(ui: &mut UiBatch, st: &ItemStack, cursor: (f32, f32), s: f32, w: f32) {
-    let mut lines = vec![st.item.def().display.to_string()];
-    if let Some(t) = st.item.tool() {
-        lines.push(format!("Durability {} / {}", t.durability - st.damage, t.durability));
-    }
-    if let Some(n) = st.item.food() {
-        lines.push(format!("Food: restores {n}"));
-    }
-    let width = lines.iter().map(|l| UiBatch::text_width(l, s)).fold(0.0, f32::max) + 8.0 * s;
+/// Lines of text beside the mouse.
+pub fn tooltip_text(ui: &mut UiBatch, lines: &[(gui::Color, String)], cursor: (f32, f32), s: f32, w: f32, h: f32) {
+    let width = lines.iter().map(|(_, l)| UiBatch::text_width(l, s)).fold(0.0, f32::max) + 8.0 * s;
     let height = lines.len() as f32 * 10.0 * s + 4.0 * s;
-    let x = (cursor.0 + 10.0 * s).min(w - width - 2.0 * s);
-    let y = cursor.1 - 14.0 * s;
+    let x = (cursor.0 + 10.0 * s).min(w - width - 2.0 * s).max(0.0);
+    let y = (cursor.1 - 14.0 * s).min(h - height - 2.0 * s).max(0.0);
     ui.rect(x, y, width, height, [16, 10, 24, 240]);
     ui.outline(x, y, width, height, s, [90, 60, 160, 255]);
-    for (i, l) in lines.iter().enumerate() {
-        let color = if i == 0 { gui::WHITE } else { gui::MUTED };
-        ui.label(x + 4.0 * s, y + 3.0 * s + i as f32 * 10.0 * s, s, color, l);
+    for (i, (color, l)) in lines.iter().enumerate() {
+        ui.label(x + 4.0 * s, y + 3.0 * s + i as f32 * 10.0 * s, s, *color, l);
     }
 }
 
@@ -526,6 +559,10 @@ mod tests {
         let out = screen.handle(&input, &st, &inv, GameMode::Creative, 2.0, 1280.0, 720.0);
         let Target::Palette(item) = target else { unreachable!() };
         assert_eq!(out, vec![ScreenOut::Inv(InvAction::CreativeTake { item, full: true })]);
-        assert!(l.targets.iter().any(|(t, _)| *t == Target::Tab(ScreenKind::Inventory)));
+        assert!(l.targets.iter().any(|(t, _)| matches!(t, Target::Tab(t) if t.kind == ScreenKind::Inventory)));
+        // The guide's key looks up whatever's under the mouse.
+        input.end_frame();
+        input.key(KeyCode::KeyG, true, false);
+        assert_eq!(screen.handle(&input, &st, &inv, GameMode::Creative, 2.0, 1280.0, 720.0), [ScreenOut::LookUp(Some(item))]);
     }
 }

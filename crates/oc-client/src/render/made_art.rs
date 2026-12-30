@@ -252,6 +252,15 @@ fn charcoal(x: u32, y: u32) -> Rgba {
     outlined(x, y, inside, |x, y| pal(&[0x221C19, 0x302824, 0x40362F, 0x54483F], rnd(x, y / 3, 517) * 0.6 + slope(x, y) * 0.4))
 }
 
+/// A flake struck off a bigger stone: dark glass with a pale chalky rind.
+fn flint(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "", "         kk", "       kkddk", "      kbbaddk", "     kbcbaadk", "    kbccbbaadk", "    kbcccbbaadk", "   kwbbccbbaadk", "   kwwbbbbbaadk", "   kpwwbbaaaadk",
+        "    kpwwwaaddk", "     kkppwddk", "       kkkkk", "", "",
+    ];
+    picture(&rows, &[(b'k', 0x16181C), (b'd', 0x25292F), (b'a', 0x343A43), (b'b', 0x465059), (b'c', 0x66727C), (b'w', 0xC9C2B2), (b'p', 0xA79F8E)], x, y)
+}
+
 const INGOT: [&str; 16] = [
     "", "", "", "", "", "       kkkkk", "    kkkaaaakk", "  kkaaaaaabbck", " kaaaaaabbbcck", " kkaabbbbccckk", " kbkkbbccckk", " kbbbkkckk", "  kkbbbck", "    kkkk", "", "",
 ];
@@ -548,6 +557,7 @@ fn dark(x: u32, y: u32) -> Rgba {
 
 pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("iron_ore", iron_ore),
+    ("flint", flint),
     ("waterfall", waterfall),
     ("stone_bricks", stone_bricks),
     ("old_brick", old_brick),

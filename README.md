@@ -65,6 +65,7 @@ Useful flags (`--help` for all):
 | Left Shift / Left Ctrl | sprint / sneak (fly down) |
 | Left / right / middle click | break (hold in survival) / place or use / pick block |
 | E | inventory and 2×2 crafting (creative: item palette) |
+| G | field guide; over an item, its page |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
@@ -186,12 +187,13 @@ How it stays fast:
   light counts most and others add only a little, so overlapping shadows
   fade into each other, and a hundred torches don't blow out to white.
 - **Better lights look better**: a torch is rough and orange, and its
-  brightness (never its reach) flickers gently; a lantern reaches a block further with a steady, cleaner light; a
-  lamp is close to white.
+  brightness (never its reach) flickers gently; a lantern reaches three blocks
+  further with a steady, cleaner light.
 - **Torches**: a knotty stick with a charred, twine-bound head. The flame is
   two crossed sheets that swap between four drawings, each torch out of step
   with the next. Wall torches lean out from their wall. Torches within 24
-  blocks give off a little smoke and the odd spark; lanterns don't.
+  blocks give off a little smoke and the odd spark; lanterns don't. Burning low
+  they have a stub of a flame, and out they are charred sticks.
 - **Half resolution**: without Sharper Shadows the light pass traces one pixel in four
   and an upsample that knows which surface each pixel is on restores edges.
 - **Light shafts** march the sun's visibility at a sixth of the resolution and are
@@ -255,6 +257,14 @@ What is in the game today:
   piece, ladders and ropes climb, and an open glider carries you about seven
   blocks forward for each one down, unsteadily in a storm. It works all the
   way down to the stony world.
+- **Fire**: what you light burns down. A torch lasts 10 minutes, a pumpkin
+  lantern 20 and a lantern 40, but only while somebody is within 64 blocks. It
+  dims for its last tenth and then goes out where it is. Flint and steel (flint
+  turns up in gravel) brings it back with one click. Lights in ruins, and what
+  creative builders place, last for good.
+- **The field guide** (G): a page on everything you have ever held, with what
+  it's for, where it comes from, how it's made and what it makes. Click
+  anything on a page to read about it in turn.
 - **Farming**: till dirt with a hoe near water, and grow wheat, carrots or
   potatoes. Damp soil grows them two and a half times as fast. Saplings grow
   into trees.
@@ -263,7 +273,7 @@ What is in the game today:
   what they like and they have young. Shears take a sheep's wool, which makes
   the cloth for a glider.
 - **Building**: stairs and slabs in ten materials, doors, gates, fences,
-  windows, lamps. What you place or disturb needs support, and each material
+  windows, lanterns. What you place or disturb needs support, and each material
   reaches only so far before it falls. Natural ground is stable until it's
   disturbed.
 - **Loose ground**: dirt stands 3 high, sand and gravel only 1, stone stays
@@ -281,7 +291,7 @@ What is in the game today:
   soak away. It's drawn as
   one surface that glides from level to level and bends over edges, white only
   where it breaks. You can't swim up a waterfall.
-- **The guide**: a compass with the landmarks, islands and rising air near you,
+- **The compass**: at the top of the screen, a strip with the landmarks, islands and rising air near you,
   and an island's name as you reach it. Settings → Show Guide turns it off.
 - **Living**: health, food and air, and no enemies. If you die on an island
   your bag waits where you fell.

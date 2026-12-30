@@ -14,6 +14,7 @@ use oc_core::world::BlockAccess;
 use oc_core::{BlockId, FACE_DIRS, ItemId, ItemStack, Slot};
 use oc_protocol::{ServerMsg, cell_runs, unpack_runs};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::animals::Beast;
@@ -26,7 +27,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 1;
+const SIM_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -68,6 +69,8 @@ pub(crate) struct Sim {
     pub settled: FxHashSet<(i32, i32)>,
     /// The miller's chest has been opened.
     pub looted: bool,
+    /// Lights that burn down, and the seconds each has left.
+    pub fires: FxHashMap<IVec3, u32>,
 }
 
 /// Saved form, written next to `level.json`. Blocks and items follow the
@@ -76,7 +79,8 @@ pub(crate) struct Sim {
 /// Its layout is fixed: postcard writes no names, so any change to a field
 /// here, or in a type it holds, makes older files unreadable. To change one,
 /// keep a copy of the old types, read them for the old version in `read`, and
-/// raise `SIM_VERSION`.
+/// raise `SIM_VERSION`. Something new is easier: it goes after everything
+/// else, in [`Later`].
 #[derive(Serialize, Deserialize)]
 struct Saved {
     items: Vec<String>,
@@ -91,6 +95,13 @@ struct Saved {
     looted: bool,
 }
 
+/// What later versions added, in the order it follows [`Saved`] in the file.
+#[derive(Default)]
+struct Later {
+    /// Version 2: lights that burn down.
+    fires: Vec<(IVec3, u32)>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SavedAnimal {
     pub kind: Animal,
@@ -100,19 +111,31 @@ pub(crate) struct SavedAnimal {
     pub waits: [u32; 3],
 }
 
+/// Reads the next thing in the file, if the version that wrote it had one.
+fn next<T: DeserializeOwned + Default>(body: &mut &[u8], had: bool) -> Result<T> {
+    if !had {
+        return Ok(T::default());
+    }
+    let (v, rest) = postcard::take_from_bytes(body)?;
+    *body = rest;
+    Ok(v)
+}
+
 /// Reads the file, whichever version wrote it.
-fn read(bytes: &[u8]) -> Result<Saved> {
+fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
     let (version, body) = match bytes.strip_prefix(SIM_MAGIC) {
         Some(rest) => rest.split_first().map(|(v, body)| (*v, body)).context("it's cut short")?,
         None => (1, bytes),
     };
-    match version {
-        1 => match postcard::take_from_bytes(body)? {
-            (saved, []) => Ok(saved),
-            _ => bail!("there's more in it than there should be"),
-        },
-        v => bail!("it's of version {v}, which this version of the game doesn't know"),
+    if !(1..=SIM_VERSION).contains(&version) {
+        bail!("it's of version {version}, which this version of the game doesn't know");
     }
+    let (saved, mut rest) = postcard::take_from_bytes(body)?;
+    let later = Later { fires: next(&mut rest, version >= 2)? };
+    if !rest.is_empty() {
+        bail!("there's more in it than there should be");
+    }
+    Ok((saved, later))
 }
 
 /// Turns a stack saved under other item ids into today's.
@@ -127,7 +150,7 @@ impl Server {
     /// everybody's chests.
     pub(crate) fn load_sim(&mut self) -> Result<()> {
         let Some(bytes) = self.storage.load_side(SIM_FILE)? else { return Ok(()) };
-        let s = read(&bytes).with_context(|| format!("reading {SIM_FILE}"))?;
+        let (s, later) = read(&bytes).with_context(|| format!("reading {SIM_FILE}"))?;
         let map: Vec<Option<ItemId>> = s.items.iter().map(|n| ItemId::saved(n)).collect();
         if let Some(i) = map.iter().position(Option::is_none) {
             bail!("this world has things this version of the game doesn't know ({})", s.items[i]);
@@ -140,6 +163,7 @@ impl Server {
             settled: s.settled.into_iter().collect(),
             sky: s.sky,
             looted: s.looted,
+            fires: later.fires.into_iter().collect(),
             ..Default::default()
         };
         self.chests = s.chests.into_iter().map(|(p, c)| (p, c.into_iter().map(slot).collect())).collect();
@@ -167,8 +191,9 @@ impl Server {
             sky: sim.sky,
             looted: sim.looted,
         };
+        let fires: Vec<_> = sim.fires.iter().map(|(p, s)| (*p, *s)).collect();
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
-        match postcard::to_extend(&saved, head) {
+        match postcard::to_extend(&saved, head).and_then(|b| postcard::to_extend(&fires, b)) {
             Ok(b) => self.storage.save_side(SIM_FILE, b),
             Err(e) => tracing::error!("saving {SIM_FILE}: {e}"),
         }
@@ -196,6 +221,7 @@ impl Server {
         self.tick_support();
         self.tick_growth();
         self.tick_furnaces();
+        self.tick_fires();
     }
 
     /// Keeps the records of what's built, and queues what an edit disturbs.

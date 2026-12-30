@@ -687,7 +687,7 @@ mod tests {
         let (mut world, mut ch) = flat_world(1, 0);
         // Roof everything so sky light doesn't interfere at the probe points.
         let lamp = IVec3::new(31, 5, 0); // on a chunk border to exercise cross-chunk propagation
-        world.set_block(lamp, LAMP, &mut ch);
+        world.set_block(lamp, LANTERN, &mut ch);
         assert_eq!(blk(&world, lamp), 15);
         assert_eq!(blk(&world, lamp + IVec3::X), 14);
         assert_eq!(blk(&world, lamp + IVec3::new(3, 0, 0)), 12);
@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(blk(&world, lamp + IVec3::new(14, 0, 0)), 1);
         assert_eq!(blk(&world, lamp + IVec3::new(15, 0, 0)), 0);
         // Green and blue fall off from their own (lower) emission.
-        assert_eq!(rgb(&world, lamp + IVec3::new(3, 0, 0)), [12, 11, 9]);
+        assert_eq!(rgb(&world, lamp + IVec3::new(3, 0, 0)), [12, 10, 7]);
         world.set_block(lamp, AIR, &mut ch);
         for d in [IVec3::ZERO, IVec3::X, IVec3::new(3, 0, 0), IVec3::new(-2, 2, 1)] {
             assert_eq!(rgb(&world, lamp + d), [0, 0, 0], "residual light at {:?}", lamp + d);

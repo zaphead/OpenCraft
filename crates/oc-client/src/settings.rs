@@ -76,10 +76,11 @@ pub enum Action {
     Fullscreen,
     CycleCamera,
     SwapShoulder,
+    Guide,
 }
 
 impl Action {
-    pub const ALL: [Action; 23] = [
+    pub const ALL: [Action; 24] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -92,6 +93,7 @@ impl Action {
         Action::Use,
         Action::PickBlock,
         Action::Inventory,
+        Action::Guide,
         Action::Drop,
         Action::Chat,
         Action::Command,
@@ -119,6 +121,7 @@ impl Action {
             Action::Use => "Place / use block",
             Action::PickBlock => "Pick block",
             Action::Inventory => "Inventory",
+            Action::Guide => "Field guide",
             Action::Drop => "Drop item",
             Action::Chat => "Open chat",
             Action::Command => "Open command",
@@ -148,6 +151,7 @@ impl Action {
             Action::Use => return Binding::Mouse(1),
             Action::PickBlock => return Binding::Mouse(2),
             Action::Inventory => KeyE,
+            Action::Guide => KeyG,
             Action::Drop => KeyQ,
             Action::Chat => KeyT,
             Action::Command => Slash,

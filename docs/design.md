@@ -7,7 +7,8 @@ before any other world grows. Numbers are starting points to playtest.
 
 ## The loop
 
-1. Wake on a big, gentle island. Gather wood, make tools, dig for stone.
+1. Wake on a big, gentle island. Gather wood, make tools, dig for stone. Keep
+   your lights burning.
 2. Build a furnace. Farm, keep animals, cook, build a home.
 3. Find iron. Make a glider, or bridges, and reach other islands.
 4. Make steel with a bellows, and go further out where the ore is richer.
@@ -53,6 +54,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Which ages? | Wood, stone, iron, steel. The feel is before modern industry. |
 | Machines | On hold until there is a clear idea of what they should be. |
 | Copper and electricity | Later. No lodestone. |
+| Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. The glass lamp is gone until there is electricity to light it. |
 | Enemies | None. |
 | Getting about | Rope bridges, a glider, and rising air to go up. |
 | Falling to the stony world | Kills, and leaves no bag. A glider lands you alive. Dying any other way leaves a bag. |
@@ -65,7 +67,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | What does running water do? | It has a real amount: lakes drain, dammed rivers back up, thin puddles soak away. Springs feed it; they can be destroyed, not taken, and only creative places them. A bucket carries one block of it. One surface, no steps or flicker. Nobody climbs a waterfall. Waves come later. |
 | How do things fall? | Visibly, taking real time. Loose ground lands in pieces, collapsing buildings break into items. |
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
-| How do you know what to do? | You explore. No goals or achievements for now. |
+| How do you know what to do? | You explore. The field guide keeps a page on everything you've held: what it's for, where it comes from and what it makes, so one thing leads to the next. No goals or achievements for now. |
 | Texture style | Plain 16-pixel art, a few flat tones each, painted in code. Nothing copied from another game. |
 | Old worlds | They survive updates. Islands you have been near stay exactly as they were, close up and from afar; ones you never came close to may change with a new version. |
 | Playing together | Somebody hosts a world on their own computer, from the same app. Friends join with an invite, and a password if there is one. New players start in survival without commands. Names belong to whoever used them first. |

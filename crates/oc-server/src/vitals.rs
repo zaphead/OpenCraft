@@ -36,13 +36,18 @@ pub(crate) fn pack_weight(inv: &Inventory) -> f32 {
 }
 
 impl Server {
-    /// Looks at a pack that changed: whether there's a glider in it.
+    /// Looks at a pack that changed: whether there's a glider in it, or
+    /// anything they never had before.
     pub(crate) fn note_pack(&mut self, ci: usize) {
         let c = &mut self.clients[ci];
         let glider = c.inv.slots.iter().flatten().any(|s| s.item.def().name == "glider");
         if glider != c.state.can_glide {
             c.state.can_glide = glider;
             c.state_changed = true;
+        }
+        let new: Vec<_> = c.inv.slots.iter().flatten().map(|s| s.item).filter(|i| c.found.insert(*i)).collect();
+        if !new.is_empty() {
+            c.send(ServerMsg::Found(new));
         }
     }
 

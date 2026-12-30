@@ -4,7 +4,8 @@
 //! hand and dropped on the ground.
 //!
 //! Pixel kinds: `.` empty, `h` handle, `c` the handle's worn end, `b`
-//! binding, `H` head, `B` thin blade, `E` honed edge.
+//! binding, `H` head, `B` thin blade, `E` honed edge, `f` flint, `F` its
+//! chipped face.
 
 /// One tool's two drawings, rows top to bottom.
 pub struct Tool {
@@ -17,6 +18,7 @@ type Tones = [[f32; 3]; 3];
 
 const HANDLE: Tones = [[0.33, 0.21, 0.11], [0.49, 0.33, 0.18], [0.63, 0.45, 0.26]];
 const HANDLE_END: Tones = [[0.22, 0.14, 0.07], [0.30, 0.19, 0.10], [0.38, 0.25, 0.13]];
+const FLINT: Tones = [[0.12, 0.13, 0.15], [0.22, 0.25, 0.28], [0.38, 0.43, 0.48]];
 const TWINE: Tones = [[0.42, 0.34, 0.21], [0.60, 0.50, 0.32], [0.74, 0.64, 0.44]];
 
 /// What a tool's head is made of.
@@ -43,7 +45,7 @@ pub struct ToolTexture {
     salt: u32,
 }
 
-pub const TOOL_TEXTURES: [ToolTexture; 18] = [
+pub const TOOL_TEXTURES: [ToolTexture; 19] = [
     ToolTexture { icon: "stick", model: "stick_model", tool: &STICK, material: &WOOD, salt: 1 },
     ToolTexture { icon: "wooden_pickaxe", model: "wooden_pickaxe_model", tool: &PICKAXE, material: &WOOD, salt: 2 },
     ToolTexture { icon: "wooden_axe", model: "wooden_axe_model", tool: &AXE, material: &WOOD, salt: 3 },
@@ -62,6 +64,7 @@ pub const TOOL_TEXTURES: [ToolTexture; 18] = [
     ToolTexture { icon: "steel_shovel", model: "steel_shovel_model", tool: &SHOVEL, material: &STEEL, salt: 16 },
     ToolTexture { icon: "steel_hoe", model: "steel_hoe_model", tool: &HOE, material: &STEEL, salt: 17 },
     ToolTexture { icon: "shears", model: "shears_model", tool: &SHEARS, material: &IRON, salt: 18 },
+    ToolTexture { icon: "flint_and_steel", model: "flint_and_steel_model", tool: &LIGHTER, material: &STEEL, salt: 19 },
 ];
 
 /// The tool whose icon texture is `name`.
@@ -88,7 +91,7 @@ impl ToolTexture {
 /// the binding wraps round the handle.
 fn thickness(k: u8) -> f32 {
     match k {
-        b'H' => 2.0,
+        b'H' | b'F' => 2.0,
         b'b' => 1.5,
         b'B' => 1.0,
         b'.' => 0.0,
@@ -121,6 +124,7 @@ fn paint(grid: &[&str; 16], m: &Material, salt: u32, x: u32, y: u32, icon: bool)
         b'h' => &HANDLE,
         b'c' => &HANDLE_END,
         b'b' => &TWINE,
+        b'f' | b'F' => &FLINT,
         _ => &m.head,
     };
     let empty = |dx: i32, dy: i32| kind(grid, xi + dx, yi + dy) == b'.';
@@ -141,6 +145,7 @@ fn paint(grid: &[&str; 16], m: &Material, salt: u32, x: u32, y: u32, icon: bool)
     match k {
         // Wraps of twine.
         b'b' => n *= if (if icon { x + y } else { y }) % 2 == 0 { 0.8 } else { 1.06 },
+        b'F' => c = FLINT[2],
         b'E' => c = c.map(|v| (v * 1.18 + 0.07).min(1.0)),
         // A spine raised from a thin blade: the model shows it in relief,
         // the icon by shade.
@@ -371,6 +376,46 @@ const SHEAR_BLADES: [&str; 16] = [
 ];
 pub const SHEARS: Tool = Tool { icon: SHEAR_BLADES, model: SHEAR_BLADES };
 
+/// A striker bent into a hook, and the flake it's struck on.
+pub const LIGHTER: Tool = Tool {
+    icon: [
+        "................",
+        "....HHHHHH......",
+        "..HHHHHHHHHH....",
+        "..HHH....HHHH...",
+        ".HHH.......HH...",
+        ".HH.............",
+        ".HH......fff....",
+        ".HH.....fFFff...",
+        ".HH....fFFFFff..",
+        ".HHH..ffFFFfff..",
+        "..HHHHfFFFfffff.",
+        "...EEEEfFFfffff.",
+        ".......fffffff..",
+        "........fffff...",
+        "................",
+        "................",
+    ],
+    model: [
+        "................",
+        "................",
+        "......ff........",
+        ".....fFFf.......",
+        "....fFFFff......",
+        "....fFFFfff.....",
+        ".....fFFff......",
+        "....EEEEEEE.....",
+        "...HHHHHHHHH....",
+        "...HH.....HH....",
+        "...HH.....HH....",
+        "...HHH...HHH....",
+        "....HH...HH.....",
+        "................",
+        "................",
+        "................",
+    ],
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,7 +426,7 @@ mod tests {
             for grid in [&t.tool.icon, &t.tool.model] {
                 for row in grid {
                     assert_eq!(row.len(), 16, "{}: {row}", t.icon);
-                    assert!(row.bytes().all(|b| b".hcbHBE".contains(&b)), "{}: {row}", t.icon);
+                    assert!(row.bytes().all(|b| b".hcbHBEfF".contains(&b)), "{}: {row}", t.icon);
                 }
             }
         }

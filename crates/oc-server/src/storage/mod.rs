@@ -64,6 +64,9 @@ pub struct SavedPlayer {
     pub selected: u8,
     /// Health, food and air.
     pub vitals: [f32; 3],
+    /// Names of everything they've ever held, for the field guide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found: Vec<String>,
 }
 
 impl SavedPlayer {
@@ -757,7 +760,7 @@ mod tests {
         let sky = ChunkPos::new(-10, 40, 17);
         let col = ColumnPos(IVec2::new(-40, 7), 1);
         let mut blocks = BlockStorage::Uniform(STONE);
-        blocks.set(5, LAMP);
+        blocks.set(5, LANTERN);
         let mut heights = Heights::flat(3);
         heights.bottom[7] = -40;
         {
@@ -766,14 +769,14 @@ mod tests {
             s.save_chunk(sky, codec::encode_blocks(&BlockStorage::Uniform(AIR)).into(), false);
             s.save_column(col, &heights);
             // Served from the pending map even before the I/O thread writes.
-            assert_eq!(s.load_chunk(pos).unwrap().blocks.get(5), LAMP);
+            assert_eq!(s.load_chunk(pos).unwrap().blocks.get(5), LANTERN);
             s.flush();
         }
         let (s, m) = WorldStorage::open(dir.path(), || panic!("should load existing meta")).unwrap();
         assert_eq!(m.seed, 1);
         let loaded = s.load_chunk(pos).unwrap();
         assert!(loaded.touched);
-        assert_eq!(loaded.blocks.get(5), LAMP);
+        assert_eq!(loaded.blocks.get(5), LANTERN);
         assert_eq!(loaded.blocks.get(6), STONE);
         let air = s.load_chunk(sky).unwrap();
         assert!(!air.touched && air.blocks == BlockStorage::Uniform(AIR));
@@ -804,13 +807,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut names = oc_core::block::registry_names();
         let at = |n: &str| names.iter().position(|m| m == n).unwrap();
-        let (glass, planks, lamp) = (at("glass"), at("planks"), at("lamp"));
+        let (glass, planks, lamp) = (at("glass"), at("planks"), at("lantern"));
         names.swap(glass, planks);
         names.remove(lamp);
         let old = LevelMeta { block_names: names, ..meta() };
         let mut blocks = BlockStorage::Uniform(GLASS);
         blocks.set(1, PLANKS);
-        blocks.set(2, LAMP);
+        blocks.set(2, LANTERN);
         let (mixed, plain) = (ChunkPos::new(0, 0, 0), ChunkPos::new(1, 0, 0));
         drop(WorldStorage::open(dir.path(), || old).unwrap());
         // Over and over: what one version saves, the next reads the same.
@@ -818,10 +821,10 @@ mod tests {
             let (s, m) = WorldStorage::open(dir.path(), || panic!("it's there")).unwrap();
             if round > 0 {
                 let b = s.load_chunk(mixed).unwrap().blocks;
-                assert_eq!((b.get(0), b.get(1), b.get(2)), (GLASS, PLANKS, LAMP), "round {round}");
+                assert_eq!((b.get(0), b.get(1), b.get(2)), (GLASS, PLANKS, LANTERN), "round {round}");
                 assert_eq!(s.load_chunk(plain).unwrap().blocks, BlockStorage::Uniform(PLANKS));
             }
-            assert_eq!(m.block_names.last().unwrap(), "lamp", "new ones go on the end");
+            assert_eq!(m.block_names.last().unwrap(), "lantern", "new ones go on the end");
             s.save_chunk(mixed, codec::encode_blocks(&blocks).into(), true);
             s.save_chunk(plain, codec::encode_blocks(&BlockStorage::Uniform(PLANKS)).into(), true);
             s.save_level(&m);

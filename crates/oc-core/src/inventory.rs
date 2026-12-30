@@ -786,11 +786,11 @@ mod tests {
     #[test]
     fn creative_actions_only_work_in_creative_and_tools_wear_out() {
         let mut inv = Inventory::default();
-        let lamp = item("lamp");
+        let lamp = item("lantern");
         inv.apply(&InvAction::CreativeTake { item: lamp, full: true }, GameMode::Survival);
         assert_eq!(inv.cursor, None);
         inv.apply(&InvAction::CreativeTake { item: lamp, full: true }, GameMode::Creative);
-        assert_eq!(inv.cursor, Some(stack("lamp", 64)));
+        assert_eq!(inv.cursor, Some(stack("lantern", 64)));
         inv.apply(&InvAction::CreativeTake { item: lamp, full: true }, GameMode::Creative);
         assert_eq!(inv.cursor, None, "clicking the palette with a stack destroys it");
         inv.apply(&InvAction::CreativePick { item: lamp }, GameMode::Creative);

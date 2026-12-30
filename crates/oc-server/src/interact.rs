@@ -224,6 +224,9 @@ impl Server {
             if crate::works::needs_support(b) {
                 self.sim.built.insert(p);
             }
+            if b.burn().is_some() {
+                self.note_light(ci, p, b);
+            }
         }
         self.clients[ci].inv.consume_held(mode);
         self.show_swing(ci);
@@ -337,7 +340,7 @@ impl Server {
         }
     }
 
-    /// Doors, gates, bellows, and the hoe.
+    /// Doors, gates, bellows, the hoe, and flint and steel.
     pub(crate) fn handle_use(&mut self, ci: usize, seq: u32, pos: IVec3) {
         self.note_seq(ci, seq);
         let mode = self.clients[ci].state.mode;
@@ -345,9 +348,12 @@ impl Server {
             self.reject_edit(ci, seq, pos);
             return;
         };
-        let hoe = self.clients[ci].inv.held_tool().is_some_and(|t| t.kind == ToolKind::Hoe);
+        let held = self.clients[ci].inv.held_tool().map(|t| t.kind);
+        let hoe = held == Some(ToolKind::Hoe);
         if b.is_bellows() {
             self.pump(ci, pos, b);
+        } else if held == Some(ToolKind::Lighter) && self.relight(ci, pos) {
+            self.clients[ci].inv.damage_held(mode);
         } else if let Some(turned) = b.toggled() {
             let mut cells = vec![(pos, turned)];
             if let Some((off, _)) = b.other_half()
