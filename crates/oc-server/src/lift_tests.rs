@@ -64,8 +64,9 @@ pub(crate) fn lift(g: &mut Game, deep: i32, batteries: usize) -> IVec3 {
 /// Hangs a platform and puts cable in, by hand.
 pub(crate) fn hang(g: &mut Game, winch: IVec3, cable: u8) -> u64 {
     g.hold("lift_platform", 1);
-    g.place(winch, IVec3::X, 0);
+    g.s.handle_use(0, 1, winch);
     g.tick(2);
+    assert!(g.s.clients[0].state.mode == GameMode::Creative || g.count("lift_platform") == 0);
     let id = *g.s.rides.iter().find(|(_, r)| r.kind == RideKind::Lift).expect("a platform").0;
     if cable > 0 {
         g.hold("cable", cable);
@@ -407,11 +408,23 @@ fn whoever_leaves_it_or_loses_it_is_let_go() {
     let me = &g.s.clients[0].state;
     assert!(me.ride.is_none() && me.vel.y < -10.0);
     ride(&mut g, id);
+    // It takes one platform, however another is put to it.
+    g.hold("lift_platform", 1);
+    g.place(winch, IVec3::X, 0);
+    assert_eq!((g.s.rides.len(), g.count("lift_platform")), (1, 1));
+    g.s.clients[0].inv.slots[0] = None;
     // The winch vanishes: so does the rest, and it all lies up there.
     g.go(winch.as_dvec3() + DVec3::new(3.5, -4.0, 0.5));
     g.s.set_blocks(&[(winch, AIR)]);
     g.tick(2);
     assert!(g.s.rides.is_empty() && g.lying("lift_platform") == 1 && g.lying("cable") == 80);
+    // It takes some room, and says so.
+    g.s.set_blocks(&[(winch, LIFT_WINCH), (winch - IVec3::new(1, 2, 0), STONE)]);
+    g.hold("lift_platform", 1);
+    g.s.handle_use(0, 1, winch);
+    let news = g.press(1, 0, 0.0, 0);
+    assert!(g.s.rides.is_empty() && told(&news, "clear 3x3 space"), "{:?}", said(&news));
+    g.s.set_blocks(&[(winch, AIR)]);
     // Without a winch there's nothing to hang a platform on.
     g.hold("lift_platform", 1);
     g.place(winch - IVec3::new(-3, 5, 0), IVec3::Y, 0);

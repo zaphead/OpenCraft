@@ -74,18 +74,30 @@ fn on_it(at: DVec3, p: DVec3) -> bool {
 }
 
 impl Server {
-    /// The lift under a winch, or the first above a landing.
+    /// The first lift above a landing.
     fn lift_by(&self, p: IVec3) -> Option<EntityId> {
         let over = |l: &Lift| (l.winch.x, l.winch.z) == (p.x, p.z) && l.winch.y >= p.y;
         self.rides.iter().filter_map(|(id, r)| Some((*id, r.lift().filter(|l| over(l))?.winch.y))).min_by_key(|l| l.1).map(|l| l.0)
     }
 
+    /// The lift that hangs from a winch.
+    pub(crate) fn lift_on(&self, winch: IVec3) -> Option<EntityId> {
+        self.rides.iter().find(|(_, r)| r.lift().is_some_and(|l| l.winch == winch)).map(|(id, _)| *id)
+    }
+
     /// Somebody uses a winch or a landing: it goes the other way, or comes.
-    /// Cable in hand goes onto the winch.
+    /// A platform in hand is hung from the winch, and cable goes onto it.
     pub(crate) fn use_lift(&mut self, ci: usize, p: IVec3) {
         let winch = self.world.block(p) == Some(LIFT_WINCH);
-        let Some(id) = self.lift_by(p).filter(|i| !winch || self.rides[i].lift().is_some_and(|l| l.winch == p)) else {
-            self.tell(ci, if winch { "Needs a platform" } else { "No lift above this landing" });
+        let Some(id) = (if winch { self.lift_on(p) } else { self.lift_by(p) }) else {
+            let platform = self.clients[ci].inv.held().is_some_and(|s| RideKind::of(s.item) == Some(RideKind::Lift));
+            if !winch {
+                self.tell(ci, "No lift above this landing");
+            } else if !platform {
+                self.tell(ci, "Needs a platform");
+            } else if !self.set_down(ci, RideKind::Lift, p, IVec3::NEG_Y) {
+                self.tell(ci, "Needs a clear 3x3 space under the winch, 4 deep");
+            }
             return;
         };
         let cable = ItemId::by_name("cable");

@@ -234,18 +234,26 @@ impl Server {
     pub(crate) fn place_ride(&mut self, ci: usize, seq: u32, hit: glam::IVec3, normal: glam::IVec3) -> bool {
         let c = &self.clients[ci];
         let Some(kind) = c.inv.held().and_then(|s| RideKind::of(s.item)) else { return false };
-        let mode = c.state.mode;
-        let able = mode != GameMode::Spectator && normal.abs().element_sum() == 1 && self.in_reach(ci, hit, crate::interact::REACH);
-        let spot = if able { kind.spot(&self.world, hit, normal) } else { None };
+        let able = c.state.mode != GameMode::Spectator && normal.abs().element_sum() == 1 && self.in_reach(ci, hit, crate::interact::REACH);
         self.note_seq(ci, seq);
-        if let Some(at) = spot {
-            let yaw = if kind == RideKind::Lift { 0.0 } else { self.clients[ci].yaw };
-            let ride = Ride::new(kind, at, yaw);
-            self.add_ride(if kind.hangs_from(&self.world, hit, normal) { ride.hung() } else { ride });
-            self.clients[ci].inv.consume_held(mode);
+        let ok = able && self.set_down(ci, kind, hit, normal);
+        if ok {
             self.show_swing(ci);
         }
-        self.clients[ci].send(ServerMsg::EditAck { seq, ok: spot.is_some() });
+        self.clients[ci].send(ServerMsg::EditAck { seq, ok });
+        true
+    }
+
+    /// Puts down the ride in somebody's hand, if there's room for it.
+    pub(crate) fn set_down(&mut self, ci: usize, kind: RideKind, hit: glam::IVec3, normal: glam::IVec3) -> bool {
+        let taken = kind == RideKind::Lift && self.lift_on(hit).is_some();
+        let Some(at) = kind.spot(&self.world, hit, normal).filter(|_| !taken) else { return false };
+        let yaw = if kind == RideKind::Lift { 0.0 } else { self.clients[ci].yaw };
+        let ride = Ride::new(kind, at, yaw);
+        self.add_ride(if kind.hangs_from(&self.world, hit, normal) { ride.hung() } else { ride });
+        let mode = self.clients[ci].state.mode;
+        self.clients[ci].inv.consume_held(mode);
+        self.clients[ci].inv_dirty = true;
         true
     }
 
