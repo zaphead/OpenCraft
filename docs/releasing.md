@@ -12,7 +12,8 @@ The newest DMG is always at
 <https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg>.
 
 The notes of a release, shown in the game too, are the first lines of the
-commits since the last one.
+commits since the last one, but for those that only change tests, docs or
+workflows.
 
 ## What's in a release
 

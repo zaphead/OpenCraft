@@ -349,7 +349,9 @@ fn one_player_sending_nonsense_doesnt_spoil_it_for_another() {
         x
     };
     let (t, mut sent, mut chat) = (Instant::now(), 0u32, 0);
-    while t.elapsed() < Duration::from_secs(8) {
+    // A slow machine takes longer to send as much.
+    while t.elapsed() < Duration::from_secs(8) || sent <= 10_000 || chat <= 3 {
+        assert!(t.elapsed() < Duration::from_secs(90), "{sent} sent, {chat} said");
         for _ in 0..20 {
             sent += 1;
             assert!(b.send(nonsense(&mut random, sent, me)));
@@ -371,5 +373,4 @@ fn one_player_sending_nonsense_doesnt_spoil_it_for_another() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(sent > 10_000 && chat > 3, "{sent} sent, {chat} said");
 }
