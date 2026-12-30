@@ -1229,9 +1229,65 @@ pub fn registry_names() -> Vec<String> {
     BLOCKS.iter().map(|b| b.name.to_string()).collect()
 }
 
-/// Builds a table mapping saved ids to current ids. Unknown names map to air.
-pub fn build_remap(saved_names: &[String]) -> Vec<BlockId> {
-    saved_names.iter().map(|n| BlockId::by_name(n).unwrap_or(blocks::AIR)).collect()
+/// Blocks that have been renamed or taken out: the name saves may hold, and
+/// what it's read as today. No block may leave the list without a line here,
+/// even if that only says "air": worlds with unknown blocks don't open.
+const RENAMED: &[(&str, &str)] = &[];
+
+/// Follows a saved name to the one it goes by today.
+pub(crate) fn todays_name<'a>(renamed: &[(&'a str, &'a str)], mut name: &'a str) -> &'a str {
+    // Renamed more than once, perhaps, but never in a circle.
+    for _ in 0..renamed.len() {
+        match renamed.iter().find(|(old, _)| *old == name) {
+            Some((_, new)) => name = new,
+            None => break,
+        }
+    }
+    name
+}
+
+impl BlockId {
+    /// The block a save means by a name.
+    pub fn saved(name: &str) -> Option<BlockId> {
+        BlockId::by_name(todays_name(RENAMED, name))
+    }
+}
+
+/// A world's own numbers for blocks, which never change once given out, and
+/// how they go with today's.
+#[derive(Clone, Debug)]
+pub struct Numbering {
+    /// Block names by the world's numbers. New blocks go on the end.
+    pub names: Vec<String>,
+    /// Today's block for each of the world's numbers.
+    pub load: Vec<BlockId>,
+    /// The world's number for each of today's blocks.
+    pub store: Vec<BlockId>,
+}
+
+impl Numbering {
+    /// Fails with the name of a block that isn't known.
+    pub fn new(saved: &[String]) -> Result<Self, String> {
+        let mut names = saved.to_vec();
+        let mut load = saved.iter().map(|n| BlockId::saved(n).ok_or_else(|| n.clone())).collect::<Result<Vec<_>, _>>()?;
+        let store = BlockId::all()
+            .map(|b| {
+                let named = names.iter().position(|n| n == b.def().name);
+                let at = named.or_else(|| load.iter().position(|l| *l == b)).unwrap_or_else(|| {
+                    names.push(b.def().name.to_string());
+                    load.push(b);
+                    load.len() - 1
+                });
+                BlockId(at as u16)
+            })
+            .collect();
+        Ok(Self { names, load, store })
+    }
+
+    /// Whether the world's numbers are today's.
+    pub fn is_todays(&self) -> bool {
+        self.load.len() == BlockId::COUNT && self.load.iter().enumerate().all(|(i, b)| b.0 as usize == i)
+    }
 }
 
 #[cfg(test)]

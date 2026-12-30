@@ -17,7 +17,7 @@ commits since the last one.
 |---|---|
 | `OpenCraft.dmg` | to install from |
 | `OpenCraft-<version>-macos-arm64.zip` | the same app, for the updater |
-| `latest.json` | version, notes, world format, size and hash of the zip |
+| `latest.json` | version, notes, oldest world format it opens, size and hash of the zip |
 | `latest.json.sig` | signature over `latest.json`, once there's a key |
 
 To make them on your own Mac, in `target/dist`:
@@ -32,8 +32,8 @@ echo "What changed" | scripts/package-macos.sh 0.1.7
 
 1. On launch it fetches `latest.json`. If it's offline, nothing happens.
 2. A newer version puts an "Update Available" button on the title screen.
-   Nothing is downloaded until the player says so. If the world format is a
-   different one, the screen says that existing worlds won't open.
+   Nothing is downloaded until the player says so. If the new
+   version no longer opens worlds as old as yours, the screen says so.
 3. The zip is fetched and checked: hash, version, code signature, and that it's
    signed by the same Apple team as the running app, if that is signed.
 4. On Restart the new app is copied beside the old one, checked again, and the

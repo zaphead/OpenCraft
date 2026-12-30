@@ -366,8 +366,10 @@ is a new `Connection` impl, not a redesign.
 - Inputs are validated: rate-limited to real time, edits checked for reach
   and loaded terrain.
 - Saves go to region files: 8³ chunks per file, copy-on-write sectors,
-  CRC-checked. Only edited chunks are written; untouched terrain is
-  regenerated from the seed. A `session.lock` file prevents two
+  CRC-checked. Every island somebody comes near is saved whole, in the
+  background, so that it stays as it is when an update changes the terrain
+  generator. Land only seen from afar is regenerated from the seed. A
+  `session.lock` file prevents two
   processes opening one world.
 
 ### Client
@@ -418,6 +420,15 @@ cargo test -p oc-client --release -- --ignored --nocapture pipeline_throughput  
   test covers every variant, so extend it alongside.
 - **Generation**: `oc-worldgen` must stay deterministic per `(seed, chunk)`.
   Bump `GENERATOR_VERSION` when its output changes.
-- **Worlds**: there is no backwards compatibility. Bump `LEVEL_FORMAT` in
-  `oc-server/src/storage/mod.rs` when saves change; older worlds are then
-  listed but can't be opened, and their files are left alone.
+- **Worlds** have to survive every update, from format 3 on:
+  - When what's saved changes, add one to `LEVEL_FORMAT` in
+    `oc-server/src/storage/mod.rs` and a step to `convert` beside it. The world
+    is copied to its `backups` folder first. Then make a sample of the new
+    format with `cargo test -p oc-server write_sample_world -- --ignored`; the
+    tests open the samples of every format there has been.
+  - `world.bin` holds no field names, so any change to a type in it needs a
+    new `SIM_VERSION` and a reader for the old one (`oc-server/src/sim.rs`).
+  - A block or item that's renamed or removed needs a line in `RENAMED` in
+    `oc-core/src/block.rs` or `item.rs`. Worlds with unknown ones don't open.
+  - Land people have been to is saved, so a new generator only changes the
+    rest: see `oc-server/src/land.rs`.

@@ -114,19 +114,28 @@ pub fn encode_blocks(storage: &BlockStorage) -> Vec<u8> {
 /// Decodes a block payload. `remap` translates stored ids into current ids
 /// (pass `None` when ids are already current); unknown ids become air.
 pub fn decode_blocks(data: &[u8], remap: Option<&[BlockId]>) -> Result<BlockStorage, CodecError> {
+    decode_with(data, remap.is_some(), |id| {
+        let b = match remap {
+            Some(table) => table.get(id as usize).copied().unwrap_or(crate::blocks::AIR),
+            None => BlockId(id),
+        };
+        if b.is_valid() { b } else { crate::blocks::AIR }
+    })
+}
+
+/// A payload with its blocks numbered as `table` says. Those numbers may be
+/// beyond any that are blocks today.
+pub fn renumber(data: &[u8], table: &[BlockId]) -> Result<Vec<u8>, CodecError> {
+    Ok(encode_blocks(&decode_with(data, true, |id| table.get(id as usize).copied().unwrap_or(crate::blocks::AIR))?))
+}
+
+fn decode_with(data: &[u8], renumbered: bool, map: impl Fn(u16) -> BlockId) -> Result<BlockStorage, CodecError> {
     let raw = decompress(data, MAX_RAW_BLOCKS)?;
     let mut r = Reader::new(&raw);
     let version = r.u8()?;
     if version != BLOCKS_FORMAT {
         return Err(CodecError::Version(version));
     }
-    let map = |id: u16| -> BlockId {
-        let b = match remap {
-            Some(table) => table.get(id as usize).copied().unwrap_or(crate::blocks::AIR),
-            None => BlockId(id),
-        };
-        if b.is_valid() { b } else { crate::blocks::AIR }
-    };
     let storage = match r.u8()? {
         KIND_UNIFORM => BlockStorage::Uniform(map(r.u16()?)),
         KIND_PALETTED => {
@@ -148,7 +157,7 @@ pub fn decode_blocks(data: &[u8], remap: Option<&[BlockId]>) -> Result<BlockStor
                 .ok_or(CodecError::Invalid("palette indices"))?;
             let mut s = BlockStorage::Paletted(p);
             // Remapping can merge palette entries; normalise.
-            if remap.is_some() {
+            if renumbered {
                 s.compact();
             }
             s

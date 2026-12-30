@@ -24,8 +24,11 @@ use crate::caves::Caves;
 use crate::{builders, hash3};
 
 mod deep;
+mod nature;
 mod shape;
 pub mod sketch;
+
+pub use nature::{Nature, columns_within};
 
 use deep::Hall;
 use shape::{Form, Gaps, NO_GAPS, Side, Zone};
@@ -262,6 +265,9 @@ pub struct Islands {
     forest: Simplex,
     stony: Simplex,
     pub layout: Layout,
+    /// Columns of chunks that hold land from before the generator changed.
+    /// Nothing is put there.
+    taken: FxHashSet<IVec2>,
     groups: Mutex<FxHashMap<(i32, i32), Arc<Group>>>,
     columns: Mutex<FxHashMap<IVec2, Arc<Column>>>,
 }
@@ -370,6 +376,11 @@ impl Isle {
 
 impl Islands {
     pub fn new(seed: u64) -> Self {
+        Self::around(seed, FxHashSet::default())
+    }
+
+    /// As `new`, with some columns of chunks left empty.
+    pub fn around(seed: u64, taken: FxHashSet<IVec2>) -> Self {
         let s = |k: u64| Simplex::new(splitmix64(seed ^ splitmix64(k + 100)));
         let mut w = Self {
             seed,
@@ -391,6 +402,7 @@ impl Islands {
                 lamps: Vec::new(),
                 quiet: Vec::new(),
             },
+            taken,
             groups: Default::default(),
             columns: Default::default(),
         };
@@ -688,7 +700,18 @@ impl Islands {
         }
         great.hall = self.find_hall(&great);
         great.mouths = self.mouths(&great);
-        let isles = std::iter::once(great).chain(strings).chain(around).map(Arc::new).collect();
+        let mut drafts = drafts;
+        let mut isles: Vec<Arc<Isle>> = std::iter::once(great).chain(strings).chain(around).map(Arc::new).collect();
+        if !self.taken.is_empty() {
+            isles.retain(|i| self.is_free(i.center, i.reach()));
+            // Rising air needs both the island it's beside and the one it's for.
+            let ends = [(cx, cz), (cx + 1, cz), (cx, cz + 1)].map(|(x, z)| self.great(x, z));
+            drafts.retain(|d| {
+                let from = ends.iter().min_by(|a, b| a.center.distance(d.center).total_cmp(&b.center.distance(d.center)));
+                let to = ends.iter().find(|e| e.center == d.to);
+                self.is_free(d.center, DRAFT_RADIUS + 1.0) && [from, to].iter().flatten().all(|e| self.is_free(e.center, e.reach()))
+            });
+        }
         let g = Arc::new(Group { isles, drafts });
         let mut cache = self.groups.lock();
         make_room(&mut cache, GROUP_CACHE);
@@ -733,6 +756,15 @@ impl Islands {
             }
         }
         out
+    }
+
+    fn is_free(&self, center: DVec2, reach: f64) -> bool {
+        self.taken.is_empty() || !columns_within(center, reach).any(|c| self.taken.contains(&c))
+    }
+
+    /// Whether the island you start on is this generator's own.
+    pub fn has_home(&self) -> bool {
+        self.taken.is_empty() || self.group(0, 0).isles.iter().any(|i| i.home)
     }
 
     // -- the ground ----------------------------------------------------------------
@@ -1480,7 +1512,7 @@ impl Islands {
         let l = &self.layout;
         let near = |c: IVec3, r: i32| (o + 16 - c).abs().cmple(IVec3::new(r, 28, r) + 16).all();
         let (mill, light) = (near(l.mill, 20), near(l.lighthouse, 6));
-        if !mill && !light {
+        if !mill && !light || !self.has_home() {
             return;
         }
         for (i, b) in blocks.iter_mut().enumerate() {

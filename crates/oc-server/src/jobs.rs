@@ -11,6 +11,7 @@ use oc_core::{BlockStorage, CHUNK_AREA, CHUNK_SIZE, ChunkPos, ColumnPos, codec, 
 use oc_core::world::Heights;
 use oc_worldgen::Generator;
 
+use crate::land::{Whole, whole_column};
 use crate::storage::WorldStorage;
 
 /// How many chunks downward a heightmap scan may look before giving up.
@@ -20,8 +21,10 @@ pub struct LoadedChunk {
     pub pos: ChunkPos,
     pub blocks: BlockStorage,
     pub encoded: Arc<[u8]>,
-    /// Came from the save file (i.e. differs from the generator).
+    /// Came from the save file.
     pub from_disk: bool,
+    /// Something has changed it since it was generated.
+    pub touched: bool,
 }
 
 pub enum JobResult {
@@ -29,6 +32,8 @@ pub enum JobResult {
     Column { pos: ColumnPos, heights: Heights, from_disk: bool, chunks: Vec<LoadedChunk> },
     ChunkFailed(ChunkPos),
     ColumnFailed(ColumnPos),
+    /// A column to be kept for good. `None` if that failed.
+    Whole(ColumnPos, Option<Whole>),
 }
 
 pub struct Jobs {
@@ -46,24 +51,32 @@ pub struct Jobs {
 
 /// Loads a chunk from disk, or generates it.
 pub fn load_or_generate(generator: &Generator, storage: &WorldStorage, pos: ChunkPos) -> LoadedChunk {
-    let (blocks, from_disk) = match storage.load_chunk(pos) {
-        Some(b) => (b, true),
-        None => (generator.generate(pos), false),
+    let (blocks, from_disk, touched) = match storage.load_chunk(pos) {
+        Some(c) => (c.blocks, true, c.touched),
+        None => (generator.generate(pos), false, false),
     };
     let encoded = codec::encode_blocks(&blocks).into();
-    LoadedChunk { pos, blocks, encoded, from_disk }
+    LoadedChunk { pos, blocks, encoded, from_disk, touched }
 }
 
-/// Computes a column's sky heightmap by scanning chunks downward from the
-/// highest point the generator can produce.
 fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) -> JobResult {
     if let Some(heights) = storage.load_column(col) {
         return JobResult::Column { pos: col, heights, from_disk: true, chunks: Vec::new() };
     }
+    let mut chunks = Vec::new();
+    let heights = scan_heights(generator, col, |pos| {
+        chunks.push(load_or_generate(generator, storage, pos));
+        chunks.last().unwrap().blocks.clone()
+    });
+    JobResult::Column { pos: col, heights, from_disk: false, chunks }
+}
+
+/// Computes a column's sky heightmap by scanning chunks downward from the
+/// highest point the generator can produce.
+pub fn scan_heights(generator: &Generator, col: ColumnPos, mut chunk: impl FnMut(ChunkPos) -> BlockStorage) -> Heights {
     let mut heights = Box::new([i32::MIN; CHUNK_AREA]);
     let mut remaining = CHUNK_AREA;
     let mut cy = generator.column_max_y(col).div_euclid(CHUNK_SIZE).min(col.max_chunk_y());
-    let mut chunks = Vec::new();
     let mut lowest = cy + 1;
     for _ in 0..MAX_COLUMN_SCAN {
         if cy < col.min_chunk_y() {
@@ -71,9 +84,9 @@ fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) ->
             break;
         }
         let pos = col.chunk(cy);
-        let loaded = load_or_generate(generator, storage, pos);
+        let blocks = chunk(pos);
         let base = cy * CHUNK_SIZE;
-        if loaded.blocks.uniform().is_none_or(|b| b.opacity() > 0) {
+        if blocks.uniform().is_none_or(|b| b.opacity() > 0) {
             for z in 0..CHUNK_SIZE {
                 for x in 0..CHUNK_SIZE {
                     let ci = column_index(x, z);
@@ -81,7 +94,7 @@ fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) ->
                         continue;
                     }
                     for ly in (0..CHUNK_SIZE).rev() {
-                        if loaded.blocks.get(local_index(x, ly, z)).opacity() > 0 {
+                        if blocks.get(local_index(x, ly, z)).opacity() > 0 {
                             heights[ci] = base + ly;
                             remaining -= 1;
                             break;
@@ -90,7 +103,6 @@ fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) ->
                 }
             }
         }
-        chunks.push(loaded);
         lowest = cy;
         if remaining == 0 {
             break;
@@ -103,8 +115,7 @@ fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) ->
             *h = floor;
         }
     }
-    let heights = Heights { top: heights, bottom: generator.islands().undersides(col) };
-    JobResult::Column { pos: col, heights, from_disk: false, chunks }
+    Heights { top: heights, bottom: generator.islands().undersides(col) }
 }
 
 impl Jobs {
@@ -154,6 +165,20 @@ impl Jobs {
             let r = std::panic::catch_unwind(AssertUnwindSafe(|| init_column(&g, &s, col)));
             drop(s);
             let _ = tx.send(r.unwrap_or(JobResult::ColumnFailed(col)));
+        });
+    }
+
+    /// Makes what's missing of a column that is to be kept.
+    pub fn whole_column(&mut self, col: ColumnPos) {
+        self.in_flight += 1;
+        let (g, s, tx) = (Arc::clone(&self.generator), Arc::clone(&self.storage), self.tx.clone());
+        let closing = Arc::clone(&self.closing);
+        self.pool.spawn(move || {
+            let whole = (!closing.load(Ordering::Relaxed))
+                .then(|| std::panic::catch_unwind(AssertUnwindSafe(|| whole_column(&g, &s, col))).ok())
+                .flatten();
+            drop(s);
+            let _ = tx.send(JobResult::Whole(col, whole));
         });
     }
 

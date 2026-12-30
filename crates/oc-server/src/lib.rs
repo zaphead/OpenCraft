@@ -11,6 +11,9 @@ mod furnace;
 mod growth;
 mod interact;
 mod jobs;
+mod land;
+#[cfg(test)]
+mod land_tests;
 #[cfg(test)]
 mod play_tests;
 mod rubble;
@@ -34,11 +37,12 @@ use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, Inventory, ViewDistance};
 use oc_protocol::{
-    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg, Vitals,
+    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, OldIsle, OldLand, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg, Vitals,
     WorldTime, local_pair,
 };
-use oc_worldgen::{GENERATOR_VERSION, Generator};
+use oc_worldgen::GENERATOR_VERSION;
 use rustc_hash::{FxHashMap, FxHashSet};
+use land::Land;
 use storage::{LEVEL_FORMAT, LevelMeta, SavedPlayer, WorldStorage};
 use world::ServerWorld;
 
@@ -52,6 +56,10 @@ const SEND_BUDGET: usize = 192;
 const STREAM_BATCH: Duration = Duration::from_millis(2);
 /// Input commands a client may bank (half a second of burst).
 const INPUT_BUDGET_MAX: f64 = physics::TICK_HZ as f64 * 0.5;
+
+/// The longest closing a world waits for land that's still being saved. What
+/// is left then is saved the next time it's open.
+const FINISH_LAND: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -119,11 +127,17 @@ impl Drop for ServerHandle {
 
 /// Opens the world, ready to tick.
 fn open(config: ServerConfig, incoming: Receiver<ServerEndpoint>) -> Result<Server> {
+    open_with(config, incoming, GENERATOR_VERSION, 0)
+}
+
+/// Tests stand in for a later generator with another version and a `twist` to
+/// the seed, which makes all of its land different.
+fn open_with(config: ServerConfig, incoming: Receiver<ServerEndpoint>, generator_version: u32, twist: u64) -> Result<Server> {
     let seed = config.seed.unwrap_or_else(random_seed);
     let (storage, mut meta) = WorldStorage::open(&config.world_dir, || LevelMeta {
         format: LEVEL_FORMAT,
         seed,
-        generator_version: GENERATOR_VERSION,
+        generator_version,
         time_ticks: DAY_LENGTH_TICKS / 20,
         spawn: [f64::NAN; 3],
         block_names: oc_core::block::registry_names(),
@@ -132,14 +146,14 @@ fn open(config: ServerConfig, incoming: Receiver<ServerEndpoint>) -> Result<Serv
         items: Vec::new(),
     })
     .with_context(|| format!("opening world at {}", config.world_dir.display()))?;
-    if meta.generator_version != GENERATOR_VERSION {
-        tracing::warn!(
-            saved = meta.generator_version,
-            current = GENERATOR_VERSION,
-            "world was created by a different generator version; unedited terrain will differ"
-        );
+    let (mut land, generator) = Land::open(&storage, meta.seed ^ twist, meta.generator_version, generator_version)?;
+    let generator = Arc::new(generator);
+    if meta.generator_version != generator_version {
+        land.save(&storage);
+        meta.generator_version = generator_version;
+        storage.save_level(&meta);
+        storage.flush();
     }
-    let generator = Arc::new(Generator::new(meta.seed));
     let items = entities::Items::load(&meta.items);
     if meta.spawn.iter().any(|v| v.is_nan()) {
         let s = generator.find_spawn();
@@ -152,7 +166,7 @@ fn open(config: ServerConfig, incoming: Receiver<ServerEndpoint>) -> Result<Serv
     let storage = Arc::new(storage);
     let threads = config.worker_threads.max(1);
     let mut server = Server {
-        world: ServerWorld::new(Arc::clone(&generator), Arc::clone(&storage), threads),
+        world: ServerWorld::new(Arc::clone(&generator), Arc::clone(&storage), land, threads),
         storage,
         meta,
         clients: Vec::new(),
@@ -170,7 +184,7 @@ fn open(config: ServerConfig, incoming: Receiver<ServerEndpoint>) -> Result<Serv
         chests: FxHashMap::default(),
         bags: FxHashMap::default(),
     };
-    server.load_sim();
+    server.load_sim()?;
     Ok(server)
 }
 
@@ -374,6 +388,9 @@ impl Server {
                 c.send(ServerMsg::Time(time));
             }
             self.sweep();
+            for c in &self.clients {
+                self.world.visit(c.state.pos);
+            }
         }
         for ci in 0..self.clients.len() {
             if self.clients[ci].inv_dirty {
@@ -461,7 +478,7 @@ impl Server {
                     ..Default::default()
                 };
                 // Wake looking down the river, towards the mill.
-                let d = self.world.generator().islands().layout.mill.as_dvec3() - state.pos;
+                let d = self.world.land.places.mill.as_dvec3() - state.pos;
                 let yaw = (-d.x).atan2(-d.z) as f32;
                 (state, yaw, 0.0, Inventory::default())
             }
@@ -500,13 +517,30 @@ impl Server {
             vitals_dirty: true,
             fall_from: state.pos.y,
         };
-        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time() });
+        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), old: self.old_land() });
         client.state.wind = (self.sim.sky.now.wind * 255.0) as u8;
         client.send(ServerMsg::Weather(self.sim.sky.now));
         tracing::info!(player = id, %name, "player joined");
         self.clients.push(client);
         self.broadcast_chat(ChatKind::Info, format!("{name} joined the game"));
         self.broadcast_player_list();
+    }
+
+    /// What a client can't work out from the seed.
+    fn old_land(&self) -> Option<Box<OldLand>> {
+        let land = &self.world.land;
+        if land.old_columns().is_empty() {
+            return None;
+        }
+        let p = &land.places;
+        Some(Box::new(OldLand {
+            columns: land.old_columns().iter().copied().collect(),
+            isles: land
+                .old_isles()
+                .map(|i| OldIsle { middle: DVec3::new(i.center.x, i.base as f64, i.center.y), radius: i.radius, kind: i.kind.clone(), great: i.great })
+                .collect(),
+            home: (!self.world.generator().islands().has_home()).then_some([p.mill, p.orchard, p.lighthouse]),
+        }))
     }
 
     fn handle_message(&mut self, ci: usize, msg: ClientMsg) {
@@ -724,6 +758,7 @@ impl Server {
         }
         self.meta.items = self.items.save();
         self.save_sim();
+        self.world.land.save(&self.storage);
         self.storage.save_level(&self.meta);
         if flush {
             self.storage.flush();
@@ -737,6 +772,7 @@ impl Server {
         for c in &mut self.clients {
             c.send(ServerMsg::Disconnect { reason: "server stopped".into() });
         }
+        self.world.finish_land(Instant::now() + FINISH_LAND);
         self.save(true);
         tracing::info!("world saved");
     }

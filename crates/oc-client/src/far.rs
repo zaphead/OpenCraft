@@ -15,6 +15,7 @@ use glam::{DVec2, DVec3, IVec2, IVec3, Vec3};
 use oc_core::blocks::AIR;
 use oc_core::{CHUNK_SIZE, Light};
 use oc_worldgen::islands::sketch::{Layer, SKETCH_SIDE};
+use oc_protocol::OldLand;
 use oc_worldgen::islands::{ISLAND_Y, Islands, Kind};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -168,7 +169,8 @@ pub struct FarWatch {
 }
 
 impl FarWatch {
-    pub fn new(seed: u64, table: &BlockTable) -> Self {
+    /// `old`: land that this version's generator has no part in.
+    pub fn new(seed: u64, old: OldLand, table: &BlockTable) -> Self {
         let (ask, asks) = unbounded::<Ask>();
         let (tell, news) = unbounded();
         let turn = Arc::new(AtomicU64::new(0));
@@ -176,7 +178,7 @@ impl FarWatch {
         std::thread::Builder::new()
             .name("far-land".into())
             .spawn(move || {
-                let mut maker = Maker::new(seed, table, tell, latest);
+                let mut maker = Maker::new(seed, old, table, tell, latest);
                 while let Ok(ask) = asks.recv() {
                     // Only where you are now matters.
                     let ask = asks.try_iter().last().unwrap_or(ask);
@@ -227,6 +229,7 @@ impl Drop for FarWatch {
 
 struct Maker {
     islands: Islands,
+    old: OldLand,
     table: BlockTable,
     pool: rayon::ThreadPool,
     /// What's been made, and the chunks that came of it.
@@ -238,13 +241,14 @@ struct Maker {
 }
 
 impl Maker {
-    fn new(seed: u64, table: BlockTable, tell: Sender<FarNews>, latest: Arc<AtomicU64>) -> Self {
+    fn new(seed: u64, old: OldLand, table: BlockTable, tell: Sender<FarNews>, latest: Arc<AtomicU64>) -> Self {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(THREADS)
             .thread_name(|i| format!("far-land-{i}"))
             .build()
             .expect("far land pool");
-        Self { islands: Islands::new(seed), table, pool, made: FxHashMap::default(), tell, latest, land_at: None, version: 0 }
+        let islands = Islands::around(seed, old.columns.iter().copied().collect());
+        Self { islands, old, table, pool, made: FxHashMap::default(), tell, latest, land_at: None, version: 0 }
     }
 
     /// Makes what's missing around a place and drops what's left behind.
@@ -352,6 +356,10 @@ impl Maker {
             let middle = DVec3::new(isle.center.x, isle.base as f64, isle.center.y);
             out.isles.push(FarIsle { middle, radius: isle.radius, kind: isle.kind, great: isle.great });
         }
+        for isle in &self.old.isles {
+            let kind = Kind::named(&isle.kind).filter(|_| (isle.middle - origin).with_y(0.0).length() - isle.radius < range);
+            out.isles.extend(kind.map(|kind| FarIsle { middle: isle.middle, radius: isle.radius, kind, great: isle.great }));
+        }
         out.drafts = self
             .islands
             .drafts_in(at - range, at + range)
@@ -359,7 +367,8 @@ impl Maker {
             .map(|d| FarDraft { foot: (DVec3::new(d.center.x, d.low as f64, d.center.y) - origin).as_vec3(), tall: (d.high - d.low) as f32 })
             .collect();
         let l = &self.islands.layout;
-        out.marks = [(Place::Mill, l.mill), (Place::Orchard, l.orchard), (Place::Lighthouse, l.lighthouse)]
+        let [mill, orchard, lighthouse] = self.old.home.unwrap_or([l.mill, l.orchard, l.lighthouse]);
+        out.marks = [(Place::Mill, mill), (Place::Orchard, orchard), (Place::Lighthouse, lighthouse)]
             .map(|(place, at)| Mark { place, pos: at.as_dvec3() + 0.5 })
             .to_vec();
         out.marks.push(Mark { place: Place::Home, pos: DVec3::new(0.0, ISLAND_Y as f64, 0.0) });
@@ -423,7 +432,7 @@ mod tests {
 
     fn maker(seed: u64) -> (Maker, Receiver<FarNews>) {
         let (tell, news) = unbounded();
-        (Maker::new(seed, BlockTable::new(|_| 0).for_far(), tell, Arc::default()), news)
+        (Maker::new(seed, OldLand::default(), BlockTable::new(|_| 0).for_far(), tell, Arc::default()), news)
     }
 
     #[test]

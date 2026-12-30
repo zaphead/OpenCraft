@@ -210,7 +210,7 @@ impl Islands {
         for (c, r) in [(self.layout.mill, IVec3::new(24, 30, 24)), (self.layout.lighthouse, IVec3::new(9, 40, 9))] {
             let near = |c: i32, o: i32, r: i32| c + r >= o - cell && c - r <= o + (CHUNK_SIZE + 1) * cell;
             // Smaller than a cell or two from any further.
-            if cell > 4 || !near(c.x, o.x, r.x) || !near(c.z, o.y, r.z) {
+            if cell > 4 || !self.has_home() || !near(c.x, o.x, r.x) || !near(c.z, o.y, r.z) {
                 continue;
             }
             let corner = IVec3::new(o.x, 0, o.y);

@@ -134,6 +134,7 @@ impl Server {
             self.reject_edit(ci, seq, pos);
             return;
         }
+        self.world.claim(pos);
         for s in kept {
             self.drop_block_item(pos, s);
         }
@@ -218,6 +219,7 @@ impl Server {
             return;
         }
         for (p, b) in cells {
+            self.world.claim(p);
             if crate::works::needs_support(b) {
                 self.sim.built.insert(p);
             }
@@ -236,6 +238,7 @@ impl Server {
         let at = if passes { hit } else { hit + normal };
         let ok = able && self.with_water(|water, w| if full { water.pour_bucket(w, at) } else { water.scoop(w, hit) });
         if ok {
+            self.world.claim(at);
             self.clients[ci].inv.turn_bucket(mode);
         }
         self.clients[ci].send(ServerMsg::EditAck { seq, ok });
@@ -308,7 +311,7 @@ impl Server {
 
     /// What the miller left behind, for whoever opens the chest first.
     fn fill_loot(&mut self, pos: IVec3) {
-        if self.sim.looted || pos != self.world.generator().islands().mill_chest() {
+        if self.sim.looted || pos != self.world.land.places.chest {
             return;
         }
         self.sim.looted = true;
@@ -357,6 +360,7 @@ impl Server {
             self.reject_edit(ci, seq, pos);
             return;
         }
+        self.world.claim(pos);
         self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
     }
 

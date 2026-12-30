@@ -10,14 +10,14 @@ pub mod commands;
 
 use std::sync::Arc;
 
-use glam::{DVec3, IVec3};
+use glam::{DVec3, IVec2, IVec3};
 use oc_core::entity::Animal;
 use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -55,6 +55,26 @@ pub enum ClientMsg {
     Disconnect,
 }
 
+/// Land from before the terrain generator last changed. The generator leaves
+/// it out, and can't say what's there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OldLand {
+    /// Columns of chunks among the islands that it covers.
+    pub columns: Vec<IVec2>,
+    pub isles: Vec<OldIsle>,
+    /// The mill, the orchard and the lighthouse, if home is part of it.
+    pub home: Option<[IVec3; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OldIsle {
+    pub middle: DVec3,
+    pub radius: f64,
+    /// The word for its kind.
+    pub kind: String,
+    pub great: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ServerMsg {
     Welcome {
@@ -65,6 +85,8 @@ pub enum ServerMsg {
         pitch: f32,
         view: ViewDistance,
         time: WorldTime,
+        /// `None` if the generator can tell all there is.
+        old: Option<Box<OldLand>>,
     },
     /// Sky heightmap for a column; always sent before the column's first chunk.
     Column { pos: ColumnPos, heights: Arc<[u8]> },
@@ -403,6 +425,11 @@ mod tests {
                 pitch: -0.5,
                 view: ViewDistance::default(),
                 time: WorldTime { ticks: 5, day_length: 24000, tick_rate: 20 },
+                old: Some(Box::new(OldLand {
+                    columns: vec![IVec2::new(-3, 9)],
+                    isles: vec![OldIsle { middle: DVec3::ONE, radius: 80.0, kind: "mesa".into(), great: true }],
+                    home: Some([IVec3::ONE; 3]),
+                })),
             },
             ServerMsg::Column { pos: ColumnPos::new(-1, 2), heights: Arc::from(vec![1u8, 2, 3]) },
             ServerMsg::Chunk { pos: ChunkPos::new(1, -2, 3), data: Arc::from(vec![9u8; 100]) },

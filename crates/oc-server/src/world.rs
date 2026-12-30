@@ -2,18 +2,21 @@
 
 use std::sync::Arc;
 
-use glam::IVec3;
+use glam::{DVec3, IVec2, IVec3};
 use oc_core::world::BlockAccess;
 use oc_core::water::Surfaces;
 use oc_core::world::Heights;
 use oc_core::{
-    BlockId, BlockStorage, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, codec, column_index, local_index,
+    BlockId, BlockStorage, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, UPPER_LAYER_Y, codec, column_index,
+    local_index,
     split_block,
 };
 use oc_worldgen::Generator;
+use oc_worldgen::biome::Kind;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::jobs::{JobResult, Jobs, LoadedChunk, MAX_COLUMN_SCAN, load_or_generate};
+use crate::land::{Land, Whole};
 use crate::storage::WorldStorage;
 
 pub enum Slot<T> {
@@ -39,15 +42,24 @@ impl<T> Slot<T> {
 pub struct ServerChunk {
     pub blocks: Arc<BlockStorage>,
     encoded: Option<Arc<[u8]>>,
-    /// Differs from the generator: must be saved before unloading.
+    /// Has changed, or is part of land that's kept: must be saved before
+    /// unloading.
     pub persistent: bool,
+    /// Something has changed it since it was generated.
+    touched: bool,
     /// Has changes not yet queued for saving.
     pub dirty: bool,
 }
 
 impl ServerChunk {
-    fn from_loaded(c: LoadedChunk) -> Self {
-        Self { blocks: Arc::new(c.blocks), encoded: Some(c.encoded), persistent: c.from_disk, dirty: false }
+    fn from_loaded(c: LoadedChunk, kept: bool) -> Self {
+        Self {
+            blocks: Arc::new(c.blocks),
+            encoded: Some(c.encoded),
+            persistent: c.from_disk || kept,
+            touched: c.touched,
+            dirty: kept && !c.from_disk,
+        }
     }
 
     /// Network/disk encoding, cached until the chunk changes.
@@ -93,9 +105,12 @@ pub struct ServerWorld {
     generator: Arc<Generator>,
     storage: Arc<WorldStorage>,
     max_in_flight: usize,
+    /// Columns of kept land being saved at any one time during play.
+    land_at_once: usize,
     pub water: Surfaces,
-    /// Chunks loaded lately, and whether they were saved ones.
+    /// Chunks loaded lately, and whether they had been changed.
     pub arrived: Vec<(ChunkPos, bool)>,
+    pub land: Land,
 }
 
 impl BlockAccess for ServerWorld {
@@ -111,7 +126,7 @@ impl BlockAccess for ServerWorld {
 }
 
 impl ServerWorld {
-    pub fn new(generator: Arc<Generator>, storage: Arc<WorldStorage>, threads: usize) -> Self {
+    pub fn new(generator: Arc<Generator>, storage: Arc<WorldStorage>, land: Land, threads: usize) -> Self {
         let jobs = Jobs::new(threads, Arc::clone(&generator), Arc::clone(&storage));
         // Deep enough that the pool stays busy between server wake-ups.
         let max_in_flight = threads.max(1) * 16;
@@ -122,8 +137,10 @@ impl ServerWorld {
             generator,
             storage,
             max_in_flight,
+            land_at_once: (threads / 4).max(1),
             water: Surfaces::default(),
             arrived: Vec::new(),
+            land,
         }
     }
 
@@ -186,8 +203,9 @@ impl ServerWorld {
                     for c in chunks {
                         self.install_chunk(c);
                     }
-                    self.columns.insert(pos, Slot::Ready(ServerColumn { heights, encoded: None, dirty: !from_disk }));
+                    self.columns.insert(pos, Slot::Ready(ServerColumn { heights, encoded: None, dirty: !from_disk && self.land.keeps(pos) }));
                 }
+                JobResult::Whole(col, whole) => self.install_whole(col, whole),
                 JobResult::ChunkFailed(pos) => {
                     tracing::error!(?pos, "chunk job panicked; substituting air");
                     self.chunks.insert(
@@ -196,6 +214,7 @@ impl ServerWorld {
                             blocks: Arc::new(BlockStorage::default()),
                             encoded: None,
                             persistent: false,
+                            touched: false,
                             dirty: false,
                         }),
                     );
@@ -209,7 +228,106 @@ impl ServerWorld {
                 }
             }
         }
+        // Few at a time: it can wait, and people's surroundings can't.
+        if self.jobs.in_flight() < self.max_in_flight / 2 {
+            self.save_land(self.land_at_once);
+        }
         n
+    }
+
+    /// Sets workers to saving land that's to be kept, up to `most` columns at
+    /// a time.
+    fn save_land(&mut self, most: usize) {
+        while let Some(col) = self.land.next(most) {
+            self.jobs.whole_column(col);
+        }
+    }
+
+    /// Saves what has been made of a column that's to be kept. Whatever is
+    /// loaded or on disk by now may have changed meanwhile, so that goes first.
+    fn install_whole(&mut self, col: ColumnPos, whole: Option<Whole>) {
+        self.land.saved(col);
+        let Some(whole) = whole else {
+            tracing::error!(?col, "a column of land couldn't be saved");
+            return;
+        };
+        for (pos, encoded) in whole.chunks {
+            match self.chunks.get_mut(&pos) {
+                Some(Slot::Ready(c)) => {
+                    c.dirty |= !c.persistent;
+                    c.persistent = true;
+                }
+                // It'll be marked when it comes in.
+                Some(Slot::Loading) => {}
+                None => self.storage.save_new_chunk(pos, encoded),
+            }
+        }
+        if let Some(h) = whole.heights {
+            match self.columns.get_mut(&col) {
+                Some(Slot::Ready(c)) => c.dirty = true,
+                Some(Slot::Loading) => {}
+                None => self.storage.save_new_column(col, &h),
+            }
+        }
+        if let Some(n) = whole.nature {
+            self.storage.save_nature(col, &n);
+        }
+    }
+
+    /// Finishes saving the land that's to be kept, or gives up in time.
+    pub fn finish_land(&mut self, deadline: std::time::Instant) {
+        while self.land.left() > 0 && std::time::Instant::now() < deadline {
+            // Nobody is playing any more, so all hands to it.
+            self.save_land(self.max_in_flight);
+            self.jobs.wait(deadline);
+            self.apply_job_results();
+        }
+    }
+
+    /// Somebody is here.
+    pub fn visit(&mut self, pos: DVec3) {
+        self.land.visit(self.generator.islands(), pos);
+    }
+
+    /// Somebody has changed a block here.
+    pub fn claim(&mut self, p: IVec3) {
+        let col = ColumnPos::from_block(p.x, p.y, p.z);
+        if self.column_ready(col) {
+            self.land.claim(self.generator.islands(), col);
+        }
+    }
+
+    /// The top of the ground among the islands, going by the save alone.
+    pub fn saved_top(&self, x: i32, z: i32) -> Option<i32> {
+        let h = self.storage.load_column(ColumnPos::from_block(x, UPPER_LAYER_Y, z))?;
+        Some(h.top[column_index(x & CHUNK_MASK, z & CHUNK_MASK)]).filter(|y| *y > UPPER_LAYER_Y + CHUNK_SIZE)
+    }
+
+    /// Where the lakes in a column of chunks were first filled to.
+    pub fn lakes_in(&self, at: IVec2) -> Vec<(IVec2, f32)> {
+        self.land.old_nature(&self.storage, at).map_or_else(|| self.generator.islands().lakes_in(at), |n| n.lakes)
+    }
+
+    /// The rivers in a column of chunks, and how fast they run.
+    pub fn rivers_in(&self, at: IVec2) -> Vec<(IVec3, [f32; 2])> {
+        self.land.old_nature(&self.storage, at).map_or_else(|| self.generator.islands().rivers_in(at), |n| n.rivers)
+    }
+
+    /// What a natural spring gives: see `Islands::spring`.
+    pub fn spring(&self, x: i32, z: i32) -> Option<(f32, f32, f32)> {
+        match self.land.old_nature(&self.storage, IVec2::new(x, z).div_euclid(IVec2::splat(CHUNK_SIZE))) {
+            Some(n) => n.springs.iter().find(|s| s.0 == IVec2::new(x, z)).map(|s| s.1),
+            None => self.generator.islands().spring(x, z),
+        }
+    }
+
+    /// The kind of the island at a point, if there is one.
+    pub fn kind_at(&self, x: i32, z: i32) -> Option<Kind> {
+        let Some(n) = self.land.old_nature(&self.storage, IVec2::new(x, z).div_euclid(IVec2::splat(CHUNK_SIZE))) else {
+            return self.generator.islands().kind_at(x, z);
+        };
+        let owner = *n.owner.get(column_index(x & CHUNK_MASK, z & CHUNK_MASK))?;
+        self.land.old_kind(*n.isles.get((owner as usize).checked_sub(1)?)?)
     }
 
     fn install_chunk(&mut self, c: LoadedChunk) {
@@ -217,8 +335,9 @@ impl ServerWorld {
             // Already installed (e.g. by a column scan or a synchronous load).
             Some(Slot::Ready(_)) => {}
             _ => {
-                self.arrived.push((c.pos, c.from_disk));
-                self.chunks.insert(c.pos, Slot::Ready(ServerChunk::from_loaded(c)));
+                self.arrived.push((c.pos, c.touched));
+                let kept = self.land.keeps(c.pos.column());
+                self.chunks.insert(c.pos, Slot::Ready(ServerChunk::from_loaded(c, kept)));
             }
         }
     }
@@ -227,8 +346,9 @@ impl ServerWorld {
     fn ensure_chunk_sync(&mut self, pos: ChunkPos) -> &mut ServerChunk {
         if !matches!(self.chunks.get(&pos), Some(Slot::Ready(_))) {
             let c = load_or_generate(&self.generator, &self.storage, pos);
-            self.arrived.push((pos, c.from_disk));
-            self.chunks.insert(pos, Slot::Ready(ServerChunk::from_loaded(c)));
+            self.arrived.push((pos, c.touched));
+            let kept = self.land.keeps(pos.column());
+            self.chunks.insert(pos, Slot::Ready(ServerChunk::from_loaded(c, kept)));
         }
         self.chunks.get_mut(&pos).and_then(|s| s.ready_mut()).unwrap()
     }
@@ -247,6 +367,7 @@ impl ServerWorld {
         Arc::make_mut(&mut chunk.blocks).set(i, b);
         chunk.encoded = None;
         chunk.persistent = true;
+        chunk.touched = true;
         chunk.dirty = true;
 
         let ci = column_index(p.x & CHUNK_MASK, p.z & CHUNK_MASK);
@@ -321,7 +442,7 @@ impl ServerWorld {
         for p in &victims {
             if let Some(Slot::Ready(mut c)) = self.chunks.remove(p)
                 && c.persistent && c.dirty {
-                    self.storage.save_chunk(*p, c.encoded());
+                    self.storage.save_chunk(*p, c.encoded(), c.touched);
                 }
         }
         let live_columns: FxHashSet<ColumnPos> = self.chunks.keys().map(|p| p.column()).collect();
@@ -346,7 +467,7 @@ impl ServerWorld {
         for (p, s) in self.chunks.iter_mut() {
             if let Slot::Ready(c) = s
                 && c.persistent && c.dirty {
-                    self.storage.save_chunk(*p, c.encoded());
+                    self.storage.save_chunk(*p, c.encoded(), c.touched);
                     c.dirty = false;
                     nc += 1;
                 }

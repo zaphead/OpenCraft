@@ -868,8 +868,8 @@ impl Game {
                 }
             };
             match msg {
-                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time } => {
-                    self.far = Some(FarWatch::new(seed, self.workers.table()));
+                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, old } => {
+                    self.far = Some(FarWatch::new(seed, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
                     self.my_id = player;
                     self.joined = true;
                     self.state = state;
@@ -2013,6 +2013,28 @@ mod tests {
         last: Instant,
         _server: oc_server::ServerHandle,
         _dir: tempfile::TempDir,
+        _turn: Turn,
+    }
+
+    /// These run in real time, and go wrong if there's too little of it to go
+    /// round, so only a few of them do at once.
+    struct Turn;
+    static PLAYING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+    impl Turn {
+        fn wait() -> Self {
+            let most = std::thread::available_parallelism().map_or(1, |n| n.get() / 3).max(1);
+            let playing = PLAYING.0.lock().unwrap_or_else(|e| e.into_inner());
+            *PLAYING.1.wait_while(playing, |n| *n >= most).unwrap_or_else(|e| e.into_inner()) += 1;
+            Turn
+        }
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            *PLAYING.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            PLAYING.1.notify_one();
+        }
     }
 
     impl Harness {
@@ -2021,6 +2043,7 @@ mod tests {
         }
 
         fn with_mode(mode: GameMode) -> Self {
+            let turn = Turn::wait();
             let dir = tempfile::tempdir().unwrap();
             let server = oc_server::start(oc_server::ServerConfig {
                 world_dir: dir.path().join("world"),
@@ -2039,7 +2062,7 @@ mod tests {
                 Workers::new(2, BlockTable::new(|_| 0)),
                 Arc::new(ItemArt::default()),
             );
-            Self { game, input: Input::default(), last: Instant::now(), _server: server, _dir: dir }
+            Self { game, input: Input::default(), last: Instant::now(), _server: server, _dir: dir, _turn: turn }
         }
 
         /// One real-time frame (the server rate-limits inputs to real time).

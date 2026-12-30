@@ -13,25 +13,28 @@ use oc_protocol::{ClientEndpoint, ClientMsg, Connection, PROTOCOL_VERSION, Serve
 
 use crate::{Server, ServerConfig};
 
-struct Game {
-    s: Server,
+pub(crate) struct Game {
+    pub(crate) s: Server,
     c: ClientEndpoint,
     seq: u32,
     _dir: Option<tempfile::TempDir>,
 }
 
-fn server(dir: &std::path::Path) -> Server {
-    let config = ServerConfig {
+pub(crate) fn config(dir: &std::path::Path) -> ServerConfig {
+    ServerConfig {
         world_dir: dir.to_path_buf(),
         seed: Some(7),
         worker_threads: 2,
         autosave_interval: Duration::from_secs(3600),
         game_mode: GameMode::Survival,
-    };
-    crate::open(config, crossbeam_channel::unbounded().1).unwrap()
+    }
 }
 
-fn item(name: &str) -> ItemId {
+fn server(dir: &std::path::Path) -> Server {
+    crate::open(config(dir), crossbeam_channel::unbounded().1).unwrap()
+}
+
+pub(crate) fn item(name: &str) -> ItemId {
     ItemId::by_name(name).unwrap()
 }
 
@@ -42,7 +45,7 @@ impl Game {
         Self::join(s, Some(dir))
     }
 
-    fn join(mut s: Server, dir: Option<tempfile::TempDir>) -> Self {
+    pub(crate) fn join(mut s: Server, dir: Option<tempfile::TempDir>) -> Self {
         let (c, end) = local_pair();
         s.handshaking.push((end, std::time::Instant::now()));
         c.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "t".into(), view: ViewDistance { horizontal: 2, vertical: 2 } });
@@ -52,7 +55,7 @@ impl Game {
         g
     }
 
-    fn tick(&mut self, n: usize) -> Vec<ServerMsg> {
+    pub(crate) fn tick(&mut self, n: usize) -> Vec<ServerMsg> {
         let mut out = Vec::new();
         for _ in 0..n {
             self.s.tick_once();
@@ -64,7 +67,7 @@ impl Game {
     }
 
     /// Moves the player and waits for the land around them.
-    fn go(&mut self, p: DVec3) {
+    pub(crate) fn go(&mut self, p: DVec3) {
         self.s.teleport(0, p);
         let near = self.s.clients[0].chunk_center();
         for _ in 0..3000 {
@@ -79,12 +82,12 @@ impl Game {
         panic!("land around {p} never loaded");
     }
 
-    fn mode(&mut self, m: GameMode) {
+    pub(crate) fn mode(&mut self, m: GameMode) {
         self.s.set_mode(0, m);
     }
 
     /// Places blocks the way a player's own would count.
-    fn build(&mut self, cells: impl IntoIterator<Item = (IVec3, BlockId)>) {
+    pub(crate) fn build(&mut self, cells: impl IntoIterator<Item = (IVec3, BlockId)>) {
         let list: Vec<_> = cells.into_iter().collect();
         self.s.set_blocks(&list);
         for (p, b) in list {
@@ -94,13 +97,13 @@ impl Game {
         }
     }
 
-    fn block(&self, p: IVec3) -> BlockId {
+    pub(crate) fn block(&self, p: IVec3) -> BlockId {
         self.s.world.block(p).unwrap()
     }
 
     /// A stone floor in the air over where you wake, with nothing on it, and
     /// the player standing at its middle. Returns the cell over the middle.
-    fn floor(&mut self) -> IVec3 {
+    pub(crate) fn floor(&mut self) -> IVec3 {
         let c = self.s.clients[0].state.pos.floor().as_ivec3() + IVec3::Y * 14;
         self.go(c.as_dvec3() + DVec3::new(0.5, 0.0, 0.5));
         let cells = (-9..=9).flat_map(|z| (-9..=9).flat_map(move |x| (-2..12).map(move |y| (c + IVec3::new(x, y, z), if y < 0 { STONE } else { AIR }))));
@@ -109,23 +112,23 @@ impl Game {
         c
     }
 
-    fn hold(&mut self, name: &str, n: u8) {
+    pub(crate) fn hold(&mut self, name: &str, n: u8) {
         let me = &mut self.s.clients[0];
         me.inv.slots[0] = Some(ItemStack::new(item(name), n));
         me.inv.selected = 0;
         me.inv_dirty = true;
     }
 
-    fn count(&self, name: &str) -> u32 {
+    pub(crate) fn count(&self, name: &str) -> u32 {
         self.s.clients[0].inv.count(item(name))
     }
 
-    fn place(&mut self, hit: IVec3, normal: IVec3, look: u8) {
+    pub(crate) fn place(&mut self, hit: IVec3, normal: IVec3, look: u8) {
         self.seq += 1;
         self.s.handle_place(0, self.seq, hit, normal, look);
     }
 
-    fn act(&mut self, a: InvAction) {
+    pub(crate) fn act(&mut self, a: InvAction) {
         self.seq += 1;
         self.s.handle_inventory(0, self.seq, a);
     }
@@ -662,7 +665,8 @@ fn herds_live_on_the_grass_and_can_be_fed_shorn_and_eaten() {
     g.tick(20 * 30);
     for id in [a, b] {
         let p = g.s.animals[&id].body.pos - c.as_dvec3();
-        assert!(p.x.abs() < 4.0 && p.z.abs() < 4.0 && p.y.abs() < 0.1, "got out: {p}");
+        // It may be in the middle of a hop, but not on top of the fence.
+        assert!(p.x.abs() < 4.0 && p.z.abs() < 4.0 && (-0.1..1.4).contains(&p.y), "got out: {p}");
     }
     g.hold("shears", 1);
     g.s.tend_animal(0, a);

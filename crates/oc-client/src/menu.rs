@@ -27,7 +27,7 @@ pub struct WorldInfo {
     pub seed: u64,
     pub last_played: SystemTime,
     pub size_bytes: u64,
-    /// Made by another version of the game: it can't be opened.
+    /// Made by a newer version of the game, or one too old: it can't be opened.
     pub foreign: bool,
 }
 
@@ -378,7 +378,7 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
             g.label(r.x + 4.0 * s, r.y + 5.0 * s, &name, gui::TEXT, 1.0);
             let when = relative_time(world.last_played);
             let (detail, color) = if world.foreign {
-                ("From an older version: won't open".to_string(), gui::WARN)
+                ("From another version: won't open".to_string(), gui::WARN)
             } else {
                 (format!("{when}  -  {}  -  seed {}", human_bytes(world.size_bytes), world.seed), gui::MUTED)
             };
@@ -906,8 +906,8 @@ fn update(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
         }
         *y += 5.0 * s;
     };
-    // Worlds aren't carried over from one format to the next.
-    let loses_worlds = news.world_format != oc_server::storage::LEVEL_FORMAT;
+    // It brings older worlds up to date, but only from so far back.
+    let loses_worlds = news.world_format > oc_server::storage::LEVEL_FORMAT;
     if loses_worlds {
         warn(g, &mut y, "The worlds you have now won't open in this version. They stay on your disk.", gui::WARN);
     }

@@ -1,12 +1,15 @@
 //! Chat and command execution. The grammar lives in
 //! `oc_protocol::commands` so clients complete exactly what parses here.
 
+use std::sync::Arc;
+
 use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
 use oc_core::GameMode;
 use oc_core::entity::Animal;
 use oc_protocol::{ChatKind, ServerMsg, Weather};
 use oc_worldgen::biome::Kind;
+use oc_worldgen::islands::Isle;
 
 use crate::{DAY_LENGTH_TICKS, Server};
 
@@ -19,35 +22,52 @@ impl Server {
     fn place_named(&self, ci: usize, place: &str) -> Option<DVec3> {
         let generator = self.world.generator();
         let islands = generator.islands();
-        let l = &islands.layout;
+        let l = &self.world.land.places;
         let beside = |c: IVec3, y: i32, dx: i32| DVec3::new((c.x + dx) as f64 + 0.5, (c.y + y) as f64, c.z as f64 + 0.5);
         let me = self.clients[ci].state.pos;
         let here = DVec2::new(me.x, me.z);
-        let near = islands.isles_in(here - 1500.0, here + 1500.0);
         let top = |i: &oc_worldgen::islands::Isle, x: f64, z: f64| {
             islands.outline(i, x, z).map(|(y, ..)| DVec3::new(x.floor() + 0.5, y as f64 + 2.0, z.floor() + 0.5))
+        };
+        // Older islands aren't the generator's any more, but their heights
+        // are written down.
+        struct Great {
+            middle: DVec2,
+            radius: f64,
+            home: bool,
+            kind: Option<Kind>,
+            isle: Option<Arc<Isle>>,
+        }
+        let great = |range: f64| -> Vec<Great> {
+            let new = islands.isles_in(here - range, here + range).into_iter().filter(|i| i.great);
+            let new = new.map(|i| Great { middle: i.center, radius: i.radius, home: i.home, kind: Some(i.kind), isle: Some(i) });
+            let old = self.world.land.old_isles().filter(|i| i.great && i.center.distance(here) < range);
+            let old = old.map(|i| Great { middle: i.center, radius: i.radius, home: i.center == DVec2::ZERO, kind: Kind::named(&i.kind), isle: None });
+            new.chain(old).collect()
+        };
+        let stand = |i: &Great| {
+            (0..40).find_map(|n| {
+                let (x, z) = (i.middle.x + n as f64 * 3.0, i.middle.y);
+                match &i.isle {
+                    Some(isle) => top(isle, x, z),
+                    None => self.world.saved_top(x.floor() as i32, z.floor() as i32).map(|y| DVec3::new(x.floor() + 0.5, y as f64 + 2.0, z.floor() + 0.5)),
+                }
+            })
+        };
+        let nearest = |list: Vec<Great>, fits: &dyn Fn(&Great) -> bool| {
+            list.into_iter().filter(|i| fits(i)).min_by(|a, b| a.middle.distance(here).total_cmp(&b.middle.distance(here)))
         };
         match place {
             "home" => Some(DVec3::from_array(self.meta.spawn)),
             "mill" => Some(beside(l.mill, 14, 6)),
             "lighthouse" => Some(beside(l.lighthouse, 19, 1)),
-            "orchard" => top(near.iter().find(|i| i.home)?, l.orchard.x as f64, l.orchard.z as f64),
-            "falls" => {
-                let home = near.iter().find(|i| i.home)?;
-                let (at, _) = islands.falls(home).next()?;
-                Some(at + DVec3::Y * 3.0)
-            }
+            "orchard" => Some(beside(l.orchard, 2, 0)),
+            "falls" => Some(l.falls + DVec3::Y * 3.0),
             // The nearest big one that you aren't on.
-            "island" => {
-                let others = near.iter().filter(|i| i.great && i.center.distance(here) > i.radius * 1.2);
-                let i = others.min_by(|a, b| a.center.distance(here).total_cmp(&b.center.distance(here)))?;
-                (0..40).find_map(|n| top(i, i.center.x + n as f64 * 3.0, i.center.y))
-            }
+            "island" => stand(&nearest(great(1500.0), &|i| i.middle.distance(here) > i.radius * 1.2)?),
             // The nearest great island of one kind.
             kind if Kind::ALL.iter().any(|k| k.word() == kind) => {
-                let near = islands.isles_in(here - 2600.0, here + 2600.0);
-                let i = near.iter().filter(|i| i.great && !i.home && i.kind.word() == kind).min_by(|a, b| a.center.distance(here).total_cmp(&b.center.distance(here)))?;
-                (0..40).find_map(|n| top(i, i.center.x + n as f64 * 3.0, i.center.y))
+                stand(&nearest(great(2600.0), &|i| !i.home && i.kind.is_some_and(|k| k.word() == kind))?)
             }
             "stony" => Some(DVec3::new(me.x, islands.stony_height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),
             _ => None,
@@ -185,6 +205,7 @@ impl Server {
                 let pos = p.block_pos(["x", "y", "z"], origin).ok_or("bad position")?;
                 let block = p.block("block").ok_or("bad block")?;
                 if self.set_blocks(&[(pos, block)]) == 1 {
+                    self.world.claim(pos);
                     if !block.is_opaque() {
                         self.pop_unsupported(pos, false);
                     }
@@ -215,6 +236,7 @@ impl Server {
                 if n == 0 {
                     return Err("that area isn't loaded".into());
                 }
+                changes.iter().for_each(|(p, _)| self.world.claim(*p));
                 // Torches on the faces of what was cleared fall, as they would
                 // if the blocks were broken by hand (in or next to the area).
                 if !block.is_opaque() {

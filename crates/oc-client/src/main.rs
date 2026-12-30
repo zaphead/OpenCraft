@@ -145,7 +145,7 @@ pub struct Args {
     /// Take a new version without being asked, if there is one (for tests).
     #[arg(long, hide = true)]
     pub update_now: bool,
-    /// Print the format of the worlds this version opens, and exit.
+    /// Print the oldest format of worlds this version still opens, and exit.
     #[arg(long, hide = true)]
     pub world_format: bool,
     /// Worker threads for terrain generation (default: half the cores).
@@ -246,7 +246,7 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
     if args.world_format {
-        println!("{}", oc_server::storage::LEVEL_FORMAT);
+        println!("{}", oc_server::storage::OLDEST_FORMAT);
         return Ok(());
     }
     let root = match &args.data_dir {

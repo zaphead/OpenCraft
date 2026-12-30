@@ -67,7 +67,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
 | How do you know what to do? | You explore. No goals or achievements for now. |
 | Texture style | Plain 16-pixel art, a few flat tones each, painted in code. Nothing copied from another game. |
-| Old worlds | No backwards compatibility while the game is taking shape. |
+| Old worlds | They survive updates. Islands you have been near stay exactly as they were; ones you never came close to may change with a new version. |
 
 ## Later
 

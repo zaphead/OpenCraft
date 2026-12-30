@@ -284,6 +284,10 @@ fn tables() -> &'static Tables {
     })
 }
 
+/// Items that have been renamed or taken out, as for blocks. One that is gone
+/// for good needs something to stand in for it.
+const RENAMED: &[(&str, &str)] = &[];
+
 impl ItemId {
     pub const COUNT: usize = ITEMS.len();
 
@@ -293,6 +297,11 @@ impl ItemId {
 
     pub fn is_valid(self) -> bool {
         (self.0 as usize) < ITEMS.len()
+    }
+
+    /// The item a save means by a name.
+    pub fn saved(name: &str) -> Option<ItemId> {
+        ItemId::by_name(crate::block::todays_name(RENAMED, name))
     }
 
     pub fn by_name(name: &str) -> Option<ItemId> {
