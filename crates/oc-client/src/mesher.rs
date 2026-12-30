@@ -392,11 +392,11 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                         }
                     }
                 }
+                if b.charging().is_some() || crate::moving::has_wheels(b) {
+                    out.turners.push(pack_emitter(x, y, z, b));
+                }
                 if vol.kind[ci] != KIND_MODEL {
                     continue;
-                }
-                if b.charging().is_some() {
-                    out.turners.push(pack_emitter(x, y, z, b));
                 }
                 if crate::moving::turns_visibly(b) {
                     out.turners.push(pack_emitter(x, y, z, b));
@@ -419,7 +419,7 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                     let tex = table.flames[(b.burn() == Some(Burn::Low)) as usize];
                     flame([x, y, z], def.shape.boxes()[1], tex, (lean0, lean1), l, out);
                 }
-                for (part, piece) in b.boxes_at(near).iter().enumerate() {
+                for (part, piece) in b.boxes_at(near).iter().enumerate().filter(|(i, _)| b.rotor() != Some(*i)) {
                     // A lamp's plate doesn't glow, nor does the wire to it.
                     let (tex, emissive) = match def.shape {
                         Shape::Fitting(_, own) => (if part < own.len() { tex } else { [table.wire; 6] }, def.emits() && (1..own.len()).contains(&part)),

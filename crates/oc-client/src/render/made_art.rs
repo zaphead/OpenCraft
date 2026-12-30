@@ -798,15 +798,15 @@ fn battery_4(x: u32, y: u32) -> Rgba {
 
 /// Copper windings round the hole for the axle.
 fn generator(x: u32, y: u32) -> Rgba {
-    match from_middle(x, y) {
-        d if d < 1.6 => hex(INSIDE),
-        d if d < 2.6 => hex(BRASS),
-        d if d < 5.4 => {
-            let turn = ((y as f32 - 7.5).atan2(x as f32 - 7.5) * 16.0 / std::f32::consts::TAU).floor() as i32;
-            hex(if turn.rem_euclid(2) == 0 { 0xC47650 } else { 0x9A5637 })
-        }
-        d if d < 6.2 => hex(0x452B1B),
-        _ => casing(x, y),
+    // The middle is seen only on what turns in it.
+    if (4..12).contains(&x) && (4..12).contains(&y) {
+        return winding(x, y);
+    }
+    match (x.min(15 - x), y.min(15 - y)) {
+        (1, 1) => hex(BRASS),
+        (0, _) | (_, 0) => hex(0x452B1B),
+        (2, 2..) | (2.., 2) => hex(BRASS_DARK),
+        _ => frame_wood(x, y),
     }
 }
 

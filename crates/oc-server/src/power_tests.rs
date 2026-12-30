@@ -150,13 +150,14 @@ fn a_pump_moves_water_and_makes_none() {
     g.tick(20 * 10);
     let r = g.s.reading(pump).unwrap();
     assert!(r.grid.is_some_and(|n| n.level == 1.0), "{r:?}");
+    assert_eq!(g.block(pump), PUMP_ON, "everybody sees it's at work");
     let (low, high) = (water_in(&g, pit.0, pit.1), water_in(&g, tub.0, tub.1));
     assert!((before - low - 3.0).abs() < 0.2, "it moves 0.3 a second: {before} -> {low}");
     // Some of it is still falling, and what spreads thinly soaks away.
     assert!(high > 1.5 && high <= before - low, "tub {high}");
     // Once the pit is as good as dry it draws nothing.
     g.tick(20 * 60);
-    assert_eq!(draws(&g, pump), 0.0);
+    assert_eq!((draws(&g, pump), g.block(pump)), (0.0, PUMP));
 }
 
 #[test]

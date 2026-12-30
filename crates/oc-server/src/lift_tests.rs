@@ -346,7 +346,9 @@ fn it_comes_when_called_and_goes_back_into_a_pack() {
     // Saved on its way up, with somebody and a sheep on it.
     stand(&mut g, 0, id, 0.4, 0.4);
     let sheep = g.s.rides[&id].body.pos + DVec3::new(-0.8, FLOOR, -0.8);
-    g.s.add_animal(Animal::Sheep, sheep, false);
+    let sheep = g.s.add_animal(Animal::Sheep, sheep, false);
+    // It would wander off if the shaft took long to load.
+    g.s.animals.get_mut(&sheep).unwrap().stay(10_000);
     g.press(5, 0, 0.0, 0);
     g.s.send_lift(0, id);
     while body(&g, id).0 < landing.y as f64 + 60.0 {

@@ -846,7 +846,7 @@ impl Game {
             self.waters.relight(IVec2::new(c.0.x, c.0.z));
         }
         self.waters.update(dt, &self.world);
-        self.moving.update(dt, &self.world, self.state.pos, self.weather.wind, &mut self.particles, &self.art);
+        self.moving.update(dt, &self.world, self.state.pos, self.weather.wind, &self.rides, &mut self.particles, &self.art);
         let splashes = self.waters.splashes(self.state.pos, 40.0);
         // Wide falls share out what a narrow one makes.
         let share = (60.0 / splashes.len().max(1) as f32).min(1.0);
@@ -1253,7 +1253,7 @@ impl Game {
         let collector = pos + DVec3::Y * (self.state.eye_height() * 0.6);
         self.items.draw(&mut self.models, &self.art, &self.world, cam.pos, collector);
         self.particles.draw(&mut self.models, &self.world, cam.pos);
-        self.moving.draw(&mut self.models, &self.art, &self.world, cam.pos);
+        self.moving.draw(&mut self.models, &self.art, &self.world, &self.rides, cam.pos);
         self.ambience.draw(&mut self.models, &self.art, &self.world, cam.pos);
         self.creatures.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32());
         if let Some(d) = self.dig {
@@ -3373,7 +3373,7 @@ mod tests {
         h.run_until("aiming at it", 3.0, |g| g.craft.is_some());
         h.game.corrections = 0;
         h.click(1);
-        let (mut last, mut fastest, mut still) = (from, 0.0f64, 0);
+        let (mut last, mut fastest, mut still, mut drum) = (from, 0.0f64, 0, 0.0f32);
         let start = Instant::now();
         while still < 40 {
             assert!(start.elapsed().as_secs_f32() < 20.0, "it's at {last}");
@@ -3385,10 +3385,13 @@ mod tests {
             assert!((-0.01..dt * 28.0 * 1.6 + 0.12).contains(&fell), "from {last} to {now} in {dt} s");
             assert!((now - last).with_y(0.0).length() < 0.15, "nobody is shoved about");
             fastest = fastest.max(fell / dt);
+            drum = drum.min(h.game.moving.speed(w));
             still = if now.y < from.y - 1.0 && fell.abs() < 1e-9 { still + 1 } else { 0 };
             last = now;
         }
         assert!(fastest > 14.0, "{fastest}");
+        h.run_until("a drum at rest", 5.0, |g| g.moving.speed(w).abs() < 0.1);
+        assert!(drum < -5.0, "the drum lets it down: {drum}");
         let g = &h.game;
         assert!(g.state.ride.is_none() && g.state.on_ground && (last.y - (c.y as f64 + 1.25)).abs() < 1e-6, "{last} {:?}", g.state.ride);
         assert!((last - from).with_y(0.0).length() < 0.15 && g.corrections < 3, "{} corrections", g.corrections);

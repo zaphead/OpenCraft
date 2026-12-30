@@ -221,6 +221,13 @@ impl Rides {
         }
     }
 
+    /// The platform that hangs from a winch: how far down it is, and how fast
+    /// it goes up.
+    pub fn hung(&self, winch: IVec3) -> Option<(f32, f32)> {
+        let below = |r: &&Ride| r.winch == Some(winch.y) && r.now.pos.x.floor() as i32 == winch.x && r.now.pos.z.floor() as i32 == winch.z;
+        self.all.values().find(below).map(|r| ((winch.y as f64 - r.now.pos.y) as f32, r.climb as f32))
+    }
+
     /// Leaves smoke behind whatever has just been fired.
     pub fn smoke(&self, dt: f32, particles: &mut Particles, art: &ItemArt) {
         for r in self.all.values().filter(|r| matches!(r.kind, RideKind::Shot | RideKind::Bag) && !r.lit) {
@@ -446,6 +453,7 @@ impl Rides {
                     }
                     // In pieces, each in its own light: it may be long.
                     let up = r.winch.map_or(0.0, |w| (w as f64 - r.now.pos.y) as f32);
+                    let up = up + ONTO_DRUM;
                     let mut y = YOKE;
                     while y < up {
                         let near = (r.now.pos.y + y as f64 - eye.y).abs() < 64.0;
@@ -710,6 +718,8 @@ pub fn push_skiff(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u
     part([0.0, 1.27, -0.72], [0.06, 0.02, 0.05], if runs { glow } else { dark }, if runs { lit } else { light });
 }
 
+/// How far into the winch a lift's cable goes, to where its drum is.
+const ONTO_DRUM: f32 = 0.35;
 /// How far off a lift's cargo is still drawn.
 const CARGO: f64 = 64.0;
 

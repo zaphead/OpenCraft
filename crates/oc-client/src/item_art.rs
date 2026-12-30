@@ -302,9 +302,9 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
 }
 
 /// Hides and cloth, for animals, sails and parachutes; and fire, and what it gives off.
-const EXTRA_NAMES: [&str; 28] = [
+const EXTRA_NAMES: [&str; 30] = [
     "flame_0", "smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool", "fox_hide",
-    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold", "gunmetal", "canvas", "warning", "charge", "mill_cloth",
+    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold", "gunmetal", "canvas", "warning", "charge", "mill_cloth", "winding", "brass",
 ];
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.

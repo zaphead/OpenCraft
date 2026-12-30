@@ -689,17 +689,19 @@ impl Server {
         self.set_blocks(parts);
     }
 
-    /// Brightens and dims a grid's lamps, and turns its gauges.
+    /// Brightens and dims a grid's lamps, turns its gauges, and starts and
+    /// stops its pumps.
     fn show_grid(&mut self, id: u32, level: f32) {
         let power = &self.sim.power;
         let Some(g) = power.grids.get(&id) else { return };
         let mut now = Vec::new();
-        for p in g.lamps.iter().chain(&g.batteries).chain(&g.burners).chain(&g.chargers).chain(&g.docks) {
+        for p in g.lamps.iter().chain(&g.batteries).chain(&g.burners).chain(&g.chargers).chain(&g.docks).chain(&g.pumps) {
             let part = power.parts[p];
             let want = match (part.block.lamp_step(), part.block.family()) {
                 (Some(step), _) => part.block.with_lamp_step(lamp_step(level, step)),
                 (_, EMBERSTONE_GENERATOR) => part.block.at_work(part.makes > 0.5),
                 (_, TOOL_CHARGER) => part.as_charger(),
+                (_, PUMP) => PUMP.with_variant((part.busy && level > 0.0) as u8),
                 (_, SKIFF_DOCK) => part.block.with_skiff(power.docked.get(p).map(|s| *s >= 1.0)),
                 _ => part.block.with_charge(part.charge as f32 / part.block.rating().map_or(1.0, |r| r.capacity)),
             };

@@ -357,7 +357,9 @@ What is in the game today:
   Wheels closer than 4 blocks share their water. The old mill at home lacks
   only its generator. Wire is laid on any face and turns corners, or is hung
   between insulators up to 32 blocks apart: use wire on one, then the other.
-  Whatever is joined by wire is one grid.
+  Whatever is joined by wire is one grid. Machines show when they work: the
+  coils of a generator, the wheels of a pump, a hot generator's vent and the
+  drum of a winch all turn.
 - **More power**: a **windmill** (cloth, sticks and a log) turns a generator as
   a wheel does. It makes 60 W on a low island, 150 W on the highest, 225 W in
   rising air and 300 W in a storm. Its sails need 4 clear blocks all round and

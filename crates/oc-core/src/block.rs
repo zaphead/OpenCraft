@@ -962,8 +962,10 @@ registry! {
     SOLAR_PANEL = "solar_panel", BlockDef { textures: faces("solar_panel", "solar_panel_side", "solar_panel_side"), ..shaped("solar_panel", &PANEL_BOXES) }.mined(1.0, PICK, false);
     /// Turned by the axle that runs into it. The other electric parts are in
     /// [`RUNS`].
-    GENERATOR = "generator", cube(faces("generator_top", "generator_top", "generator")).mined(2.0, PICK, false);
+    GENERATOR = "generator", BlockDef { textures: faces("generator_top", "generator_top", "generator"), ..shaped("generator", &GENERATOR_BOXES) }.mined(2.0, PICK, false);
     PUMP = "pump", cube(faces("pump_top", "pump_top", "pump")).mined(2.0, PICK, false);
+    /// One that has power, and water to move.
+    PUMP_ON = "pump_on", cube(faces("pump_top", "pump_top", "pump")).mined(2.0, PICK, false).drops(Drops::Item("pump")).variant(1);
     PIPE = "pipe", shaped("pipe", &PIPE_BOXES).joined(Shape::Pipe).mined(0.6, PICK, false);
     /// Lets a platform down on a cable and draws it up again. With floatstone
     /// in it, it can hang as far out as you like.
@@ -1207,6 +1209,16 @@ static LANTERN_BOXES: [SubBox; 3] = [([5, 0, 5], [11, 8, 11]), ([6, 8, 6], [10, 
 /// A copper foot, and a ball of glass on a stem.
 static BEACON_BOXES: [SubBox; 3] = [([3, 0, 3], [13, 3, 13]), ([6, 3, 6], [10, 6, 10]), ([4, 6, 4], [12, 14, 12])];
 /// Two cheeks on a beam, and the drum between them.
+/// An open frame, and what turns in it.
+static GENERATOR_BOXES: [SubBox; 7] = [
+    ([0, 0, 0], [16, 3, 16]),
+    ([0, 13, 0], [16, 16, 16]),
+    ([0, 3, 0], [3, 13, 3]),
+    ([13, 3, 0], [16, 13, 3]),
+    ([0, 3, 13], [3, 13, 16]),
+    ([13, 3, 13], [16, 13, 16]),
+    ([4, 4, 4], [12, 12, 12]),
+];
 static WINCH_BOXES: [SubBox; 6] = [
     ([0, 0, 1], [3, 16, 15]),
     ([13, 0, 1], [16, 16, 15]),
@@ -1590,9 +1602,18 @@ impl BlockId {
         }
     }
 
+    /// Which of its boxes turns while it's at work, if one does.
+    pub fn rotor(self) -> Option<usize> {
+        match self {
+            blocks::GENERATOR => Some(6),
+            blocks::LIFT_WINCH => Some(3),
+            _ => None,
+        }
+    }
+
     /// Whether a pipe runs on into this.
     pub fn takes_pipe(self) -> bool {
-        matches!(self, blocks::PIPE | blocks::PUMP)
+        self == blocks::PIPE || self.family() == blocks::PUMP
     }
 
     /// The boxes that stop you, given its neighbours (by offset).

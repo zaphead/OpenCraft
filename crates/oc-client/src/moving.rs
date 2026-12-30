@@ -1,6 +1,6 @@
 //! Blocks that move: those falling from one place to another, water wheels,
-//! windmills and automatic doors. And tools in their chargers, which only
-//! lie there.
+//! windmills, automatic doors, and whatever turns in a machine at work. And
+//! tools in their chargers, which only lie there.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 
 use crate::fx::{ItemArt, Particles, light_at, part_tex};
 use crate::render::{BOX_BLOCK, BOX_PART, BoxInstance, ModelBatch, ModelInstance};
-use crate::rides::push_part;
+use crate::rides::{Rides, push_part};
 
 /// Wheels further off than this aren't drawn.
 const RANGE: f64 = 140.0;
@@ -25,6 +25,17 @@ const FALLS: f32 = 1.4;
 const WEIGHT: f32 = 0.8;
 /// How fast a storm has a windmill go round, in radians a second.
 const STORM: f32 = 2.2;
+/// A generator turns this much faster than what drives it.
+const GEARED: f32 = 4.0;
+/// How fast a pump at work, and the vent of a hot generator, go round.
+const PUMPING: f32 = 5.0;
+const VENTING: f32 = 6.0;
+/// How thick the drum of a winch is, in blocks, and the most it's seen to
+/// turn: any faster and it would seem to stand still.
+const DRUM: f32 = 0.25;
+const BLUR: f32 = 14.0;
+/// How quickly small wheels take up a new speed.
+const LIGHT: f32 = 3.0;
 /// How long a door takes to open at full power, in seconds, and the most it
 /// takes for one of its three steps.
 const DOOR_OPENS: f32 = 0.45;
@@ -101,6 +112,12 @@ pub fn turns_visibly(b: BlockId) -> bool {
     matches!(b, blocks::WATER_WHEEL | blocks::WINDMILL) || b.family() == blocks::AUTO_DOOR
 }
 
+/// Machines with wheels on them that are drawn here, and turn while they're
+/// at work.
+pub fn has_wheels(b: BlockId) -> bool {
+    b.rotor().is_some() || matches!(b.family(), blocks::PUMP | blocks::EMBERSTONE_GENERATOR)
+}
+
 /// How far down a block is after `t` (0..=1) of its fall.
 fn drop_curve(t: f64, sinking: bool) -> f64 {
     if sinking { t } else { t * t }
@@ -127,11 +144,17 @@ impl Moving {
         }
     }
 
+    /// How fast something here goes round, in radians a second.
+    #[cfg(test)]
+    pub fn speed(&self, p: IVec3) -> f32 {
+        self.wheels.get(&ChunkPos::from_block(p)).and_then(|l| l.iter().find(|w| w.at == p)).map_or(0.0, |w| w.speed)
+    }
+
     pub fn forget(&mut self, pos: ChunkPos) {
         self.wheels.remove(&pos);
     }
 
-    pub fn update(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, storm: f32, particles: &mut Particles, art: &ItemArt) {
+    pub fn update(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, storm: f32, rides: &Rides, particles: &mut Particles, art: &ItemArt) {
         self.update_rubble(dt, world, eye, particles, art);
         self.falls.retain(|(f, at)| {
             let over = at.elapsed().as_secs_f32() - secs(f);
@@ -142,12 +165,19 @@ impl Moving {
                 w.open(dt, step);
                 continue;
             }
-            let speed = match world.block(w.at) {
-                Some(blocks::WATER_WHEEL) => wheel_speed(world, w.at),
-                Some(blocks::WINDMILL) => mill::strength(world, w.at, storm, |p| open(world, p)).map_or(0.0, |s| s * STORM),
-                _ => 0.0,
+            let b = world.block(w.at).unwrap_or(blocks::AIR);
+            let (speed, weight) = match b.family() {
+                blocks::GENERATOR => (wheel::driving(world, w.at).map_or(0.0, |d| driven(world, d, storm)) * GEARED, WEIGHT),
+                blocks::PUMP => (if b == blocks::PUMP_ON { PUMPING } else { 0.0 }, LIGHT),
+                blocks::EMBERSTONE_GENERATOR => (if b.def().emits() { VENTING } else { 0.0 }, WEIGHT),
+                // It goes just as the cable does.
+                blocks::LIFT_WINCH => {
+                    let climb = rides.hung(w.at).map_or(0.0, |h| h.1);
+                    (climb / (DRUM + climb.abs() / BLUR), f32::INFINITY)
+                }
+                _ => (driven(world, w.at, storm), WEIGHT),
             };
-            w.speed += (speed - w.speed) * (1.0 - (-dt * WEIGHT).exp());
+            w.speed += (speed - w.speed) * (1.0 - (-dt.max(1e-6) * weight).exp());
             w.turn = (w.turn + w.speed * dt).rem_euclid(TAU);
         }
     }
@@ -206,7 +236,7 @@ impl Moving {
         }
     }
 
-    pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3) {
+    pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, rides: &Rides, eye: DVec3) {
         self.draw_rubble(out, art, world, eye);
         for (f, at) in &self.falls {
             let t = (at.elapsed().as_secs_f32() / secs(f)).min(1.0) as f64;
@@ -225,6 +255,22 @@ impl Moving {
                 match world.block(w.at) {
                     Some(blocks::WINDMILL) => d.mill(out, art, axis, w.turn),
                     Some(blocks::WATER_WHEEL) => d.wheel(out, art, wheel::radius(world, w.at), axis, w.turn),
+                    Some(blocks::GENERATOR) => {
+                        // Along whatever drives it.
+                        let axis = wheel::driving(world, w.at).map_or(Vec3::X, |d| (d - w.at).abs().as_vec3().normalize());
+                        d.rotor(out, art, axis, w.turn);
+                    }
+                    Some(blocks::LIFT_WINCH) => {
+                        d.drum(out, art, rides.hung(w.at).map(|h| h.0), w.turn);
+                        d.handwheels(out, art, world, w.at, &[IVec3::X, IVec3::NEG_X], 0.17, w.turn);
+                    }
+                    Some(b) if b.family() == blocks::PUMP => d.handwheels(out, art, world, w.at, &[IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z], 0.25, w.turn),
+                    Some(b) if b.family() == blocks::EMBERSTONE_GENERATOR => {
+                        let above = w.at + IVec3::Y;
+                        if !world.block(above).is_some_and(|b| b.def().solid) {
+                            Draw { light: light_at(world, above.as_dvec3() + 0.5), ..d }.vent(out, art, w.turn);
+                        }
+                    }
                     Some(b) if b.door_step().is_some() => d.door(out, art, world, w.at, b, w.turn),
                     Some(b) => d.tool(out, art, b),
                     None => {}
@@ -242,6 +288,15 @@ fn open(world: &VoxelWorld, p: IVec3) -> bool {
 
 fn secs(f: &Fall) -> f32 {
     f.ticks as f32 / 20.0
+}
+
+/// How fast a water wheel or a windmill goes round, in radians a second.
+fn driven(world: &VoxelWorld, p: IVec3, storm: f32) -> f32 {
+    match world.block(p) {
+        Some(blocks::WATER_WHEEL) => wheel_speed(world, p),
+        Some(blocks::WINDMILL) => mill::strength(world, p, storm, |p| open(world, p)).map_or(0.0, |s| s * STORM),
+        _ => 0.0,
+    }
 }
 
 /// How fast the water turns a wheel, in radians a second. Its lower edge goes
@@ -316,6 +371,101 @@ impl Draw {
                 self.bar(out, wood, dir * (1.2 + k as f32 * 0.6) + tan * 0.6, dir * 0.045, tan * 0.5, 0.05);
             }
             self.bar(out, cloth, dir * 2.7 + tan * 0.57, dir * 1.5, tan * 0.5, 0.02);
+        }
+    }
+
+    /// Where something that lies along x is, laid along `axis` and turned the
+    /// way that wheels and mills on the same axle are.
+    fn on_axle(&self, axis: Vec3, turn: f32) -> Affine3A {
+        let along = Quat::from_rotation_arc(Vec3::X, axis);
+        Affine3A::from_rotation_translation(Quat::from_axis_angle(axis, -turn) * along, self.at)
+    }
+
+    /// A round bar along x: two square ones, an eighth of a turn apart.
+    fn round(&self, out: &mut ModelBatch, frame: Affine3A, mid: f32, long: f32, r: f32, layer: u32) {
+        for i in 0..2 {
+            let frame = frame * Affine3A::from_rotation_x(i as f32 * TAU / 8.0);
+            // Their edges make an even eight-sided bar.
+            push_part(out, frame, Vec3::X * mid, Vec3::new(long * 0.5, r, r * 0.4142), layer, [0; 3], self.light);
+            push_part(out, frame, Vec3::X * mid, Vec3::new(long * 0.5, r * 0.4142, r), layer, [0; 3], self.light);
+        }
+    }
+
+    /// What turns in a generator: copper coils on an iron shaft.
+    fn rotor(&self, out: &mut ModelBatch, art: &ItemArt, axis: Vec3, turn: f32) {
+        let [iron, coil, brass] = ["gunmetal", "winding", "brass"].map(|n| art.extra(n) as u32);
+        let frame = self.on_axle(axis, turn);
+        push_part(out, frame, Vec3::ZERO, Vec3::new(0.5, 0.06, 0.06), iron, [0; 3], self.light);
+        self.round(out, frame, 0.0, 0.5, 0.2, iron);
+        for i in 0..4 {
+            let a = Affine3A::from_rotation_x(i as f32 * TAU / 4.0);
+            push_part(out, frame * a, Vec3::Y * 0.2, Vec3::new(0.27, 0.085, 0.1), coil, [4, 4, 4], self.light);
+        }
+        for x in [-0.32, 0.32] {
+            self.round(out, frame, x, 0.05, 0.15, brass);
+        }
+    }
+
+    /// The drum of a winch, with as much cable on it as isn't out.
+    fn drum(&self, out: &mut ModelBatch, art: &ItemArt, down: Option<f32>, turn: f32) {
+        let [iron, brass] = ["gunmetal", "brass"].map(|n| art.extra(n) as u32);
+        let wood = art.faces(blocks::HARDWOOD_PLANKS)[2] as u32;
+        let frame = Affine3A::from_translation(Vec3::NEG_Y / 16.0) * self.on_axle(Vec3::X, turn);
+        self.round(out, frame, 0.0, 0.625, 0.12, wood);
+        if let Some(down) = down {
+            let left = 1.0 - (down / 1300.0).clamp(0.0, 1.0);
+            self.round(out, frame, 0.0, 0.44, 0.15 + 0.08 * left, iron);
+        }
+        for x in [-0.25, 0.25] {
+            self.round(out, frame, x, 0.07, 0.27, wood);
+            // Teeth, by which it's seen to turn.
+            for i in 0..4 {
+                let a = Affine3A::from_rotation_x((i as f32 + 0.5) * TAU / 4.0);
+                push_part(out, frame * a, Vec3::new(x, 0.25, 0.0), Vec3::new(0.05, 0.05, 0.05), brass, [0; 3], self.light);
+            }
+        }
+    }
+
+    /// Small spoked wheels of brass on these sides of a machine, wherever
+    /// there's room for one.
+    #[allow(clippy::too_many_arguments)]
+    fn handwheels(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, p: IVec3, sides: &[IVec3], r: f32, turn: f32) {
+        let [iron, brass] = ["gunmetal", "brass"].map(|n| art.extra(n) as u32);
+        for &side in sides {
+            let beside = world.block(p + side).unwrap_or(blocks::AIR);
+            if beside.def().solid || beside.takes_pipe() {
+                continue;
+            }
+            let axis = side.as_vec3();
+            let d = Draw { at: self.at + axis * 0.54, light: light_at(world, (p + side).as_dvec3() + 0.5) };
+            // All of them the same way, seen from where they are.
+            let frame = d.on_axle(axis, turn);
+            push_part(out, frame, Vec3::X * -0.01, Vec3::new(0.05, 0.05, 0.05), iron, [0; 3], d.light);
+            for i in 0..2 {
+                let a = Affine3A::from_rotation_x(i as f32 * TAU / 4.0);
+                push_part(out, frame * a, Vec3::ZERO, Vec3::new(0.018, r, 0.025), brass, [0; 3], d.light);
+            }
+            for i in 0..8 {
+                let a = Affine3A::from_rotation_x(i as f32 * TAU / 8.0);
+                push_part(out, frame * a, Vec3::Y * r, Vec3::new(0.025, 0.025, r * 0.4142 + 0.01), brass, [0; 3], d.light);
+            }
+        }
+    }
+
+    /// A vent on top of a machine, which hot air turns.
+    fn vent(&self, out: &mut ModelBatch, art: &ItemArt, turn: f32) {
+        let [iron, brass] = ["gunmetal", "brass"].map(|n| art.extra(n) as u32);
+        let frame = Affine3A::from_rotation_translation(Quat::from_rotation_y(turn), self.at + Vec3::Y * 0.5);
+        push_part(out, frame, Vec3::Y * 0.1, Vec3::new(0.03, 0.1, 0.03), iron, [0; 3], self.light);
+        for i in 0..6 {
+            let a = Affine3A::from_rotation_y(i as f32 * TAU / 6.0);
+            let blade = a * Affine3A::from_rotation_translation(Quat::from_rotation_y(0.6), Vec3::new(0.17, 0.09, 0.0));
+            push_part(out, frame * blade, Vec3::ZERO, Vec3::new(0.02, 0.075, 0.07), iron, [0; 3], self.light);
+        }
+        for i in 0..2 {
+            let a = Affine3A::from_rotation_y(i as f32 * TAU / 8.0);
+            push_part(out, frame * a, Vec3::Y * 0.18, Vec3::new(0.21, 0.02, 0.21 * 0.4142), brass, [0; 3], self.light);
+            push_part(out, frame * a, Vec3::Y * 0.18, Vec3::new(0.21 * 0.4142, 0.02, 0.21), brass, [0; 3], self.light);
         }
     }
 
@@ -432,6 +582,8 @@ fn texture(art: &ItemArt, b: BlockId) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oc_core::{BlockStorage, LightStorage, light::LightChanges};
+    use std::sync::Arc;
 
     #[test]
     fn falls_start_and_end_where_they_should_and_then_go() {
@@ -442,10 +594,10 @@ mod tests {
         let world = VoxelWorld::new();
         m.fall(vec![Fall { from: IVec3::Y * 9, to: IVec3::ZERO, block: blocks::SAND, ticks: 2 }]);
         let (mut dust, art) = (Particles::default(), ItemArt::default());
-        m.update(0.01, &world, DVec3::ZERO, 0.0, &mut dust, &art);
+        m.update(0.01, &world, DVec3::ZERO, 0.0, &Rides::default(), &mut dust, &art);
         assert_eq!(m.falls.len(), 1);
         std::thread::sleep(std::time::Duration::from_millis(150));
-        m.update(0.01, &world, DVec3::ZERO, 0.0, &mut dust, &art);
+        m.update(0.01, &world, DVec3::ZERO, 0.0, &Rides::default(), &mut dust, &art);
         assert!(m.falls.is_empty(), "nothing lingers where the world isn't loaded");
     }
 
@@ -455,14 +607,14 @@ mod tests {
         let (world, art) = (VoxelWorld::new(), ItemArt::default());
         let mut dust = Particles::default();
         m.tumble(vec![Piece { block: blocks::GRASS, delay: 4, path: vec![IVec3::new(0, 9, 0), IVec3::new(1, 1, 0)] }]);
-        m.update(0.1, &world, DVec3::ZERO, 0.0, &mut dust, &art);
+        m.update(0.1, &world, DVec3::ZERO, 0.0, &Rides::default(), &mut dust, &art);
         assert_eq!((dust.len(), m.rubble.len()), (0, 1), "it hasn't let go yet");
         for _ in 0..12 {
-            m.update(0.1, &world, DVec3::ZERO, 0.0, &mut dust, &art);
+            m.update(0.1, &world, DVec3::ZERO, 0.0, &Rides::default(), &mut dust, &art);
         }
         assert!(dust.len() > 6 && m.rubble.is_empty());
         let shed = dust.len();
-        m.update(0.1, &world, DVec3::ZERO, 0.0, &mut dust, &art);
+        m.update(0.1, &world, DVec3::ZERO, 0.0, &Rides::default(), &mut dust, &art);
         assert_eq!(dust.len(), shed);
     }
 
@@ -480,6 +632,34 @@ mod tests {
             let far = |b: &BoxInstance| (Vec3::from(b.center) * (Vec3::ONE - axis)).length() + b.axes.map(|a| Vec3::new(a[0], a[1], a[2]).abs()).iter().sum::<Vec3>().max_element();
             assert!(out.boxes[from..].iter().all(|b| far(b) < 5.8 && Vec3::from(b.center).dot(axis).abs() < 0.1));
         }
+        for b in &out.boxes {
+            let [u, v, w] = b.axes.map(|a| Vec3::new(a[0], a[1], a[2]));
+            assert!(u.cross(v).dot(w) > 0.0);
+        }
+    }
+
+    #[test]
+    fn machines_turn_only_while_they_work() {
+        let mut world = VoxelWorld::new();
+        let (dark, mut news) = (Arc::new(LightStorage::default()), LightChanges::default());
+        world.insert_chunk(ChunkPos::new(0, 0, 0), Arc::new(BlockStorage::default()), dark, &mut news);
+        let at = |x: i32| IVec3::new(x, 5, 5);
+        let all = [blocks::PUMP, blocks::PUMP_ON, blocks::EMBERSTONE_GENERATOR, blocks::EMBERSTONE_GENERATOR.at_work(true), blocks::LIFT_WINCH, blocks::GENERATOR];
+        let mut m = Moving::default();
+        for (i, b) in all.iter().enumerate() {
+            assert!(has_wheels(*b));
+            world.set_block(at(i as i32 * 3), *b, &mut news);
+        }
+        m.set_wheels(ChunkPos::new(0, 0, 0), (0..6).map(|i| at(i * 3)).collect());
+        let (art, mut dust) = (ItemArt::default(), Particles::default());
+        for _ in 0..200 {
+            m.update(0.02, &world, DVec3::ZERO, 1.0, &Rides::default(), &mut dust, &art);
+        }
+        let speeds: Vec<bool> = m.wheels[&ChunkPos::new(0, 0, 0)].iter().map(|w| w.speed.abs() > 1.0).collect();
+        // No lift hangs from the winch, and nothing drives the generator.
+        assert_eq!(speeds, [false, true, false, true, false, false]);
+        let mut out = ModelBatch::default();
+        m.draw(&mut out, &art, &world, &Rides::default(), DVec3::ZERO);
         for b in &out.boxes {
             let [u, v, w] = b.axes.map(|a| Vec3::new(a[0], a[1], a[2]));
             assert!(u.cross(v).dot(w) > 0.0);
