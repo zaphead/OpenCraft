@@ -315,7 +315,7 @@ impl Server {
         };
         let there = now == to as f64 && vel == 0.0;
         // A winch that can't turn draws nothing.
-        self.sim.power.work(winch, !there && !(stuck && vel == 0.0));
+        self.sim.power.work(winch, !(there || stuck && vel == 0.0));
         self.carry(r);
         if there {
             self.end_trip(id, r);

@@ -519,7 +519,7 @@ const fn electric_lamp(face: u8, step: u8) -> BlockDef {
     const fn at(full: u8, step: u8) -> u8 {
         (full * step + 4) / 8
     }
-    fitting(LAMP_LOOKS[(step as usize + 3) / 4], face, &LAMP_BOXES).glows([at(15, step), at(14, step), at(12, step)])
+    fitting(LAMP_LOOKS[(step as usize).div_ceil(4)], face, &LAMP_BOXES).glows([at(15, step), at(14, step), at(12, step)])
 }
 
 /// Something small fixed to a face.
@@ -1391,7 +1391,7 @@ impl BlockId {
     }
 
     pub fn with_door_step(self, step: u8) -> BlockId {
-        self.with_variant(self.def().variant & 9 | step.min(3) * 2)
+        self.with_variant(self.def().variant & 9 | (step.min(3) * 2))
     }
 
     /// Its gauge showing this much, 0..=1.
@@ -1540,7 +1540,7 @@ impl BlockId {
         match self.family() {
             blocks::DOOR => Some(self.with_variant(v ^ 4)),
             blocks::GATE => Some(self.with_variant(v ^ 2)),
-            blocks::AUTO_DOOR => Some(self.with_door_step(if v / 2 % 4 == 0 { 3 } else { 0 })),
+            blocks::AUTO_DOOR => Some(self.with_door_step(if (v / 2).is_multiple_of(4) { 3 } else { 0 })),
             blocks::SWITCH => Some(self.with_variant((v + 6) % 12)),
             // On to the next hours.
             blocks::TIMER => Some(self.with_variant((v + 12) % 36)),

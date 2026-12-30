@@ -291,7 +291,7 @@ mod tests {
         }
         for i in ItemId::all() {
             let name = i.def().name;
-            assert_eq!(LORE.iter().filter(|l| l.0 == name).count() <= 1, true, "{name} is there twice");
+            assert!(LORE.iter().filter(|l| l.0 == name).count() <= 1, "{name} is there twice");
             assert!(!about(i).is_empty(), "what is {name} for?");
             assert!(found(i).is_some() || !ways(i).is_empty() || is_creative(i), "where is {name} from?");
             for text in [about(i), found(i).unwrap_or_default().to_string(), electric(i).unwrap_or_default()] {

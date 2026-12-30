@@ -787,7 +787,7 @@ mod tests {
         let at = |yaw| RidePose { yaw, ..Default::default() };
         r.spawn(1, RideKind::Cannon, at(0.0), false, None);
         r.moved(100, vec![(1, at(0.0))]);
-        r.moved(101, vec![(1, at(-6.28))]);
+        r.moved(101, vec![(1, at(-6.27))]);
         assert!(r.all.get_mut(&1).unwrap().at(100.5).yaw.abs() < 0.01);
     }
 

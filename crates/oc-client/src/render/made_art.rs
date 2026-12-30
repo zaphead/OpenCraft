@@ -614,7 +614,7 @@ fn gunmetal(x: u32, y: u32) -> Rgba {
 
 /// Coarse undyed cloth.
 fn canvas(x: u32, y: u32) -> Rgba {
-    let weave = if (x + y) % 2 == 0 { 0.16 } else { 0.0 };
+    let weave = if (x + y).is_multiple_of(2) { 0.16 } else { 0.0 };
     pal(&[0xA8916A, 0xB49D75, 0xC0A981, 0xCBB58E], patches(x, y, 613) * 0.8 + weave)
 }
 
@@ -623,7 +623,7 @@ fn beacon(x: u32, y: u32) -> Rgba {
     let edge = (x as i32 - 7).min(8 - x as i32).abs().max(0);
     match y {
         0..=1 | 13..=15 => pal(&[0x8A4F32, 0xA8623E, 0xC47B52], streaks(x, y, 4, 617)),
-        _ if x % 5 == 0 => hex(0x9A5838),
+        _ if x.is_multiple_of(5) => hex(0x9A5838),
         _ => pal(&[0x4E86A6, 0x6CA6C2, 0x93C6DA], 0.95 - edge as f32 * 0.09 + (rnd(x, y, 619) - 0.5) * 0.2),
     }
 }
@@ -905,7 +905,7 @@ fn generator(x: u32, y: u32) -> Rgba {
 
 /// Slots to let the heat out.
 fn generator_top(x: u32, y: u32) -> Rgba {
-    if (4..12).contains(&x) && (4..12).contains(&y) && y % 2 == 0 { hex(0x3A3E45) } else { casing(x, y) }
+    if (4..12).contains(&x) && (4..12).contains(&y) && y.is_multiple_of(2) { hex(0x3A3E45) } else { casing(x, y) }
 }
 
 /// A window with water behind it.
@@ -1149,7 +1149,7 @@ fn ember_generator_lit(x: u32, y: u32) -> Rgba {
 fn ember_generator_side(x: u32, y: u32) -> Rgba {
     match (x, y) {
         (0 | 15, _) | (_, 0 | 15) => hex(0x30353E),
-        (_, 2 | 3) => hex(if x % 2 == 0 { 0xC47650 } else { 0x9A5637 }),
+        (_, 2 | 3) => hex(if x.is_multiple_of(2) { 0xC47650 } else { 0x9A5637 }),
         (_, 1 | 4) => hex(0x3A4049),
         (2 | 13, 14) => hex(0x7C8692),
         _ => pal(&[0x434B57, 0x4B5461, 0x545E6B], patches(x, y, 863)),
@@ -1159,7 +1159,7 @@ fn ember_generator_side(x: u32, y: u32) -> Rgba {
 /// A flue in the middle of it.
 fn ember_generator_top(x: u32, y: u32) -> Rgba {
     match from_middle(x, y) {
-        d if d < 2.8 => if y % 2 == 0 { hex(0x17181C) } else { hex(0x3A4049) },
+        d if d < 2.8 => if y.is_multiple_of(2) { hex(0x17181C) } else { hex(0x3A4049) },
         d if d < 4.2 => hex(0x7C8692),
         _ => ember_generator_side(x, if y == 0 || y == 15 { 0 } else { 8 }),
     }
