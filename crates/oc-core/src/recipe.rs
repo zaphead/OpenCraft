@@ -370,7 +370,7 @@ mod tests {
             let easy = !b.def().needs_tool;
             have.extend(crate::item::drop_for(b, None).filter(|_| easy && !matches!(b.def().name, "wool" | "tilled_soil")));
         }
-        for n in ["cobblestone", "raw_iron", "leather", "wool", "wheat", "flint"] {
+        for n in ["cobblestone", "raw_iron", "raw_copper", "sulfur", "leather", "wool", "wheat", "flint"] {
             have.push(ItemId::by_name(n).unwrap());
         }
         for i in have.clone() {
@@ -388,6 +388,9 @@ mod tests {
         }
         for want in ["steel_pickaxe", "parachute", "balloon", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
             assert!(have.contains(&ItemId::by_name(want).unwrap()), "no way to make {want}");
+        }
+        for r in crate::power::RATINGS {
+            assert!(have.contains(&ItemId::by_name(r.name).unwrap()), "no way to make {}", r.name);
         }
         assert!(!have.contains(&ItemId::by_name("spring").unwrap()), "springs are for creative builders");
     }
