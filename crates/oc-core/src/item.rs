@@ -52,12 +52,15 @@ pub struct ItemDef {
     pub places: &'static str,
 }
 
+/// How many of anything go in one slot, but for what takes up a whole one.
+pub const STACK: u8 = 100;
+
 const fn block(name: &'static str, display: &'static str) -> ItemDef {
-    ItemDef { name, display, kind: ItemKind::Block, max_stack: 64, texture: "", places: name }
+    ItemDef { name, display, kind: ItemKind::Block, max_stack: STACK, texture: "", places: name }
 }
 
 const fn material(name: &'static str, display: &'static str) -> ItemDef {
-    ItemDef { name, display, kind: ItemKind::Material, max_stack: 64, texture: name, places: "" }
+    ItemDef { name, display, kind: ItemKind::Material, max_stack: STACK, texture: name, places: "" }
 }
 
 /// A material drawn as what it is in the world, without a texture of its own.
@@ -100,6 +103,8 @@ const fn planted(def: ItemDef, places: &'static str) -> ItemDef {
     ItemDef { places, ..def }
 }
 
+/// In the order that inventories and the creative screen keep them, one kind
+/// of thing after another.
 static ITEMS: &[ItemDef] = &[
     // Ground.
     block("grass", "Grass"),
@@ -282,7 +287,7 @@ static ITEMS: &[ItemDef] = &[
     food("cooked_mutton", "Cooked Mutton", 7),
     food("chicken", "Raw Chicken", 1),
     food("cooked_chicken", "Cooked Chicken", 6),
-    ItemDef { max_stack: 16, ..material("egg", "Egg") },
+    material("egg", "Egg"),
     food("fried_egg", "Fried Egg", 4),
     // Tools.
     tool("wooden_pickaxe", "Wooden Pickaxe", ToolKind::Pickaxe, 1),
@@ -310,7 +315,7 @@ static ITEMS: &[ItemDef] = &[
     ItemDef { max_stack: 1, ..solid("cannon", "Cannon") },
     ItemDef { max_stack: 1, ..solid("electric_cannon", "Electric Cannon") },
     ItemDef { max_stack: 1, ..solid("hover_skiff", "Hover Skiff") },
-    ItemDef { max_stack: 16, ..solid("cargo_bag", "Cargo Bag") },
+    solid("cargo_bag", "Cargo Bag"),
     ItemDef { max_stack: 1, ..solid("lift_platform", "Lift Platform") },
     bucket("bucket", "Bucket", false),
     bucket("water_bucket", "Water Bucket", true),

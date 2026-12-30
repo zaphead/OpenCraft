@@ -391,9 +391,9 @@ impl InvScreen {
                 sound::play(Sfx::Tick);
             }
         }
-        // Number keys swap the hovered slot with a hotbar slot; the drop
-        // key throws from it.
-        if let Some(Target::Slot(slot)) = hover {
+        // Number keys send what's under the mouse to the hotbar; the drop key
+        // throws it.
+        if hover_stack(inv, hover).is_some() {
             const DIGITS: [KeyCode; 9] = [
                 KeyCode::Digit1,
                 KeyCode::Digit2,
@@ -406,11 +406,17 @@ impl InvScreen {
                 KeyCode::Digit9,
             ];
             for (i, k) in DIGITS.iter().enumerate() {
-                if input.pressed(*k) {
-                    out.push(ScreenOut::Inv(InvAction::Swap { slot, hotbar: i as u8 }));
+                let hotbar = i as u8;
+                match hover {
+                    Some(Target::Slot(slot)) if input.pressed(*k) => out.push(ScreenOut::Inv(InvAction::Swap { slot, hotbar })),
+                    Some(Target::Palette(item)) if input.pressed(*k) => out.push(ScreenOut::Inv(InvAction::CreativeSend { item, hotbar })),
+                    _ => {}
                 }
             }
-            if input.action_pressed(st, Action::Drop) && !typing {
+            if let Some(Target::Slot(slot)) = hover
+                && input.action_pressed(st, Action::Drop)
+                && !typing
+            {
                 out.push(ScreenOut::Inv(InvAction::DropSlot { slot, all: input.modifiers.ctrl || input.modifiers.logo }));
             }
         }
@@ -420,6 +426,7 @@ impl InvScreen {
         if let Some(drag) = &mut self.drag {
             if let Some(Target::Slot(r)) = hover
                 && !over_output
+                && !Inventory::sorts_itself(r)
                 && !drag.slots.contains(&r)
             {
                 drag.slots.push(r);
@@ -471,7 +478,7 @@ impl InvScreen {
                         self.last_click = None;
                     } else if shift {
                         out.push(click(slot, button, true));
-                    } else if inv.cursor.is_some() && !self.is_output(slot) {
+                    } else if inv.cursor.is_some() && !self.is_output(slot) && !Inventory::sorts_itself(slot) {
                         self.drag = Some(Drag { button, start: slot, slots: vec![slot] });
                         self.last_click = Some((slot, now));
                     } else {
@@ -573,7 +580,14 @@ impl InvScreen {
             } else if let Some(i) = layout.ghosts.iter().find(|g| *target == Target::Slot(g.0)).and_then(|g| ItemId::by_name(g.1)) {
                 art.icon(ui, r.x + s, r.y + s, r.w - 2.0 * s, i, 60);
             }
-            let highlighted = Some(*target) == hover || matches!(target, Target::Slot(sr) if dragging.contains(sr));
+            // What's let go of over the part that sorts itself goes wherever it
+            // belongs there, so all of it lights up.
+            let anywhere = inv.cursor.is_some() && matches!(hover, Some(Target::Slot(r)) if Inventory::sorts_itself(r));
+            let highlighted = match target {
+                Target::Slot(r) if anywhere => Inventory::sorts_itself(*r),
+                Target::Slot(r) if dragging.contains(r) => true,
+                _ => Some(*target) == hover,
+            };
             if highlighted {
                 ui.rect(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s, [255, 244, 226, 60]);
             }
@@ -765,6 +779,35 @@ mod tests {
         input.key(KeyCode::KeyE, true, false);
         input.typed("e");
         assert_eq!(frame(&mut screen, &mut input), [ScreenOut::Close]);
+    }
+
+    #[test]
+    fn number_keys_send_what_is_under_the_mouse() {
+        let st = Settings::default();
+        let dirt = ItemId::by_name("dirt").unwrap();
+        let mut inv = Inventory::default();
+        inv.slots[9] = Some(ItemStack::new(dirt, 5));
+        let digit = |screen: &mut InvScreen, inv: &Inventory, mode, at| {
+            let mut input = Input::default();
+            input.cursor = at;
+            input.key(KeyCode::Digit4, true, false);
+            input.typed("4");
+            screen.type_search(&input, &mut Clipboard::default());
+            screen.handle(&input, &st, inv, mode, 2.0, 1280.0, 720.0)
+        };
+        let mut screen = InvScreen::new(ScreenKind::Inventory);
+        let at = center_of(&screen, SlotRef::Inv(9), GameMode::Survival);
+        assert_eq!(digit(&mut screen, &inv, GameMode::Survival, at), [ScreenOut::Inv(InvAction::Swap { slot: SlotRef::Inv(9), hotbar: 3 })]);
+        let at = center_of(&screen, SlotRef::Inv(10), GameMode::Survival);
+        assert!(digit(&mut screen, &inv, GameMode::Survival, at).is_empty(), "nothing there");
+
+        // Even while the search box is typed in.
+        let mut screen = InvScreen::new(ScreenKind::Creative);
+        screen.search("dirt");
+        let l = screen.layout(2.0, 1280.0, 720.0, GameMode::Creative);
+        let r = l.targets.iter().find(|(t, _)| *t == Target::Palette(dirt)).unwrap().1;
+        let out = digit(&mut screen, &inv, GameMode::Creative, (r.x + 5.0, r.y + 5.0));
+        assert_eq!((out, screen.search.edit.text.as_str()), (vec![ScreenOut::Inv(InvAction::CreativeSend { item: dirt, hotbar: 3 })], "dirt"));
     }
 
     #[test]

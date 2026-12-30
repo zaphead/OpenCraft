@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -67,7 +67,9 @@ pub enum ClientMsg {
     /// A bucket is filled from the water at `hit`, or poured out against it,
     /// and a ride is set down.
     PlaceBlock { seq: u32, hit: IVec3, normal: IVec3, look: u8 },
-    Inventory { seq: u32, action: InvAction },
+    /// `item` is what the action is for, where slots sort themselves: see
+    /// [`Inventory::aim`].
+    Inventory { seq: u32, action: InvAction, item: Option<ItemId> },
     /// Works a door, gate, switch, bellows or lift, or tills the ground with a
     /// hoe.
     Use { seq: u32, pos: IVec3 },
@@ -616,6 +618,7 @@ mod tests {
             ClientMsg::Inventory {
                 seq: 3,
                 action: InvAction::Spread { slots: vec![oc_core::SlotRef::Inv(3), oc_core::SlotRef::Grid(1)], one_each: true },
+                item: Some(ItemId(3)),
             },
             ClientMsg::SetViewDistance(ViewDistance { horizontal: 20, vertical: 6 }),
             ClientMsg::Chat("hi".into()),

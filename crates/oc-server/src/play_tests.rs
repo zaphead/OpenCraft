@@ -131,7 +131,8 @@ impl Game {
 
     pub(crate) fn act(&mut self, a: InvAction) {
         self.seq += 1;
-        self.s.handle_inventory(0, self.seq, a);
+        let item = self.s.clients[0].inv.aimed_at(&a);
+        self.s.handle_inventory(0, self.seq, a, item);
     }
 
     /// Holds these inputs for a while, as a player would. Returns what they

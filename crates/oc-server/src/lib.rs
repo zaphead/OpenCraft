@@ -529,6 +529,7 @@ impl Server {
             }
             if c.inv_dirty {
                 c.inv_dirty = false;
+                c.inv.tidy();
                 let msg = ServerMsg::Inventory { ack: c.last_seq, inv: Box::new(c.inv.clone()) };
                 c.send(msg);
             }
@@ -723,7 +724,7 @@ impl Server {
             ClientMsg::AbortDig => self.abort_dig(ci),
             ClientMsg::BreakBlock { seq, pos } => self.handle_break(ci, seq, pos),
             ClientMsg::PlaceBlock { seq, hit, normal, look } => self.handle_place(ci, seq, hit, normal, look),
-            ClientMsg::Inventory { seq, action } => self.handle_inventory(ci, seq, action),
+            ClientMsg::Inventory { seq, action, item } => self.handle_inventory(ci, seq, action, item),
             ClientMsg::Use { seq, pos } => self.handle_use(ci, seq, pos),
             ClientMsg::Hang { seq, from, to } => self.handle_hang(ci, seq, from, to),
             ClientMsg::Watch(p) => self.watch(ci, p),
@@ -1101,7 +1102,7 @@ mod tests {
             // Place a block next to the player's head and expect an update + ack.
             edit_pos = spawn.pos.floor().as_ivec3() + IVec3::new(2, 1, 0);
             let lamp = oc_core::ItemId::for_block(LANTERN).unwrap();
-            c.conn.send(ClientMsg::Inventory { seq: 1, action: InvAction::CreativePick { item: lamp } });
+            c.conn.send(ClientMsg::Inventory { seq: 1, action: InvAction::CreativePick { item: lamp }, item: None });
             let below = edit_pos - IVec3::Y;
             c.conn.send(ClientMsg::Command(format!("setblock {} {} {} stone", below.x, below.y, below.z)));
             c.conn.send(ClientMsg::PlaceBlock { seq: 1, hit: below, normal: IVec3::Y, look: 0 });
@@ -1254,26 +1255,26 @@ mod tests {
             InvAction::Close,
         ];
         for (i, a) in actions.into_iter().enumerate() {
-            c.conn.send(ClientMsg::Inventory { seq: 10 + i as u32, action: a });
+            c.conn.send(ClientMsg::Inventory { seq: 10 + i as u32, action: a, item: None });
         }
         c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(ack, _)| *ack >= 14));
         let inv = &c.inv.as_ref().unwrap().1;
         assert_eq!((inv.count(planks), inv.count(log), inv.window), (8, 0, Window::None));
 
         // A crafting table can only be opened where one stands.
-        c.conn.send(ClientMsg::Inventory { seq: 20, action: InvAction::Open(Window::CraftingTable(head)) });
+        c.conn.send(ClientMsg::Inventory { seq: 20, action: InvAction::Open(Window::CraftingTable(head)), item: None });
         c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(ack, _)| *ack >= 20));
         assert_eq!(c.inv.as_ref().unwrap().1.window, Window::None);
 
         // Throwing items spawns an entity the thrower can't immediately re-collect.
         let planks_slot = c.inv.as_ref().unwrap().1.slots.iter().position(|s| s.is_some_and(|s| s.item == planks));
-        c.conn.send(ClientMsg::Inventory { seq: 21, action: InvAction::Select(planks_slot.unwrap() as u8) });
-        c.conn.send(ClientMsg::Inventory { seq: 22, action: InvAction::DropHeld { all: false } });
+        c.conn.send(ClientMsg::Inventory { seq: 21, action: InvAction::Select(planks_slot.unwrap() as u8), item: None });
+        c.conn.send(ClientMsg::Inventory { seq: 22, action: InvAction::DropHeld { all: false }, item: None });
         c.pump_until(Duration::from_secs(5), |c| !c.entities.is_empty());
         c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(planks) == 7));
 
         // Survival can't place what it doesn't hold.
-        c.conn.send(ClientMsg::Inventory { seq: 22, action: InvAction::Select(8) });
+        c.conn.send(ClientMsg::Inventory { seq: 22, action: InvAction::Select(8), item: None });
         let before = c.updates.len();
         c.conn.send(ClientMsg::PlaceBlock { seq: 23, hit: feet - IVec3::Y, normal: IVec3::Y, look: 0 });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&23));
@@ -1290,7 +1291,7 @@ mod tests {
         let torch = ItemId::by_name("torch").unwrap();
         c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(torch) == 3));
         let slot = c.inv.as_ref().unwrap().1.slots.iter().position(|s| s.is_some_and(|s| s.item == torch)).unwrap();
-        c.conn.send(ClientMsg::Inventory { seq: 30, action: InvAction::Select(slot as u8) });
+        c.conn.send(ClientMsg::Inventory { seq: 30, action: InvAction::Select(slot as u8), item: None });
         // Hanging from the underside of something: rejected.
         c.conn.send(ClientMsg::PlaceBlock { seq: 31, hit: wall, normal: IVec3::NEG_Y, look: 0 });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&31));

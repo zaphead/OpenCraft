@@ -130,7 +130,8 @@ const TOAST_TIME: Duration = Duration::from_millis(2200);
 /// An inventory change predicted locally until the server confirms it.
 #[derive(Clone, Debug)]
 enum InvOp {
-    Action(InvAction),
+    /// With what it was for.
+    Action(InvAction, Option<ItemId>),
     /// A block placed from the held stack.
     Consume,
     /// A block broken with the held tool.
@@ -525,13 +526,14 @@ impl Game {
     pub fn inv_do(&mut self, action: InvAction) {
         let seq = self.next_seq();
         let before = self.inv.selected;
+        let item = self.inv.aimed_at(&action);
         self.inv.apply(&action, self.state.mode);
         if self.inv.selected != before {
             self.held_changed = Some(Instant::now());
             self.anim.equip();
         }
-        self.pending_inv.push_back((seq, InvOp::Action(action.clone())));
-        self.conn.send(ClientMsg::Inventory { seq, action });
+        self.pending_inv.push_back((seq, InvOp::Action(action.clone(), item)));
+        self.conn.send(ClientMsg::Inventory { seq, action, item });
     }
 
     fn predict_inv(&mut self, seq: u32, op: InvOp) {
@@ -541,8 +543,11 @@ impl Game {
 
     fn apply_op(inv: &mut Inventory, op: &InvOp, mode: GameMode) {
         match op {
-            InvOp::Action(a) => {
-                inv.apply(a, mode);
+            InvOp::Action(a, item) => {
+                let mut a = a.clone();
+                if inv.aim(&mut a, *item) {
+                    inv.apply(&a, mode);
+                }
             }
             InvOp::Consume => inv.consume_held(mode),
             InvOp::Damage => inv.damage_held(mode),
@@ -568,7 +573,7 @@ impl Game {
         }
         // The server closed our window (walked away, table broken).
         if self.inv.window == Window::None
-            && self.pending_inv.iter().all(|(_, op)| !matches!(op, InvOp::Action(InvAction::Open(_))))
+            && self.pending_inv.iter().all(|(_, op)| !matches!(op, InvOp::Action(InvAction::Open(_), _)))
             && let Some(sc) = &self.screen
             && sc.kind.is_window()
         {
@@ -2858,6 +2863,13 @@ mod tests {
             self.frame();
         }
 
+        fn look_at(&mut self, at: IVec3) {
+            let to = at.as_dvec3() + DVec3::new(0.5, 0.4, 0.5) - self.game.state.eye();
+            (self.game.yaw, self.game.pitch) = ((-to.x).atan2(-to.z) as f32, (to.y / to.with_y(0.0).length()).atan() as f32);
+            self.frame();
+            assert_eq!(self.game.target.map(|t| t.block), Some(at));
+        }
+
         fn settle(&mut self) {
             self.run_until("acks", 5.0, |g| g.pending_edits.is_empty() && g.pending_inv.is_empty());
             self.run_for(0.3);
@@ -2999,18 +3011,12 @@ mod tests {
             h.game.run_command(&format!("setblock {} {} {} {name}", q.x, q.y, q.z));
         }
         h.run_until("the lamp", 5.0, |g| g.world.block(b + IVec3::X).is_some_and(|b| b.lamp_step() == Some(0)));
-        let look = |h: &mut Harness, at: IVec3| {
-            let to = at.as_dvec3() + DVec3::new(0.5, 0.2, 0.5) - h.game.state.eye();
-            (h.game.yaw, h.game.pitch) = ((-to.x).atan2(-to.z) as f32, (to.y / to.with_y(0.0).length()).atan() as f32);
-            h.frame();
-            assert_eq!(h.game.target.map(|t| t.block), Some(at));
-        };
         h.game.inv_do(InvAction::CreativePick { item: ItemId::by_name("wire").unwrap() });
-        look(&mut h, a);
+        h.look_at(a);
         h.click(1);
         assert_eq!(h.game.wires.hanging, Some(a));
         h.run_for(0.3);
-        look(&mut h, b);
+        h.look_at(b);
         h.click(1);
         assert_eq!(h.game.wires.hanging, Some(b), "it goes on from there");
         h.settle();
@@ -3031,22 +3037,19 @@ mod tests {
         h.game.run_command("give drill");
         h.game.run_command("give emberstone 2");
         h.run_until("the drill", 3.0, |g| g.inv.slots[1].is_some());
-        let look = |h: &mut Harness, at: IVec3| {
-            let to = at.as_dvec3() + DVec3::new(0.5, 0.4, 0.5) - h.game.state.eye();
-            (h.game.yaw, h.game.pitch) = ((-to.x).atan2(-to.z) as f32, (to.y / to.with_y(0.0).length()).atan() as f32);
-            h.frame();
-            assert_eq!(h.game.target.map(|t| t.block), Some(at));
-        };
         let says = |g: &Game, what: &str| g.target.and_then(|t| g.wires.card(t.id)).is_some_and(|c| c.words().iter().any(|l| l.contains(what)));
-        look(&mut h, fire);
+        h.look_at(fire);
         h.run_until("what it wants", 3.0, |g| says(g, "Needs emberstone"));
         h.game.inv_do(InvAction::Swap { slot: oc_core::SlotRef::Inv(1), hotbar: 0 });
         h.click(1);
         h.run_until("the fuel", 3.0, |g| says(g, "10 kWh"));
         h.game.run_command("gamemode survival");
-        h.game.inv_do(InvAction::Swap { slot: oc_core::SlotRef::Inv(1), hotbar: 0 });
+        // It was put away to make room for the emberstone.
+        let away = oc_core::inventory::HOTBAR;
+        assert!(h.game.inv.slots[away].is_some_and(|s| s.item.def().name == "drill"));
+        h.game.inv_do(InvAction::Swap { slot: oc_core::SlotRef::Inv(away as u8), hotbar: 0 });
         h.run_until("the drill in hand", 3.0, |g| g.state.mode == GameMode::Survival && g.inv.held_tool().is_some_and(|t| t.kind == ToolKind::Drill));
-        look(&mut h, charger);
+        h.look_at(charger);
         h.click(1);
         h.run_until("the drill laid in", 3.0, |g| g.inv.count(ItemId::by_name("drill").unwrap()) == 0 && g.world.block(charger).is_some_and(|b| b.charging().is_some()));
         h.run_until("what's in it", 3.0, |g| says(g, "Drill Full"));
@@ -3284,11 +3287,11 @@ mod tests {
         h.run_until("a balloon", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
         h.game.pitch = -0.3;
         h.run_until("aiming at it", 5.0, |g| g.craft.is_some());
-        // It brings 64 pieces of coal along.
+        // It brings a stack of coal along.
         h.input.key(KeyCode::ControlLeft, true, false);
         h.click(1);
         h.input.key(KeyCode::ControlLeft, false, false);
-        h.run_until("its hold", 5.0, |g| g.inv.chest.first().copied().flatten().is_some_and(|s| s.count == 64));
+        h.run_until("its hold", 5.0, |g| g.inv.chest.first().copied().flatten().is_some_and(|s| s.count == 100));
         assert!(matches!(h.game.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Hold(..))));
         h.game.close_screen();
         h.run_for(0.2);
@@ -3356,11 +3359,8 @@ mod tests {
             run(&mut h, format!("give {name}"));
             h.run_until("it in hand", 5.0, |g| g.inv.slots[i].is_some_and(|s| s.item.def().name == *name));
             h.game.inv_do(InvAction::Select(i as u8));
-            let seq = h.game.next_seq();
-            h.game.conn.send(match i {
-                0 => ClientMsg::PlaceBlock { seq, hit: w, normal: IVec3::X, look: 0 },
-                _ => ClientMsg::Use { seq, pos: w },
-            });
+            h.look_at(w);
+            h.click(1);
             h.run_until("the platform", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
         }
         run(&mut h, format!("tp {} {} {}", w.x as f64 + 0.9, w.y as f64 - 3.75, w.z as f64 + 1.1));

@@ -263,10 +263,13 @@ impl Server {
         self.clients[ci].send(ServerMsg::EditAck { seq, ok });
     }
 
-    pub(crate) fn handle_inventory(&mut self, ci: usize, seq: u32, action: InvAction) {
+    pub(crate) fn handle_inventory(&mut self, ci: usize, seq: u32, mut action: InvAction, item: Option<ItemId>) {
         self.note_seq(ci, seq);
         let c = &self.clients[ci];
         let mode = c.state.mode;
+        if !c.inv.aim(&mut action, item) {
+            return;
+        }
         let allowed = match action {
             InvAction::Open(Window::CraftingTable(pos)) => {
                 mode != GameMode::Spectator
@@ -291,7 +294,7 @@ impl Server {
         if !allowed {
             return;
         }
-        if let InvAction::Pick { item } | InvAction::CreativePick { item } = action
+        if let InvAction::Pick { item } | InvAction::CreativePick { item } | InvAction::CreativeSend { item, .. } = action
             && !item.is_valid()
         {
             return;

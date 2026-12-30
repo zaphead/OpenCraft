@@ -287,7 +287,7 @@ fn nonsense(r: &mut impl FnMut() -> u64, seq: u32, me: IVec3) -> ClientMsg {
     let item = ItemId(if r().is_multiple_of(6) { r() as u16 } else { r() as u16 % ItemId::all().count() as u16 });
     let yes = r().is_multiple_of(2);
     let button = if yes { Button::Left } else { Button::Right };
-    let inv = |action| ClientMsg::Inventory { seq, action };
+    let inv = |action| ClientMsg::Inventory { seq, action, item: yes.then_some(item) };
     let float = |r: &mut dyn FnMut() -> u64| f32::from_bits(r() as u32);
     match r() % 24 {
         0 | 1 => ClientMsg::Input(InputCmd {
@@ -308,7 +308,7 @@ fn nonsense(r: &mut impl FnMut() -> u64, seq: u32, me: IVec3) -> ClientMsg {
         10 => inv(InvAction::Select(r() as u8)),
         11 => inv(InvAction::Click { slot, button, shift: r().is_multiple_of(2) }),
         12 => inv(InvAction::Collect { slot }),
-        13 => inv(InvAction::Swap { slot, hotbar: r() as u8 % 12 }),
+        13 => inv(if yes { InvAction::Swap { slot, hotbar: r() as u8 % 12 } } else { InvAction::CreativeSend { item, hotbar: r() as u8 % 12 } }),
         14 => inv(InvAction::DropSlot { slot, all: yes }),
         15 => inv(InvAction::Spread { slots: vec![slot; r() as usize % 40], one_each: yes }),
         16 => inv(InvAction::CreativeTake { item, full: yes }),

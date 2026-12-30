@@ -153,7 +153,7 @@ fn build() -> Vec<CommandDef> {
             help: "Give yourself items",
             role: Role::Trusted,
             root: Node::lit("give")
-                .then(Node::arg("item", Item).exec().then(Node::arg("count", Int { min: 1, max: 64 * 36 }).exec())),
+                .then(Node::arg("item", Item).exec().then(Node::arg("count", Int { min: 1, max: 100 * 36 }).exec())),
         },
         CommandDef { name: "clear", aliases: &[], help: "Empty your inventory", role: Role::Trusted, root: Node::lit("clear").exec() },
         CommandDef {
