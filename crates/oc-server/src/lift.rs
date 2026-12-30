@@ -11,7 +11,7 @@ use oc_core::blocks::{AIR, LIFT_FLOOR, LIFT_LANDING, LIFT_WINCH};
 use oc_core::lift::{self, Shaft, TOP_SPEED, look_down};
 use oc_core::physics::buttons;
 use oc_core::world::BlockAccess;
-use oc_core::{ChunkPos, GameMode, ItemId, ItemStack, RideKind, Seat, Window};
+use oc_core::{ChunkPos, GameMode, ItemId, ItemStack, RideKind, Seat, Slot, Window};
 use oc_protocol::{EntityId, LiftHeld, RideReport, ServerMsg};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,13 @@ use crate::rides::Ride;
 
 /// How far up from a platform something counts as standing on it.
 const OVER: f64 = 2.5;
+/// Ticks a winch gets to find out whether there's power for it.
+const TRIES: u8 = 5;
+/// Ticks a lift hangs with no power, or with something in its way, before
+/// it's put to rest there.
+const PATIENCE: u8 = 10;
+/// How fast it creeps on to the next whole block with no power.
+const CREEP: f64 = 1.0;
 
 /// What a lift remembers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,18 +43,35 @@ impl Lift {
     pub fn new(winch: IVec3) -> Self {
         Self { winch, cable: 0, to: None }
     }
+}
 
-    /// Whether it's up, or on its way there.
-    fn up(&self, y: f64) -> bool {
-        self.to.map_or(y, |t| t as f64) >= lift::top(self.winch) as f64
-    }
+/// What somebody wants of a lift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Up,
+    Down,
+    /// It stops if it's going, and goes the other way if it isn't.
+    Next,
 }
 
 /// What it only needs to know while it runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Trip {
-    /// Somebody wants it to go up, or down, and who that is.
-    asked: Option<(bool, String)>,
+    /// What somebody wants it to do, and who that is.
+    asked: Option<(Ask, String)>,
+    /// For how long its winch has looked for power since.
+    tries: u8,
+    /// Which way it went last, and whether it's coming to a stop on the way.
+    up: bool,
+    pausing: bool,
+    /// How far it rolls on with no power.
+    rolls: Option<i32>,
+    /// For how long it has hung where it is.
+    hung: u8,
+    /// Who got off on the way: they fall past it.
+    pub left: Vec<String>,
+    /// Its cargo, as clients see it lying there.
+    pub shown: Vec<Slot>,
     /// What goes along besides people, and where from the middle of the
     /// platform. `None` until that's been looked at.
     pub loads: Option<Vec<(EntityId, DVec3)>>,
@@ -85,7 +109,8 @@ impl Server {
         self.rides.iter().find(|(_, r)| r.lift().is_some_and(|l| l.winch == winch)).map(|(id, _)| *id)
     }
 
-    /// Somebody uses a winch or a landing: it goes the other way, or comes.
+    /// Somebody uses a landing, and it comes down, or a winch: it comes up,
+    /// or goes down if it's there. A winch stops it on its way, too.
     /// A platform in hand is hung from the winch, and cable goes onto it.
     pub(crate) fn use_lift(&mut self, ci: usize, p: IVec3) {
         let winch = self.world.block(p) == Some(LIFT_WINCH);
@@ -106,8 +131,14 @@ impl Server {
             return;
         }
         let r = &self.rides[&id];
-        let up = r.lift().is_some_and(|l| l.up(r.body.pos.y));
-        self.ask_lift(ci, id, winch && !up);
+        let ask = match r.lift().and_then(|l| l.to) {
+            _ if !winch => Ask::Down,
+            Some(_) if !r.trip.pausing => Ask::Next,
+            None if r.body.pos.y >= lift::top(p) as f64 => Ask::Down,
+            // It's as good as a call to come up.
+            _ => Ask::Up,
+        };
+        self.ask_lift(ci, id, ask);
     }
 
     fn add_cable(&mut self, ci: usize, id: EntityId, held: ItemStack) {
@@ -124,29 +155,43 @@ impl Server {
         self.tell(ci, if n == 0 { format!("Cable is full: reaches {long} blocks") } else { format!("Cable reaches {long} blocks") });
     }
 
-    /// Somebody beside a platform, or on it, sends it to its other end.
+    /// Somebody beside a platform, or on it, uses it: down, stop, up, stop.
     pub(crate) fn send_lift(&mut self, ci: usize, id: EntityId) {
-        if self.clients[ci].state.ride.is_some() || !self.beside_ride(ci, id) {
+        if self.clients[ci].state.ride.is_some_and(|s| s.ride != id) || !self.beside_ride(ci, id) {
             return;
         }
-        let r = &self.rides[&id];
-        let up = r.lift().is_some_and(|l| l.up(r.body.pos.y));
         self.show_swing(ci);
-        self.ask_lift(ci, id, !up);
+        self.ask_lift(ci, id, Ask::Next);
     }
 
-    fn ask_lift(&mut self, ci: usize, id: EntityId, up: bool) {
+    fn ask_lift(&mut self, ci: usize, id: EntityId, ask: Ask) {
         let who = self.clients[ci].name.clone();
         let Some(r) = self.rides.get_mut(&id) else { return };
         let Some(l) = r.lift() else { return };
-        let there = up == l.up(r.body.pos.y);
-        // Those on it have the say.
-        let taken = l.to.is_some() && !there && r.seats.iter().flatten().any(|s| *s != who);
-        if l.to.is_some() && (there || taken) {
-            self.tell(ci, if there { "Lift is on its way" } else { "Someone is riding it" });
-            return;
+        let mut ask = ask;
+        if let Some(to) = l.to {
+            let on_its_way = !r.trip.pausing && ask == if r.trip.up { Ask::Up } else { Ask::Down };
+            // Those on it have the say.
+            let taken = r.seats.iter().any(Option::is_some) && !r.seats.iter().flatten().any(|s| *s == who);
+            if on_its_way || taken {
+                self.tell(ci, if on_its_way { "Lift is on its way" } else { "Someone is riding it" });
+                return;
+            }
+            if ask == Ask::Next && !r.trip.pausing {
+                let to = lift::halt(r.body.pos.y, r.body.vel.y, to);
+                r.trip.pausing = true;
+                r.trip.asked = None;
+                if let More::Lift(l) = &mut r.more {
+                    l.to = Some(to);
+                }
+                return;
+            }
+            if ask == Ask::Next {
+                ask = if r.trip.up { Ask::Down } else { Ask::Up };
+            }
         }
-        r.trip.asked = Some((up, who));
+        r.trip.asked = Some((ask, who));
+        r.trip.tries = 0;
     }
 
     /// A tick of a lift. False once there's nothing left of it.
@@ -161,16 +206,19 @@ impl Server {
             for c in self.clients.iter_mut().filter(|c| c.state.ride.is_some_and(|s| s.ride == id)) {
                 let taps = std::mem::take(&mut c.taps);
                 let want = if taps & buttons::JUMP != 0 { true } else if taps & buttons::SNEAK != 0 { false } else { continue };
-                if want != l.up(r.body.pos.y) {
-                    r.trip.asked = Some((want, c.name.clone()));
+                if want != r.trip.up || r.trip.pausing {
+                    r.trip.asked = Some((if want { Ask::Up } else { Ask::Down }, c.name.clone()));
                 }
             }
         }
-        if let Some((up, who)) = r.trip.asked.clone()
+        if let Some((ask, who)) = r.trip.asked.clone()
             && let Some(shaft) = self.shaft(&l)
+            && self.start_lift(id, r, ask, &who, shaft)
         {
             r.trip.asked = None;
-            self.start_lift(id, r, up, &who, shaft);
+            if r.lift().is_some_and(|l| l.to.is_none()) {
+                self.sim.power.work(l.winch, false);
+            }
         }
         match r.lift().and_then(|l| l.to) {
             Some(to) => self.move_lift(id, r, to, dt),
@@ -193,8 +241,10 @@ impl Server {
         found
     }
 
-    fn start_lift(&mut self, id: EntityId, r: &mut Ride, up: bool, who: &str, shaft: Shaft) {
-        let Some(l) = r.lift().cloned() else { return };
+    /// Sends it off, or says why not. False while its winch is still looking
+    /// for power.
+    fn start_lift(&mut self, id: EntityId, r: &mut Ride, ask: Ask, who: &str, shaft: Shaft) -> bool {
+        let Some(l) = r.lift().cloned() else { return true };
         let ci = self.clients.iter().position(|c| c.name == who);
         let (top, y) = (lift::top(l.winch), r.body.pos.y);
         let (bottom, first) = match shaft {
@@ -202,15 +252,20 @@ impl Server {
             Shaft::Ground(p) => (p.y + 1, Some(p)),
             Shaft::Blocked(p) => (top, Some(p)),
         };
+        let up = match ask {
+            Ask::Up => true,
+            Ask::Down => false,
+            // The other way than last time, unless it's at that end. It goes
+            // up as well if it can't go down.
+            Ask::Next => y < top as f64 && (y <= bottom as f64 || !r.trip.up || matches!(shaft, Shaft::Blocked(_))),
+        };
         // What's below it doesn't keep it from going up.
         let stops = !up && matches!(shaft, Shaft::Blocked(_));
         if let Some(p) = first.filter(|p| stops || p.y as f64 >= y) {
-            let what = self.world.block(p).and_then(|b| ItemId::for_block(b.family())).map_or("something", |i| i.def().display);
             if let Some(ci) = ci {
-                self.tell(ci, format!("Shaft blocked by {what}, {} blocks below the winch", l.winch.y - p.y));
-                self.clients[ci].send(ServerMsg::InTheWay(p));
+                self.say_blocked(ci, l.winch, p);
             }
-            return;
+            return true;
         }
         let to = if up { top } else { bottom };
         if to as f64 == y {
@@ -223,16 +278,41 @@ impl Server {
                 };
                 self.tell(ci, why);
             }
-            return;
+            return true;
+        }
+        let parked = l.to.is_none();
+        if parked && self.sim.power.level_at(l.winch) <= 0.0 {
+            // A grid with nobody near it only runs once it's wanted.
+            self.sim.power.work(l.winch, true);
+            r.trip.tries += 1;
+            if r.trip.tries < TRIES {
+                return false;
+            }
+            if let Some(ci) = ci {
+                self.say_no_power(ci, l.winch);
+            }
+            return true;
         }
         if let (Some(ci), Shaft::CableEnd(_), false) = (ci, shaft, up) {
             self.tell(ci, format!("Not enough cable to reach the ground. It'll stop {} blocks down.", l.winch.y - to));
         }
-        let parked = l.to.is_none();
         r.more = More::Lift(Lift { to: Some(to), ..l });
+        (r.trip.up, r.trip.pausing, r.trip.hung, r.trip.rolls) = (up, false, 0, None);
         if parked {
             self.leave_floor(id, r, l.winch);
         }
+        true
+    }
+
+    fn say_no_power(&mut self, ci: usize, winch: IVec3) {
+        let wired = self.sim.power.is_wired(winch);
+        self.tell(ci, if wired { "No power is coming to the winch" } else { "Run a wire to the winch" });
+    }
+
+    fn say_blocked(&mut self, ci: usize, winch: IVec3, p: IVec3) {
+        let what = self.world.block(p).and_then(|b| ItemId::for_block(b.family())).map_or("something", |i| i.def().display);
+        self.tell(ci, format!("Shaft blocked by {what}, {} blocks below the winch", winch.y - p.y));
+        self.clients[ci].send(ServerMsg::InTheWay(p));
     }
 
     /// Takes everybody on the platform along, and the blocks they stood on
@@ -241,22 +321,56 @@ impl Server {
         let at = r.body.pos;
         self.clear_floor(winch, at.y as i32);
         for ci in 0..self.clients.len() {
-            let c = &mut self.clients[ci];
-            if c.state.ride.is_some() || c.state.mode == GameMode::Spectator || c.state.flying || !on_it(at, c.state.pos) {
-                continue;
+            let c = &self.clients[ci];
+            if c.state.ride.is_none() && c.state.mode != GameMode::Spectator && !c.state.flying && on_it(at, c.state.pos) {
+                self.take_along(ci, id, r);
             }
-            let Some(place) = lift::nearest_place(c.state.pos - at, |i| r.seats[i].is_some()) else { continue };
-            r.seats[place as usize] = Some(c.name.clone());
-            c.state.ride = Some(Seat { ride: id, place });
-            c.state.vel = DVec3::ZERO;
-            c.state.parachuting = false;
-            c.taps = 0;
-            (c.teleport, c.state_changed) = (true, true);
-            self.abort_dig(ci);
         }
         r.trip.loads = None;
+        r.trip.left.clear();
         r.body.on_ground = false;
         r.changed = true;
+    }
+
+    /// Somebody goes along from now on, from where they are on it.
+    fn take_along(&mut self, ci: usize, id: EntityId, r: &mut Ride) {
+        let c = &mut self.clients[ci];
+        let Some(place) = lift::nearest_place(c.state.pos - r.body.pos, |i| r.seats[i].is_some()) else { return };
+        r.seats[place as usize] = Some(c.name.clone());
+        c.state.ride = Some(Seat { ride: id, place });
+        c.state.vel = DVec3::ZERO;
+        c.state.parachuting = false;
+        c.taps = 0;
+        (c.teleport, c.state_changed) = (true, true);
+        self.abort_dig(ci);
+    }
+
+    /// Whoever comes down on a platform that's on its way, or is met by it
+    /// from below, lands on it.
+    fn catch(&mut self, id: EntityId, r: &mut Ride, dt: f64) {
+        let (at, reach) = (r.body.pos, lift::REACH as f64 + 0.5);
+        for ci in 0..self.clients.len() {
+            let c = &self.clients[ci];
+            if c.state.ride.is_some() || c.state.mode == GameMode::Spectator || c.state.flying || r.trip.left.contains(&c.name) {
+                continue;
+            }
+            let d = c.state.pos - at;
+            let closing = r.body.vel.y - c.state.vel.y;
+            let met = -(closing * dt + 0.3)..=0.05;
+            if d.x.abs() > reach || d.z.abs() > reach || closing <= 0.0 || !met.contains(&(d.y - lift::FLOOR)) {
+                continue;
+            }
+            let fell = c.fall_from - c.state.pos.y;
+            let harmed = c.state.mode == GameMode::Survival && !c.state.parachuting && fell > crate::vitals::SAFE_FALL + 0.2;
+            self.take_along(ci, id, r);
+            if harmed {
+                self.hurt(ci, (fell - crate::vitals::SAFE_FALL).floor() as f32, "fell too far");
+                if self.clients[ci].state.ride.is_none() {
+                    let name = &self.clients[ci].name;
+                    r.seats.iter_mut().filter(|s| s.as_ref() == Some(name)).for_each(|s| *s = None);
+                }
+            }
+        }
     }
 
     fn clear_floor(&mut self, winch: IVec3, y: i32) {
@@ -314,12 +428,18 @@ impl Server {
         }
         let level = self.sim.power.level_at(winch);
         let (y, vel) = (r.body.pos.y, r.body.vel.y);
-        let free = self.free_way(winch, y, vel, to as f64);
-        let (now, vel) = lift::step(y, vel, free, TOP_SPEED * level as f64, dt);
+        if to as f64 != y {
+            r.trip.up = to as f64 > y;
+        }
+        // With no power it's only let run on to the next whole block.
+        r.trip.rolls = (level <= 0.0).then(|| r.trip.rolls.unwrap_or_else(|| lift::halt(y, vel, to)));
+        let (goal, most) = r.trip.rolls.map_or((to, TOP_SPEED * level as f64), |rolls| (rolls, vel.abs().max(CREEP)));
+        let (free, stopper) = self.free_way(winch, y, vel, goal as f64);
+        let (now, vel) = lift::step(y, vel, free, most, dt);
         r.body.pos = lift::place(winch, now);
         r.body.vel = DVec3::Y * vel;
         r.trip.level = level;
-        let stuck = now == free && free != to as f64;
+        let stuck = now == free && free != goal as f64;
         r.trip.held = match vel == 0.0 {
             true if stuck => Some(LiftHeld::Blocked),
             true if level <= 0.0 => Some(LiftHeld::NoPower),
@@ -329,14 +449,29 @@ impl Server {
         // A winch that can't turn draws nothing.
         self.sim.power.work(winch, !(there || stuck && vel == 0.0));
         self.carry(r);
-        if there {
+        self.catch(id, r, dt);
+        // What isn't loaded yet will be.
+        let waits = stopper.is_some_and(|p| self.world.block(p).is_none());
+        r.trip.hung = if r.trip.held.is_some() && !waits { r.trip.hung + 1 } else { 0 };
+        let given_up = r.trip.hung >= PATIENCE && now.fract() == 0.0;
+        if given_up {
+            let riders: Vec<usize> = (0..self.clients.len()).filter(|ci| self.clients[*ci].state.ride.is_some_and(|s| s.ride == id)).collect();
+            for ci in riders {
+                match stopper.filter(|_| stuck) {
+                    Some(p) => self.say_blocked(ci, winch, p),
+                    None => self.say_no_power(ci, winch),
+                }
+            }
+            self.sim.power.work(winch, false);
+        }
+        if there || given_up {
             self.end_trip(id, r);
         }
     }
 
-    /// How far it can go of the way it means to. Something may have got into
-    /// its shaft since it left.
-    fn free_way(&mut self, winch: IVec3, y: f64, vel: f64, to: f64) -> f64 {
+    /// How far it can go of the way it means to, and what's there if that's
+    /// not all of it. Something may have got into its shaft since it left.
+    fn free_way(&mut self, winch: IVec3, y: f64, vel: f64, to: f64) -> (f64, Option<IVec3>) {
         let look = lift::stops_in(vel) + 3.0;
         let head = lift::HANGS as f64 - 1.0;
         let bad = |s: &Self, y: i32| lift::cells(winch, y).find(|p| s.world.block(*p).is_none_or(lift::blocks_way));
@@ -347,11 +482,11 @@ impl Server {
             let first = (y + 1e-6).floor() as i32 - 1;
             ((y - look).max(to).floor() as i32..=first).rev().find_map(|l| bad(self, l)).map(|p| (p, (p.y as f64 + 1.0).min(y)))
         };
-        let Some((p, end)) = found else { return to };
+        let Some((p, end)) = found else { return (to, None) };
         if self.world.block(p).is_none() {
             self.world.request(ChunkPos::from_block(p));
         }
-        end
+        (end, Some(p))
     }
 
     /// It's there: everything it carried is let go, and it gets its floor.
@@ -360,7 +495,9 @@ impl Server {
             l.to = None;
         }
         self.aloft.retain(|_, lift| *lift != id);
-        r.trip.loads = None;
+        (r.trip.loads, r.trip.held) = (None, None);
+        (r.trip.pausing, r.trip.hung, r.trip.rolls) = (false, 0, None);
+        r.trip.left.clear();
         r.changed = true;
         self.rest_lift(id, r);
         // Whoever stood where it came to rest stands on it now.
@@ -400,15 +537,21 @@ impl Server {
         }
     }
 
-    /// Whether anybody stands on a lift, or rides it.
-    pub(crate) fn lift_in_use(&self, r: &Ride) -> bool {
+    /// Why a lift can't be taken apart by somebody right now, if it can't.
+    pub(crate) fn lift_in_use(&self, ci: usize, r: &Ride) -> Option<&'static str> {
         let stands = |c: &crate::Client| c.state.mode != GameMode::Spectator && !c.state.flying && on_it(r.body.pos, c.state.pos);
-        r.lift().is_some_and(|l| l.to.is_some()) || r.seats.iter().any(Option::is_some) || self.clients.iter().any(stands)
+        if r.lift().is_some_and(|l| l.to.is_some()) {
+            Some("Stop the lift first")
+        } else if stands(&self.clients[ci]) {
+            Some("Step off the lift first")
+        } else {
+            self.clients.iter().any(stands).then_some("Someone is still on it")
+        }
     }
 
-    /// Whether a winch has to stay where it is, for who's hanging from it.
-    pub(crate) fn winch_in_use(&self, p: IVec3) -> bool {
-        self.rides.values().any(|r| r.lift().is_some_and(|l| l.winch == p) && self.lift_in_use(r))
+    /// Why a winch has to stay where it is, if it does.
+    pub(crate) fn winch_in_use(&self, ci: usize, p: IVec3) -> Option<&'static str> {
+        self.rides.values().find(|r| r.lift().is_some_and(|l| l.winch == p)).and_then(|r| self.lift_in_use(ci, r))
     }
 
     /// What a lift gives back when it's taken apart, besides its platform.

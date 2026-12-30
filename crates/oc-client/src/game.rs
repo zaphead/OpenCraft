@@ -1452,6 +1452,7 @@ impl Game {
                 }
                 ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, pitch, lit, bag, winch }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw, pitch }, lit, bag, winch),
                 ServerMsg::Loads { ride, loads } => self.rides.load(ride, loads),
+                ServerMsg::Cargo { ride, cargo } => self.rides.stow(ride, cargo),
                 ServerMsg::InTheWay(p) => self.in_the_way = Some((p, Instant::now())),
                 ServerMsg::RideMoves { tick, moves } => self.rides.moved(tick, moves),
                 ServerMsg::Riding(now) => {
@@ -1934,7 +1935,7 @@ impl Game {
                 self.conn.send(ClientMsg::Light { id });
             } else if attack {
                 self.conn.send(ClientMsg::Strike { id });
-            } else if use_ && (sneaking || self.rides.kind(id).is_some_and(|k| k.def().seats.is_empty())) {
+            } else if use_ && (sneaking && self.state.ride.is_none() || self.rides.kind(id).is_some_and(|k| k.def().seats.is_empty())) {
                 self.open_hold(id);
             } else if use_ {
                 self.conn.send(ClientMsg::Tend { id });

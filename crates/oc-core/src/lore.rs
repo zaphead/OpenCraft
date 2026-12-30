@@ -108,8 +108,8 @@ const LORE: &[(&str, &str, &str)] = &[
     ("electric_furnace", "", "Smelts without fuel, and it's hot enough for steel."),
     ("skiff_dock", "", "Charges a hover skiff parked on top."),
     ("tool_charger", "", "Charges a drill or saw. Use the tool on it to put it in or take it out."),
-    ("lift_winch", "", "Raises and lowers a lift platform. Add cable, and leave a clear 3x3 shaft below."),
-    ("lift_landing", "", "A stop for the lift. Put it in the ground right under the winch, and use it to call the lift."),
+    ("lift_winch", "", "Raises and lowers a lift. Add cable, and leave a clear 3x3 shaft below. Use it to call the lift up."),
+    ("lift_landing", "", "A stop for the lift. Put it in the ground right under the winch, and use it to call the lift down."),
     ("beacon", "", "Marks a landing spot. Cannons aim at it on their own when you look its way."),
     ("tilled_soil", "Use a hoe on dirt or grass.", "For planting. Crops grow faster near water."),
     // Materials.

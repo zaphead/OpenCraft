@@ -203,13 +203,9 @@ impl Server {
 
     /// Fills an electric cannon from whatever wire runs up to it.
     fn charge_cannon(&mut self, r: &mut Ride) {
-        // Right up against it will do.
-        let (lo, hi) = r.kind.around(r.body.pos + DVec3::Y * 0.01);
-        let (lo, hi) = (lo - DVec3::new(0.5, 0.0, 0.5), hi + DVec3::new(0.5, 0.0, 0.5));
-        // At its foot, which is at the top of one that hangs.
-        let foot = if r.hangs() { hi.y - 0.1 } else { lo.y };
+        let (lo, hi) = r.kind.wired_from(r.body.pos, r.hangs());
         let power = &mut self.sim.power;
-        let wire = power.wire_in(lo.with_y(foot).floor().as_ivec3(), hi.with_y(foot).floor().as_ivec3());
+        let wire = power.wire_in(lo, hi);
         r.wired = wire.map(|p| power.level_at(p) as f64);
         let Some(p) = wire.filter(|_| r.fire < holds() as f64) else { return };
         let watts = rating("electric_cannon").map_or(0.0, |r| r.watts);

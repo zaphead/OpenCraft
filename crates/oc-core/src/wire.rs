@@ -2,7 +2,8 @@
 //! draws with it, so what looks joined is joined.
 //!
 //! Wire lies on the faces of blocks. It runs on into wire on the same face
-//! next door, round corners both ways, and into any machine it touches.
+//! next door, round corners both ways, and into any machine it touches, over
+//! the edge of one that's flush with it too.
 //! Lamps, switches and the like sit on a face too, and carry the current
 //! through them as wire does, so they can go anywhere along a line. Solar
 //! panels side by side need no wire between them, nor do batteries that touch.
@@ -78,6 +79,15 @@ fn along(at: &impl Fn(IVec3) -> BlockId, face: u8, d: u8, mut found: impl FnMut(
     if has(to + down, d ^ 1) {
         found((to + down, d ^ 1));
     }
+    if rims(at, to, to + down) {
+        found((to + down, BODY));
+    }
+}
+
+/// Whether wire that comes over `over` meets the rim of a machine at `p`:
+/// nothing may stand on it there.
+fn rims(at: &impl Fn(IVec3) -> BlockId, over: IVec3, p: IVec3) -> bool {
+    is_body(at(p)) && !at(over).is_full()
 }
 
 /// Everything that touches a node, whether or not current gets through.
@@ -101,6 +111,9 @@ pub fn joined(at: impl Fn(IVec3) -> BlockId, face: u8, mut found: impl FnMut(Nod
             found((*d, f));
         }
     }
+    for (o, _, f) in rim_wires(&at) {
+        found((o, f));
+    }
     // The rails under one panel run on into the next.
     if at(IVec3::ZERO) == SOLAR_PANEL {
         for d in FACE_DIRS.into_iter().filter(|d| d.y == 0 && at(*d) == SOLAR_PANEL) {
@@ -120,6 +133,105 @@ pub fn joined(at: impl Fn(IVec3) -> BlockId, face: u8, mut found: impl FnMut(Nod
     {
         found((d, BODY));
     }
+}
+
+/// The wires that end at the rim of the machine here: their cells, which edge
+/// they come over, and the face they're on.
+fn rim_wires(at: &impl Fn(IVec3) -> BlockId) -> impl Iterator<Item = (IVec3, u8, u8)> {
+    (0..6u8).flat_map(move |f| (0..6u8).filter(move |e| e / 2 != f / 2).map(move |e| (f, e))).filter_map(move |(f, e)| {
+        let over = -FACE_DIRS[f as usize];
+        let o = over + FACE_DIRS[e as usize];
+        (faces(at(o)) & 1 << f != 0 && !at(over).is_full()).then_some((o, e, f))
+    })
+}
+
+/// How deep and how high a plug is, in sixteenths.
+const PLUG: u8 = 3;
+
+/// The plugs of all that's wired to a machine here: those on the ends of wire
+/// that runs into one, or on top of the machine where wire comes over its rim.
+pub fn plugs(b: BlockId, at: impl Fn(IVec3) -> BlockId) -> Boxes {
+    let mut out = Boxes::of(&[]);
+    // Against the side of its cell towards `d`, `from` in from there.
+    let plug = |face: u8, d: u8, from: u8| {
+        let (mut lo, mut hi) = ([5; 3], [11; 3]);
+        let a = d as usize / 2;
+        (lo[a], hi[a]) = if d.is_multiple_of(2) { (16 - from - PLUG, 16 - from) } else { (from, from + PLUG) };
+        flat(face, lo, hi, PLUG)
+    };
+    for f in (0..6u8).filter(|f| faces(b) & 1 << f != 0) {
+        for d in (0..6u8).filter(|d| d / 2 != f / 2) {
+            let to = FACE_DIRS[d as usize];
+            if is_body(at(to)) || rims(&at, to, to + FACE_DIRS[f as usize]) {
+                out.add(plug(f, d, 0));
+            }
+        }
+    }
+    if is_body(b) {
+        // From above only: that's as far out of its cell as it can be drawn.
+        for (_, e, _) in rim_wires(&at).filter(|w| w.2 == 3) {
+            if let Some((deep @ 0..=8, 0)) = way_in(b, e, 2) {
+                let (mut lo, mut hi) = plug(3, e, deep);
+                (lo[1], hi[1]) = (lo[1] + 16, hi[1] + 16);
+                out.add((lo, hi));
+            }
+        }
+    }
+    out
+}
+
+/// How far in from edge `e` of its cell, and then away from side `s`, wire has
+/// to go to touch a machine.
+fn way_in(b: BlockId, e: u8, s: u8) -> Option<(u8, u8)> {
+    let (ea, sa) = (e as usize / 2, s as usize / 2);
+    let across = 3 - ea - sa;
+    // Wire goes to where a door is when it's shut.
+    let b = if b.family() == AUTO_DOOR { AUTO_DOOR.with_variant(b.def().variant & !6) } else { b };
+    let up_from = |side: u8, lo: u8, hi: u8| if side.is_multiple_of(2) { 16 - hi } else { lo };
+    (0..16u8)
+        .filter_map(|deep| {
+            let at = if e.is_multiple_of(2) { 15 - deep } else { deep };
+            let there = |b: &&crate::block::SubBox| b.0[ea] <= at && at < b.1[ea] && b.0[across] < 9 && b.1[across] > 7;
+            b.def().shape.boxes().iter().filter(there).map(|b| up_from(s, b.0[sa], b.1[sa])).min().map(|high| (deep, high))
+        })
+        .min_by_key(|(deep, high)| deep + high)
+}
+
+/// Wire inside the cell of a machine that doesn't fill it, from the edges
+/// where wire comes in up to the machine itself.
+pub fn leads(b: BlockId, at: impl Fn(IVec3) -> BlockId) -> Boxes {
+    let mut out = Boxes::of(&[]);
+    if !is_body(b) || b.is_full() {
+        return out;
+    }
+    let sides = (0..6u8).flat_map(|e| (0..6u8).filter(move |f| f / 2 != e / 2).map(move |f| (e, f))).filter(|(e, f)| faces(at(FACE_DIRS[*e as usize])) & 1 << f != 0);
+    let rims: Vec<_> = rim_wires(&at).map(|(_, e, f)| (e, f ^ 1)).collect();
+    for (e, s) in sides.chain(rims) {
+        let Some((deep, high)) = way_in(b, e, s) else {
+            // It comes along a wall, over something low: down to that.
+            let (ea, sa) = (e as usize / 2, s as usize / 2);
+            let by_wall = |x: &&crate::block::SubBox| x.0[ea] <= 7 && x.1[ea] >= 9 && if s.is_multiple_of(2) { x.1[sa] == 16 } else { x.0[sa] == 0 };
+            let Some(top) = b.def().shape.boxes().iter().filter(by_wall).map(|x| x.1[1]).max().filter(|t| *t < 9 && ea != 1 && sa != 1) else { continue };
+            let (mut lo, mut hi) = ([7; 3], [9; 3]);
+            (lo[ea], hi[ea]) = if e.is_multiple_of(2) { (7, 16) } else { (0, 9) };
+            out.add(flat(s, lo, hi, 1));
+            out.add(flat(s, [7, top, 7], [9; 3], 1));
+            continue;
+        };
+        let strip = |from: u8, to: u8, high: u8| {
+            let (mut lo, mut hi) = ([7; 3], [9; 3]);
+            let a = e as usize / 2;
+            (lo[a], hi[a]) = if e.is_multiple_of(2) { (16 - to, 16 - from) } else { (from, to) };
+            flat(s, lo, hi, high)
+        };
+        if deep > 0 {
+            out.add(strip(0, deep, 1));
+        }
+        if high > 0 {
+            out.add(strip(deep, deep + 1, high));
+        }
+    }
+    out
 }
 
 /// Whether wire on `face` meets anything going towards `d`.
@@ -276,8 +388,61 @@ mod tests {
         let all = reach(&m, (IVec3::ZERO, BODY));
         assert_eq!(all.len(), 3);
         // Machines side by side need a wire.
+        m.remove(&IVec3::Y);
         m.insert(IVec3::NEG_X, SMALL_BATTERY);
         assert!(!reach(&m, (IVec3::ZERO, BODY)).contains(&(IVec3::NEG_X, BODY)));
+    }
+
+    #[test]
+    fn wire_joins_a_machine_that_is_flush_with_it() {
+        // A winch let into the floor, and wire on the floor up to its edge.
+        let mut m = Map::from_iter([(IVec3::ZERO, LIFT_WINCH), (IVec3::new(-1, 1, 0), on(&[DOWN]))]);
+        let seen = |m: &Map| reach(m, (IVec3::ZERO, BODY)).len();
+        assert_eq!(seen(&m), 2);
+        let near = |m: &Map, p: IVec3, d: IVec3| m.get(&(p + d)).copied().unwrap_or(AIR);
+        // It runs right up to it, with a plug at its end.
+        let end = IVec3::new(-1, 1, 0);
+        assert_eq!(boxes(1 << DOWN, |d| near(&m, end, d)).to_vec(), [([7, 0, 7], [16, 1, 9])]);
+        assert_eq!(plugs(on(&[DOWN]), |d| near(&m, end, d)).to_vec(), [([13, 0, 5], [16, 3, 11])]);
+        assert_eq!(plugs(LIFT_WINCH, |d| near(&m, IVec3::ZERO, d)).to_vec(), [([0, 16, 5], [3, 19, 11])]);
+        // Not under a block that stands on it, nor over a corner.
+        m.insert(IVec3::Y, STONE);
+        assert_eq!(seen(&m), 1);
+        let m = Map::from_iter([(IVec3::ZERO, LIFT_WINCH), (IVec3::new(-1, 1, 1), on(&[DOWN]))]);
+        assert_eq!(seen(&m), 1);
+    }
+
+    #[test]
+    fn no_wire_stops_short_of_a_machine() {
+        // From every side of every machine, on every face it could come on,
+        // there's wire from the edge of its cell till it touches it.
+        for b in BlockId::all().filter(|b| is_body(*b)) {
+            for (e, f) in (0..6u8).flat_map(|e| (0..6u8).filter(move |f| f / 2 != e / 2).map(move |f| (e, f))) {
+                for o in [FACE_DIRS[e as usize], FACE_DIRS[e as usize] - FACE_DIRS[f as usize]] {
+                    let at = |d: IVec3| if d == o { on(&[f]) } else { AIR };
+                    let side = if o.length_squared() == 1 { f } else { f ^ 1 };
+                    let shut = if b.family() == AUTO_DOOR { AUTO_DOOR.with_variant(b.def().variant & !6) } else { b };
+                    let own = if b.is_full() { Boxes::of(&[([0; 3], [16; 3])]) } else { Boxes::of(shut.def().shape.boxes()) };
+                    let all: Vec<_> = own.iter().map(|b| (*b, true)).chain(leads(b, at).iter().map(|b| (*b, false))).collect();
+                    // Flood from where the wire comes in.
+                    let (mut lo, mut hi) = ([7; 3], [9; 3]);
+                    let a = e as usize / 2;
+                    (lo[a], hi[a]) = if e.is_multiple_of(2) { (16, 16) } else { (0, 0) };
+                    let mut seen = vec![flat(side, lo, hi, 1)];
+                    let touch = |a: &crate::block::SubBox, b: &crate::block::SubBox| (0..3).all(|i| a.0[i] <= b.1[i] && b.0[i] <= a.1[i]);
+                    let mut found = false;
+                    for _ in 0..4 {
+                        for (x, machine) in &all {
+                            if seen.iter().any(|s| touch(s, x)) {
+                                found |= machine;
+                                seen.push(*x);
+                            }
+                        }
+                    }
+                    assert!(found, "{} from {o} on {f}: {all:?}", b.def().name);
+                }
+            }
+        }
     }
 
     #[test]

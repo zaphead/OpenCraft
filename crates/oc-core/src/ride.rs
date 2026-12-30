@@ -108,6 +108,11 @@ pub fn burn_secs(item: ItemId) -> Option<f64> {
     recipe::fuel(item).map(|s| s as f64 / 4.0)
 }
 
+/// All cells from one corner to the other.
+pub fn cells(lo: IVec3, hi: IVec3) -> impl Iterator<Item = IVec3> {
+    (lo.y..=hi.y).flat_map(move |y| (lo.z..=hi.z).flat_map(move |z| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))))
+}
+
 impl RideKind {
     pub const ALL: [RideKind; 7] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag, RideKind::Lift, RideKind::ElectricCannon, RideKind::Skiff];
 
@@ -183,6 +188,15 @@ impl RideKind {
         // Nothing of a skiff stands as high as the people on it.
         let parts = if self == RideKind::Skiff { 1 } else { hull.len() };
         self.boxes(at).take(parts).chain(gaps)
+    }
+
+    /// The cells a wire to it may end in, first and last: at its foot, or at
+    /// the top of one that hangs. Right up against it will do.
+    pub fn wired_from(self, at: DVec3, hangs: bool) -> (IVec3, IVec3) {
+        let (lo, hi) = self.around(at + DVec3::Y * 0.01);
+        let foot = if hangs { hi.y - 0.1 } else { lo.y };
+        let by = DVec3::new(0.5, 0.0, 0.5);
+        ((lo - by).with_y(foot).floor().as_ivec3(), (hi + by).with_y(foot).floor().as_ivec3())
     }
 
     /// Whether it fits somewhere.

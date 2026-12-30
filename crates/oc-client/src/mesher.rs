@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use oc_core::block::Shape;
-use oc_core::{BlockId, BlockStorage, Burn, blocks, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, Light, LightStorage, RenderLayer, local_index};
+use oc_core::{BlockId, BlockStorage, Burn, blocks, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, Light, LightStorage, RenderLayer, local_index, wire};
 
 const N: i32 = CHUNK_SIZE;
 const P: i32 = N + 2;
@@ -98,6 +98,8 @@ pub struct BlockTable {
     runs: [(BlockId, u16); 3],
     /// The wire that runs up to small electric parts.
     wire: u16,
+    /// What wire is plugged into machines with.
+    plug: u16,
 }
 
 impl BlockTable {
@@ -112,6 +114,7 @@ impl BlockTable {
             flames: [texture_layer("flame_0"), texture_layer("low_flame_0")],
             runs: Default::default(),
             wire: texture_layer("wire"),
+            plug: texture_layer("gunmetal"),
         };
         // Turf whose sides show earth, and what they show down a slope.
         t.runs = [(blocks::GRASS, "grass_run"), (blocks::LEAF_LITTER, "leaf_litter"), (blocks::SPORE_TURF, "spore_turf")]
@@ -379,6 +382,16 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                 if def.emits() {
                     out.emitters.push(pack_emitter(x, y, z, b));
                 }
+                if wire::is_electric(b) {
+                    let near = |d: glam::IVec3| vol.blocks[pidx(x + d.x, y + d.y, z + d.z)];
+                    // A machine's are on top of it.
+                    let l = vol.light[if wire::is_body(b) { pidx(x, y + 1, z) } else { ci }];
+                    for (boxes, tex, l) in [(wire::plugs(b, near), table.plug, l), (wire::leads(b, near), table.wire, vol.light[ci])] {
+                        for piece in boxes.iter() {
+                            small_box(vol, [x, y, z], *piece, [tex; 6], l, 0, (0, 0), out);
+                        }
+                    }
+                }
                 if vol.kind[ci] != KIND_MODEL {
                     continue;
                 }
@@ -406,45 +419,52 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                     let tex = table.flames[(b.burn() == Some(Burn::Low)) as usize];
                     flame([x, y, z], def.shape.boxes()[1], tex, (lean0, lean1), l, out);
                 }
-                for (part, &(lo, hi)) in b.boxes_at(near).iter().enumerate() {
+                for (part, piece) in b.boxes_at(near).iter().enumerate() {
                     // A lamp's plate doesn't glow, nor does the wire to it.
                     let (tex, emissive) = match def.shape {
                         Shape::Fitting(_, own) => (if part < own.len() { tex } else { [table.wire; 6] }, def.emits() && (1..own.len()).contains(&part)),
                         _ => (tex, def.emits()),
                     };
-                    for face in 0..6 {
-                        let (axis, ua, va) = FACE_AXES[face];
-                        let positive = face % 2 == 0;
-                        let plane = if positive { hi[axis] } else { lo[axis] };
-                        // Faces flush with the cell boundary against an opaque
-                        // neighbour are hidden (a floor torch's foot), as are
-                        // the ends of a rail that runs on into the next.
-                        // Leaning shapes leave the wall behind them.
-                        if lean1 == 0 && plane == if positive { 16 } else { 0 } {
-                            let d = oc_core::FACE_DIRS[face];
-                            let next = near(d);
-                            let runs_on = d.y == 0 && next == b && b.joins();
-                            if runs_on || vol.opaque[pidx(x + d.x, y + d.y, z + d.z)] {
-                                continue;
-                            }
-                        }
-                        let cell = [x, y, z];
-                        let mut origin = [0u32; 3];
-                        for a in 0..3 {
-                            origin[a] = (cell[a] * 16) as u32 + lo[a] as u32;
-                        }
-                        origin[axis] = (cell[axis] * 16) as u32 + plane as u32;
-                        let w = (hi[ua] - lo[ua]) as u32;
-                        let h = (hi[va] - lo[va]) as u32;
-                        debug_assert!(w <= 16 && h <= 16, "{} has too long a part", def.name);
-                        let w0 = origin[0] | origin[1] << 10 | origin[2] << 20 | lean0;
-                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | (emissive as u32) << 25 | flags | lean1;
-                        let lw = l as u32 | (l as u32) << 16;
-                        out.groups[GROUP_CUTOUT].push([w0, w1, lw, lw]);
-                    }
+                    small_box(vol, [x, y, z], *piece, tex, l, flags | (emissive as u32) << 25, (lean0, lean1), out);
                 }
             }
         }
+    }
+}
+
+/// One small box of the block in a cell.
+#[allow(clippy::too_many_arguments)]
+fn small_box(vol: &Volume, cell: [i32; 3], (lo, hi): oc_core::block::SubBox, tex: [u16; 6], l: Light, flags: u32, (lean0, lean1): (u32, u32), out: &mut MeshData) {
+    let near = |d: glam::IVec3| vol.blocks[pidx(cell[0] + d.x, cell[1] + d.y, cell[2] + d.z)];
+    let b = near(glam::IVec3::ZERO);
+    for face in 0..6 {
+        let (axis, ua, va) = FACE_AXES[face];
+        let positive = face % 2 == 0;
+        let plane = if positive { hi[axis] } else { lo[axis] };
+        // Faces flush with the cell boundary against an opaque
+        // neighbour are hidden (a floor torch's foot), as are
+        // the ends of a rail that runs on into the next.
+        // Leaning shapes leave the wall behind them.
+        if lean1 == 0 && plane == if positive { 16 } else { 0 } {
+            let d = oc_core::FACE_DIRS[face];
+            let next = near(d);
+            let runs_on = d.y == 0 && next == b && b.joins();
+            if runs_on || vol.opaque[pidx(cell[0] + d.x, cell[1] + d.y, cell[2] + d.z)] {
+                continue;
+            }
+        }
+        let mut origin = [0u32; 3];
+        for a in 0..3 {
+            origin[a] = (cell[a] * 16) as u32 + lo[a] as u32;
+        }
+        origin[axis] = (cell[axis] * 16) as u32 + plane as u32;
+        let w = (hi[ua] - lo[ua]) as u32;
+        let h = (hi[va] - lo[va]) as u32;
+        debug_assert!(w <= 16 && h <= 16, "{} has too long a part", b.def().name);
+        let w0 = origin[0] | origin[1] << 10 | origin[2] << 20 | lean0;
+        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | flags | lean1;
+        let lw = l as u32 | (l as u32) << 16;
+        out.groups[GROUP_CUTOUT].push([w0, w1, lw, lw]);
     }
 }
 

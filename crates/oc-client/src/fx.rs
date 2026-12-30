@@ -120,8 +120,8 @@ impl DroppedItems {
     }
 }
 
-/// A dropped stack as a few small spinning cubes or 3D item models.
-fn push_item(out: &mut ModelBatch, art: &ItemArt, stack: &ItemStack, pos: DVec3, rot: f32, scale: f32, light: u32, eye: DVec3) {
+/// A stack that lies about as a few small cubes or 3D item models.
+pub fn push_item(out: &mut ModelBatch, art: &ItemArt, stack: &ItemStack, pos: DVec3, rot: f32, scale: f32, light: u32, eye: DVec3) {
     let copies = match stack.count {
         0..=1 => 1,
         2..=16 => 2,

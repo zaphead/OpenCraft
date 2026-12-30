@@ -222,6 +222,13 @@ impl Boxes {
         self.boxes[self.len as usize] = b;
         self.len += 1;
     }
+
+    /// The same, but for what can be done without once the list is full.
+    pub(crate) fn add(&mut self, b: SubBox) {
+        if (self.len as usize) < self.boxes.len() {
+            self.push(b);
+        }
+    }
 }
 
 impl Deref for Boxes {

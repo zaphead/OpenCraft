@@ -7,11 +7,11 @@ use glam::{DVec2, DVec3, IVec3};
 use oc_core::blocks::*;
 use oc_core::entity::Animal;
 use oc_core::lift::{self, FLOOR, GAIN};
-use oc_core::physics::buttons;
 use oc_core::world::BlockAccess;
 use oc_core::{BlockId, GameMode, InvAction, ItemStack, RideKind, Window};
-use oc_protocol::{ClientMsg, Connection, LiftHeld, RideReport, ServerMsg};
+use oc_protocol::{ClientMsg, Connection, RideReport, ServerMsg};
 
+use crate::cannon::More;
 use crate::play_tests::{Game, friend, heard, item, me_at, server};
 use crate::rides::Ride;
 
@@ -116,7 +116,7 @@ pub(crate) fn ride(g: &mut Game, id: u64) -> (f64, Vec<ServerMsg>) {
 }
 
 #[test]
-fn a_thousand_blocks_take_34_seconds_with_everybody_aboard() {
+fn a_thousand_blocks_take_27_seconds_with_everybody_aboard() {
     let mut g = Game::new();
     g.s.sim.sky.clear(0);
     let winch = lift(&mut g, 1000, 5);
@@ -182,7 +182,7 @@ fn a_thousand_blocks_take_34_seconds_with_everybody_aboard() {
         assert!(ticks < 2000);
     }
     let secs = ticks as f64 * DT;
-    assert!((33.0..35.0).contains(&secs), "it took {secs} seconds");
+    assert!((26.0..28.5).contains(&secs), "it took {secs} seconds");
     assert!(worst < 1e-6, "something slipped by {worst}");
     // A kilowatt for as long as that: an hour is 50 seconds.
     let used = used - g.s.sim.power.parts.values().map(|p| p.charge as f32).sum::<f32>();
@@ -207,13 +207,13 @@ fn a_thousand_blocks_take_34_seconds_with_everybody_aboard() {
     g.s.sim.power.parts.values_mut().filter(|p| p.block.family() == SMALL_BATTERY).for_each(|p| p.charge = 600.0);
     g.s.handle_use(0, 1, winch);
     let (secs, _) = ride(&mut g, id);
-    assert!((33.0..35.0).contains(&secs), "up took {secs} seconds");
+    assert!((26.0..28.5).contains(&secs), "up took {secs} seconds");
     assert_eq!(body(&g, id).0, top.y);
     assert!((g.s.rides[&cargo].body.pos - top - places[4]).length() < 0.01, "the cargo came up");
 }
 
 #[test]
-fn at_half_power_it_takes_a_minute_and_with_none_it_holds() {
+fn at_half_power_it_takes_44_seconds_and_with_none_it_holds() {
     let mut g = Game::new();
     // 600 W for a kilowatt of lift and 200 W of lamps.
     let winch = lift(&mut g, 1000, 3);
@@ -227,7 +227,7 @@ fn at_half_power_it_takes_a_minute_and_with_none_it_holds() {
     assert_eq!(g.s.reading(winch).unwrap().grid.unwrap().demand, 200.0, "it draws nothing while it stands still");
     g.s.send_lift(0, id);
     let (secs, news) = ride(&mut g, id);
-    assert!((58.0..61.5).contains(&secs), "it took {secs} seconds");
+    assert!((42.5..46.0).contains(&secs), "it took {secs} seconds");
     assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Lift { level, .. }) if (*level - 0.5).abs() < 0.01)));
 
     // Halfway up again, the batteries run out.
@@ -240,13 +240,20 @@ fn at_half_power_it_takes_a_minute_and_with_none_it_holds() {
     }
     full(&mut g, 0.0);
     let news = g.press(20 * 8, 0, 0.0, 0);
+    // It rolls on to a whole block, and is a floor to stand on there.
     let (y, vel, going) = body(&g, id);
-    assert!(vel == 0.0 && going && y > winch.y as f64 - 500.0);
-    assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Lift { held: Some(LiftHeld::NoPower), .. }))));
+    assert!(vel == 0.0 && !going && y > winch.y as f64 - 500.0 && y.fract() == 0.0, "{y}");
+    assert!(told(&news, "No power is coming"), "{:?}", said(&news));
+    assert_eq!(lift::cells(winch, y as i32).filter(|p| g.block(*p) == LIFT_FLOOR).count(), 9);
     g.press(20 * 10, 0, 0.0, 0);
     assert_eq!(body(&g, id).0, y, "it never drops");
-    assert!((me_at(&g).y - y - FLOOR).abs() < 1e-9);
+    assert!((me_at(&g).y - y - FLOOR).abs() < 1e-9 && g.s.clients[0].state.on_ground);
     full(&mut g, 600.0);
+    // It was on its way up.
+    g.s.send_lift(0, id);
+    ride(&mut g, id);
+    assert_eq!(body(&g, id).0, winch.y as f64 - 1004.0);
+    g.s.send_lift(0, id);
     ride(&mut g, id);
     assert_eq!(body(&g, id).0, winch.y as f64 - 4.0);
 }
@@ -290,11 +297,11 @@ fn it_wont_run_with_something_in_its_shaft_and_shows_where() {
     ask(&mut g);
     g.s.set_blocks(&[(block, LOG)]);
     let news = g.press(200, 0, 0.0, 0);
-    assert_eq!(body(&g, id), (block.y as f64 + 1.0, 0.0, true));
-    assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Lift { held: Some(LiftHeld::Blocked), .. }))));
+    assert_eq!(body(&g, id), (block.y as f64 + 1.0, 0.0, false));
+    assert!(told(&news, "blocked by Log") && g.s.clients[0].state.ride.is_none(), "{:?}", said(&news));
     assert_eq!(g.s.reading(winch).unwrap().grid.unwrap().demand, 0.0, "nor does it draw anything held up like that");
-    // Or it can be turned round.
-    g.press(1, 0, 0.0, buttons::JUMP);
+    // It still goes up.
+    g.s.send_lift(0, id);
     ride(&mut g, id);
     assert_eq!(body(&g, id).0 as i32, y);
     // With no landing, it stops on whatever comes first.
@@ -370,7 +377,7 @@ fn it_comes_when_called_and_goes_back_into_a_pack() {
         g.mode(GameMode::Survival);
         g.press(1, 0, 0.0, 0)
     };
-    assert!(told(&news, "still on it") && told(&news, "hanging from it") && g.s.rides.contains_key(&id), "{:?}", said(&news));
+    assert!(told(&news, "Step off the lift first") && g.s.rides.contains_key(&id), "{:?}", said(&news));
     // From beside it, it comes apart into all that went into it.
     g.go(winch.as_dvec3() + DVec3::new(3.5, -4.0, 0.5));
     g.s.strike_ride(0, id);
@@ -477,4 +484,204 @@ fn an_electric_furnace_makes_steel_with_no_fire() {
     g.tick(8);
     assert!(g.block(stove) == ELECTRIC_FURNACE, "done, it goes dark");
     assert_eq!(g.s.reading(stove).unwrap().grid.unwrap().demand, 0.0);
+}
+
+/// Waits for it to leave, and so many ticks more.
+fn ride_on(g: &mut Game, id: u64, ticks: usize) {
+    for _ in 0..2000 {
+        if body(g, id).2 {
+            break;
+        }
+        g.press(1, 0, 0.0, 0);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    g.press(ticks, 0, 0.0, 0);
+}
+
+#[test]
+fn a_click_sends_it_down_stops_it_and_sends_it_back_up() {
+    let mut g = Game::new();
+    let winch = lift(&mut g, 200, 5);
+    let id = hang(&mut g, winch, 20);
+    let top = winch.y as f64 - 4.0;
+    stand(&mut g, 0, id, 0.3, 0.3);
+    let go = |g: &mut Game| {
+        g.s.send_lift(0, id);
+        ride_on(g, id, 50);
+        body(g, id)
+    };
+    // Stops smoothly at a whole block, with a floor under whoever is on it.
+    let stop = |g: &mut Game| {
+        let (from, way, _) = body(g, id);
+        g.s.send_lift(0, id);
+        let mut last = way;
+        while body(g, id).2 {
+            g.press(1, 0, 0.0, 0);
+            let vel = body(g, id).1;
+            assert!((vel - last).abs() <= GAIN * DT + 1e-6 && vel * way >= 0.0, "a jolt: {last} to {vel}");
+            last = vel;
+        }
+        let (y, _, _) = body(g, id);
+        assert!(y.fract() == 0.0 && (y - from) * way >= 0.0 && (y - from).abs() <= lift::stops_in(way) + 1.0, "from {from} at {way} to {y}");
+        assert_eq!(lift::cells(winch, y as i32).filter(|p| g.block(*p) == LIFT_FLOOR).count(), 9);
+        g.press(20, 0, 0.0, 0);
+        let me = &g.s.clients[0].state;
+        assert!(me.ride.is_none() && me.on_ground && (me.pos.y - y - FLOOR).abs() < 1e-6);
+        y
+    };
+    let (y, vel, going) = go(&mut g);
+    assert!(going && vel < -10.0 && y < top);
+    let first = stop(&mut g);
+    let (y, vel, going) = go(&mut g);
+    assert!(going && vel > 0.0 && y > first || y == top, "up again: {y} {vel}");
+    if going {
+        stop(&mut g);
+    }
+    let (_, vel, going) = go(&mut g);
+    assert!(going && vel < 0.0, "and down again");
+    // The winch does the same.
+    let low = stop(&mut g);
+    g.go(winch.as_dvec3() + DVec3::new(3.5, -4.0, 0.5));
+    // But it always brings it up from below.
+    for _ in 0..2 {
+        g.s.handle_use(0, 1, winch);
+        ride_on(&mut g, id, 10);
+        assert!(body(&g, id).2 && body(&g, id).1 > 0.0);
+        g.s.handle_use(0, 1, winch);
+        ride(&mut g, id);
+        assert!(body(&g, id).0 < top && body(&g, id).0 > low - 20.0);
+    }
+    stand(&mut g, 0, id, 0.3, 0.3);
+    // Clicked twice on the way, it turns round without stopping there.
+    go(&mut g);
+    g.s.send_lift(0, id);
+    g.press(1, 0, 0.0, 0);
+    let news = {
+        g.s.send_lift(0, id);
+        g.press(3, 0, 0.0, 0)
+    };
+    assert!(!told(&news, "lready"), "{:?}", said(&news));
+    ride(&mut g, id);
+    // At either end there's only one way to go.
+    let end = body(&g, id).0;
+    assert!(end == top || end == winch.y as f64 - 204.0, "{end}");
+    let (y, ..) = go(&mut g);
+    assert!(y != end);
+}
+
+#[test]
+fn without_power_it_stays_a_floor_and_says_what_it_needs() {
+    let mut g = Game::new();
+    let winch = lift(&mut g, 100, 5);
+    let id = hang(&mut g, winch, 20);
+    let y = winch.y as f64 - 4.0;
+    let batteries = |g: &mut Game, wh: f64| g.s.sim.power.parts.values_mut().filter(|p| p.block.family() == SMALL_BATTERY).for_each(|p| p.charge = wh);
+    batteries(&mut g, 0.0);
+    stand(&mut g, 0, id, 0.0, 0.0);
+    let click = |g: &mut Game| {
+        g.s.send_lift(0, id);
+        let mut news = Vec::new();
+        for _ in 0..60 {
+            news.extend(g.press(1, 0, 0.0, 0));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        news
+    };
+    for _ in 0..3 {
+        let news = click(&mut g);
+        assert!(told(&news, "No power is coming") && !told(&news, "lready"), "{:?}", said(&news));
+        assert_eq!(body(&g, id), (y, 0.0, false));
+        assert!(g.s.clients[0].state.on_ground && (me_at(&g).y - y - FLOOR).abs() < 1e-6);
+    }
+    assert_eq!(g.s.reading(winch).unwrap().grid.unwrap().demand, 0.0);
+    // One that an older version left hanging there comes to rest by itself,
+    // and between two blocks as well.
+    for off in [0.0, 0.4] {
+        let r = g.s.rides.get_mut(&id).unwrap();
+        r.body.pos.y = y - off;
+        let More::Lift(l) = &mut r.more else { panic!() };
+        l.to = Some(winch.y - 100);
+        g.press(60, 0, 0.0, 0);
+        assert_eq!(body(&g, id), (y - off.ceil(), 0.0, false));
+        assert_eq!(lift::cells(winch, body(&g, id).0 as i32).filter(|p| g.block(*p) == LIFT_FLOOR).count(), 9);
+    }
+    // With nothing wired to it, it asks for wire.
+    let wires: Vec<_> = g.s.sim.power.parts.keys().copied().filter(|p| *p != winch).map(|p| (p, AIR)).collect();
+    g.s.set_blocks(&wires);
+    g.press(5, 0, 0.0, 0);
+    assert!(told(&click(&mut g), "Run a wire to the winch"));
+    // And nobody has to be gone for it to be packed up but whoever is on it.
+    g.s.strike_ride(0, id);
+    assert!(told(&g.press(1, 0, 0.0, 0), "Step off the lift first"));
+    g.go(winch.as_dvec3() + DVec3::new(3.5, -4.0, 0.5));
+    g.s.strike_ride(0, id);
+    assert!(g.s.rides.is_empty());
+}
+
+#[test]
+fn whoever_comes_down_on_one_thats_going_lands_on_it() {
+    let mut g = Game::new();
+    let winch = lift(&mut g, 200, 5);
+    let id = hang(&mut g, winch, 20);
+    g.s.handle_use(0, 1, winch);
+    while !body(&g, id).2 || body(&g, id).0 > winch.y as f64 - 100.0 {
+        g.press(1, 0, 0.0, 0);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Back up it comes, to somebody who has just stepped into its shaft.
+    g.s.handle_use(0, 1, winch);
+    while body(&g, id).2 {
+        g.press(1, 0, 0.0, 0);
+    }
+    g.s.handle_use(0, 1, winch);
+    while body(&g, id).1 < 7.0 {
+        g.press(1, 0, 0.0, 0);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let over = body(&g, id).0 + 8.0;
+    g.s.teleport(0, lift::place(winch, over));
+    for _ in 0..40 {
+        g.press(1, 0, 0.0, 0);
+        if g.s.clients[0].state.ride.is_some() {
+            break;
+        }
+    }
+    assert_eq!(g.s.clients[0].state.ride.map(|s| s.ride), Some(id), "{} by {:?}", me_at(&g), body(&g, id));
+    ride(&mut g, id);
+    assert!(g.s.clients[0].state.ride.is_none() && (me_at(&g).y - body(&g, id).0 - FLOOR).abs() < 1e-6);
+}
+
+#[test]
+fn everybody_sees_whats_in_its_hold() {
+    let mut g = Game::new();
+    let winch = lift(&mut g, 60, 1);
+    let id = hang(&mut g, winch, 8);
+    let other = friend(&mut g, "b");
+    g.tick(5);
+    heard(&other);
+    g.s.rides.get_mut(&id).unwrap().hold[0] = Some(ItemStack::new(item("coal"), 7));
+    g.tick(3);
+    let lies = |news: &[ServerMsg]| news.iter().filter(|m| matches!(m, ServerMsg::Cargo { ride, cargo } if *ride == id && cargo[0].is_some_and(|s| s.count == 7) && cargo.len() == 27)).count();
+    assert_eq!(lies(&heard(&other)), 1, "told once");
+    g.tick(20);
+    assert_eq!(lies(&heard(&other)), 0);
+}
+
+#[test]
+fn its_cable_stays_in_sight_when_it_has_gone_far_down() {
+    let mut g = Game::new();
+    let winch = lift(&mut g, 1000, 5);
+    let id = hang(&mut g, winch, 64);
+    let mut news = g.press(5, 0, 0.0, 0);
+    g.s.send_lift(0, id);
+    ride_on(&mut g, id, 0);
+    while body(&g, id).2 {
+        news.extend(g.press(1, 0, 0.0, 0));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    news.extend(g.press(10, 0, 0.0, 0));
+    // Whoever stayed up there still knows of it, and where it is.
+    assert!(!news.iter().any(|m| matches!(m, ServerMsg::EntityRemove { id: i, .. } if *i == id)));
+    let last = news.iter().rev().find_map(|m| if let ServerMsg::RideMoves { moves, .. } = m { moves.iter().find(|m| m.0 == id).map(|m| m.1.pos.y) } else { None });
+    assert_eq!(last, Some(winch.y as f64 - 1004.0));
 }

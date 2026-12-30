@@ -75,10 +75,10 @@ fn a_big_battery_or_a_generator_runs_the_lift_at_its_best_and_a_small_one_says_w
         }
         let (secs, _) = ride(&mut g, id);
         // It had been under way for five of them.
-        assert!((secs + 5.0 - 34.0).abs() < 2.0, "{}: {secs}", source.def().name);
+        assert!((secs + 5.0 - 27.0).abs() < 2.0, "{}: {secs}", source.def().name);
         let had = source.rating().unwrap().capacity;
         let part = g.s.sim.power.parts[&p];
-        assert!((had - part.charge as f32 - 680.0).abs() < 60.0, "{}: {} of {had} left", source.def().name, part.charge);
+        assert!((had - part.charge as f32 - 540.0).abs() < 60.0, "{}: {} of {had} left", source.def().name, part.charge);
     }
 }
 

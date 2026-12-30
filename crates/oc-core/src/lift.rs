@@ -9,7 +9,7 @@ use crate::physics::Aabb;
 
 /// Blocks a second at full power, and how much of that it gains or loses in
 /// a second.
-pub const TOP_SPEED: f64 = 35.0;
+pub const TOP_SPEED: f64 = 50.0;
 pub const GAIN: f64 = 7.0;
 /// How far the platform reaches from its middle, in whole blocks.
 pub const REACH: i32 = 1;
@@ -58,6 +58,19 @@ pub fn step(y: f64, vel: f64, to: f64, top: f64, dt: f64) -> (f64, f64) {
 /// How far it goes on while it slows down as gently as it can.
 pub fn stops_in(vel: f64) -> f64 {
     vel * vel / (2.0 * GAIN)
+}
+
+/// The first whole block it can stop at gently, on its way to `to`. Standing
+/// between two, that's the next one along.
+pub fn halt(y: f64, vel: f64, to: i32) -> i32 {
+    let up = if vel == 0.0 { to as f64 >= y } else { vel > 0.0 };
+    if up {
+        let at = (y + stops_in(vel) - 1e-6).ceil() as i32;
+        if to as f64 >= y { at.min(to) } else { at }
+    } else {
+        let at = (y - stops_in(vel) + 1e-6).floor() as i32;
+        if to as f64 <= y { at.max(to) } else { at }
+    }
 }
 
 /// The height of the platform once it's all the way up.
@@ -194,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_thousand_blocks_take_what_was_promised() {
-        for (level, secs) in [(1.0, 34.0), (0.5, 60.0), (0.4, 74.0), (0.1, 286.0)] {
+        for (level, secs) in [(1.0, 27.0), (0.5, 43.5), (0.4, 53.0), (0.1, 200.5)] {
             for (from, to) in [(1000.0, 0.0), (0.0, 1000.0)] {
                 let took = ride(from, to, |_| TOP_SPEED * level);
                 assert!((took - secs).abs() < 1.0, "at {level}: {took}");
@@ -216,15 +229,16 @@ mod tests {
 
     #[test]
     fn it_turns_round_smoothly_and_stops_dead_only_when_it_must() {
-        let (mut y, mut vel) = (500.0, -35.0);
+        let (mut y, mut vel) = (700.0, -TOP_SPEED);
         let mut lowest = y;
         while vel < 0.0 {
-            let (y2, vel2) = step(y, vel, 900.0, 35.0, DT);
-            assert!((vel2 - vel - GAIN * DT).abs() < 1e-9);
+            let (y2, vel2) = step(y, vel, 1100.0, TOP_SPEED, DT);
+            // As hard as it can all the way, but for the last bit.
+            assert!((vel2 - vel - GAIN * DT).abs() < 1e-9 || vel2 >= 0.0 && vel2 - vel <= GAIN * DT);
             (y, vel) = (y2, vel2);
             lowest = y.min(lowest);
         }
-        assert!((500.0 - lowest - stops_in(35.0)).abs() < 2.0, "it stopped after {}", 500.0 - lowest);
+        assert!((700.0 - lowest - stops_in(TOP_SPEED)).abs() < 2.0, "it stopped after {}", 700.0 - lowest);
         // Something 10 blocks ahead that wasn't there before.
         let (mut y, mut vel) = (100.0, -35.0);
         for _ in 0..20 {

@@ -260,11 +260,11 @@ impl Server {
     /// Takes a ride nobody is in apart: it can be put down again, and what
     /// was in it lies there.
     pub(crate) fn strike_ride(&mut self, ci: usize, id: EntityId) {
-        if !self.beside_ride(ci, id) || self.aloft.contains_key(&id) || self.rides[&id].seats.iter().any(Option::is_some) {
+        if !self.beside_ride(ci, id) || self.aloft.contains_key(&id) || self.rides[&id].kind != RideKind::Lift && self.rides[&id].seats.iter().any(Option::is_some) {
             return;
         }
-        if self.rides[&id].kind == RideKind::Lift && self.lift_in_use(&self.rides[&id]) {
-            self.tell(ci, "Someone is still on it");
+        if self.rides[&id].kind == RideKind::Lift && let Some(why) = self.lift_in_use(ci, &self.rides[&id]) {
+            self.tell(ci, why);
             return;
         }
         self.show_swing(ci);
@@ -344,6 +344,10 @@ impl Server {
             return;
         }
         let Some(id) = self.unseat(ci) else { return };
+        let name = self.clients[ci].name.clone();
+        if let Some(r) = self.rides.get_mut(&id).filter(|r| r.kind == RideKind::Lift) {
+            r.trip.left.push(name);
+        }
         let (from, vel, landed) = match self.rides.get(&id) {
             Some(r) => (self.clients[ci].state.pos, r.body.vel, r.landed()),
             None => (self.clients[ci].state.pos, DVec3::ZERO, false),
@@ -529,13 +533,25 @@ impl Server {
             let now = r.bag();
             r.changed |= std::mem::replace(&mut r.bagged, now) != now;
         }
+        let mut restowed = Vec::new();
+        for (&id, r) in self.rides.iter_mut().filter(|(_, r)| r.kind == RideKind::Lift) {
+            if r.trip.shown != r.hold {
+                r.trip.shown.clone_from(&r.hold);
+                restowed.push(id);
+            }
+        }
         for c in &mut self.clients {
             let mut moves = Vec::new();
             for (&id, r) in &self.rides {
                 let on = self.aloft.get(&id).copied().unwrap_or(id);
                 let at = self.rides.get(&on).map_or(r.body.pos, |o| o.body.pos);
                 let aboard = c.state.ride.is_some_and(|s| s.ride == id || s.ride == on);
-                let visible = aboard || c.sent.contains(&ChunkPos::from_block(at.floor().as_ivec3()));
+                let mut visible = aboard || c.sent.contains(&ChunkPos::from_block(at.floor().as_ivec3()));
+                if let Some(l) = r.lift().filter(|_| !visible) {
+                    // Its cable may be in sight, all the way up to the winch.
+                    let p = ChunkPos::from_block(l.winch);
+                    visible = ((at.y as i32) >> 5..=p.0.y).any(|y| c.sent.contains(&ChunkPos::new(p.0.x, y, p.0.z)));
+                }
                 let known = c.known_entities.contains(&id);
                 if visible && (!known || r.changed) {
                     c.known_entities.insert(id);
@@ -543,6 +559,9 @@ impl Server {
                     if r.kind == RideKind::Lift {
                         c.send(ServerMsg::Loads { ride: id, loads: r.trip.loads.clone().unwrap_or_default() });
                     }
+                }
+                if visible && r.kind == RideKind::Lift && (!known || restowed.contains(&id)) {
+                    c.send(ServerMsg::Cargo { ride: id, cargo: r.hold.clone() });
                 }
                 if visible && (r.going || r.pose() != r.sent) {
                     moves.push((id, r.pose()));

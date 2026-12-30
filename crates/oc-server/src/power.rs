@@ -374,8 +374,7 @@ impl Power {
     /// Somewhere in a box that a wire runs through, for what isn't a block to
     /// draw from.
     pub fn wire_in(&self, lo: IVec3, hi: IVec3) -> Option<IVec3> {
-        let cells = (lo.y..=hi.y).flat_map(|y| (lo.z..=hi.z).flat_map(move |z| (lo.x..=hi.x).map(move |x| IVec3::new(x, y, z))));
-        cells.into_iter().find(|p| (0..BODY).any(|f| self.of.contains_key(&(*p, f))))
+        oc_core::ride::cells(lo, hi).find(|p| (0..BODY).any(|f| self.of.contains_key(&(*p, f))))
     }
 
     /// Something starts drawing power, or stops.
@@ -384,6 +383,11 @@ impl Power {
             self.stirred |= busy && !part.busy;
             part.busy = busy;
         }
+    }
+
+    /// Whether anything else is on the grid of the machine at `p`.
+    pub fn is_wired(&self, p: IVec3) -> bool {
+        self.grid_at(p).is_some_and(|g| g.nodes.iter().any(|n| n.0 != p))
     }
 
     /// How well something runs that's wired up at `p`, 0..=1.

@@ -10,14 +10,15 @@ use oc_core::ride::BALLOON_CLIMB;
 use oc_core::power::{self, watts};
 use oc_core::skiff;
 use oc_core::world::{BlockAccess, VoxelWorld};
-use oc_core::{RideKind, Seat, blocks};
+use oc_core::ride::cells;
+use oc_core::{RideKind, Seat, Slot, blocks, lift, wire};
 use oc_protocol::{EntityId, LiftHeld, RidePose, RideReport};
 use rustc_hash::FxHashMap;
 
 use crate::creatures::enters;
 use crate::body::{Lines, SHOULDERS, hang, push_parachute};
 use crate::card::{Bit, Card, metres, text};
-use crate::fx::{FLAME_HALF, ItemArt, Particles, light_at};
+use crate::fx::{FLAME_HALF, ItemArt, Particles, light_at, push_item};
 use crate::gui;
 use crate::render::ui::icon;
 use crate::render::{BOX_EMISSIVE, BOX_ITEM, BOX_PART, BoxInstance, Caster, MAX_OCCLUDERS, ModelBatch};
@@ -87,6 +88,8 @@ pub struct Rides {
     clock: Clock,
     /// What lifts on their way have on them, and where.
     loads: FxHashMap<EntityId, Vec<(EntityId, DVec3)>>,
+    /// What's in the holds of lifts.
+    cargo: FxHashMap<EntityId, Vec<Slot>>,
     /// How the one you're in is doing.
     pub report: Option<RideReport>,
 }
@@ -95,6 +98,16 @@ impl Ride {
     /// Whether it's a cannon that hangs upside down.
     fn hangs(&self) -> bool {
         self.kind.is_cannon() && self.now.pitch < 0.0
+    }
+
+    /// Where the wire ends that an electric cannon fills from.
+    fn wire(&self, world: &impl BlockAccess) -> Option<DVec3> {
+        let (lo, hi) = self.kind.wired_from(self.now.pos, self.hangs());
+        cells(lo, hi).find_map(|p| {
+            let mask = wire::faces(world.block(p)?);
+            let face = (0..6).find(|f| mask & 1 << f != 0)?;
+            Some(p.as_dvec3() + 0.5 + oc_core::FACE_DIRS[face].as_dvec3() * (0.5 - 1.0 / 32.0))
+        })
     }
 
     /// Where its flame is while it's lit. A bag's is no flame.
@@ -172,6 +185,11 @@ impl Rides {
     pub fn remove(&mut self, id: EntityId) {
         self.all.remove(&id);
         self.loads.remove(&id);
+        self.cargo.remove(&id);
+    }
+
+    pub fn stow(&mut self, id: EntityId, cargo: Vec<Slot>) {
+        self.cargo.insert(id, cargo);
     }
 
     pub fn load(&mut self, id: EntityId, loads: Vec<(EntityId, DVec3)>) {
@@ -279,7 +297,8 @@ impl Rides {
     pub fn aimed_at(&self, from: DVec3, dir: DVec3, reach: f64, mine: Option<EntityId>) -> Option<(EntityId, f64)> {
         self.all
             .iter()
-            .filter(|(id, r)| Some(**id) != mine && r.kind != RideKind::Shot)
+            // Whoever rides a lift can still use the platform.
+            .filter(|(id, r)| (Some(**id) != mine || r.kind == RideKind::Lift) && r.kind != RideKind::Shot)
             .filter_map(|(id, r)| Some((*id, r.kind.target(r.now.pos).filter_map(|b| enters(from, dir, b.min, b.max)).min_by(f64::total_cmp)?)))
             .filter(|(_, d)| *d <= reach)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -387,10 +406,10 @@ impl Rides {
     /// Where fires burn is added to `flames`.
     /// `mine` is the cannon you look over, if you do.
     pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3, mine: Option<EntityId>, time: f32, flames: &mut Vec<DVec3>) {
-        let mut near: Vec<(f64, &Ride)> = self.all.values().map(|r| (r.now.pos.distance_squared(eye), r)).collect();
+        let mut near: Vec<(f64, EntityId, &Ride)> = self.all.iter().map(|(id, r)| (r.now.pos.distance_squared(eye), *id, r)).collect();
         let mine = mine.and_then(|id| self.all.get(&id));
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (d2, r) in near {
+        for (d2, id, r) in near {
             let light = light_at(world, r.now.pos + DVec3::Y * if r.hangs() { 0.7 } else { 1.6 });
             let frame = Affine3A::from_rotation_translation(Quat::from_rotation_y(r.now.yaw), (r.now.pos - eye).as_vec3());
             // Where its shadow comes from.
@@ -404,6 +423,9 @@ impl Rides {
                         push_perch(out, art, frame, light);
                     }
                     push_cannon(out, art, frame, r.now.pitch, (r.kind == RideKind::ElectricCannon).then_some(r.lit), light);
+                    if let Some(from) = (r.kind == RideKind::ElectricCannon).then(|| r.wire(world)).flatten() {
+                        push_plug(out, art, (from - eye).as_vec3(), (r.now.pos.with_y(from.y) - eye).as_vec3(), light);
+                    }
                     &[(0.6, Vec3::new(0.5, 0.55, 0.45))]
                 }
                 RideKind::Bag => {
@@ -416,8 +438,22 @@ impl Rides {
                 }
                 RideKind::Lift => {
                     push_platform(out, art, frame, light);
+                    for (i, s) in self.cargo.get(&id).into_iter().flatten().enumerate().filter(|_| d2 < CARGO * CARGO) {
+                        if let Some(s) = s {
+                            let (at, turn) = stowed(i);
+                            push_item(out, art, s, r.now.pos + at, turn, 0.8, light, eye);
+                        }
+                    }
+                    // In pieces, each in its own light: it may be long.
                     let up = r.winch.map_or(0.0, |w| (w as f64 - r.now.pos.y) as f32);
-                    push_line(out, frame, Vec3::Y * YOKE, Vec3::Y * up.max(YOKE), 0.07, art.extra("gunmetal") as u32, light);
+                    let mut y = YOKE;
+                    while y < up {
+                        let near = (r.now.pos.y + y as f64 - eye.y).abs() < 64.0;
+                        let end = (y + if near { 2.0 } else { 16.0 }).min(up);
+                        let light = light_at(world, r.now.pos + DVec3::Y * (y + end) as f64 * 0.5);
+                        push_line(out, frame, Vec3::Y * y, Vec3::Y * end, 0.07, art.extra("gunmetal") as u32, light);
+                        y = end;
+                    }
                     &[(0.125, Vec3::new(1.5, 0.125, 1.5))]
                 }
                 RideKind::Skiff => {
@@ -451,7 +487,7 @@ const FIRE: f64 = 2.56;
 /// `corner` is where in the texture its lowest corner is, in pixels.
 pub fn push_part(out: &mut ModelBatch, frame: Affine3A, center: Vec3, half: Vec3, layer: u32, corner: [u32; 3], light: u32) {
     let axes = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].map(|a| frame.transform_vector3(a));
-    let px = (half * 32.0).max(Vec3::ONE).round();
+    let px = (half * 32.0).clamp(Vec3::ONE, Vec3::splat(63.0)).round();
     let six = |x: u32, y: u32, z: u32| x & 63 | (y & 63) << 6 | (z & 63) << 12;
     let tex = [BOX_PART, layer | layer << 10 | layer << 20, six(px.x as u32, px.y as u32, px.z as u32), six(corner[0], corner[1], corner[2])];
     out.boxes.push(BoxInstance::new(frame.transform_point3(center), axes, light, tex));
@@ -536,6 +572,21 @@ fn push_perch(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) 
         part([side, (top + floor) / 2.0, 1.3], [0.03, (top - floor) / 2.0, 0.03], steel);
     }
     part([0.0, floor - 0.03, 1.3], [0.58, 0.03, 0.3], wood);
+}
+
+/// Wire from where it ends to the foot of something in the middle at `to`, and
+/// the plug it has there.
+fn push_plug(out: &mut ModelBatch, art: &ItemArt, from: Vec3, to: Vec3, light: u32) {
+    let way = (to - from).with_y(0.0);
+    // Right under it, there's nothing to see.
+    let bare = way.length() - 0.62;
+    if bare <= 0.0 {
+        return;
+    }
+    let end = from + way.normalize() * bare;
+    push_line(out, Affine3A::IDENTITY, from, end, 0.125, art.faces(blocks::WIRE)[2] as u32, light);
+    let turn = Affine3A::from_rotation_translation(Quat::from_rotation_y(way.x.atan2(way.z)), end);
+    push_part(out, turn, Vec3::ZERO, Vec3::new(0.1875, 0.1, 0.125), art.extra("gunmetal") as u32, [0; 3], light);
 }
 
 pub fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32, coils: Option<bool>, light: u32) {
@@ -657,6 +708,20 @@ pub fn push_skiff(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u
         part([side * 0.28, 1.22, -0.72], [0.09, 0.04, 0.04], wood, light);
     }
     part([0.0, 1.27, -0.72], [0.06, 0.02, 0.05], if runs { glow } else { dark }, if runs { lit } else { light });
+}
+
+/// How far off a lift's cargo is still drawn.
+const CARGO: f64 = 64.0;
+
+/// Where a stack in a lift's hold lies, from the middle of the platform, and
+/// how it's turned: they go round along the edge, so there's room to stand.
+fn stowed(slot: usize) -> (DVec3, f32) {
+    const SIDE: usize = 7;
+    const EDGE: f64 = 1.26;
+    let (side, n) = (slot / SIDE % 4, slot % SIDE);
+    let turn = side as f64 * -std::f64::consts::FRAC_PI_2;
+    let along = DVec3::new(n as f64 * EDGE * 2.0 / SIDE as f64 - EDGE, lift::FLOOR, -EDGE);
+    (glam::DQuat::from_rotation_y(turn) * along, turn as f32)
 }
 
 /// Where a lift's four cords come together.

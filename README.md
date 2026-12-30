@@ -72,7 +72,7 @@ Useful flags (`--help` for all):
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
 | At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold C or right click to zoom in, hold sneak to look round without turning it, = and - zoom the map in and out, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
 | B | looking at a cannon with a cargo bag in it: fires the bag from where you stand, and stops it again |
-| On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
+| On a lift | use the platform to send it down, stop it, send it up and stop it again; sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
 | On a skiff | WASD flies it, Space goes up, sneak goes down and lands, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
@@ -321,11 +321,13 @@ What is in the game today:
   16 blocks to a piece, up to 80 pieces). Use the platform on the winch, then
   the cable. It needs a clear shaft of 3 by 3 blocks, and a landing at the
   bottom if it's to stop before the ground. It carries whoever and whatever
-  stands on it: people, animals, bags, even a cannon. Use the platform, the
-  winch or the landing to send it off or call it. At full power it does 35
-  blocks a second, 1,000 blocks in 34 seconds; at half power that takes a
-  minute. With no power it hangs where it is, and never drops. If something is
-  in its shaft it won't leave, and marks it in red.
+  stands on it: people, animals, bags, even a cannon. What's in its hold lies
+  along its edge. Use the platform to send it down, stop it, send it up, and
+  stop it again. Use the winch to call it up and the landing to call it down.
+  At full power it does 50 blocks a second, 1,000 blocks in 27 seconds; at
+  half power that takes 44. With no power it stays where it is, as a floor to
+  stand on, and never drops. If something is in its shaft it won't leave, and
+  marks it in red.
 - **The hover skiff** (hardwood, floatstone, steel, a generator and two small
   batteries) carries two. It keeps a little over a block above land and water,
   follows the ground, and flies level off an edge, at up to 16 blocks a

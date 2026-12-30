@@ -15,10 +15,10 @@ use oc_core::entity::Animal;
 use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
 use oc_core::power::Reading;
-use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
+use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, Slot, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -172,6 +172,8 @@ pub enum ServerMsg {
     /// What a lift has on it besides people, and where from its middle. None
     /// of that moves by itself till the lift is there.
     Loads { ride: EntityId, loads: Vec<(EntityId, DVec3)> },
+    /// What's in the hold of a lift, which lies on it for all to see.
+    Cargo { ride: EntityId, cargo: Vec<Slot> },
     /// What keeps the lift you wanted from running.
     InTheWay(IVec3),
     /// How the ride you're in is doing.
@@ -667,6 +669,7 @@ mod tests {
             ServerMsg::Riding(RideReport::Skiff { has: 640.5, draws: 400.0, down: false, over: true, dock: Some(IVec3::new(4, 1001, -9)), level: None }),
             ServerMsg::Riding(RideReport::Lift { to: -40, level: 0.5, held: Some(LiftHeld::NoPower) }),
             ServerMsg::Loads { ride: 5, loads: vec![(9, DVec3::Y)] },
+            ServerMsg::Cargo { ride: 5, cargo: vec![Some(stack), None] },
             ServerMsg::InTheWay(IVec3::NEG_ONE),
             ServerMsg::Bang { pos: DVec3::ONE, along: Vec3::Y, electric: true },
             ServerMsg::Beacons(vec![Survey { beacon: IVec3::ONE, corner: IVec2::ZERO, tops: vec![(1000, BlockId(3)), (NOTHING, BlockId(0))] }]),
