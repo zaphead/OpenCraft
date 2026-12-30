@@ -370,7 +370,8 @@ What is in the game today:
   by the same amount. Point at any part of it to read how it's doing. A small
   battery (600 Wh, 200 W) takes what's left over and gives it back, and a big
   one (resin, steel, emberstone and small batteries) holds 6 kWh and gives
-  1 kW, enough to run a lift at full speed. A grid
+  1 kW, enough to run a lift at full speed. Batteries that touch are joined,
+  over and under each other too, so a stack needs one wire. A grid
   stands still, batteries and all, while nobody is within 64 blocks of it and
   no lift on it is under way.
 - **What runs on it**: lamps (10 W), automatic doors (10 W while they move),

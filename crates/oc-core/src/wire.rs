@@ -5,7 +5,7 @@
 //! next door, round corners both ways, and into any machine it touches.
 //! Lamps, switches and the like sit on a face too, and carry the current
 //! through them as wire does, so they can go anywhere along a line. Solar
-//! panels side by side need no wire between them.
+//! panels side by side need no wire between them, nor do batteries that touch.
 
 use glam::IVec3;
 
@@ -104,6 +104,13 @@ pub fn joined(at: impl Fn(IVec3) -> BlockId, face: u8, mut found: impl FnMut(Nod
     // The rails under one panel run on into the next.
     if at(IVec3::ZERO) == SOLAR_PANEL {
         for d in FACE_DIRS.into_iter().filter(|d| d.y == 0 && at(*d) == SOLAR_PANEL) {
+            found((d, BODY));
+        }
+    }
+    // Batteries touch at their cases, over and under each other too.
+    let battery = |d| matches!(at(d).family(), SMALL_BATTERY | BIG_BATTERY);
+    if battery(IVec3::ZERO) {
+        for d in FACE_DIRS.into_iter().filter(|d| battery(*d)) {
             found((d, BODY));
         }
     }
@@ -234,7 +241,7 @@ mod tests {
     #[test]
     fn joining_goes_both_ways() {
         // Everything there is, in every way round, beside everything else.
-        let kinds: Vec<BlockId> = (1..64u8).step_by(5).map(BlockId::wire).chain((0..6).map(|f| ELECTRIC_LAMP.with_variant(f))).chain([GENERATOR, PUMP, SMALL_BATTERY, SOLAR_PANEL, STONE]).collect();
+        let kinds: Vec<BlockId> = (1..64u8).step_by(5).map(BlockId::wire).chain((0..6).map(|f| ELECTRIC_LAMP.with_variant(f))).chain([GENERATOR, PUMP, SMALL_BATTERY, BIG_BATTERY, SOLAR_PANEL, STONE]).collect();
         for x in -1..=1 {
             for y in -1..=1 {
                 for z in -1..=1 {
@@ -282,6 +289,20 @@ mod tests {
         }
         m.insert(IVec3::NEG_X, SMALL_BATTERY);
         assert_eq!(reach(&m, (IVec3::ZERO, BODY)).len(), 4);
+    }
+
+    #[test]
+    fn batteries_that_touch_are_joined_every_way() {
+        // Both sizes, whichever way round they are.
+        for d in FACE_DIRS {
+            for (a, b) in [(SMALL_BATTERY, SMALL_BATTERY), (SMALL_BATTERY, BIG_BATTERY.with_variant(2)), (BIG_BATTERY, BIG_BATTERY)] {
+                let m = Map::from_iter([(IVec3::ZERO, a), (d, b)]);
+                assert_eq!(reach(&m, (IVec3::ZERO, BODY)).len(), 2, "{} to {} at {d}", a.def().name, b.def().name);
+            }
+        }
+        // Not corner to corner, nor to other machines.
+        let m = Map::from_iter([(IVec3::ZERO, SMALL_BATTERY), (IVec3::new(1, 1, 0), SMALL_BATTERY), (IVec3::NEG_X, SOLAR_PANEL), (IVec3::Z, GENERATOR)]);
+        assert_eq!(reach(&m, (IVec3::ZERO, BODY)).len(), 1);
     }
 
     #[test]

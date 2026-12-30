@@ -139,6 +139,25 @@ fn panels_in_a_row_need_one_wire_between_them() {
 }
 
 #[test]
+fn a_stack_of_batteries_works_as_one() {
+    let (mut g, c) = game();
+    // Two high and two wide, with one wire to one of them.
+    let stack = [at(0, 0, 0), at(0, 1, 0), at(0, 0, 1), at(0, 1, 1)].map(|d| c + d);
+    g.build(stack.map(|p| (p, SMALL_BATTERY)));
+    g.build([(c + at(1, 0, 0), wire()), (c + at(2, 0, 0), SOLAR_PANEL)]);
+    g.s.meta.time_ticks = 24_000 * 3 + NOON;
+    g.s.sim.sky.clear(0);
+    g.tick(41);
+    let now = |g: &Game| g.s.reading(stack[3]).unwrap().grid.unwrap();
+    assert_eq!(now(&g).capacity, 4.0 * 600.0);
+    assert!(now(&g).charging > 399.0, "all of the sun goes in, more than one could take: {}", now(&g).charging);
+    // Taken apart, the far ones are on their own.
+    g.build([(stack[1], AIR), (stack[2], AIR)]);
+    g.tick(2);
+    assert_eq!(g.s.reading(stack[0]).unwrap().grid.unwrap().capacity, 600.0);
+}
+
+#[test]
 fn panels_follow_the_sun_and_the_weather() {
     let (mut g, c) = game();
     let p = c + at(2, 0, 0);
