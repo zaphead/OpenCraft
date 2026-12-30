@@ -94,7 +94,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("wire", "", "Carries electricity. Lay it on any face of a block, or hang it between insulators."),
     ("insulator", "", "Holds up hung wire. Use wire on one, then on another within 32 blocks. Goes on fences too."),
     ("generator", "", "Put it at the end of an axle of logs, with a water wheel or windmill at the other, and wire it up."),
-    ("solar_panel", "", "Put it under the open sky, and run a wire up to its foot. Rain leaves a quarter."),
+    ("solar_panel", "", "Put it under the open sky, and run a wire to its foot. Panels side by side are joined. Rain leaves a quarter."),
     ("emberstone_generator", "", "Use emberstone on it. It burns only for what the grid still needs, and never for batteries."),
     ("small_battery", "", "Takes up power that's left over, and gives it back when there's too little."),
     ("big_battery", "", "Ten small ones in one, and quick enough for a lift at full speed."),

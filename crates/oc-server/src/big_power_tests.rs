@@ -122,6 +122,23 @@ fn a_generator_burns_only_for_what_is_wanted_and_never_for_a_battery() {
 }
 
 #[test]
+fn panels_in_a_row_need_one_wire_between_them() {
+    let (mut g, c) = game();
+    let row = [2, 3, 4, 5].map(|x| c + at(x, 0, 0));
+    g.build([(c, SMALL_BATTERY), (c + at(1, 0, 0), wire())]);
+    g.build(row.map(|p| (p, SOLAR_PANEL)));
+    g.s.meta.time_ticks = 24_000 * 3 + NOON;
+    g.s.sim.sky.clear(0);
+    g.tick(41);
+    let supply = |g: &Game| g.s.reading(c).unwrap().grid.unwrap().supply;
+    assert!(supply(&g) > 4.0 * 399.0, "{}", supply(&g));
+    // With a gap, only those on this side of it count.
+    g.build([(row[2], AIR)]);
+    g.tick(41);
+    assert!((798.0..=800.0).contains(&supply(&g)), "{}", supply(&g));
+}
+
+#[test]
 fn panels_follow_the_sun_and_the_weather() {
     let (mut g, c) = game();
     let p = c + at(2, 0, 0);

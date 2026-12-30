@@ -360,7 +360,8 @@ What is in the game today:
   rising air and 300 W in a storm. Its sails need 4 clear blocks all round and
   open sky, and mills closer than 9 blocks share their wind. A **solar panel**
   (glass and sky quartz) makes up to 400 W at noon, a quarter of that in heavy
-  rain, about 3 kWh on a fair day. An **emberstone generator** (steel and
+  rain, about 3 kWh on a fair day. Panels side by side are joined, so one wire
+  does for all of them. An **emberstone generator** (steel and
   emberstone) makes up to 3 kW. It burns only for what the others leave
   wanting, never to fill a battery, and gets 5 kWh out of a piece. Use
   emberstone on it to fill it.

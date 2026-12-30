@@ -4,7 +4,8 @@
 //! Wire lies on the faces of blocks. It runs on into wire on the same face
 //! next door, round corners both ways, and into any machine it touches.
 //! Lamps, switches and the like sit on a face too, and carry the current
-//! through them as wire does, so they can go anywhere along a line.
+//! through them as wire does, so they can go anywhere along a line. Solar
+//! panels side by side need no wire between them.
 
 use glam::IVec3;
 
@@ -98,6 +99,12 @@ pub fn joined(at: impl Fn(IVec3) -> BlockId, face: u8, mut found: impl FnMut(Nod
         let mask = faces(at(*d));
         for f in (0..6).filter(|f| mask & 1 << f != 0 && *f as usize != e) {
             found((*d, f));
+        }
+    }
+    // The rails under one panel run on into the next.
+    if at(IVec3::ZERO) == SOLAR_PANEL {
+        for d in FACE_DIRS.into_iter().filter(|d| d.y == 0 && at(*d) == SOLAR_PANEL) {
+            found((d, BODY));
         }
     }
     // Both halves of a door.
@@ -227,7 +234,7 @@ mod tests {
     #[test]
     fn joining_goes_both_ways() {
         // Everything there is, in every way round, beside everything else.
-        let kinds: Vec<BlockId> = (1..64u8).step_by(5).map(BlockId::wire).chain((0..6).map(|f| ELECTRIC_LAMP.with_variant(f))).chain([GENERATOR, PUMP, SMALL_BATTERY, STONE]).collect();
+        let kinds: Vec<BlockId> = (1..64u8).step_by(5).map(BlockId::wire).chain((0..6).map(|f| ELECTRIC_LAMP.with_variant(f))).chain([GENERATOR, PUMP, SMALL_BATTERY, SOLAR_PANEL, STONE]).collect();
         for x in -1..=1 {
             for y in -1..=1 {
                 for z in -1..=1 {
@@ -264,6 +271,17 @@ mod tests {
         // Machines side by side need a wire.
         m.insert(IVec3::NEG_X, SMALL_BATTERY);
         assert!(!reach(&m, (IVec3::ZERO, BODY)).contains(&(IVec3::NEG_X, BODY)));
+    }
+
+    #[test]
+    fn solar_panels_side_by_side_are_joined() {
+        let mut m = Map::from_iter([(0, 0), (1, 0), (2, 0), (2, 1)].map(|(x, z)| (IVec3::new(x, 0, z), SOLAR_PANEL)));
+        // Not corner to corner, nor over one another, nor to anything else.
+        for p in [IVec3::new(-1, 0, -1), IVec3::new(0, 1, 0)] {
+            m.insert(p, SOLAR_PANEL);
+        }
+        m.insert(IVec3::NEG_X, SMALL_BATTERY);
+        assert_eq!(reach(&m, (IVec3::ZERO, BODY)).len(), 4);
     }
 
     #[test]
