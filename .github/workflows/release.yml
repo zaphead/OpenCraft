@@ -17,6 +17,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # The first two numbers are those in Cargo.toml.
+  VERSION: 0.2.${{ github.run_number }}
 
 jobs:
   test:
@@ -41,7 +43,7 @@ jobs:
           key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
       # Compiled before any secret is in reach.
-      - run: MACOSX_DEPLOYMENT_TARGET=13.0 OPENCRAFT_VERSION="0.1.$GITHUB_RUN_NUMBER" cargo build --release --locked -p oc-client -p oc-update
+      - run: MACOSX_DEPLOYMENT_TARGET=13.0 OPENCRAFT_VERSION="$VERSION" cargo build --release --locked -p oc-client -p oc-update
 
       - name: Load the certificate
         env:
@@ -57,7 +59,7 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
         run: |
           last="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
-          git log --no-merges --format=%s -n 8 ${last:+"$last..HEAD"} | scripts/package-macos.sh "0.1.$GITHUB_RUN_NUMBER"
+          git log --no-merges --format=%s -n 8 ${last:+"$last..HEAD"} | scripts/package-macos.sh "$VERSION"
 
       - name: Forget the certificate
         if: always()
@@ -93,7 +95,7 @@ jobs:
 
       # Compiled before any secret is in reach.
       - shell: bash
-        run: RUSTFLAGS="-C target-feature=+crt-static" OPENCRAFT_VERSION="0.1.$GITHUB_RUN_NUMBER" cargo build --release --locked -p oc-client -p oc-update
+        run: RUSTFLAGS="-C target-feature=+crt-static" OPENCRAFT_VERSION="$VERSION" cargo build --release --locked -p oc-client -p oc-update
 
       - name: Package
         shell: bash
@@ -101,7 +103,7 @@ jobs:
           UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
         run: |
           last="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
-          git log --no-merges --format=%s -n 8 ${last:+"$last..HEAD"} | scripts/package-windows.sh "0.1.$GITHUB_RUN_NUMBER"
+          git log --no-merges --format=%s -n 8 ${last:+"$last..HEAD"} | scripts/package-windows.sh "$VERSION"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -128,7 +130,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag="v0.1.$GITHUB_RUN_NUMBER"
+          tag="v$VERSION"
           {
             jq -r '.notes[] | "- " + .' dist/latest.json
             echo
@@ -139,5 +141,5 @@ jobs:
             echo "The game updates itself from then on."
           } > notes.md
           # Seen by nobody until everything is up.
-          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "OpenCraft 0.1.$GITHUB_RUN_NUMBER" --notes-file notes.md dist/*
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "OpenCraft $VERSION" --notes-file notes.md dist/*
           gh release edit "$tag" --draft=false --latest

@@ -1,9 +1,12 @@
 # Releases and updates
 
 Every push to `main` runs `.github/workflows/release.yml`: it runs all the
-tests, builds the game, and publishes `v0.1.<run number>` on GitHub. If a test
+tests, builds the game, and publishes `v0.2.<run number>` on GitHub. If a test
 fails, nothing is published. If several pushes come in while one is being
 built, only the latest of them is built next.
+
+To go on to 0.3, change `version` in `Cargo.toml` and `VERSION` in
+`release.yml`.
 
 The newest DMG is always at
 <https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg>.
@@ -26,7 +29,7 @@ commits since the last one.
 To make them on your own Mac, in `target/dist`:
 
 ```bash
-echo "What changed" | scripts/package-macos.sh 0.1.7
+echo "What changed" | scripts/package-macos.sh 0.2.7
 ```
 
 On Windows, `scripts/package-windows.sh` does the same from Git Bash.

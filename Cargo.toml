@@ -4,7 +4,7 @@ members = ["crates/oc-core", "crates/oc-worldgen", "crates/oc-protocol", "crates
 default-members = ["crates/oc-client"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "UNLICENSED"
 rust-version = "1.90"

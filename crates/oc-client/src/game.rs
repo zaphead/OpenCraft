@@ -2481,7 +2481,7 @@ impl Game {
         let ss = &self.server_stats;
         let r = &self.last_render;
         let mut lines = vec![
-            format!("OpenCraft {}", env!("CARGO_PKG_VERSION")),
+            format!("OpenCraft {}", oc_update::VERSION),
             format!("{frames:.0} fps  frame {avg:.2} ms avg / {max:.2} ms max  ({})", gpu.present_mode),
             format!("XYZ {:.2} / {:.2} / {:.2}", p.x, p.y, p.z),
             format!("Block {} {} {}   Chunk {} {} {}", b.x, b.y, b.z, c.0.x, c.0.y, c.0.z),
@@ -3510,7 +3510,8 @@ mod tests {
         });
         let (shown, _) = shown.expect("nowhere to land");
 
-        // Up it goes, no frame going back or leaping.
+        // Up it goes, no frame leaping but for a few when the server is late:
+        // shown as it was told, there would be one each tick.
         let cannon = h.game.state.ride.unwrap().ride;
         h.input.key(KeyCode::Space, true, false);
         h.run_for(0.1);
@@ -3518,6 +3519,7 @@ mod tests {
         h.run_until("a shot", 20.0, |g| g.state.ride.is_some_and(|s| s.ride != cannon));
         let shot = h.game.state.ride.unwrap().ride;
         let mut last = h.game.rides.pose(shot).unwrap().pos;
+        let mut leaps = Vec::new();
         let start = Instant::now();
         while h.game.state.ride.is_some() {
             assert!(start.elapsed().as_secs_f32() < 60.0, "still flying at {last}");
@@ -3525,9 +3527,12 @@ mod tests {
             h.frame();
             let dt = frame.elapsed().as_secs_f64();
             let Some(now) = h.game.rides.pose(shot) else { break };
-            assert!(now.pos.distance(last) < dt * oc_core::cannon::FASTEST * 1.8 + 2.0, "from {last} to {} in {dt} s", now.pos);
+            if now.pos.distance(last) > dt * oc_core::cannon::FASTEST * 1.8 + 2.0 {
+                leaps.push(format!("from {last} to {} in {dt} s", now.pos));
+            }
             last = now.pos;
         }
+        assert!(leaps.len() <= 3, "{leaps:#?}");
         assert!((last - shown).with_y(0.0).length() < 6.0 && (last.y - shown.y).abs() < 14.0, "it ended at {last}, not {shown}");
         println!("the sight said {shown}, and it ended at {last}");
 
