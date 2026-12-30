@@ -1899,8 +1899,9 @@ impl Game {
         let pick = input.action_pressed(st, Action::PickBlock);
         let fire = input.action_pressed(st, Action::FireBag);
         let sneaking = input.action_held(st, Action::Sneak);
+        let runs = self.inv.held_tool().is_some_and(|t| t.kind.is_charged());
         if attack && !self.state.is_spectator() {
-            self.anim.swing();
+            self.anim.strike(runs);
         }
         if let Some(id) = self.beast {
             self.stop_digging();
@@ -1973,12 +1974,14 @@ impl Game {
                         self.conn.send(ClientMsg::StartDig { pos: hit.block });
                     }
                     let need = item::break_time(hit.id, self.inv.held_tool()).unwrap_or(f32::INFINITY);
-                    self.anim.swing();
+                    self.anim.strike(runs);
                     let dig = self.dig.as_mut().unwrap();
                     dig.progress += dt / need.max(1e-3);
                     self.chip_timer -= dt;
-                    if self.chip_timer <= 0.0 {
-                        self.chip_timer = 0.16;
+                    // Chips fly when the arm comes down, or all the time from a drill.
+                    let bites = if runs { self.chip_timer <= 0.0 } else { self.anim.struck };
+                    if bites {
+                        self.chip_timer = 0.07;
                         self.particles.chips(hit.block, hit.normal, hit.id, &self.art);
                     }
                     if self.dig.is_some_and(|d| d.progress >= 1.0) {

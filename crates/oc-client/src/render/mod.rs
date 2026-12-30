@@ -704,6 +704,8 @@ impl Renderer {
         let font_view = font_tex.create_view(&Default::default());
         let ui_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ui sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
@@ -1498,7 +1500,12 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ui"),
                 color_attachments: &[color(&view, wgpu::LoadOp::Load)],
-                depth_stencil_attachment: None,
+                // Only solid icons need it, and only among their own parts.
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth.view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
                 timestamp_writes: rts(q_ui, true, true),
                 occlusion_query_set: None,
                 multiview_mask: None,

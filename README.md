@@ -375,7 +375,8 @@ What is in the game today:
   over and under each other too, so a stack needs one wire. A grid
   stands still, batteries and all, while nobody is within 64 blocks of it and
   no lift on it is under way.
-- **What runs on it**: lamps (10 W), automatic doors (10 W while they move),
+- **What runs on it**: lamps (10 W), automatic doors (10 W while they move;
+  the leaves come out and slide along the wall),
   pumps (50 W), which send water down pipes, uphill too, but never make any,
   the electric furnace (150 W while it smelts), which at full power is as good
   as a fire kept hot, and the lift (1,000 W while it moves). Switches, timers
@@ -444,13 +445,20 @@ sounds beyond the menus.
   break and place, sneak crouch, a lean when sprinting, and a head that
   follows the camera, with the body turning to follow once the neck runs
   out of range. The held item is drawn in the right hand.
-- **Items in 3D**: tools, sticks and torches are solid models, held by the
-  handle in the fist and lying tilted on the ground. Each tool is drawn by
-  hand in `render/tool_art.rs` twice: a diagonal icon for the hotbar and an
-  upright profile that is extruded into pixel boxes, with the head thicker
-  than the handle and thinner at its edge. A torch's flame glows. Other
-  items, such as coal, are flat slabs.
-- **First person** shows your bare arm reaching up from the bottom right;
+- **Items in 3D**: nearly everything is a small solid, in its slot as in the
+  hand and on the ground. Icons are drawn as solids too (`item_art.rs`), so a
+  block looks like a true cube. Ingots, food, buckets and the like are a few
+  boxes each, listed in `solids.rs`; vehicles, doors and wheels are the ones
+  in the world, made small. Hand tools, sticks and torches stay flat pictures
+  in their slots: each is drawn by hand in `render/tool_art.rs` twice, a
+  diagonal icon and an upright profile that is extruded into pixel boxes,
+  with the head thicker than the handle and thinner at its edge. A torch's
+  flame glows.
+- **Swinging**: a tool is drawn back a little, comes down fast and goes back
+  up at ease, and chips fly when it strikes. The bare arm punches. A drill or
+  saw isn't swung: it's held in both hands, and its bit or chain runs while
+  it's pushed ahead, shaking.
+- **First person** shows your bare arm straight up from the bottom right;
   once you hold something, the arm steps aside and the item alone is drawn,
   held ready to swing: its handle rises out of the corner and its flat side
   runs forward into the view, square to your body, with the working edge

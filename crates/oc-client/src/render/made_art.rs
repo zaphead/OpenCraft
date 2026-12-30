@@ -8,7 +8,6 @@ use super::textures::{Rgba, rnd, shade, value_noise};
 type Painter = fn(u32, u32) -> Rgba;
 
 const CLEAR: Rgba = [0.0; 4];
-const OUTLINE: Rgba = [0.10, 0.07, 0.06, 1.0];
 const IRON: [f32; 3] = [0.60, 0.61, 0.64];
 const HARDWOOD: [f32; 3] = [0.49, 0.335, 0.235];
 const DARK: [f32; 3] = [0.17, 0.18, 0.21];
@@ -16,10 +15,6 @@ const FRAME: [f32; 3] = [0.34, 0.22, 0.13];
 
 fn edge(x: u32, y: u32) -> bool {
     x == 0 || y == 0 || x == 15 || y == 15
-}
-
-fn mix(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k)
 }
 
 // --- in the ground ---------------------------------------------------------------
@@ -229,68 +224,51 @@ fn bellows_top(x: u32, y: u32) -> Rgba {
 
 // --- items ------------------------------------------------------------------------------
 
-/// A shape with a dark outline.
-fn outlined(x: u32, y: u32, inside: impl Fn(i32, i32) -> bool, color: impl Fn(u32, u32) -> Rgba) -> Rgba {
-    let (xi, yi) = (x as i32, y as i32);
-    if inside(xi, yi) {
-        color(x, y)
-    } else if [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(a, b)| inside(xi + a, yi + b)) {
-        OUTLINE
-    } else {
-        CLEAR
+/// Facets of rough stuff, each lit its own way, with patches of another
+/// colour here and there.
+fn nugget(x: u32, y: u32, salt: u32, tones: &[u32], other: &[u32]) -> Rgba {
+    let (id, mid, lit) = cells(x, y, 5, salt);
+    let t = lit * 0.6 + rnd(id, 1, salt) * 0.4;
+    if mid < 0.08 {
+        return hex(tones[0]);
     }
+    if rnd(id, 2, salt) > 0.72 { pal(other, t) } else { pal(tones, t) }
 }
 
-/// A rounded lump.
-fn lump(x: u32, y: u32, rx: f32, ry: f32, rough: f32, salt: u32, color: impl Fn(u32, u32) -> Rgba) -> Rgba {
-    let inside = |x: i32, y: i32| {
-        let (dx, dy) = ((x as f32 - 7.5) / rx, (y as f32 - 8.0) / ry);
-        let k = 1.0 + (rnd((x & 15) as u32, (y & 15) as u32, salt) - 0.5) * rough;
-        dx * dx + dy * dy < k
-    };
-    outlined(x, y, inside, color)
-}
-
-fn lit(x: u32, y: u32) -> f32 {
-    if x + y < 13 { 1.2 } else { 0.85 }
-}
-
-/// Brighter towards the top left, 0 to 1.
-fn slope(x: u32, y: u32) -> f32 {
-    1.0 - (x + y) as f32 / 30.0
+/// Black, with a gleam on some of its facets.
+fn coal(x: u32, y: u32) -> Rgba {
+    nugget(x, y, 171, &[0x17171A, 0x232327, 0x303036, 0x45454D], &[0x3A3A41, 0x5C5C66])
 }
 
 fn raw_iron(x: u32, y: u32) -> Rgba {
-    lump(x, y, 5.4, 4.8, 0.4, 515, |x, y| shade(mix(IRON, [0.72, 0.52, 0.42], rnd(x, y, 516) * 0.7), lit(x, y)))
+    nugget(x, y, 515, &[0x7E7C7A, 0x9A9794, 0xB9B5B0, 0xD6D2CC], &[0xA9775C, 0xC59478])
 }
 
 fn raw_copper(x: u32, y: u32) -> Rgba {
-    lump(x, y, 5.4, 4.8, 0.4, 751, |x, y| shade(if rnd(x, y, 752) > 0.78 { [0.42, 0.62, 0.52] } else { [0.78, 0.45, 0.29] }, lit(x, y)))
+    nugget(x, y, 751, &[0x8F4F33, 0xB8643C, 0xD4895C, 0xEDB08A], &[0x4F8570, 0x6BA38B])
 }
 
 fn copper(x: u32, y: u32) -> Rgba {
-    ingot(x, y, [0xF0B48C, 0xD4895C, 0xA8623E, 0x4C2A1C])
+    cast(x, y, [0xF4C09A, 0xDB9468, 0xBD7248, 0x8F4F33], 753)
 }
 
-/// A few crystals grown together.
+/// Clean faces with darker edges.
 fn sulfur(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "", "       kk", "      kaak", "      kabk", "   kk kabkkk", "  kaakabbkaak", "  kabkabbkabk", "  kabbabbabbk", "  kabbabcabck", "   kabbbcbck", "   kabbccbck", "    kbbccck", "     kkkkk", "", "",
-    ];
-    picture(&rows, &[(b'k', 0x5E5222), (b'a', 0xF5EBA0), (b'b', 0xDFCB62), (b'c', 0xB59E40)], x, y)
+    let (_, mid, lit) = cells(x, y, 5, 755);
+    if mid < 0.08 { hex(0xB59E40) } else { pal(&[0xCDB750, 0xDFCB62, 0xEBDB7E, 0xF5EBA0], lit) }
 }
 
-/// A drop of it, with the light coming through.
+/// Amber, with the light coming through.
 fn resin(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "", "       k", "      kbk", "      kbk", "     kabbk", "    kaabbbk", "    kabbbbk", "   kabbbbbck", "   kabbbbcck", "   kbbbbcdck", "   kbbccdack", "    kbccack", "     kkkkk", "", "",
-    ];
-    picture(&rows, &[(b'k', 0x5A3312), (b'a', 0xFBE3A0), (b'b', 0xE9A644), (b'c', 0xC47A28), (b'd', 0xE9A644)], x, y)
+    if matches!((x, y), (6, 6) | (7, 6) | (6, 7) | (5, 9) | (5, 10)) {
+        return hex(0xFBE3A0);
+    }
+    pal(&[0xC47A28, 0xD98F36, 0xE9A644, 0xF3BE62], patches(x, y, 757) * 0.6 + (15 - y) as f32 / 15.0 * 0.4)
 }
 
 fn charcoal(x: u32, y: u32) -> Rgba {
-    let inside = |x: i32, y: i32| (4..12).contains(&(x + (y - 8) / 3)) && (4..13).contains(&y);
-    outlined(x, y, inside, |x, y| pal(&[0x221C19, 0x302824, 0x40362F, 0x54483F], rnd(x, y / 3, 517) * 0.6 + slope(x, y) * 0.4))
+    // Split along the grain, and pale with ash here and there.
+    if y % 4 == 2 { hex(0x17120F) } else if rnd(x / 2, y, 519) > 0.9 { hex(0x6E655C) } else { pal(&[0x2A2320, 0x362D28, 0x433832, 0x52463E], streaks(x, y, 5, 517)) }
 }
 
 /// A flake struck off a bigger stone: dark glass with a pale chalky rind.
@@ -302,43 +280,48 @@ fn flint(x: u32, y: u32) -> Rgba {
     picture(&rows, &[(b'k', 0x16181C), (b'd', 0x25292F), (b'a', 0x343A43), (b'b', 0x465059), (b'c', 0x66727C), (b'w', 0xC9C2B2), (b'p', 0xA79F8E)], x, y)
 }
 
-const INGOT: [&str; 16] = [
-    "", "", "", "", "", "       kkkkk", "    kkkaaaakk", "  kkaaaaaabbck", " kaaaaaabbbcck", " kkaabbbbccckk", " kbkkbbccckk", " kbbbkkckk", "  kkbbbck", "    kkkk", "", "",
-];
-
-fn ingot(x: u32, y: u32, [a, b, c, k]: [u32; 4]) -> Rgba {
-    picture(&INGOT, &[(b'a', a), (b'b', b), (b'c', c), (b'k', k)], x, y)
-}
-
 fn iron(x: u32, y: u32) -> Rgba {
-    ingot(x, y, [0xE4E2DD, 0xC2C0BC, 0x96948F, 0x494845])
+    cast(x, y, [0xF6F4F0, 0xDAD7D2, 0xBAB7B2, 0x8F8C87], 759)
 }
 
 fn steel(x: u32, y: u32) -> Rgba {
-    ingot(x, y, [0xB4C3D3, 0x8496AB, 0x5D6D82, 0x2A323E])
+    cast(x, y, [0xC2D0DE, 0x97A9BC, 0x74869A, 0x505F72], 761)
 }
 
 fn brick(x: u32, y: u32) -> Rgba {
-    ingot(x, y, [0xC07A66, 0xA45F4C, 0x82463A, 0x46241D])
+    match rnd(x, y, 763) {
+        r if r > 0.93 => hex(0x7E4436),
+        r if r < 0.05 => hex(0xD39A84),
+        _ if y == 10 || y == 4 => hex(0xCB8671),
+        _ => pal(&[0xA05A47, 0xAD6552, 0xB8715E], patches(x, y, 765)),
+    }
 }
 
 fn leather(x: u32, y: u32) -> Rgba {
-    let inside = |x: i32, y: i32| {
-        let (dx, dy) = ((x as f32 - 7.5).abs(), y as f32 - 7.5);
-        // A hide: broad, with four stubs of legs.
-        dx < 4.6 && dy.abs() < 5.0 || dx < 6.4 && (3.0..5.6).contains(&dy.abs())
+    // A hide, stretched out: wide at its four legs.
+    let half = |y: i32| match y {
+        1 | 14 => 3.0,
+        2 | 3 | 12 | 13 => 6.0,
+        4 | 11 => 5.0,
+        5..=10 => 4.0 + ((y - 7).abs() > 2) as u32 as f32 * 0.5,
+        _ => 0.0,
     };
-    outlined(x, y, inside, |x, y| pal(&[0x8A5232, 0x9C6240, 0xAD724D, 0xBD835C], slope(x, y) * 0.6 + patches(x, y, 521) * 0.4))
+    let inside = |x: i32, y: i32| (x as f32 - 7.5).abs() < half(y) && !(matches!(y, 1 | 14) && (x - 7).abs() > 2);
+    let (xi, yi) = (x as i32, y as i32);
+    if inside(xi, yi) {
+        let rim = !inside(xi - 1, yi) || !inside(xi, yi - 1);
+        return if rim { hex(0xD08F5E) } else { pal(&[0xA5673C, 0xB27245, 0xBE7E4F], patches(x, y, 779)) };
+    }
+    if [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| inside(xi + dx, yi + dy)) { hex(0x5B3520) } else { CLEAR }
 }
 
 fn cloth(x: u32, y: u32) -> Rgba {
     // Folded, with a red thread along the hem.
-    let inside = |x: i32, y: i32| (2..14).contains(&x) && (4..13).contains(&y);
-    outlined(x, y, inside, |x, y| match y {
-        7 | 10 => hex(0xB9B09C),
-        11 => hex(0xB4513F),
-        _ => pal(&[0xD9D2C0, 0xE6E0D1, 0xF1EDE2], slope(x, y)),
-    })
+    match y {
+        9 | 12 | 15 => hex(0xBDB4A0),
+        3 | 11 => if x.is_multiple_of(2) { hex(0xB4513F) } else { hex(0xC9705C) },
+        _ => pal(&[0xDFD8C7, 0xE8E2D4, 0xF1EDE2], patches(x, y, 767)),
+    }
 }
 
 fn wheat(x: u32, y: u32) -> Rgba {
@@ -357,115 +340,80 @@ fn wheat_seeds(x: u32, y: u32) -> Rgba {
 }
 
 fn carrot(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "           g g", "          gGg g", "           GGg", "        kkGGgg", "       kaabG g", "      kaabbk", "      kabbck", "     kaabck", "    kaabbk", "    kabck", "   kabck", "  kabbk", "  kbck", " kbk", " kk",
-    ];
-    picture(&rows, &[(b'a', 0xF7A24C), (b'b', 0xE8832E), (b'c', 0xBF6420), (b'k', 0x5F2D12), (b'g', 0x7FAE4E), (b'G', 0x4E7B34)], x, y)
+    if (x * 3 + y).is_multiple_of(11) { hex(0xC76A22) } else { pal(&[0xDD7626, 0xEA8A36, 0xF59F4C], patches(x, y, 769)) }
 }
 
 fn potato(x: u32, y: u32) -> Rgba {
-    lump(x, y, 5.6, 4.4, 0.1, 525, |x, y| {
-        let eye = matches!((x, y), (5, 7) | (9, 6) | (10, 10) | (7, 10));
-        if eye { hex(0x7F6235) } else { pal(&[0xA98549, 0xBE9A5A, 0xD0AE6C, 0xDFC184], slope(x, y) * 0.9 + rnd(x, y, 526) * 0.1) }
-    })
+    if rnd(x, y, 525) > 0.94 { hex(0x8A6C3A) } else { pal(&[0xB18D4F, 0xC09C5C, 0xCFAD6B, 0xDDBF80], patches(x, y, 526)) }
 }
 
 fn baked_potato(x: u32, y: u32) -> Rgba {
-    lump(x, y, 5.6, 4.4, 0.1, 525, |x, y| {
-        let split = (4..12).contains(&x) && (6..9).contains(&y);
-        if split { pal(&[0xF0CE66, 0xF8E08C, 0xFFF0B4], slope(x, y)) } else { pal(&[0x6E4420, 0x87572B, 0xA06C38], slope(x, y)) }
-    })
+    if rnd(x, y, 527) > 0.93 { hex(0x5A3518) } else { pal(&[0x7A4B24, 0x8A582C, 0x9C6936], patches(x, y, 528)) }
 }
 
 fn fruit(x: u32, y: u32) -> Rgba {
-    if (7..9).contains(&x) && (1..4).contains(&y) {
-        return shade([0.36, 0.24, 0.13], 1.0);
-    }
-    if (9..12).contains(&x) && y == 2 {
-        return shade([0.36, 0.62, 0.24], 1.0);
-    }
-    lump(x, y, 5.0, 4.6, 0.0, 523, |x, y| shade([0.96, 0.56, 0.20], lit(x, y)))
+    if rnd(x, y, 523) > 0.94 { hex(0xFBC079) } else { pal(&[0xDC7424, 0xE98830, 0xF49C40], patches(x, y, 524) * 0.6 + (15 - y) as f32 / 15.0 * 0.4) }
 }
 
 fn bread(x: u32, y: u32) -> Rgba {
-    let inside = |x: i32, y: i32| {
-        let (dx, dy) = ((x as f32 - 7.5) / 6.6, (y as f32 - 8.5) / if y < 9 { 4.6 } else { 3.4 });
-        dx.powi(4) + dy.powi(2) < 1.0
-    };
-    outlined(x, y, inside, |x, y| {
-        let slash = y < 9 && (x + y) % 4 == 1;
-        if slash { hex(0xEBCB8E) } else { pal(&[0x8F5A28, 0xAA7236, 0xC48B48, 0xD6A35E], 1.25 - y as f32 / 11.0) }
-    })
+    // Slashed across the top, and darker towards the foot.
+    let top = (5..11).contains(&y);
+    if top && matches!(x % 4, 0) && (6..10).contains(&y) {
+        return hex(0xF0D59C);
+    }
+    match y {
+        4..=10 => pal(&[0xB97F3E, 0xC88F4B, 0xD6A35E], patches(x, y, 529)),
+        15 => hex(0x8F5A28),
+        _ => pal(&[0xA66D32, 0xB87D3E, 0xC88F4B], patches(x, y, 530)),
+    }
 }
 
 fn egg(x: u32, y: u32) -> Rgba {
-    let inside = |x: i32, y: i32| {
-        let (dx, dy) = ((x as f32 - 7.5) / if y < 8 { 3.6 } else { 4.2 }, (y as f32 - 8.5) / if y < 9 { 5.8 } else { 4.4 });
-        dx * dx + dy * dy < 1.0
-    };
-    outlined(x, y, inside, |x, y| pal(&[0xC9AE8C, 0xDCC5A6, 0xEBD9BF, 0xF6EADA], slope(x, y) * 1.1))
+    pal(&[0xEDE2CE, 0xF3EADA, 0xF8F2E6], (15 - y) as f32 / 15.0 * 0.7 + rnd(x, y, 533) * 0.3)
 }
 
 fn fried_egg(x: u32, y: u32) -> Rgba {
-    lump(x, y, 6.2, 5.2, 0.25, 527, |x, y| {
-        let (dx, dy) = (x as f32 - 7.0, y as f32 - 7.5);
-        let r = (dx * dx + dy * dy).sqrt();
-        if r < 2.4 { hex(if x + y < 13 { 0xFFD567 } else { 0xF3AE33 }) } else { pal(&[0xDDD6C8, 0xF1EDE4, 0xFBFAF6], slope(x, y) * 1.2) }
-    })
+    if (6..8).contains(&x) && (6..8).contains(&y) { hex(0xFFE9A0) } else { pal(&[0xF3AE33, 0xF9BE48], patches(x, y, 534)) }
 }
 
 /// A cut of meat with a rim of fat.
-fn cut(x: u32, y: u32, meat: [u32; 3], fat: u32, bone: bool) -> Rgba {
-    if bone && matches!((x, y), (12, 2) | (13, 2) | (13, 3) | (12, 3) | (11, 4) | (14, 3) | (13, 1)) {
-        return hex(0xEFE8D8);
+fn cut(x: u32, y: u32, meat: [u32; 3], fat: u32) -> Rgba {
+    // Its top is cut from rows 2 to 13, and its edge from the last three.
+    let rim = y <= 2 || (y == 3 && !(4..10).contains(&x)) || (x <= 3 && y < 13);
+    if rim || y == 13 && x < 9 {
+        return hex(fat);
     }
-    let inside = |x: i32, y: i32| {
-        let (u, v) = ((x + y) as f32 * 0.5 - 7.5, (x - y) as f32 * 0.5);
-        (u / 4.4).powi(2) + (v / 5.6).powi(2) < 1.0
-    };
-    outlined(x, y, inside, |x, y| {
-        let (xi, yi) = (x as i32, y as i32);
-        let rim = !inside(xi - 1, yi - 1) || !inside(xi, yi - 1);
-        let vein = (x * 2 + y) % 9 == 3 && rnd(x, y, 531) > 0.35;
-        if rim || vein { hex(fat) } else { pal(&meat, slope(x, y) * 0.8 + rnd(x, y, 532) * 0.2) }
-    })
+    let vein = matches!((x, y), (6, 5) | (7, 6) | (8, 6) | (11, 5) | (10, 9) | (11, 10) | (6, 9) | (6, 10));
+    if vein { hex(fat) } else { pal(&meat, patches(x, y, 531) * 0.7 + rnd(x, y, 532) * 0.3) }
 }
 
-/// A leg of something small.
+/// The skin of a bird's leg.
 fn leg(x: u32, y: u32, meat: [u32; 3]) -> Rgba {
-    let bone = (1..5).contains(&x) && (11..15).contains(&y) && (x + y == 15 || x + y == 16 || matches!((x, y), (1, 13) | (2, 14)));
-    if bone {
-        return hex(0xF0EADB);
-    }
-    let inside = |x: i32, y: i32| {
-        let (dx, dy) = (x as f32 - 9.0, y as f32 - 6.5);
-        dx * dx + dy * dy < 20.0 || (x + y - 15).abs() < 2 && (4..8).contains(&x)
-    };
-    outlined(x, y, inside, |x, y| pal(&meat, slope(x, y) * 0.9 + rnd(x, y, 535) * 0.15))
+    pal(&meat, patches(x, y, 535) * 0.7 + (15 - y) as f32 / 15.0 * 0.3)
 }
 
 fn beef(x: u32, y: u32) -> Rgba {
-    cut(x, y, [0x9A2C2A, 0xB73B35, 0xCB5048], 0xEBC7B8, false)
+    cut(x, y, [0x9A2C2A, 0xB73B35, 0xCB5048], 0xEBC7B8)
 }
 
 fn steak(x: u32, y: u32) -> Rgba {
-    cut(x, y, [0x4E2B1B, 0x653A25, 0x7C4B30], 0xA57850, false)
+    cut(x, y, [0x4E2B1B, 0x653A25, 0x7C4B30], 0xA57850)
 }
 
 fn pork(x: u32, y: u32) -> Rgba {
-    cut(x, y, [0xD07A78, 0xE29390, 0xEFADA7], 0xF8DCD2, false)
+    cut(x, y, [0xD07A78, 0xE29390, 0xEFADA7], 0xF8DCD2)
 }
 
 fn cooked_pork(x: u32, y: u32) -> Rgba {
-    cut(x, y, [0x9C6233, 0xB67A44, 0xCB9259], 0xE6BE88, false)
+    cut(x, y, [0x9C6233, 0xB67A44, 0xCB9259], 0xE6BE88)
 }
 
 fn mutton(x: u32, y: u32) -> Rgba {
-    cut(x, y, [0xA63F43, 0xBF5455, 0xD16D69], 0xF0D2C5, true)
+    cut(x, y, [0xA63F43, 0xBF5455, 0xD16D69], 0xF0D2C5)
 }
 
 fn cooked_mutton(x: u32, y: u32) -> Rgba {
-    cut(x, y, [0x6B3E22, 0x84502E, 0x9B643D], 0xC39867, true)
+    cut(x, y, [0x6B3E22, 0x84502E, 0x9B643D], 0xC39867)
 }
 
 fn chicken(x: u32, y: u32) -> Rgba {
@@ -474,14 +422,6 @@ fn chicken(x: u32, y: u32) -> Rgba {
 
 fn cooked_chicken(x: u32, y: u32) -> Rgba {
     leg(x, y, [0xA0602A, 0xBE7A38, 0xD8974E])
-}
-
-fn door_icon(x: u32, y: u32) -> Rgba {
-    if !(3..13).contains(&x) {
-        return CLEAR;
-    }
-    let (u, v) = ((x - 3) * 16 / 10, y * 2);
-    if x == 3 || x == 12 || y == 0 || y == 15 { shade(FRAME, 0.9) } else { door(u, v % 16, v < 16) }
 }
 
 /// Sailcloth, for balloons and parachutes: broad stripes, with a seam
@@ -493,39 +433,6 @@ fn sail(x: u32, y: u32) -> Rgba {
     }
     let t = patches(x, y, 541) * 0.8;
     if red { pal(&[0xA8463A, 0xB65345, 0xC46151], t) } else { pal(&[0xDCD5C4, 0xE7E1D3, 0xF1EDE2], t) }
-}
-
-fn parachute(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "     kkkkkk", "   kkrrwwrrkk", "  krrrwwwwrrrk", " krrrwwwwwwrrrk", " krrrwwwwwwrrrk", " kRRkWWkkWWkRRk", " kkk kk  kk kkk", "  h   h  h   h", "   h  h  h  h", "   h   hh   h", "    h  hh  h", "     h hh h", "      hhhh", "      kbbk", "       kk",
-    ];
-    picture(&rows, &[(b'r', 0xBC5748), (b'R', 0x99443A), (b'w', 0xEBE5D7), (b'W', 0xC9C1AE), (b'k', 0x3B2A20), (b'h', 0xA08150), (b'b', 0x7D5A35)], x, y)
-}
-
-fn balloon(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "     kkkkkk", "   kkrwwrrwkk", "  krrwwrrwwrRk", "  krrwwrrwwrRk", " krrrwwrrwwrrRk", " krrrwwrrwwrrRk", "  krrwwrrwwrRk", "  kRrwwrrwwrRk", "   kRrwrrwrRk", "    kRwRRWRk", "     kkkkkk", "     h ff h", "     h    h", "     bbbbbb", "     dbdbdb", "     kkkkkk",
-    ];
-    let key = [(b'r', 0xBC5748), (b'R', 0x99443A), (b'w', 0xEBE5D7), (b'W', 0xC9C1AE), (b'k', 0x3B2A20), (b'h', 0xA08150), (b'b', 0xC39A55), (b'd', 0x9C763C), (b'f', 0xF6B04A)];
-    picture(&rows, &key, x, y)
-}
-
-const BUCKET: [&str; 16] = [
-    "", "     hhhhhh", "    h      h", "   h        h", "  kkkkkkkkkkkk", " kaiiiiiiiiiibk", " kkaabbbbbbcckk", "  kabbbbbbcck", "  kabbbbbbcck", "  kdddddddddk", "   kabbbbcck", "   kabbbbcck", "   kabbbbcck",
-    "    kbbbcck", "     kkkkk", "",
-];
-
-fn pail(x: u32, y: u32, inside: u32) -> Rgba {
-    let key = [(b'h', 0x7D5A35), (b'k', 0x494845), (b'a', 0xE4E2DD), (b'b', 0xC2C0BC), (b'c', 0x96948F), (b'd', 0x7F7D79), (b'i', inside)];
-    picture(&BUCKET, &key, x, y)
-}
-
-fn bucket(x: u32, y: u32) -> Rgba {
-    pail(x, y, 0x5E5C58)
-}
-
-fn water_bucket(x: u32, y: u32) -> Rgba {
-    pail(x, y, if x % 5 == 1 { 0x8FC0DC } else { 0x4F8FBC })
 }
 
 // --- hides ---------------------------------------------------------------------------------
@@ -607,9 +514,9 @@ fn dark(x: u32, y: u32) -> Rgba {
 
 // --- the cannon --------------------------------------------------------------------
 
-/// Dark steel, brushed along its length.
+/// Dark iron, brushed along its length.
 fn gunmetal(x: u32, y: u32) -> Rgba {
-    pal(&[0x3B4047, 0x434951, 0x4B525B, 0x555D67], streaks(x, y, 5, 611) * 0.8 + 0.1)
+    pal(&[0x3D3D3F, 0x474748, 0x525152, 0x5E5D5D], streaks(x, y, 5, 611) * 0.8 + 0.1)
 }
 
 /// Coarse undyed cloth.
@@ -636,46 +543,32 @@ fn beacon_top(x: u32, y: u32) -> Rgba {
     }
 }
 
-/// A small heap of black grains with yellow in it.
+/// Black grains with yellow in them.
 fn powder(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "", "", "", "", "       kk", "      kaak", "     kabsak", "    kabaabbk", "   kasbabbabk", "   kabbabsbbk", "  kabbsbabbabk", " kabsbbabbbsbbk", " kkbbbbbsbbbbkk", "   kkkkkkkkkk", "",
-    ];
-    picture(&rows, &[(b'k', 0x131315), (b'a', 0x55565B), (b'b', 0x37383C), (b's', 0xB59E40)], x, y)
-}
-
-/// Its barrel up on its carriage, from the side.
-fn cannon(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "           kkk", "          kbaak", "         kbaabk", "        kbaacbk", "       kbaacckk", "      kbaacck", "     kbaacck", "    kbaacckk", "    kaacckwk", "    kcckwwwk", "    kkwwwwwwk",
-        "    kwvvvvvwk", "   kwwwwwwwwwk", "   kkkkkkkkkkk", "",
-    ];
-    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x7A838E), (b'b', 0x99A2AD), (b'c', 0x4B525B), (b'w', 0x8A5A3A), (b'v', 0x66402A)], x, y)
-}
-
-/// A full sack, tied at the neck.
-fn cargo_bag(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "     kk  kk", "    kaakkbbk", "     kabbbk", "     krrrrk", "    kabbbbck", "   kaabbbbbck", "  kaabbbbbbbck", "  kabbbbbbbbck", "  krrrrrrrrrrk", "  kabbbbbbbbck", "  kabbbbbbbcck", "  kbbbbbbbbcck", "   kbbbbbccck", "    kkkkkkkk",
-        "",
-    ];
-    picture(&rows, &[(b'k', 0x4A3C27), (b'a', 0xD8C49E), (b'b', 0xBFA981), (b'c', 0x9C865F), (b'r', 0x7C5E36)], x, y)
+    match rnd(x, y, 771) {
+        r if r > 0.93 => hex(0xB59E40),
+        r => pal(&[0x232327, 0x2E2E33, 0x3A3A40, 0x4A4A51], r / 0.93),
+    }
 }
 
 // --- electric ----------------------------------------------------------------------
 
-const CASING: [u32; 4] = [0x565B63, 0x616770, 0x6C727B, 0x787E87];
+// Home-made: wooden cases, with copper and brass where the current goes.
+
+const CASE: [u32; 4] = [0x94693F, 0x9E7246, 0xA97C4E, 0xB48757];
+const FRAME_WOOD: [u32; 3] = [0x5A3A25, 0x66432B, 0x724C32];
+/// The insides of things.
+const INSIDE: u32 = 0x2A201A;
+const BRASS: u32 = 0xD2A650;
+const BRASS_DARK: u32 = 0x9A712F;
+/// Lights that tell how a machine is doing.
+const UNLIT: u32 = 0x54463A;
+const BUSY: u32 = 0xF0A83E;
+const GOOD: u32 = 0x93C765;
 
 /// Bare copper, laid on a block or run between insulators.
 fn wire(x: u32, y: u32) -> Rgba {
     pal(&[0x9E6245, 0xAE7051, 0xBD7F60], patches(x, y, 801))
-}
-
-fn wire_coil(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "", "     kkkkkk", "   kkabbabkk", "  kabkkkkbabk", "  kbk    kkbk", " kabk     kabk", " kbbk     kbck", " kbck     kbck", " kbbk    kkbck", "  kbbkkkkbbck", "  kkcbbbbcckk", "    kkkkkkkbak", "           kbak", "            kk", "",
-    ];
-    picture(&rows, &[(b'k', 0x4C2A1C), (b'a', 0xF0B48C), (b'b', 0xD4895C), (b'c', 0xA8623E)], x, y)
 }
 
 /// Glazed rings: white, with a cool shade between them.
@@ -684,15 +577,26 @@ fn insulator(x: u32, y: u32) -> Rgba {
     if (3..5).contains(&out) { hex(0x9AA6AE) } else { pal(&[0xD3DADB, 0xDFE5E4, 0xEAEEEC], patches(x, y, 805)) }
 }
 
-/// Machines' cases: dull iron, darker at the edges, with a rivet at each
-/// corner.
+/// How near a pixel is to the edge.
+fn from_edge(x: u32, y: u32) -> u32 {
+    x.min(y).min(15 - x).min(15 - y)
+}
+
+/// The beams that hold a case together.
+fn frame_wood(x: u32, y: u32) -> Rgba {
+    pal(&FRAME_WOOD, streaks(x, y, 5, 813))
+}
+
+/// Machines' cases: boards in a frame of darker wood, with a brass nail at
+/// each corner.
 fn casing(x: u32, y: u32) -> Rgba {
-    let (dx, dy) = (x.min(15 - x), y.min(15 - y));
-    match (dx, dy) {
-        (2, 2) => hex(0x989EA6),
-        (0, _) | (_, 0) => hex(0x474B52),
-        (1, _) | (_, 1) => hex(0x7F858E),
-        _ => pal(&CASING, patches(x, y, 811) * 0.8),
+    match (x.min(15 - x), y.min(15 - y)) {
+        (1, 1) => hex(BRASS),
+        (0, _) | (_, 0) => hex(0x452B1B),
+        (1, _) | (_, 1) => frame_wood(x, y),
+        (2, _) | (_, 2) => hex(0x7D5533),
+        _ if y == 7 || y == 11 => hex(0x7D5533),
+        _ => pal(&CASE, streaks(x, y, 5, 811)),
     }
 }
 
@@ -701,39 +605,41 @@ fn from_middle(x: u32, y: u32) -> f32 {
     (x as f32 - 7.5).hypot(y as f32 - 7.5)
 }
 
-/// A lamp's glass, in a plate that shows round it.
+/// A lamp's glass, in a brass ring.
 fn lamp(x: u32, y: u32, glass: [u32; 3]) -> Rgba {
-    let out = x.min(y).min(15 - x).min(15 - y);
-    match out {
-        0 | 4 => hex(0x6C727B),
+    match from_edge(x, y) {
+        0 => hex(BRASS_DARK),
+        4 => hex(BRASS),
         _ => pal(&glass, 0.95 - from_middle(x, y) * 0.17),
     }
 }
 
 fn electric_lamp(x: u32, y: u32) -> Rgba {
-    lamp(x, y, [0xF3E6C4, 0xFBF2DA, 0xFFFBEF])
+    lamp(x, y, [0xF8D991, 0xFCEAB9, 0xFFF8E2])
 }
 
 fn electric_lamp_dim(x: u32, y: u32) -> Rgba {
-    lamp(x, y, [0xC9B78F, 0xD9C8A0, 0xE9DAB5])
+    lamp(x, y, [0xCFAC6A, 0xDFC07F, 0xEDD49A])
 }
 
 fn electric_lamp_out(x: u32, y: u32) -> Rgba {
-    lamp(x, y, [0x8B9193, 0x9CA2A3, 0xB0B5B4])
+    lamp(x, y, [0x8F8A7C, 0xA39E8F, 0xB9B4A4])
 }
 
-/// The plate that switches and the like are built on.
+/// The little board that switches and the like are built on.
 fn plate(x: u32, y: u32) -> Rgba {
-    let out = x.min(y).min(15 - x).min(15 - y);
-    if out == 4 || out == 0 { hex(0xA7A294) } else { pal(&[0xC4BFB0, 0xCEC9BB, 0xD7D3C6], patches(x, y, 815)) }
+    match from_edge(x, y) {
+        0 | 4 => hex(0x7D5533),
+        _ => pal(&CASE, streaks(x, y, 4, 815)),
+    }
 }
 
 fn switch_at(x: u32, y: u32, on: bool) -> Rgba {
     let light = (7..9).contains(&x) && y == if on { 10 } else { 5 };
     match (x, y) {
-        _ if light => hex(if on { 0x6FA85A } else { 0xA8503F }),
-        (7 | 8, 6..=9) => hex(0x57534A),
-        (7 | 8, _) => hex(0x3C3A35),
+        _ if light => hex(if on { GOOD } else { 0xB9553F }),
+        (7 | 8, 6..=9) => hex(BRASS),
+        (7 | 8, _) => hex(BRASS_DARK),
         _ => plate(x, y),
     }
 }
@@ -749,8 +655,8 @@ fn switch_on(x: u32, y: u32) -> Rgba {
 /// A dial with a picture of its hours, in a ring that's green while it's on.
 fn timer(x: u32, y: u32, face: [&str; 6], on: bool) -> Rgba {
     if !(5..11).contains(&x) || !(5..11).contains(&y) {
-        let ring = x.min(y).min(15 - x).min(15 - y) == 4;
-        return if ring { hex(if on { 0x6FA85A } else { 0x8B8779 }) } else { plate(x, y) };
+        let ring = from_edge(x, y) == 4;
+        return if ring { hex(if on { GOOD } else { BRASS }) } else { plate(x, y) };
     }
     hex(match face[y as usize - 5].as_bytes()[x as usize - 5] {
         b'n' => 0x27304E,
@@ -790,11 +696,12 @@ fn timer_evening_on(x: u32, y: u32) -> Rgba {
     timer(x, y, EVENING, true)
 }
 
-/// A dark eye.
+/// An eye of dark glass in brass.
 fn sensor_at(x: u32, y: u32, on: bool) -> Rgba {
     match from_middle(x, y) {
-        d if d < 1.2 => hex(if on { 0x8FCB74 } else { 0xA8503F }),
-        d if d < 3.6 => pal(&[0x24262C, 0x30333A, 0x3D414A], 0.9 - d * 0.2),
+        d if d < 1.2 => hex(if on { GOOD } else { 0xB9553F }),
+        d if d < 2.6 => pal(&[0x2B2A33, 0x383844, 0x4A4C5A], 0.9 - d * 0.25),
+        d if d < 3.7 => hex(BRASS),
         _ => plate(x, y),
     }
 }
@@ -807,19 +714,25 @@ fn sensor_on(x: u32, y: u32) -> Rgba {
     sensor_at(x, y, true)
 }
 
-/// Two iron leaves that meet in the middle, with a window in each.
+/// Two leaves of upright boards that meet in the middle, strapped with
+/// brass, with a window in each.
 fn auto_door(x: u32, y: u32, upper: bool) -> Rgba {
     let u = if x < 8 { x } else { 15 - x };
-    if upper && (4..12).contains(&y) && (3..7).contains(&u) {
-        let rim = y == 4 || y == 11 || u == 3 || u == 6;
-        return if rim { hex(0x474B52) } else { pal(&[0x9CC3CF, 0xB4D6DE, 0xCBE6EA], (x + y) as f32 % 5.0 / 5.0) };
+    if upper && (4..12).contains(&y) && (2..6).contains(&u) {
+        let rim = y == 4 || y == 11 || u == 2 || u == 5;
+        return if rim { hex(0x5A3A25) } else { pal(&[0x9CC3CF, 0xB4D6DE, 0xCBE6EA], (x + y) as f32 % 5.0 / 5.0) };
     }
-    let (end, stripe) = if upper { (y == 0, false) } else { (y == 15, y == 4 || y == 5) };
+    let strap = if upper { 2 } else { 12 };
     match u {
-        7 => hex(0x3E4249),
-        _ if u == 0 || end => hex(0x565B63),
-        _ if stripe => hex(if (x + y) % 4 < 2 { 0xC9A24A } else { 0x4A4740 }),
-        _ => pal(&[0x868C94, 0x91979F, 0x9CA2A9], patches(x, y, 821)),
+        _ if y == if upper { 0 } else { 15 } => hex(0x452B1B),
+        // A brass pull where they meet.
+        6 if !upper && (2..6).contains(&y) => hex(BRASS),
+        7 => hex(0x452B1B),
+        _ if y == strap => hex(if u % 3 == 1 { 0xEBCB7E } else { BRASS }),
+        _ if y == strap + 1 => hex(BRASS_DARK),
+        0 | 3 => hex(0x7D5533),
+        // The grain goes up and down.
+        _ => pal(&CASE, streaks(y, x, 6, 821)),
     }
 }
 
@@ -831,21 +744,13 @@ fn auto_door_upper(x: u32, y: u32) -> Rgba {
     auto_door(x, y, true)
 }
 
-fn auto_door_icon(x: u32, y: u32) -> Rgba {
-    if !(3..13).contains(&x) {
-        return CLEAR;
-    }
-    let (u, v) = ((x - 3) * 16 / 10, y * 2);
-    if x == 3 || x == 12 || y == 0 || y == 15 { hex(0x3E4249) } else { auto_door(u, v % 16, v < 16) }
-}
-
-/// A wooden case with a lid, and two copper posts on top.
+/// A crate, with two copper posts on its lid.
 fn battery_side(x: u32, y: u32) -> Rgba {
-    if y < 3 {
-        return if y == 2 { hex(0x33363C) } else { casing(x, 8) };
+    match y {
+        2 => hex(0x452B1B),
+        0 | 1 => frame_wood(x, y),
+        _ => casing(x, y),
     }
-    let c = planks(x, y);
-    if x == 0 || x == 15 || y == 15 { shade([c[0], c[1], c[2]], 0.62) } else { shade([c[0], c[1], c[2]], 0.86) }
 }
 
 fn battery_top(x: u32, y: u32) -> Rgba {
@@ -857,16 +762,18 @@ fn battery_top(x: u32, y: u32) -> Rgba {
     }
 }
 
-/// How much is in it: four lights, one above the other.
+/// The glass of a gauge: how much is in it, by the mark.
+fn gauge(mark: u32, full: u32) -> Rgba {
+    hex(if mark >= full { UNLIT } else if full == 1 { BUSY } else { GOOD })
+}
+
+/// How much is in it: four lights, one above the other, in brass.
 fn battery(x: u32, y: u32, full: u32) -> Rgba {
-    if !(6..10).contains(&x) || !(4..14).contains(&y) {
-        return battery_side(x, y);
+    match (x, y) {
+        (7 | 8, 5..=12) => gauge((12 - y) / 2, full),
+        (6..=9, 4..=13) => hex(if y == 4 || x == 6 { BRASS } else { BRASS_DARK }),
+        _ => battery_side(x, y),
     }
-    if x == 6 || x == 9 || y == 13 || y == 4 {
-        return hex(0x33363C);
-    }
-    let bar = (12 - y) / 2;
-    hex(if bar < full { if full == 1 { 0xD08A45 } else { 0x86C06B } } else { 0x4A4E55 })
 }
 
 fn battery_0(x: u32, y: u32) -> Rgba {
@@ -892,20 +799,20 @@ fn battery_4(x: u32, y: u32) -> Rgba {
 /// Copper windings round the hole for the axle.
 fn generator(x: u32, y: u32) -> Rgba {
     match from_middle(x, y) {
-        d if d < 1.6 => hex(0x2A2C31),
-        d if d < 2.6 => hex(0x878D95),
+        d if d < 1.6 => hex(INSIDE),
+        d if d < 2.6 => hex(BRASS),
         d if d < 5.4 => {
             let turn = ((y as f32 - 7.5).atan2(x as f32 - 7.5) * 16.0 / std::f32::consts::TAU).floor() as i32;
             hex(if turn.rem_euclid(2) == 0 { 0xC47650 } else { 0x9A5637 })
         }
-        d if d < 6.2 => hex(0x3E4249),
+        d if d < 6.2 => hex(0x452B1B),
         _ => casing(x, y),
     }
 }
 
 /// Slots to let the heat out.
 fn generator_top(x: u32, y: u32) -> Rgba {
-    if (4..12).contains(&x) && (4..12).contains(&y) && y.is_multiple_of(2) { hex(0x3A3E45) } else { casing(x, y) }
+    if (4..12).contains(&x) && (4..12).contains(&y) && y.is_multiple_of(2) { hex(0x4A3020) } else { casing(x, y) }
 }
 
 /// A window with water behind it.
@@ -913,7 +820,8 @@ fn pump(x: u32, y: u32) -> Rgba {
     match from_middle(x, y) {
         d if d < 3.2 && y == 7 => hex(0xBFE0EA),
         d if d < 3.2 => pal(&[0x3F7396, 0x4C86AA, 0x5C98BA], patches(x, y, 825)),
-        d if d < 4.4 => hex(0xB8764F),
+        d if d < 4.4 => hex(BRASS),
+        d if d < 5.0 => hex(BRASS_DARK),
         _ => casing(x, y),
     }
 }
@@ -921,59 +829,58 @@ fn pump(x: u32, y: u32) -> Rgba {
 /// Where a pipe goes on.
 fn pump_top(x: u32, y: u32) -> Rgba {
     match from_middle(x, y) {
-        d if d < 2.4 => hex(0x25303A),
-        d if d < 3.8 => hex(0xB8764F),
+        d if d < 2.4 => hex(INSIDE),
+        d if d < 3.8 => hex(0xC47650),
         _ => casing(x, y),
     }
 }
 
 /// A cheek of the winch: a casing with the drum's end in the middle, and
-/// cable wound round it.
+/// rope wound round it.
 fn lift_winch(x: u32, y: u32) -> Rgba {
     match from_middle(x, y) {
-        d if d < 1.6 => hex(0xB8764F),
-        d if d < 2.6 => hex(0x2A2C31),
-        d if d < 5.2 => if y.is_multiple_of(2) { hex(0x3A3E45) } else { hex(0x565B63) },
-        d if d < 6.2 => hex(0x8C95A0),
+        d if d < 1.6 => hex(BRASS),
+        d if d < 2.6 => hex(INSIDE),
+        d if d < 5.2 => if y.is_multiple_of(2) { hex(0x7E6A48) } else { hex(0xB09A70) },
+        d if d < 6.2 => hex(0x452B1B),
         _ => casing(x, y),
     }
 }
 
 fn lift_winch_top(x: u32, y: u32) -> Rgba {
-    if (6..10).contains(&x) && !matches!(y, 0 | 15) { pal(&[0x7FA6B8, 0x8FB6C6, 0xA3C6D2], patches(x, y, 841)) } else { casing(x, y) }
+    if (6..10).contains(&x) && !matches!(y, 0 | 15) { if y.is_multiple_of(3) { hex(0x7E6A48) } else { pal(&[0xA08A62, 0xB09A70, 0xBFAA80], patches(x, y, 841)) } } else { casing(x, y) }
 }
 
-/// A hardwood floor with a steel ring to come down on.
+/// A hardwood floor with a brass ring to come down on.
 fn lift_landing(x: u32, y: u32) -> Rgba {
     match (from_middle(x, y), x.min(y).min(15 - x).min(15 - y)) {
-        (_, 0) => hex(0x474B52),
-        (d, _) if (4.2..5.8).contains(&d) => pal(&[0x848D98, 0x949DA8], patches(x, y, 843)),
-        (d, _) if d < 1.5 => hex(0xD08A45),
+        (_, 0) => hex(0x452B1B),
+        (d, _) if (4.2..5.8).contains(&d) => pal(&[0xBE9342, BRASS], patches(x, y, 843)),
+        (d, _) if d < 1.5 => hex(0xC47650),
         _ => shade(HARDWOOD, 0.9 + rnd(x / 4, y, 845) * 0.2),
     }
 }
 
 fn lift_landing_side(x: u32, y: u32) -> Rgba {
     match y {
-        0 | 3 => hex(0x474B52),
-        1 | 2 => hex(0x848D98),
+        0 | 3 => hex(0x452B1B),
+        1 | 2 => hex(BRASS),
         _ => shade(HARDWOOD, if y % 4 == 3 { 0.68 } else { 0.86 + rnd(x / 5, y, 847) * 0.18 }),
     }
 }
 
-/// A case with a window, and coils behind it that glow at work.
+/// Bricks with a brass window, and coils behind it that glow at work.
 fn electric_furnace_at(x: u32, y: u32, lit: bool) -> Rgba {
-    if !(3..13).contains(&x) || !(4..12).contains(&y) {
-        return if y == 13 && (3..6).contains(&x) { hex(if lit { 0x86C06B } else { 0x4A4E55 }) } else { casing(x, y) };
-    }
-    if matches!(x, 3 | 12) || matches!(y, 4 | 11) {
-        return hex(0x33363C);
-    }
-    match (y == 6 || y == 9, lit) {
-        (true, true) => pal(&[0xF79A35, 0xFFC163, 0xFFE3A0], 1.0 - (x as f32 - 7.5).abs() / 4.5),
-        (true, false) => hex(0x7A5140),
-        (false, true) => hex(0x7A2E16),
-        (false, false) => hex(0x1E1F24),
+    match (x, y) {
+        (4..=11, 5..=10) => match (y == 6 || y == 9, lit) {
+            (true, true) => pal(&[0xF79A35, 0xFFC163, 0xFFE3A0], 1.0 - (x as f32 - 7.5).abs() / 4.5),
+            (true, false) => hex(0x9A5637),
+            (false, true) => hex(0x7A2E16),
+            (false, false) => hex(INSIDE),
+        },
+        (3 | 12, 4..=11) | (_, 4 | 11) if (3..13).contains(&x) => hex(if y == 4 { BRASS } else { BRASS_DARK }),
+        (7 | 8, 13) => hex(if lit { GOOD } else { UNLIT }),
+        _ => electric_furnace_side(x, y),
     }
 }
 
@@ -986,30 +893,35 @@ fn electric_furnace_lit(x: u32, y: u32) -> Rgba {
 }
 
 fn electric_furnace_side(x: u32, y: u32) -> Rgba {
-    if (4..12).contains(&x) && matches!(y, 5 | 7 | 9) { hex(0x3A3E45) } else { casing(x, y) }
-}
-
-fn electric_furnace_top(x: u32, y: u32) -> Rgba {
-    match x.min(y).min(15 - x).min(15 - y) {
-        3 => hex(0xB8764F),
-        _ => casing(x, y),
+    match y {
+        0 | 15 => hex(0x9A5637),
+        1 => hex(0xD98F66),
+        14 => hex(0xC47650),
+        _ => small_bricks(x, y),
     }
 }
 
-/// Steel strands, wound up.
-fn cable(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "", "     kkkkkk", "   kkabaabkk", "  kabkkkkabak", "  kbk    kkbk", " kabk     kabk", " kbck     kabk", " kabk     kbck", " kbck    kkabk", "  kabkkkkabck", "  kkcabcabckk", "    kkkkkkkbak", "           kabk", "            kk", "",
-    ];
-    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0xA9B2BD), (b'b', 0x7A838E), (b'c', 0x565E68)], x, y)
+/// Bricks, two rows deep and in bond.
+fn small_bricks(x: u32, y: u32) -> Rgba {
+    let row = (y - 2) / 3;
+    let seam = (y - 2) % 3 == 2 || (x + row * 4) % 8 == 7;
+    if seam { hex(0x6E4A3C) } else { pal(&[0x9A5A48, 0xA76551, 0xB4715C], rnd((x + row * 4) / 8, row, 823) * 0.6 + rnd(x, y, 824) * 0.4) }
 }
 
-/// The platform, with its cords, from the side.
-fn lift_platform(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "       kk", "       kk", "      krrk", "      rkkr", "     rk  kr", "     r    r", "    r      r", "    r      r", "   r        r", "  kr        rk", " kkkkkkkkkkkkkk", " kawwwwwwwwwwak", " kavvwvvwvvwvak", " kkkkkkkkkkkkkk", "", "",
-    ];
-    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x99A2AD), (b'w', 0x8A5A3A), (b'v', 0x66402A), (b'r', 0xB79B6B)], x, y)
+fn electric_furnace_top(x: u32, y: u32) -> Rgba {
+    match from_edge(x, y) {
+        0 => hex(0x9A5637),
+        1 => hex(0xC47650),
+        4 => hex(BRASS),
+        5.. => pal(&[0x6B4335, 0x774C3C], patches(x, y, 826)),
+        _ => small_bricks(x, y),
+    }
+}
+
+/// Steel cable, wound up.
+fn cable(x: u32, y: u32) -> Rgba {
+    // Turn upon turn, each of twisted strands.
+    if y.is_multiple_of(3) { hex(0x3F4650) } else if (x + y).is_multiple_of(3) { hex(0x6B7581) } else { pal(&[0x8A95A1, 0x9FAAB5], patches(x, y, 773)) }
 }
 
 /// Marks what's in the way.
@@ -1030,34 +942,19 @@ fn windmill(x: u32, y: u32) -> Rgba {
     shade(HARDWOOD, 0.84 + patches(x, y, 851) * 0.24)
 }
 
-/// Four sails round a hub, each a quarter turn on from the last.
-fn windmill_icon(x: u32, y: u32) -> Rgba {
-    let (mut u, mut v) = (x, y);
-    for _ in 0..4 {
-        match (u, v) {
-            (8, 0..=6) => return shade(HARDWOOD, 0.9),
-            (12, 0..=5) => return shade(HARDWOOD, 1.3),
-            (9..=11, 0..=5) => return if v % 2 == 1 { hex(0xBDB299) } else { mill_cloth(x, y) },
-            (7, 7) => return hex(0x4B525B),
-            _ => (u, v) = (15 - v, u),
-        }
-    }
-    [0.0; 4]
-}
-
 fn mill_cloth(x: u32, y: u32) -> Rgba {
     pal(&[0xCFC5AE, 0xD6CDB8, 0xDDD5C2], patches(x, y, 871))
 }
 
-/// Dark cells of sky quartz behind glass, in a thin frame, with the sky in
+/// Dark cells of sky quartz behind glass, in a wooden frame, with the sky in
 /// one corner of each.
 fn solar_panel(x: u32, y: u32) -> Rgba {
     if x.min(y).min(15 - x).min(15 - y) == 0 {
-        return hex(0x8C929A);
+        return frame_wood(x, y);
     }
     // The rails at its foot show the same middle.
     if matches!(x, 7 | 8) || matches!(y, 7 | 8) {
-        return hex(0x6A7684);
+        return hex(0xA97C4E);
     }
     let (u, v) = ((x - 1) % 8, (y - 1) % 8);
     match u + v {
@@ -1068,16 +965,17 @@ fn solar_panel(x: u32, y: u32) -> Rgba {
 }
 
 fn solar_panel_side(x: u32, y: u32) -> Rgba {
-    pal(&[0x6F757D, 0x7F858E, 0x8C929A], patches(x, y, 855))
+    pal(&FRAME_WOOD, patches(x, y, 855))
 }
 
-/// A steel case, banded, with two great posts on top.
+/// A case of dark hard wood in copper bands, with two great posts on top.
 fn big_battery_side(x: u32, y: u32) -> Rgba {
     match (x, y) {
-        (0 | 15, _) | (_, 0 | 15) => hex(0x343A44),
-        (_, 2 | 13) => hex(0xA8623E),
-        (_, 3 | 14) => hex(0x343A44),
-        _ => pal(&[0x4A5563, 0x525E6D, 0x5B6877], patches(x, y, 857)),
+        (_, 2 | 13) => hex(if x % 5 == 2 { 0xEDB08A } else { 0xC47650 }),
+        (_, 3 | 14) => hex(0x8A4F32),
+        (0 | 15, _) | (_, 0 | 15) => hex(0x35201A),
+        (3 | 12, _) => hex(0x4A2E21),
+        _ => pal(&[0x5F3B2A, 0x6B4430, 0x774D37], streaks(y, x, 6, 857)),
     }
 }
 
@@ -1086,20 +984,19 @@ fn big_battery_top(x: u32, y: u32) -> Rgba {
     match post(4.0).min(post(11.0)) {
         d if d < 1.8 => hex(0xE0A077),
         d if d < 2.9 => hex(0xA8623E),
-        d if d < 3.6 => hex(0x343A44),
+        d if d < 3.6 => hex(0x35201A),
         _ => big_battery_side(x, if y == 0 || y == 15 { 0 } else { 6 }),
     }
 }
 
 /// Its lights go up in a wide column.
 fn big_battery(x: u32, y: u32, full: u32) -> Rgba {
-    if !(4..12).contains(&x) || !(4..13).contains(&y) {
-        return big_battery_side(x, y);
+    match (x, y) {
+        (5..=10, 5 | 7 | 9 | 11) => gauge((11 - y) / 2, full),
+        (5..=10, 5..=11) => hex(INSIDE),
+        (4..=11, 4..=12) => hex(if y == 4 || x == 4 { BRASS } else { BRASS_DARK }),
+        _ => big_battery_side(x, y),
     }
-    if x == 4 || x == 11 || (y - 4).is_multiple_of(2) {
-        return hex(0x24282F);
-    }
-    hex(if (11 - y) / 2 < full { if full == 1 { 0xD08A45 } else { 0x86C06B } } else { 0x3D434C })
 }
 
 fn big_battery_0(x: u32, y: u32) -> Rgba {
@@ -1122,16 +1019,16 @@ fn big_battery_4(x: u32, y: u32) -> Rgba {
     big_battery(x, y, 4)
 }
 
-/// A hearth behind bars, under a row of rivets.
+/// A hearth behind bars, in stone.
 fn ember_generator_at(x: u32, y: u32, lit: bool) -> Rgba {
     if !(3..13).contains(&x) || !(5..13).contains(&y) {
         return ember_generator_side(x, y);
     }
     if matches!(x, 3 | 12) || matches!(y, 5 | 12) {
-        return hex(0x2B2F36);
+        return hex(if y == 5 { BRASS } else { BRASS_DARK });
     }
     if matches!(x, 5 | 8 | 10) {
-        return hex(if lit { 0x5A3A2C } else { 0x3A3E45 });
+        return hex(if lit { 0x5A3A2C } else { 0x4A3D35 });
     }
     let heat = (y as f32 - 5.0) / 7.0 + (rnd(x, y, 861) - 0.5) * 0.4;
     if lit { pal(&[0x8A2F16, 0xD0601F, 0xF28C32, 0xFFC163], heat.clamp(0.0, 0.99)) } else { pal(&[0x17181C, 0x201F22, 0x2D2523], heat.clamp(0.0, 0.99)) }
@@ -1145,116 +1042,180 @@ fn ember_generator_lit(x: u32, y: u32) -> Rgba {
     ember_generator_at(x, y, true)
 }
 
-/// Dark steel plates, with a copper winding along the top.
+/// Rough stone, with a copper winding along the top.
 fn ember_generator_side(x: u32, y: u32) -> Rgba {
     match (x, y) {
-        (0 | 15, _) | (_, 0 | 15) => hex(0x30353E),
+        (_, 0 | 5) => hex(0x452B1B),
+        (_, 1 | 4) => frame_wood(x, y),
         (_, 2 | 3) => hex(if x.is_multiple_of(2) { 0xC47650 } else { 0x9A5637 }),
-        (_, 1 | 4) => hex(0x3A4049),
-        (2 | 13, 14) => hex(0x7C8692),
-        _ => pal(&[0x434B57, 0x4B5461, 0x545E6B], patches(x, y, 863)),
+        _ => rubble(x, y),
     }
+}
+
+/// Warm grey stones in mortar.
+fn rubble(x: u32, y: u32) -> Rgba {
+    let (id, mid, lit) = cells(x, y, 4, 863);
+    if mid < 0.13 { hex(0x4E4741) } else { pal(&[0x6E6761, 0x7C756E, 0x8A837B, 0x98918A], lit * 0.6 + rnd(id, 1, 864) * 0.4) }
 }
 
 /// A flue in the middle of it.
 fn ember_generator_top(x: u32, y: u32) -> Rgba {
     match from_middle(x, y) {
-        d if d < 2.8 => if y.is_multiple_of(2) { hex(0x17181C) } else { hex(0x3A4049) },
-        d if d < 4.2 => hex(0x7C8692),
-        _ => ember_generator_side(x, if y == 0 || y == 15 { 0 } else { 8 }),
+        d if d < 2.8 => if y.is_multiple_of(2) { hex(INSIDE) } else { hex(0x5A4A40) },
+        d if d < 4.2 => hex(0xC47650),
+        _ if from_edge(x, y) == 0 => hex(0x452B1B),
+        _ if from_edge(x, y) == 1 => frame_wood(x, y),
+        _ => rubble(x, y),
     }
 }
 
-/// A low case, of which only the lower nine rows are seen; `light` tells how
+/// A low bench, of which only the lower nine rows are seen; `light` tells how
 /// it's doing.
 fn tool_charger_at(x: u32, y: u32, light: u32) -> Rgba {
     match (x, y) {
         (6..=9, 11 | 12) => hex(light),
-        (5..=10, 10..=13) => hex(0x2B2F36),
+        (5..=10, 10..=13) => hex(if y == 10 { BRASS } else { BRASS_DARK }),
         _ => tool_charger_side(x, y),
     }
 }
 
 fn tool_charger(x: u32, y: u32) -> Rgba {
-    tool_charger_at(x, y, 0x4A4E55)
+    tool_charger_at(x, y, UNLIT)
 }
 
 fn tool_charger_busy(x: u32, y: u32) -> Rgba {
-    tool_charger_at(x, y, 0xE0A045)
+    tool_charger_at(x, y, BUSY)
 }
 
 fn tool_charger_full(x: u32, y: u32) -> Rgba {
-    tool_charger_at(x, y, 0x86C06B)
+    tool_charger_at(x, y, GOOD)
 }
 
 fn tool_charger_side(x: u32, y: u32) -> Rgba {
     match (x, y) {
-        (0 | 15, _) | (_, 7 | 15) => hex(0x474B52),
-        (_, 8) => hex(0x7F858E),
-        _ => pal(&CASING, patches(x, y, 865) * 0.8),
+        (0 | 15, _) | (_, 7 | 15) => hex(0x452B1B),
+        (_, 8) => frame_wood(x, y),
+        (1 | 14, 9) => hex(BRASS),
+        _ => pal(&CASE, streaks(x, y, 5, 865)),
     }
 }
 
-/// A dark mat to lay it on.
+/// A leather mat to lay it on.
 fn tool_charger_top(x: u32, y: u32) -> Rgba {
-    if (2..14).contains(&x) && (2..14).contains(&y) { pal(&[0x33373E, 0x3A3E45], rnd(x, y, 867)) } else { casing(x, y) }
+    if (2..14).contains(&x) && (2..14).contains(&y) { if from_edge(x, y) == 3 && (x + y).is_multiple_of(2) { hex(0xC79A6C) } else { pal(&[0x6B4430, 0x774D37], patches(x, y, 867)) } } else { casing(x, y) }
 }
 
-/// A dock from above: a dark mat with a light in its raised middle.
+/// A dock from above: a leather mat with a light in its raised middle.
 fn skiff_dock_at(x: u32, y: u32, light: u32) -> Rgba {
     let (dx, dy) = (x.min(15 - x), y.min(15 - y));
     match (dx.min(dy), dx, dy) {
         (0 | 1, ..) => casing(x, y),
         (_, 7, 7) => hex(light),
-        (_, 6.., 6..) => hex(0x2B2F36),
+        (_, 6.., 6..) => hex(BRASS),
         // A floatstone pad, with copper let into its corners.
         (4.., 4, 4) => hex(0xBD7F60),
         (4.., ..) => pal(&[0xA9B3C3, 0xB4BDCB, 0xBFC8D5], patches(x, y, 873)),
-        _ => pal(&[0x33373E, 0x3A3E45], rnd(x, y, 875)),
+        _ => pal(&[0x6B4430, 0x774D37], patches(x, y, 875)),
     }
 }
 
 fn skiff_dock(x: u32, y: u32) -> Rgba {
-    skiff_dock_at(x, y, 0x4A4E55)
+    skiff_dock_at(x, y, UNLIT)
 }
 
 fn skiff_dock_busy(x: u32, y: u32) -> Rgba {
-    skiff_dock_at(x, y, 0xE0A045)
+    skiff_dock_at(x, y, BUSY)
 }
 
 fn skiff_dock_full(x: u32, y: u32) -> Rgba {
-    skiff_dock_at(x, y, 0x86C06B)
+    skiff_dock_at(x, y, GOOD)
 }
 
 /// Only its lowest rows show.
 fn skiff_dock_side(x: u32, y: u32) -> Rgba {
     match y {
-        15 => hex(0x474B52),
-        13 => hex(0x7F858E),
-        _ => pal(&CASING, patches(x, y, 877) * 0.8),
+        15 => hex(0x452B1B),
+        13 => frame_wood(x, y),
+        _ => pal(&CASE, streaks(x, y, 5, 877)),
     }
-}
-
-/// The skiff from its side, with a glow under it.
-fn hover_skiff(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "", " kkkkk", "kwwwwwk", " kkbkk", "  kbk    kkkkkkk", "  kbk    kwwwwwk", "  kbk    kbkkkbk", "  kbk    kbrrrbk", "kkkbkkkkkkbrrrbk", "kwwwwwwwwwwwwwwk", "kvvvvvvvvvvvvvvk", "kffffgfffffgfffk", " kffffffgfffffk", "  kkkkkkkkkkkk", "   cccc  cccc",
-    ];
-    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x7A838E), (b'b', 0x99A2AD), (b'w', 0x8A5A3A), (b'v', 0x66402A), (b'r', 0xC47650), (b'f', 0xB4BDCB), (b'g', 0x8FB4E2), (b'c', 0xBFE3F0)], x, y)
-}
-
-/// The cannon, with copper wound round its barrel.
-fn electric_cannon(x: u32, y: u32) -> Rgba {
-    let rows = [
-        "", "           kkk", "          kbaak", "         krabbk", "        krrrbck", "       kbarrckk", "      krabbrk", "     krrrbck", "    kbarrckk", "    kaabrkwk", "    kcckwwwk", "    kkwwwwwwk",
-        "    kwvvvvvwk", "   kwwwwwwwwwk", "   kkkkkkkkkkk", "",
-    ];
-    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x7A838E), (b'b', 0x99A2AD), (b'c', 0x4B525B), (b'w', 0x8A5A3A), (b'v', 0x66402A), (b'r', 0xC47650)], x, y)
 }
 
 /// What sparks and coils glow with.
 fn charge(x: u32, y: u32) -> Rgba {
     pal(&[0x9CCFE6, 0xBFE3F0, 0xE2F4F9], rnd(x, y, 869))
+}
+
+// --- what items are made of ---------------------------------------------------------
+//
+// Solids are cut from these by where they sit in a block (see `solids.rs`):
+// tops by x and z, and sides by how high up they are.
+
+/// Metal of one colour, worn smooth: light along its upper edges.
+fn metal(x: u32, y: u32, tones: [u32; 4], salt: u32) -> Rgba {
+    pal(&tones, 0.25 + streaks(x, y, 6, salt) * 0.55)
+}
+
+/// A bar cast in a mould: a lit rim round its top, and shade at its foot.
+fn cast(x: u32, y: u32, [a, b, c, d]: [u32; 4], salt: u32) -> Rgba {
+    // The top is cut from rows 5 to 10, and its sides from rows 11 to 15.
+    match y {
+        5 | 10 if (2..14).contains(&x) => hex(a),
+        6..=9 if x == 2 || x == 13 => hex(a),
+        6..=9 => if (x + y) % 9 == 2 { hex(a) } else { hex(b) },
+        11 => hex(a),
+        12 => hex(b),
+        15 => hex(d),
+        _ => pal(&[c, b], streaks(x, y, 5, salt)),
+    }
+}
+
+fn bone(x: u32, y: u32) -> Rgba {
+    pal(&[0xD9CFB8, 0xE8E0CD, 0xF4EFE2], patches(x, y, 901))
+}
+
+fn butter(x: u32, y: u32) -> Rgba {
+    pal(&[0xF0CE66, 0xF8E08C, 0xFFF0B4], patches(x, y, 903))
+}
+
+fn leaf(x: u32, y: u32) -> Rgba {
+    pal(&[0x4E7B34, 0x659343, 0x7FAE4E], patches(x, y, 905))
+}
+
+fn tin(x: u32, y: u32) -> Rgba {
+    match y {
+        5 => hex(0xF0EEEA),
+        6 => hex(0xC9C6C0),
+        9 | 13 => hex(0x8F8C87),
+        _ => metal(x, y, [0xA8A5A0, 0xB6B3AE, 0xC4C1BB, 0xD3D0CA], 907),
+    }
+}
+
+fn brass(x: u32, y: u32) -> Rgba {
+    metal(x, y, [0xA0752F, 0xB88A3C, 0xCB9E4C, 0xDDB565], 909)
+}
+
+/// The case of a tool that runs: varnished wood.
+fn tool_wood(x: u32, y: u32) -> Rgba {
+    pal(&[0x5B3522, 0x6B4029, 0x7B4B30, 0x8A5738], streaks(y, x, 6, 911))
+}
+
+/// Leather wound round a handle.
+fn tool_grip(x: u32, y: u32) -> Rgba {
+    pal(&[0x4A3024, 0x523628, 0x5A3C2D], if (x + y).is_multiple_of(5) { 0.0 } else { 0.4 + rnd(x, y, 913) * 0.6 })
+}
+
+/// Copper wound round and round.
+fn winding(x: u32, y: u32) -> Rgba {
+    // Turn by turn along it: tops are cut by z, and sides by height.
+    pal(&[0xA9633F, 0xC27248, 0xD4895C, 0xE39C6E], ((x + y) % 3) as f32 / 3.0 + rnd(x, y, 915) * 0.2)
+}
+
+fn bit(x: u32, y: u32) -> Rgba {
+    metal(x, y, [0x93A0AE, 0xA6B3C0, 0xBAC6D1, 0xD0DAE2], 917)
+}
+
+fn bit_dark(x: u32, y: u32) -> Rgba {
+    metal(x, y, [0x4A5563, 0x566271, 0x647181, 0x738091], 919)
 }
 
 pub(super) const GENERATORS: &[(&str, Painter)] = &[
@@ -1284,6 +1245,7 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("bellows", bellows),
     ("bellows_down", bellows_down),
     ("bellows_top", bellows_top),
+    ("coal", coal),
     ("raw_iron", raw_iron),
     ("charcoal", charcoal),
     ("iron", iron),
@@ -1308,11 +1270,6 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("cooked_mutton", cooked_mutton),
     ("chicken", chicken),
     ("cooked_chicken", cooked_chicken),
-    ("door", door_icon),
-    ("parachute", parachute),
-    ("balloon", balloon),
-    ("bucket", bucket),
-    ("water_bucket", water_bucket),
     ("sail", sail),
     ("cow_hide", cow_hide),
     ("cow_face", cow_face),
@@ -1332,7 +1289,6 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("comb", comb),
     ("dark", dark),
     ("wire", wire),
-    ("wire_coil", wire_coil),
     ("insulator", insulator),
     ("electric_lamp", electric_lamp),
     ("electric_lamp_dim", electric_lamp_dim),
@@ -1361,13 +1317,11 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("pump", pump),
     ("pump_top", pump_top),
     ("pipe", pipe),
-    ("auto_door", auto_door_icon),
     ("gunmetal", gunmetal),
     ("canvas", canvas),
     ("beacon", beacon),
     ("beacon_top", beacon_top),
     ("powder", powder),
-    ("cannon", cannon),
     ("lift_winch", lift_winch),
     ("lift_winch_top", lift_winch_top),
     ("lift_landing", lift_landing),
@@ -1377,11 +1331,8 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("electric_furnace_side", electric_furnace_side),
     ("electric_furnace_top", electric_furnace_top),
     ("cable", cable),
-    ("lift_platform", lift_platform),
     ("warning", warning),
-    ("cargo_bag", cargo_bag),
     ("windmill", windmill),
-    ("windmill_icon", windmill_icon),
     ("solar_panel", solar_panel),
     ("solar_panel_side", solar_panel_side),
     ("big_battery_top", big_battery_top),
@@ -1400,12 +1351,20 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("tool_charger_full", tool_charger_full),
     ("tool_charger_side", tool_charger_side),
     ("tool_charger_top", tool_charger_top),
-    ("electric_cannon", electric_cannon),
     ("skiff_dock", skiff_dock),
     ("skiff_dock_busy", skiff_dock_busy),
     ("skiff_dock_full", skiff_dock_full),
     ("skiff_dock_side", skiff_dock_side),
-    ("hover_skiff", hover_skiff),
     ("charge", charge),
     ("mill_cloth", mill_cloth),
+    ("bone", bone),
+    ("butter", butter),
+    ("leaf", leaf),
+    ("tin", tin),
+    ("brass", brass),
+    ("tool_wood", tool_wood),
+    ("tool_grip", tool_grip),
+    ("winding", winding),
+    ("bit", bit),
+    ("bit_dark", bit_dark),
 ];

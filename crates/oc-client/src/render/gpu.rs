@@ -316,10 +316,10 @@ impl Pipelines {
             &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<UiVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32],
             })],
             Default::default(),
-            None,
+            depth_state(true, wgpu::CompareFunction::GreaterEqual),
             &targets(surface_format, Some(wgpu::BlendState::ALPHA_BLENDING)),
         );
         let instance_layout = [Some(wgpu::VertexBufferLayout {

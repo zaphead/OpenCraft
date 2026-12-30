@@ -45,7 +45,8 @@ pub struct ItemDef {
     pub display: &'static str,
     pub kind: ItemKind,
     pub max_stack: u8,
-    /// Sprite texture for non-block items (block items draw their faces).
+    /// What it's drawn with, on its own. Empty for what looks as it does in
+    /// the world.
     pub texture: &'static str,
     /// The block this puts down ("" for none).
     pub places: &'static str,
@@ -57,6 +58,11 @@ const fn block(name: &'static str, display: &'static str) -> ItemDef {
 
 const fn material(name: &'static str, display: &'static str) -> ItemDef {
     ItemDef { name, display, kind: ItemKind::Material, max_stack: 64, texture: name, places: "" }
+}
+
+/// A material drawn as what it is in the world, without a texture of its own.
+const fn solid(name: &'static str, display: &'static str) -> ItemDef {
+    ItemDef { texture: "", ..material(name, display) }
 }
 
 const fn food(name: &'static str, display: &'static str, restores: u8) -> ItemDef {
@@ -75,7 +81,7 @@ const fn tool(name: &'static str, display: &'static str, kind: ToolKind, tier: u
 
 /// A tool with a charge in it: better than steel, till it's flat.
 const fn charged(name: &'static str, display: &'static str, kind: ToolKind) -> ItemDef {
-    ItemDef { kind: ItemKind::Tool(ToolSpec { kind, speed: 14.0, tier: 4, durability: 500 }), max_stack: 1, ..material(name, display) }
+    ItemDef { kind: ItemKind::Tool(ToolSpec { kind, speed: 14.0, tier: 4, durability: 500 }), max_stack: 1, ..solid(name, display) }
 }
 
 /// Strikes this many lights.
@@ -86,7 +92,7 @@ const fn lighter(name: &'static str, display: &'static str) -> ItemDef {
 }
 
 const fn bucket(name: &'static str, display: &'static str, full: bool) -> ItemDef {
-    ItemDef { kind: ItemKind::Bucket { full }, max_stack: 1, ..material(name, display) }
+    ItemDef { kind: ItemKind::Bucket { full }, max_stack: 1, ..solid(name, display) }
 }
 
 /// Something put into the ground to grow into `places`.
@@ -206,7 +212,7 @@ static ITEMS: &[ItemDef] = &[
     block("thatch_stairs", "Thatch Stairs"),
     block("red_brick_stairs", "Red Rock Stairs"),
     block("marble_brick_stairs", "Marble Stairs"),
-    ItemDef { texture: "door", ..block("door", "Door") },
+    block("door", "Door"),
     block("fence", "Fence"),
     block("gate", "Gate"),
     block("ladder", "Ladder"),
@@ -220,9 +226,9 @@ static ITEMS: &[ItemDef] = &[
     block("bellows", "Bellows"),
     block("chest", "Chest"),
     block("water_wheel", "Water Wheel"),
-    ItemDef { texture: "windmill_icon", ..block("windmill", "Windmill") },
+    block("windmill", "Windmill"),
     // Electric.
-    ItemDef { texture: "wire_coil", ..block("wire", "Wire") },
+    block("wire", "Wire"),
     block("insulator", "Insulator"),
     block("generator", "Generator"),
     block("solar_panel", "Solar Panel"),
@@ -233,7 +239,7 @@ static ITEMS: &[ItemDef] = &[
     block("switch", "Switch"),
     block("timer", "Timer"),
     block("sensor", "Sensor"),
-    ItemDef { texture: "auto_door", ..block("auto_door", "Automatic Door") },
+    block("auto_door", "Automatic Door"),
     block("pump", "Pump"),
     block("pipe", "Pipe"),
     block("electric_furnace", "Electric Furnace"),
@@ -299,13 +305,13 @@ static ITEMS: &[ItemDef] = &[
     charged("saw", "Saw", ToolKind::Saw),
     tool("shears", "Shears", ToolKind::Shears, 3),
     lighter("flint_and_steel", "Flint and Steel"),
-    ItemDef { max_stack: 1, ..material("parachute", "Parachute") },
-    ItemDef { max_stack: 1, ..material("balloon", "Balloon") },
-    ItemDef { max_stack: 1, ..material("cannon", "Cannon") },
-    ItemDef { max_stack: 1, ..material("electric_cannon", "Electric Cannon") },
-    ItemDef { max_stack: 1, ..material("hover_skiff", "Hover Skiff") },
-    ItemDef { max_stack: 16, ..material("cargo_bag", "Cargo Bag") },
-    ItemDef { max_stack: 1, ..material("lift_platform", "Lift Platform") },
+    ItemDef { max_stack: 1, ..solid("parachute", "Parachute") },
+    ItemDef { max_stack: 1, ..solid("balloon", "Balloon") },
+    ItemDef { max_stack: 1, ..solid("cannon", "Cannon") },
+    ItemDef { max_stack: 1, ..solid("electric_cannon", "Electric Cannon") },
+    ItemDef { max_stack: 1, ..solid("hover_skiff", "Hover Skiff") },
+    ItemDef { max_stack: 16, ..solid("cargo_bag", "Cargo Bag") },
+    ItemDef { max_stack: 1, ..solid("lift_platform", "Lift Platform") },
     bucket("bucket", "Bucket", false),
     bucket("water_bucket", "Water Bucket", true),
 ];

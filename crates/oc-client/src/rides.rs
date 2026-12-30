@@ -465,7 +465,7 @@ pub fn push_line(out: &mut ModelBatch, frame: Affine3A, from: Vec3, to: Vec3, th
     push_part(out, frame, Vec3::ZERO, Vec3::new(thick * 0.5, along.length() * 0.5, thick * 0.5), layer, [0; 3], light);
 }
 
-fn push_balloon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32, lit: bool) {
+pub fn push_balloon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32, lit: bool) {
     let face = |b| art.faces(b)[2] as u32;
     let (wicker, wood, line, iron) = (face(blocks::THATCH), face(blocks::PLANKS), face(blocks::ROPE), face(blocks::FURNACE));
     let sail = art.extra("sail") as u32;
@@ -538,7 +538,7 @@ fn push_perch(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) 
     part([0.0, floor - 0.03, 1.3], [0.58, 0.03, 0.3], wood);
 }
 
-fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32, coils: Option<bool>, light: u32) {
+pub fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32, coils: Option<bool>, light: u32) {
     let wood = art.faces(blocks::HARDWOOD_PLANKS)[2] as u32;
     let [steel, dark] = ["gunmetal", "dark"].map(|n| art.extra(n) as u32);
     let mut part = |frame: Affine3A, center: [f32; 3], half: [f32; 3], layer: u32| {
@@ -591,7 +591,7 @@ fn push_cannon(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, pitch: f32,
     }
 }
 
-fn push_bag(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
+pub fn push_bag(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
     let (canvas, line) = (art.extra("canvas") as u32, art.faces(blocks::ROPE)[2] as u32);
     let mut part = |center: [f32; 3], half: [f32; 3], layer: u32| {
         let corner = std::array::from_fn(|i| ((center[i] - half[i]) * 16.0 + 64.0).round() as u32 % 16);
@@ -618,7 +618,7 @@ fn lean(along: Vec3, yaw: f32) -> Affine3A {
 }
 
 /// Its bow is towards -Z.
-fn push_skiff(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32, runs: bool) {
+pub fn push_skiff(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32, runs: bool) {
     let face = |b| art.faces(b)[2] as u32;
     let (wood, stone, copper) = (face(blocks::HARDWOOD_PLANKS), face(blocks::FLOATSTONE), face(blocks::WIRE));
     let [steel, dark, glow] = ["gunmetal", "dark", "charge"].map(|n| art.extra(n) as u32);
@@ -662,7 +662,7 @@ fn push_skiff(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32, 
 /// Where a lift's four cords come together.
 const YOKE: f32 = 2.95;
 
-fn push_platform(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
+pub fn push_platform(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
     let (wood, line) = (art.faces(blocks::HARDWOOD_PLANKS)[2] as u32, art.faces(blocks::ROPE)[2] as u32);
     let steel = art.extra("gunmetal") as u32;
     let mut part = |center: [f32; 3], half: [f32; 3], layer: u32| {

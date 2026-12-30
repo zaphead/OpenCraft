@@ -227,24 +227,6 @@ fn verdant_crystal(x: u32, y: u32) -> Rgba {
     crystal(x, y, [0.35, 1.0, 0.45], 165)
 }
 
-fn coal(x: u32, y: u32) -> Rgba {
-    // A rounded lump with an outline.
-    let inside = |x: i32, y: i32| {
-        let (dx, dy) = (x as f32 - 7.5, (y as f32 - 8.0) * 1.15);
-        let r = 5.2 + (rnd((x & 15) as u32, (y & 15) as u32, 171) - 0.5) * 1.2;
-        dx * dx + dy * dy < r * r
-    };
-    let (xi, yi) = (x as i32, y as i32);
-    if inside(xi, yi) {
-        let hi = if x + y < 13 { 1.35 } else { 1.0 };
-        shade([0.16, 0.15, 0.15], hi * (0.8 + rnd(x, y, 172) * 0.4))
-    } else if [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| inside(xi + dx, yi + dy)) {
-        [0.05, 0.05, 0.05, 1.0]
-    } else {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-}
-
 fn table_top(x: u32, y: u32) -> Rgba {
     // A work surface: planks framed by a darker rim, with a scored grid.
     let rim = x == 0 || y == 0 || x == 15 || y == 15;
@@ -393,7 +375,6 @@ pub fn generate() -> TextureSet {
         ("azure_crystal", azure_crystal),
         ("rose_crystal", rose_crystal),
         ("verdant_crystal", verdant_crystal),
-        ("coal", coal),
         ("crack_0", crack_0),
         ("crack_1", crack_1),
         ("crack_2", crack_2),

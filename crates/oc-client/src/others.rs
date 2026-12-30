@@ -167,7 +167,7 @@ impl Others {
             o.hurt = (o.hurt - dt).max(0.0);
             let digs = digging(*id);
             if digs {
-                o.anim.swing();
+                o.anim.strike(o.held.is_some_and(crate::solids::runs));
             }
             let busy = digs || o.anim.swinging();
             o.anim.update(dt, o.now.pos, &o.now.state(), o.now.yaw, busy);

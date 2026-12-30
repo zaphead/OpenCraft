@@ -16,7 +16,9 @@ pub const FONT_H: u32 = FONT_ROWS * 8;
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct UiVertex {
-    pub pos: [f32; 2],
+    /// Across and down, in pixels; and what it's drawn over. Only the parts
+    /// of a solid icon differ in that, by less than 1.
+    pub pos: [f32; 3],
     pub uv: [f32; 2],
     pub color: [u8; 4],
     pub mode: u32,
@@ -31,29 +33,40 @@ pub const MODE_CHART: u32 = u32::MAX;
 pub struct UiBatch {
     pub verts: Vec<UiVertex>,
     pub indices: Vec<u32>,
+    /// Goes up with each solid icon, so that what's drawn later is on top.
+    over: f32,
 }
+
+/// The most there is room for between front and back (see `ui.wgsl`).
+const MOST_OVER: f32 = 4090.0;
 
 impl UiBatch {
     pub fn clear(&mut self) {
         self.verts.clear();
         self.indices.clear();
+        self.over = 0.0;
+    }
+
+    /// Starts and ends a solid icon, whose quads sort themselves by depth.
+    pub fn next_solid(&mut self) {
+        self.over = (self.over + 1.0).min(MOST_OVER);
     }
 
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, uv0: [f32; 2], uv1: [f32; 2], color: [u8; 4], mode: u32) {
-        let base = self.verts.len() as u32;
+        let (base, z) = (self.verts.len() as u32, self.over);
         self.verts.extend_from_slice(&[
-            UiVertex { pos: [x, y], uv: uv0, color, mode },
-            UiVertex { pos: [x + w, y], uv: [uv1[0], uv0[1]], color, mode },
-            UiVertex { pos: [x + w, y + h], uv: uv1, color, mode },
-            UiVertex { pos: [x, y + h], uv: [uv0[0], uv1[1]], color, mode },
+            UiVertex { pos: [x, y, z], uv: uv0, color, mode },
+            UiVertex { pos: [x + w, y, z], uv: [uv1[0], uv0[1]], color, mode },
+            UiVertex { pos: [x + w, y + h, z], uv: uv1, color, mode },
+            UiVertex { pos: [x, y + h, z], uv: [uv0[0], uv1[1]], color, mode },
         ]);
         self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
     /// A rectangle shaded from `top` to `bottom`.
     pub fn gradient(&mut self, x: f32, y: f32, w: f32, h: f32, top: [u8; 4], bottom: [u8; 4]) {
-        let base = self.verts.len() as u32;
-        let v = |pos: [f32; 2], color| UiVertex { pos, uv: [0.0; 2], color, mode: MODE_SOLID };
+        let (base, z) = (self.verts.len() as u32, self.over);
+        let v = |[x, y]: [f32; 2], color| UiVertex { pos: [x, y, z], uv: [0.0; 2], color, mode: MODE_SOLID };
         self.verts.extend_from_slice(&[
             v([x, y], top),
             v([x + w, y], top),
@@ -75,18 +88,14 @@ impl UiBatch {
     }
 
     /// A texture-array layer mapped onto any four corners (clockwise from
-    /// the texture's top-left).
-    pub fn textured_quad(&mut self, pts: [[f32; 2]; 4], uvs: [[f32; 2]; 4], color: [u8; 4], layer: u16) {
+    /// the texture's top-left), each as near as its third number says, 0 to 1.
+    pub fn textured_quad(&mut self, pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], color: [u8; 4], layer: u16) {
         let base = self.verts.len() as u32;
         let mode = MODE_BLOCK + layer as u32;
-        for (pos, uv) in pts.into_iter().zip(uvs) {
-            self.verts.push(UiVertex { pos, uv, color, mode });
+        for ([x, y, near], uv) in pts.into_iter().zip(uvs) {
+            self.verts.push(UiVertex { pos: [x, y, self.over + near], uv, color, mode });
         }
         self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-
-    pub fn icon(&mut self, x: f32, y: f32, size: f32, layer: u16, tint: [u8; 4]) {
-        self.quad(x, y, size, size, [0.0, 0.0], [1.0, 1.0], tint, MODE_BLOCK + layer as u32);
     }
 
     /// The part of a cannon's map from `uv0` to `uv1`.

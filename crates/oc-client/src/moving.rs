@@ -1,10 +1,11 @@
-//! Blocks that move: those falling from one place to another, water wheels
-//! and windmills. And tools in their chargers, which only lie there.
+//! Blocks that move: those falling from one place to another, water wheels,
+//! windmills and automatic doors. And tools in their chargers, which only
+//! lie there.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
 
-use glam::{Affine3A, DVec3, IVec3, Mat3, Quat, Vec3};
+use glam::{Affine3A, DVec3, IVec3, Quat, Vec3};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::block::{RenderLayer, ToolKind};
 use oc_core::{BlockId, ChunkPos, ColumnPos, ItemId, blocks, column_index, mill, wheel};
@@ -14,6 +15,7 @@ use rustc_hash::FxHashMap;
 
 use crate::fx::{ItemArt, Particles, light_at, part_tex};
 use crate::render::{BOX_BLOCK, BOX_PART, BoxInstance, ModelBatch, ModelInstance};
+use crate::rides::push_part;
 
 /// Wheels further off than this aren't drawn.
 const RANGE: f64 = 140.0;
@@ -23,6 +25,10 @@ const FALLS: f32 = 1.4;
 const WEIGHT: f32 = 0.8;
 /// How fast a storm has a windmill go round, in radians a second.
 const STORM: f32 = 2.2;
+/// How long a door takes to open at full power, in seconds, and the most it
+/// takes for one of its three steps.
+const DOOR_OPENS: f32 = 0.45;
+const DOOR_WAITS: f32 = 2.0;
 /// How long a landed block waits for the world to catch up.
 const LINGER: f32 = 0.3;
 
@@ -30,16 +36,46 @@ const LINGER: f32 = 0.3;
 pub struct Moving {
     falls: Vec<(Fall, Instant)>,
     rubble: Vec<Tumbling>,
-    /// The wheels, mills and tools that are charging in each loaded chunk,
-    /// found while meshing.
+    /// The wheels, mills, doors and tools that are charging in each loaded
+    /// chunk, found while meshing.
     wheels: FxHashMap<ChunkPos, Vec<Wheel>>,
 }
 
 struct Wheel {
     at: IVec3,
-    /// How far round it is, and how fast it goes, in radians.
+    /// How far round it is, and how fast it goes, in radians. How far open,
+    /// 0 to 1, for a door.
     turn: f32,
     speed: f32,
+    /// Which step a door was at last, and for how long.
+    step: Option<u8>,
+    since: f32,
+}
+
+impl Wheel {
+    fn new(at: IVec3) -> Self {
+        Self { at, turn: 0.0, speed: 0.0, step: None, since: 0.0 }
+    }
+
+    /// A door goes from step to step as fast as the last one came, so that
+    /// it glides however little power it has.
+    fn open(&mut self, dt: f32, step: u8) {
+        let to = step as f32 / 3.0;
+        let Some(was) = self.step.replace(step) else {
+            self.turn = to;
+            return;
+        };
+        self.since += dt;
+        if was != step {
+            // By hand it goes all the way at once.
+            let one = was.abs_diff(step) == 1 && self.since < DOOR_WAITS;
+            self.speed = if one { 1.0 / 3.0 / self.since.max(0.02) } else { 1.0 / DOOR_OPENS };
+            self.speed = self.speed.min(1.0 / DOOR_OPENS);
+            self.since = 0.0;
+        }
+        let by = self.speed * dt;
+        self.turn += (to - self.turn).clamp(-by, by);
+    }
 }
 
 /// A piece of loose ground on its way down.
@@ -62,7 +98,7 @@ const DUST_RANGE: f64 = 48.0;
 
 /// Parts drawn here instead of in the chunk's mesh.
 pub fn turns_visibly(b: BlockId) -> bool {
-    matches!(b, blocks::WATER_WHEEL | blocks::WINDMILL)
+    matches!(b, blocks::WATER_WHEEL | blocks::WINDMILL) || b.family() == blocks::AUTO_DOOR
 }
 
 /// How far down a block is after `t` (0..=1) of its fall.
@@ -86,7 +122,7 @@ impl Moving {
     pub fn set_wheels(&mut self, pos: ChunkPos, list: Vec<IVec3>) {
         let mut old = self.wheels.remove(&pos).unwrap_or_default();
         if !list.is_empty() {
-            let kept = |at| old.iter().position(|w| w.at == at).map(|i| old.swap_remove(i)).unwrap_or(Wheel { at, turn: 0.0, speed: 0.0 });
+            let kept = |at| old.iter().position(|w| w.at == at).map(|i| old.swap_remove(i)).unwrap_or(Wheel::new(at));
             self.wheels.insert(pos, list.into_iter().map(kept).collect());
         }
     }
@@ -102,6 +138,10 @@ impl Moving {
             over < 0.0 || over < LINGER && world.block(f.to).is_some_and(|b| !b.def().solid)
         });
         for w in self.wheels.values_mut().flatten().filter(|w| (w.at.as_dvec3() + 0.5).distance_squared(eye) < RANGE * RANGE) {
+            if let Some(step) = world.block(w.at).and_then(BlockId::door_step) {
+                w.open(dt, step);
+                continue;
+            }
             let speed = match world.block(w.at) {
                 Some(blocks::WATER_WHEEL) => wheel_speed(world, w.at),
                 Some(blocks::WINDMILL) => mill::strength(world, w.at, storm, |p| open(world, p)).map_or(0.0, |s| s * STORM),
@@ -185,6 +225,7 @@ impl Moving {
                 match world.block(w.at) {
                     Some(blocks::WINDMILL) => d.mill(out, art, axis, w.turn),
                     Some(blocks::WATER_WHEEL) => d.wheel(out, art, wheel::radius(world, w.at), axis, w.turn),
+                    Some(b) if b.door_step().is_some() => d.door(out, art, world, w.at, b, w.turn),
                     Some(b) => d.tool(out, art, b),
                     None => {}
                 }
@@ -286,13 +327,85 @@ impl Draw {
             None => return,
         };
         let Some(model) = ItemId::by_name(name).and_then(|i| art.model(i)) else { return };
-        // On its side, along the two rests.
-        let along = if b.def().variant % 4 < 2 { Vec3::Z } else { Vec3::X };
-        let turn = Mat3::from_cols(along, along.cross(Vec3::Y) * -1.0, Vec3::Y);
-        let turn = if turn.determinant() < 0.0 { Mat3::from_cols(-along, along.cross(Vec3::Y) * -1.0, Vec3::Y) } else { turn };
-        let frame = Affine3A::from_mat3_translation(turn * 0.95, self.at + Vec3::Y * 0.33);
-        model.push(&mut out.boxes, frame, self.light, 0);
+        // Lengthways on the two rests.
+        let round = if b.def().variant % 4 < 2 { 0.0 } else { FRAC_PI_2 };
+        let frame = Affine3A::from_rotation_translation(Quat::from_rotation_y(round), self.at + Vec3::Y * 0.25)
+            * Affine3A::from_scale(Vec3::splat(0.48))
+            * Affine3A::from_translation(Vec3::new(0.0, 0.5, 0.28));
+        model.push(&mut out.boxes, frame, self.light, 0, 0.0);
     }
+
+    /// Two leaves that come out of the doorway, and then slide along the
+    /// wall beside it.
+    fn door(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, p: IVec3, b: BlockId, open: f32) {
+        let along_x = b.def().variant % 2 == 1;
+        let (side, ahead) = if along_x { (IVec3::X, IVec3::Z) } else { (IVec3::Z, IVec3::X) };
+        let is = |q: IVec3, what: &dyn Fn(BlockId) -> bool| world.block(q).is_some_and(what);
+        let same = |q| is(q, &|o: BlockId| o.family() == blocks::AUTO_DOOR && o.def().variant % 2 == b.def().variant % 2);
+        // Next to another, all of it goes the other way.
+        let slides = match (same(p - side), same(p + side)) {
+            (true, false) => [1.0, 1.0],
+            (false, true) => [-1.0, -1.0],
+            _ => [-0.5, 0.5],
+        };
+        // Always to the same side of the wall, unless something is in the way
+        // there. If there's no room on either, it slides into the wall.
+        let clear = |n: IVec3| [-1, 1].iter().filter(|s| slides.iter().any(|by| by * **s as f32 > 0.0)).all(|s| !is(p + n + side * *s, &|o| o.def().solid));
+        let out_by = if clear(ahead) { 1.0 } else if clear(-ahead) { -1.0 } else { 0.0 };
+        // Turned, what was along x points back.
+        let (round, out_by) = if along_x { (FRAC_PI_2, -out_by) } else { (0.0, out_by) };
+        let frame = Affine3A::from_rotation_translation(Quat::from_rotation_y(round), self.at);
+        let light = self.light.max(light_at(world, (p + ahead).as_dvec3() + 0.5)).max(light_at(world, (p - ahead).as_dvec3() + 0.5));
+        let jambs = [!same(p - side), !same(p + side)];
+        let half = b.is_door_top() as u8;
+        push_door(out, art, frame, half, open, (out_by, slides), jambs, light);
+    }
+}
+
+/// Smoothly from 0 to 1 while `t` goes from `a` to `b`.
+fn ease(t: f32, a: f32, b: f32) -> f32 {
+    let t = ((t - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Half an automatic door, its lower (0) or its upper (1), about the middle
+/// of its block. It's walked through along x. `way`: to which side of the
+/// wall it comes out, and how far each leaf slides along that. `jambs`: which
+/// sides of the frame it has.
+#[allow(clippy::too_many_arguments)]
+fn push_door(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, half: u8, open: f32, way: (f32, [f32; 2]), jambs: [bool; 2], light: u32) {
+    let leaf = art.faces(blocks::AUTO_DOOR.with_variant(half * 8))[2] as u32;
+    let wood = art.faces(blocks::HARDWOOD_PLANKS)[2] as u32;
+    let (out_by, slides) = way;
+    for (i, slides) in slides.into_iter().enumerate() {
+        let z = i as f32 * 0.5 - 0.25 + slides * ease(open, 0.3, 1.0);
+        // Clear of the wall, which is half a block from the middle.
+        let at = Vec3::new(out_by * 0.605 * ease(open, 0.0, 0.45), 0.0, z);
+        push_part(out, frame, at, Vec3::new(1.5 / 16.0, 0.499, 0.248), leaf, [0, 0, i as u32 * 8], light);
+    }
+    for (i, _) in jambs.iter().enumerate().filter(|j| *j.1) {
+        push_part(out, frame, Vec3::new(0.0, 0.0, (i as f32 - 0.5) * 15.0 / 16.0), Vec3::new(0.13, 0.5, 0.5 / 16.0), wood, [6, 0, i as u32 * 15], light);
+    }
+    if half == 1 {
+        push_part(out, frame, Vec3::Y * 7.25 / 16.0, Vec3::new(0.14, 0.75 / 16.0, 0.5), wood, [6, 14, 0], light);
+    }
+}
+
+/// A whole automatic door, shut, half as big as it is.
+pub fn push_shut_door(out: &mut ModelBatch, art: &ItemArt) {
+    for half in 0..2 {
+        let frame = Affine3A::from_scale(Vec3::splat(0.5)) * Affine3A::from_translation(Vec3::Y * half as f32);
+        push_door(out, art, frame, half, 0.0, (0.0, [0.0; 2]), [true; 2], 0);
+    }
+}
+
+/// A windmill, with its axle along `axis` and `turn` gone round.
+pub fn push_mill(out: &mut ModelBatch, art: &ItemArt, axis: Vec3, turn: f32) {
+    Draw { at: Vec3::ZERO, light: 0 }.mill(out, art, axis, turn);
+}
+
+pub fn push_wheel(out: &mut ModelBatch, art: &ItemArt, radius: f32, axis: Vec3) {
+    Draw { at: Vec3::ZERO, light: 0 }.wheel(out, art, radius, axis, 0.0);
 }
 
 /// One block of something that moves, as boxes; `at` is its lower corner,
@@ -371,5 +484,25 @@ mod tests {
             let [u, v, w] = b.axes.map(|a| Vec3::new(a[0], a[1], a[2]));
             assert!(u.cross(v).dot(w) > 0.0);
         }
+    }
+
+    #[test]
+    fn doors_glide_from_step_to_step() {
+        let mut door = Wheel::new(IVec3::ZERO);
+        door.open(0.02, 0);
+        let (mut was, mut most) = (0.0f32, 0.0f32);
+        // A step every 0.3 s: it's all the way open soon after the last.
+        for tick in 1..=80 {
+            door.open(0.02, (tick / 15 + 1).min(3) as u8);
+            assert!(door.turn >= was);
+            most = most.max(door.turn - was);
+            was = door.turn;
+        }
+        assert_eq!(door.turn, 1.0);
+        assert!(most < 0.05, "{most}");
+        // One that's found open is open at once.
+        let mut found = Wheel::new(IVec3::ZERO);
+        found.open(0.02, 3);
+        assert_eq!(found.turn, 1.0);
     }
 }
