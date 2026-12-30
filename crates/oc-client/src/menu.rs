@@ -83,6 +83,12 @@ pub fn validate_world_name(name: &str) -> Result<String, String> {
     if let Some(c) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || " -_()'!".contains(*c))) {
         return Err(format!("'{c}' isn't allowed in world names"));
     }
+    // Windows keeps these for itself, and worlds may move there.
+    let up = name.to_ascii_uppercase();
+    let port = |p: &str| up.strip_prefix(p).is_some_and(|n| n.len() == 1 && ("1"..="9").contains(&n));
+    if ["CON", "PRN", "AUX", "NUL"].contains(&up.as_str()) || port("COM") || port("LPT") {
+        return Err(format!("'{name}' can't be the name of a world"));
+    }
     Ok(name.to_string())
 }
 
@@ -992,6 +998,8 @@ mod tests {
         assert!(validate_world_name(".hidden").is_err());
         assert!(validate_world_name("a/b").is_err());
         assert!(validate_world_name("..").is_err());
+        assert!(["con", "NUL", "Com1", "LPT9"].iter().all(|n| validate_world_name(n).is_err()));
+        assert!(["Connor", "COM", "COM10", "con 2"].iter().all(|n| validate_world_name(n).is_ok()));
     }
 
     #[test]

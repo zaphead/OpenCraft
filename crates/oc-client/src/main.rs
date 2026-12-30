@@ -2,6 +2,9 @@
 //! `--continue` or `--world` goes straight into a world run by an integrated
 //! authoritative server connected in-process.
 
+// No black console window beside the game on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod ambience;
 mod app;
 mod body;
@@ -56,7 +59,8 @@ pub struct Args {
     #[arg(long, value_parser = ["survival", "creative"])]
     pub mode: Option<String>,
     /// Folder for settings, worlds and screenshots
-    /// (default: ~/Library/Application Support/OpenCraft).
+    /// (default: ~/Library/Application Support/OpenCraft, or
+    /// %LOCALAPPDATA%\OpenCraft on Windows).
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
 
@@ -237,24 +241,31 @@ fn main() -> Result<()> {
     if given.next().as_deref() == Some("--finish-update") {
         return oc_update::install::finish(&given.collect::<Vec<_>>());
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into()),
-        )
-        .init();
-
     let args = Args::parse();
     if args.world_format {
         println!("{}", oc_server::storage::OLDEST_FORMAT);
         return Ok(());
     }
+    let done = play(&args);
+    if let Err(e) = &done {
+        tracing::error!("{e:#}");
+        // Nobody is there to press OK while taking pictures.
+        #[cfg(all(windows, not(debug_assertions)))]
+        if args.screenshot.is_none() {
+            show_error(&format!("OpenCraft couldn't go on: {e:#}"));
+        }
+    }
+    done
+}
+
+fn play(args: &Args) -> Result<()> {
     let root = match &args.data_dir {
         Some(d) => d.clone(),
         None => Paths::default_root().context("no application data directory")?,
     };
     let paths = Paths::new(root);
     std::fs::create_dir_all(paths.worlds()).with_context(|| format!("creating {}", paths.worlds().display()))?;
+    start_log(&paths);
     let mut settings = Settings::load(&paths.settings());
     if !paths.settings().exists() {
         // Write defaults so the file is there to inspect or edit.
@@ -307,6 +318,31 @@ fn main() -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn start_log(paths: &Paths) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into());
+    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    // Released on Windows, there's no terminal even when started from one.
+    if cfg!(all(windows, not(debug_assertions))) {
+        // The one before is what's wanted after a crash and a restart.
+        let _ = std::fs::rename(paths.log(), paths.log().with_file_name("log-previous.txt"));
+        if let Ok(file) = std::fs::File::create(paths.log()) {
+            log.with_ansi(false).with_writer(std::sync::Mutex::new(file)).init();
+            std::panic::set_hook(Box::new(|p| tracing::error!("{p}\n{}", std::backtrace::Backtrace::force_capture())));
+            return;
+        }
+    }
+    log.init();
+}
+
+/// A message box, for when there's no window to say it in.
+#[cfg(all(windows, not(debug_assertions)))]
+fn show_error(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: both strings end in a zero and outlive the call; no owner window.
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("OpenCraft").as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {

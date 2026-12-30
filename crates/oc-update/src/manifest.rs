@@ -19,7 +19,7 @@ pub struct Manifest {
     /// The oldest format of worlds it still opens. (Version 0.1.2 and before
     /// say worlds will be lost if this isn't the format they use, 3.)
     pub world_format: u32,
-    /// The zipped app, beside this file in the release.
+    /// The zipped app, or the program on Windows, beside this file in the release.
     pub file: String,
     pub size: u64,
     pub sha256: String,

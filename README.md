@@ -3,15 +3,22 @@
 A voxel sandbox in Rust: endless floating islands, a thousand blocks above a
 dry, stony world. Cubic chunks, voxel editing, coloured
 light with ray-traced shadows, and a client/server split built for
-multiplayer from day one. Custom renderer on wgpu (Metal on macOS).
+multiplayer from day one. Custom renderer on wgpu (Metal on macOS, Vulkan
+or DirectX 12 on Windows).
 
 ## Download
 
-[OpenCraft.dmg](https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg)
-is the newest version, for Macs with Apple Silicon. Open it and drag OpenCraft
-into Applications. The game tells you on its title screen when there's a newer
-one, and updates itself if you say so. Every push to `main` makes a release;
-see [docs/releasing.md](docs/releasing.md).
+- **Mac** (Apple Silicon):
+  [OpenCraft.dmg](https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg).
+  Open it and drag OpenCraft into Applications.
+- **Windows** (10 or 11):
+  [OpenCraft.exe](https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.exe).
+  Put it where you want it and open it. It isn't signed, so Windows may say it
+  protected your PC: choose More info, then Run anyway.
+
+The game tells you on its title screen when there's a newer version, and
+updates itself if you say so. Every push to `main` makes a release; see
+[docs/releasing.md](docs/releasing.md).
 
 ## Run
 
@@ -32,7 +39,7 @@ Useful flags (`--help` for all):
 | `--seed <number or text>` | seed for a newly created world |
 | `--mode <survival\|creative>` | game mode for a newly created world (default survival) |
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
-| `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
+| `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`, on Windows `%LOCALAPPDATA%\OpenCraft`) |
 | `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync`, `--max-fps <n>` | override settings for this run |
 | `--lighting <fast\|fancy>` | lighting preset for this run |
 | `--camera <first\|shoulder\|front>` | camera to start in |

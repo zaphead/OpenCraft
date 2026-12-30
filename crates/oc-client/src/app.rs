@@ -178,6 +178,12 @@ impl App {
             // The click that focuses the window must not press a button.
             attrs = attrs.with_accepts_first_mouse(false);
         }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::IconExtWindows;
+            // The program's own, put there by build.rs.
+            attrs = attrs.with_window_icon(winit::window::Icon::from_resource(1, None).ok());
+        }
         if self.opts.offscreen.is_some() {
             attrs = attrs.with_visible(false);
         }

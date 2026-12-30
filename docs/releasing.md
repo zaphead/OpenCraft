@@ -15,16 +15,30 @@ commits since the last one.
 
 | File | |
 |---|---|
-| `OpenCraft.dmg` | to install from |
+| `OpenCraft.dmg` | to install from, on a Mac |
+| `OpenCraft.exe` | the game for Windows, a single program |
 | `OpenCraft-<version>-macos-arm64.zip` | the same app, for the updater |
 | `latest.json` | version, notes, oldest world format it opens, size and hash of the zip |
 | `latest.json.sig` | signature over `latest.json`, once there's a key |
+| `OpenCraft-<version>-windows-x64.exe` | the Windows game again, for the updater |
+| `latest-windows.json`, `latest-windows.json.sig` | the same as `latest.json`, for Windows |
 
 To make them on your own Mac, in `target/dist`:
 
 ```bash
 echo "What changed" | scripts/package-macos.sh 0.1.7
 ```
+
+On Windows, `scripts/package-windows.sh` does the same from Git Bash.
+
+## Tests on both systems
+
+`.github/workflows/test.yml` runs for every push to `staging`, every pull
+request and before every release: all the tests on a Mac and on Windows. On
+Windows it also draws the title screen and a world, and lets a real game update
+itself, once to a version that works and once to one that doesn't start. The
+game it built and its pictures are kept for two weeks under "Artifacts" on the
+run's page, to try on a PC before anything is released.
 
 ## How the game updates itself
 
@@ -45,6 +59,14 @@ echo "What changed" | scripts/package-macos.sh 0.1.7
 The app has to be somewhere it may write, such as Applications, and not in the
 DMG.
 
+On Windows the app is one program, `OpenCraft.exe`, and steps 3 to 5 differ:
+
+- It's checked by its hash, which is signed with the update key, and by running
+  it once to ask its version. It has no signature of Windows' own.
+- The old one stays as `OpenCraft-previous.exe`. A running program can't delete
+  itself, so the new version removes it.
+- Settings, worlds and `log.txt` are in `%LOCALAPPDATA%\OpenCraft`.
+
 To try it without GitHub, build two versions with
 `OPENCRAFT_UPDATE_URL=http://127.0.0.1:8765` set, serve the newer one's files
 at `/latest/download/latest.json` and `/download/v<version>/<zip>`, and start
@@ -53,7 +75,7 @@ the older one with `--update-now`.
 Apple usually checks a build within minutes, but can take much longer. If the
 Package step says there's no answer yet, re-run the failed job.
 
-## Signing
+## Signing for the Mac
 
 Until this is done, releases are test builds. macOS refuses to open them the
 first time; System Settings → Privacy & Security → Open Anyway lets them in.
