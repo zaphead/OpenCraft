@@ -11,6 +11,9 @@ use winit::keyboard::KeyCode;
 use oc_update::{Manifest, Status, Updater};
 
 use crate::gui::{self, Gui, Rect, TextEdit};
+use crate::hosting::Hosting;
+use crate::join;
+use crate::server_window;
 use crate::settings::{
     self, Action, Binding, FOV_RANGE, MAX_GUI_SCALE, Paths, SENSITIVITY_RANGE, Settings, VIEW_RANGE,
     VIEW_VERTICAL_RANGE,
@@ -154,13 +157,19 @@ pub struct WorldsScreen {
     selected: Option<usize>,
     scroll: f32,
     last_click: Option<(usize, Instant)>,
+    /// To open it to others rather than play alone.
+    host: bool,
 }
 
 impl WorldsScreen {
     pub fn new(paths: &Paths) -> Self {
         let worlds = list_worlds(&paths.worlds());
         let selected = if worlds.is_empty() { None } else { Some(0) };
-        Self { worlds, selected, scroll: 0.0, last_click: None }
+        Self { worlds, selected, scroll: 0.0, last_click: None, host: false }
+    }
+
+    pub fn to_host(paths: &Paths) -> Self {
+        Self { host: true, ..Self::new(paths) }
     }
 }
 
@@ -170,10 +179,11 @@ pub struct CreateWorldScreen {
     mode: GameMode,
     error: Option<String>,
     focused: bool,
+    host: bool,
 }
 
 impl CreateWorldScreen {
-    pub fn new(paths: &Paths) -> Self {
+    pub fn new(paths: &Paths, host: bool) -> Self {
         let name = unique_world_name(&paths.worlds(), "New World");
         Self {
             name: TextEdit::new(&name, 32),
@@ -181,6 +191,7 @@ impl CreateWorldScreen {
             mode: GameMode::Survival,
             error: None,
             focused: false,
+            host,
         }
     }
 }
@@ -208,6 +219,14 @@ pub enum Screen {
     Controls(ControlsScreen),
     Pause,
     Update,
+    Servers(join::ServersScreen),
+    AddServer(join::AddScreen),
+    Joining(join::Joining),
+    Password(join::PasswordScreen),
+    /// The server that's running.
+    Server(Box<server_window::ServerScreen>),
+    Backups(server_window::BackupsScreen),
+    StopServer,
     Message { title: String, body: String },
 }
 
@@ -221,11 +240,12 @@ impl Screen {
             Screen::Title(_) => *self = Screen::title(paths),
             Screen::Worlds(w) => {
                 let selected = w.selected.and_then(|i| w.worlds.get(i)).map(|w| w.name.clone());
-                *w = WorldsScreen::new(paths);
+                *w = WorldsScreen { host: w.host, ..WorldsScreen::new(paths) };
                 if let Some(name) = selected {
                     w.selected = w.worlds.iter().position(|x| x.name == name).or(w.selected);
                 }
             }
+            Screen::Servers(s) => *s = join::ServersScreen::new(paths),
             _ => {}
         }
     }
@@ -237,7 +257,7 @@ impl Screen {
     }
     /// Whether Escape should close this screen.
     pub fn escapable(&self) -> bool {
-        !matches!(self, Screen::Title(_))
+        !matches!(self, Screen::Title(_) | Screen::Server(_))
     }
     /// Controls waiting for a key swallow Escape themselves.
     pub fn captures_escape(&self) -> bool {
@@ -251,6 +271,8 @@ pub struct PlayRequest {
     /// Seed and mode apply only when the world is created.
     pub seed: Option<u64>,
     pub mode: GameMode,
+    /// Open it to others, in a window of its own.
+    pub serve: bool,
 }
 
 pub enum MenuAction {
@@ -264,6 +286,13 @@ pub enum MenuAction {
     QuitToTitle,
     QuitGame,
     InstallUpdate,
+    Join(join::Known),
+    Joined(Box<oc_net::Joined>),
+    /// Go into the world that's being hosted.
+    PlayHosted,
+    StopServer,
+    /// Put the hosted world back to a backup.
+    GoBack(String),
 }
 
 pub struct MenuContext<'a> {
@@ -271,12 +300,17 @@ pub struct MenuContext<'a> {
     pub paths: &'a Paths,
     pub settings_changed: bool,
     pub in_game: bool,
+    /// The game is on somebody else's server.
+    pub remote: bool,
     pub updater: &'a Updater,
+    pub hosting: Option<&'a mut Hosting>,
+    /// How to start this server again, but for its world.
+    pub data_dir: Option<&'a Path>,
 }
 
 const BUTTON_W: f32 = 200.0;
-const BUTTON_H: f32 = 20.0;
-const GAP: f32 = 4.0;
+pub const BUTTON_H: f32 = 20.0;
+pub const GAP: f32 = 4.0;
 
 pub fn draw(screen: &mut Screen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     match screen {
@@ -289,17 +323,24 @@ pub fn draw(screen: &mut Screen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActi
         Screen::Controls(c) => controls(c, g, ctx),
         Screen::Pause => pause(g, ctx),
         Screen::Update => update(g, ctx),
-        Screen::Message { title, body } => message(title, body, g, ctx),
+        Screen::Servers(s) => join::servers(s, g, ctx),
+        Screen::AddServer(a) => join::add_server(a, g),
+        Screen::Joining(j) => join::joining(j, g, ctx),
+        Screen::Password(p) => join::password(p, g),
+        Screen::Server(s) => server_window::server(s, g, ctx),
+        Screen::Backups(b) => server_window::backups(b, g, ctx),
+        Screen::StopServer => server_window::confirm_stop(g, ctx),
+        Screen::Message { title, body } => message(title, body, g),
     }
 }
 
 /// A centred column of buttons starting at `y`.
-fn column(g: &Gui, y: f32, row: usize) -> Rect {
+pub fn column(g: &Gui, y: f32, row: usize) -> Rect {
     let s = g.s;
     Rect::new(g.w / 2.0 - BUTTON_W * s / 2.0, y + row as f32 * (BUTTON_H + GAP) * s, BUTTON_W * s, BUTTON_H * s)
 }
 
-fn heading(g: &mut Gui, text: &str, y: f32) {
+pub fn heading(g: &mut Gui, text: &str, y: f32) {
     let cx = g.w / 2.0;
     g.label_centered(cx, y, text, gui::WHITE, 2.0);
 }
@@ -317,12 +358,16 @@ fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAc
     if let Some(last) = last {
         let label = format!("Continue: {}", last.name);
         if g.button("continue", column(g, y, row), &label) {
-            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival });
+            action = MenuAction::Play(PlayRequest { name: last.name.clone(), dir: last.dir.clone(), seed: None, mode: GameMode::Survival, serve: false });
         }
         row += 1;
     }
     if g.button("singleplayer", column(g, y, row), "Singleplayer") {
         action = MenuAction::Push(Screen::Worlds(WorldsScreen::new(ctx.paths)));
+    }
+    row += 1;
+    if g.button("multiplayer", column(g, y, row), "Multiplayer") {
+        action = MenuAction::Push(Screen::Servers(join::ServersScreen::new(ctx.paths)));
     }
     row += 1;
     let (l, r) = column(g, y, row).split_h(GAP * s);
@@ -352,7 +397,7 @@ fn title(last: Option<&WorldInfo>, g: &mut Gui, ctx: &mut MenuContext) -> MenuAc
 
 fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let s = g.s;
-    heading(g, "Select World", 16.0 * s);
+    heading(g, if w.host { "Host a World" } else { "Select World" }, 16.0 * s);
     let list = Rect::new(g.w / 2.0 - 160.0 * s, 40.0 * s, 320.0 * s, g.h - 40.0 * s - 64.0 * s);
     g.panel(list);
     let row_h = 30.0 * s;
@@ -372,14 +417,7 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
                 continue;
             }
             let r = Rect::new(list.x + 2.0 * s, y, list.w - 4.0 * s, row_h - 2.0 * s);
-            let hover = g.hovered(r);
-            let selected = w.selected == Some(i);
-            if selected || hover {
-                g.batch.rect(r.x, r.y, r.w, r.h, if selected { [44, 62, 96, 230] } else { [255, 255, 255, 18] });
-            }
-            if selected {
-                g.batch.outline(r.x, r.y, r.w, r.h, s, [150, 190, 255, 255]);
-            }
+            let hover = g.row(r, w.selected == Some(i));
             let name = g.fit(&world.name, 1.0, r.w - 8.0 * s);
             g.label(r.x + 4.0 * s, r.y + 5.0 * s, &name, gui::TEXT, 1.0);
             let when = relative_time(world.last_played);
@@ -395,7 +433,7 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
                 w.selected = Some(i);
                 w.last_click = Some((i, Instant::now()));
                 if double && !world.foreign {
-                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
+                    action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival, serve: w.host });
                 }
             }
         }
@@ -405,12 +443,12 @@ fn worlds(w: &mut WorldsScreen, g: &mut Gui, ctx: &mut MenuContext) -> MenuActio
     let wide = Rect::new(g.w / 2.0 - 160.0 * s, y, 320.0 * s, BUTTON_H * s);
     let (l, r) = wide.split_h(GAP * s);
     let chosen = w.selected.and_then(|i| w.worlds.get(i)).cloned();
-    if g.button_ex("play", l, "Play Selected World", chosen.as_ref().is_some_and(|w| !w.foreign))
+    if g.button_ex("play", l, if w.host { "Host Selected World" } else { "Play Selected World" }, chosen.as_ref().is_some_and(|w| !w.foreign))
         && let Some(world) = &chosen {
-            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival });
+            action = MenuAction::Play(PlayRequest { name: world.name.clone(), dir: world.dir.clone(), seed: None, mode: GameMode::Survival, serve: w.host });
         }
     if g.button("create", r, "Create New World") {
-        action = MenuAction::Push(Screen::CreateWorld(CreateWorldScreen::new(ctx.paths)));
+        action = MenuAction::Push(Screen::CreateWorld(CreateWorldScreen::new(ctx.paths, w.host)));
     }
     let row2 = Rect::new(wide.x, y + (BUTTON_H + GAP) * s, wide.w, BUTTON_H * s);
     let (l, r) = row2.split_h(GAP * s);
@@ -499,6 +537,7 @@ fn create_world(c: &mut CreateWorldScreen, g: &mut Gui, ctx: &mut MenuContext) -
                     name,
                     seed: parse_seed(&c.seed.text),
                     mode: c.mode,
+                    serve: c.host,
                 });
             }
             Err(e) => c.error = Some(e),
@@ -518,6 +557,8 @@ fn confirm_delete(w: &WorldInfo, g: &mut Gui, ctx: &mut MenuContext) -> MenuActi
         return match std::fs::remove_dir_all(&w.dir) {
             Ok(()) => {
                 tracing::info!(world = %w.name, "world deleted");
+                // Or it'd be made anew at the next login.
+                let _ = crate::platform::start_at_login(&w.name, None);
                 MenuAction::Replace(Screen::Worlds(WorldsScreen::new(ctx.paths)))
             }
             Err(e) => MenuAction::Replace(Screen::Message {
@@ -827,13 +868,18 @@ fn pause(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     let y = g.h * 0.3;
     heading(g, "Game Menu", y - 28.0 * s);
     let mut action = MenuAction::None;
+    let leave = match (&ctx.hosting, ctx.remote) {
+        (Some(_), _) => "Back to the Server",
+        (None, true) => "Leave the Server",
+        (None, false) => "Save and Quit to Title",
+    };
     if g.button("resume", column(g, y, 0), "Back to Game") {
         action = MenuAction::Resume;
     }
     if g.button("pause-settings", column(g, y, 1), "Settings") {
         action = MenuAction::Push(Screen::settings(ctx.settings));
     }
-    if g.button("quit-title", column(g, y, 2), "Save and Quit to Title") {
+    if g.button("quit-title", column(g, y, 2), leave) {
         action = MenuAction::QuitToTitle;
     }
     let st = &*ctx.settings;
@@ -857,7 +903,7 @@ fn pause(g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
     action
 }
 
-fn message(title: &str, body: &str, g: &mut Gui, ctx: &mut MenuContext) -> MenuAction {
+fn message(title: &str, body: &str, g: &mut Gui) -> MenuAction {
     let s = g.s;
     let y = g.h * 0.32;
     heading(g, title, y);
@@ -867,7 +913,7 @@ fn message(title: &str, body: &str, g: &mut Gui, ctx: &mut MenuContext) -> MenuA
         g.label_centered(g.w / 2.0, line_y, &line, gui::TEXT, 1.0);
         line_y += 11.0 * s;
     }
-    let label = if ctx.in_game { "Back" } else { "Back to Title Screen" };
+    let label = "Back";
     if g.button("message-ok", column(g, line_y + 12.0 * s, 0), label) {
         return MenuAction::Pop;
     }
@@ -969,18 +1015,29 @@ fn note_lines(news: &Manifest, cols: usize, most: usize) -> Vec<(bool, String)> 
     out
 }
 
-fn wrap_text(text: &str, cols: usize) -> Vec<String> {
+pub fn wrap_text(text: &str, cols: usize) -> Vec<String> {
     let mut out = Vec::new();
     for para in text.lines() {
-        let mut line = String::new();
+        let (mut line, mut long) = (String::new(), 0);
         for word in para.split_whitespace() {
-            if !line.is_empty() && line.len() + 1 + word.len() > cols {
+            let len = word.chars().count();
+            if long > 0 && long + 1 + len > cols {
                 out.push(std::mem::take(&mut line));
+                long = 0;
             }
-            if !line.is_empty() {
+            if long > 0 {
                 line.push(' ');
+                long += 1;
             }
-            line.push_str(&word[..word.len().min(cols)]);
+            // A word too long for a line, such as a file's path, takes several.
+            for c in word.chars() {
+                if long >= cols.max(1) {
+                    out.push(std::mem::take(&mut line));
+                    long = 0;
+                }
+                line.push(c);
+                long += 1;
+            }
         }
         out.push(line);
     }
@@ -990,6 +1047,13 @@ fn wrap_text(text: &str, cols: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_words_go_over_several_lines() {
+        assert_eq!(wrap_text("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_text("at /a/long/path ok", 6), ["at", "/a/lon", "g/path", "ok"]);
+        assert_eq!(wrap_text("héééé\n\nx", 3), ["héé", "éé", "", "x"]);
+    }
 
     #[test]
     fn world_names_are_validated() {

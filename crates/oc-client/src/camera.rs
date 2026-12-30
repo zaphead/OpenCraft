@@ -76,6 +76,7 @@ impl Default for CameraRig {
 }
 
 /// The view for this frame.
+#[derive(Clone, Copy)]
 pub struct View {
     pub camera: Camera,
     /// The player's own body should be drawn.

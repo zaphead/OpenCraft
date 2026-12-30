@@ -872,8 +872,8 @@ const BURN_RANGE: f64 = 24.0;
 #[derive(Default)]
 pub struct Flames {
     chunks: FxHashMap<ChunkPos, Vec<DVec3>>,
-    /// The torch in the player's hand, when it's seen from outside.
-    pub held: Option<DVec3>,
+    /// Torches in players' hands, as seen from outside.
+    pub held: Vec<DVec3>,
 }
 
 impl Flames {
@@ -907,7 +907,7 @@ impl Flames {
                 particles.burn(p, dt, art);
             }
         }
-        if let Some(p) = self.held {
+        for &p in &self.held {
             particles.burn(p, dt, art);
         }
     }

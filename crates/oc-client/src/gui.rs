@@ -310,6 +310,18 @@ impl<'a> Gui<'a> {
         self.batch.outline(r.x, r.y, r.w, r.h, s.max(1.0), [255, 255, 255, 28]);
     }
 
+    /// The background of a row in a list. Returns whether the mouse is on it.
+    pub fn row(&mut self, r: Rect, selected: bool) -> bool {
+        let hover = self.hovered(r);
+        if selected || hover {
+            self.batch.rect(r.x, r.y, r.w, r.h, if selected { [44, 62, 96, 230] } else { [255, 255, 255, 18] });
+        }
+        if selected {
+            self.batch.outline(r.x, r.y, r.w, r.h, self.s, [150, 190, 255, 255]);
+        }
+        hover
+    }
+
     fn frame(&mut self, r: Rect, fill: Color, border: Color) {
         let s = self.s;
         self.batch.rect(r.x, r.y, r.w, r.h, border);

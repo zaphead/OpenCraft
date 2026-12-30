@@ -20,7 +20,7 @@ use oc_core::{
 };
 use oc_protocol::commands::SuggestContext;
 use oc_protocol::{
-    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, ServerMsg, Weather, WorldTime,
+    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -40,6 +40,7 @@ use crate::fx::{DroppedItems, Flames, ItemArt, Particles, push_crack};
 use crate::far::{FarChunk, FarNews, FarWatch};
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
+use crate::others::Others;
 use crate::creatures::Creatures;
 use crate::waters::Waters;
 use crate::vitals_hud::Condition;
@@ -153,6 +154,16 @@ impl FrameTimes {
     }
 }
 
+/// Where a frame is seen from, and where that puts you.
+#[derive(Clone, Copy)]
+struct Shot {
+    view: camera::View,
+    /// Seconds since the one before.
+    dt: f32,
+    pos: DVec3,
+    eye: DVec3,
+}
+
 pub struct Game {
     conn: ClientEndpoint,
     server_stats: Arc<ServerStats>,
@@ -194,6 +205,7 @@ pub struct Game {
     /// The animal under the crosshair, nearer than any block.
     beast: Option<EntityId>,
     creatures: Creatures,
+    others: Others,
     you: Condition,
     /// The weather as last told, and as shown: it comes and goes gradually.
     weather_told: Weather,
@@ -218,6 +230,7 @@ pub struct Game {
     pending_bucket: Option<(u32, bool)>,
 
     my_id: PlayerId,
+    role: Role,
     /// Predicted inventory: the server's snapshot plus pending actions.
     inv: Inventory,
     server_inv: Inventory,
@@ -254,8 +267,8 @@ pub struct Game {
     rig: CameraRig,
     anim: Animator,
     last_frame: Instant,
-    /// Last frame's camera position and direction, for aiming over the shoulder.
-    view_cam: Option<(DVec3, DVec3)>,
+    /// Where this frame is seen from.
+    shot: Option<Shot>,
 }
 
 /// Water, standing or falling, or the air that takes its place: the chunk's
@@ -303,6 +316,7 @@ impl Game {
             target: None,
             beast: None,
             creatures: Creatures::default(),
+            others: Others::default(),
             you: Condition::default(),
             weather_told: Weather::default(),
             weather: Weather::default(),
@@ -317,6 +331,7 @@ impl Game {
             last_place: None,
             pending_bucket: None,
             my_id: 0,
+            role: Role::Player,
             inv: Inventory::default(),
             server_inv: Inventory::default(),
             pending_inv: VecDeque::new(),
@@ -348,7 +363,7 @@ impl Game {
             rig: CameraRig::default(),
             anim: Animator::default(),
             last_frame: Instant::now(),
-            view_cam: None,
+            shot: None,
         }
     }
 
@@ -367,8 +382,8 @@ impl Game {
     pub fn apply_settings(&mut self, settings: &Settings) {
         let view = view_of(settings);
         if view != view_of(&self.settings) {
+            // It takes effect once the server says how much of that there'll be.
             self.conn.send(ClientMsg::SetViewDistance(view));
-            self.view = view;
         }
         self.settings = settings.clone();
     }
@@ -515,7 +530,7 @@ impl Game {
     }
 
     fn suggest_context(&self) -> SuggestContext {
-        SuggestContext { players: self.players.clone(), target: self.target.map(|t| t.block) }
+        SuggestContext { players: self.players.clone(), target: self.target.map(|t| t.block), role: self.role }
     }
 
     /// Sends a command (without the leading '/') to the server once the
@@ -670,6 +685,9 @@ impl Game {
         while self.toasts.front().is_some_and(|(_, t)| now - *t > TOAST_TIME) {
             self.toasts.pop_front();
         }
+        let digs = &self.others_digs;
+        self.others.update(dt, |id| digs.contains_key(&id));
+        self.place_camera();
     }
 
     /// Bound one-shot actions and the hotbar.
@@ -739,7 +757,8 @@ impl Game {
         }
     }
 
-    pub fn frame<'a>(&'a mut self, ui: &'a UiBatch) -> FrameInput<'a> {
+    /// Settles where this frame is seen from.
+    fn place_camera(&mut self) -> Shot {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(1e-4, 0.1);
         self.last_frame = now;
@@ -749,8 +768,18 @@ impl Game {
         let spectator = self.state.is_spectator();
         let fov = self.settings.fov.to_radians();
         let view = self.rig.update(dt as f64, eye, self.yaw, self.pitch, fov, &self.world, !spectator);
+        let shot = Shot { view, dt, pos, eye };
+        self.shot = Some(shot);
+        shot
+    }
+
+    pub fn frame<'a>(&'a mut self, ui: &'a UiBatch) -> FrameInput<'a> {
+        let Shot { view, dt, pos, eye } = match self.shot {
+            Some(s) => s,
+            None => self.place_camera(),
+        };
         let cam = view.camera;
-        self.view_cam = Some((cam.pos, cam.forward().as_dvec3()));
+        let spectator = self.state.is_spectator();
         // The body faces where you aim whenever you act, and over the
         // shoulder whenever you move (handled by the animator's speed check).
         let busy = self.dig.is_some() || self.anim.swinging() || (self.rig.mode == CameraMode::Shoulder && self.target.is_some());
@@ -783,19 +812,23 @@ impl Game {
         if !spectator {
             let light = crate::fx::light_at(&self.world, pos + DVec3::Y * 1.2);
             let feet_rel = (pos - cam.pos).as_vec3();
-            let body_hand = body::push_body(&mut self.models, &self.art, &pose, feet_rel, light, self.art.skin, held, view.body_visible);
+            let body_hand = body::push_body(&mut self.models, &self.art, &pose, feet_rel, light, self.art.skin as u32, held, view.body_visible);
             hand = cam.pos + body_hand.as_dvec3();
-            self.creatures.cast(&mut self.models, cam.pos);
             let ahead = if self.rig.mode == CameraMode::FirstPerson { 0.7 } else { 0.0 };
             body::push_glider(&mut self.models, &self.art, pose.body_yaw, feet_rel, ahead, light, pose.glide, pose.time);
             if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden && !self.state.gliding {
                 let light = crate::fx::light_at(&self.world, eye);
-                let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin, held);
+                let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin as u32, held);
                 hand = cam.pos + vm_hand.as_dvec3();
             }
         }
         let torch = held_stack.and_then(|s| s.item.shown_block()) == Some(oc_core::blocks::TORCH);
-        self.flames.held = (torch && view.body_visible && !spectator && !self.state.gliding).then_some(hand);
+        self.flames.held.clear();
+        if torch && view.body_visible && !spectator && !self.state.gliding {
+            self.flames.held.push(hand);
+        }
+        self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
+        self.creatures.cast(&mut self.models, cam.pos);
         let held_light = held_stack
             .and_then(|s| s.item.shown_block())
             .map(|b| b.def().emission)
@@ -868,7 +901,8 @@ impl Game {
                 }
             };
             match msg {
-                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, old } => {
+                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, role, old } => {
+                    self.role = role;
                     self.far = Some(FarWatch::new(seed, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
                     self.my_id = player;
                     self.joined = true;
@@ -955,8 +989,26 @@ impl Game {
                         }
                     }
                 }
+                ServerMsg::Role(role) => {
+                    if self.joined && role != self.role {
+                        self.toast(match role {
+                            Role::Player => "You can no longer use most commands",
+                            Role::Trusted => "You can use commands now",
+                            Role::Owner => "You're an owner of this server now",
+                        });
+                    }
+                    self.role = role;
+                }
+                ServerMsg::View(view) => self.view = view,
+                ServerMsg::BodySpawn { id, name, held, pose } => self.others.spawn(id, name, held, pose),
+                ServerMsg::BodyMoves(moves) => moves.into_iter().for_each(|(id, pose)| self.others.moved(id, pose)),
+                ServerMsg::BodyHeld { id, held } => self.others.holds(id, held),
+                ServerMsg::BodySwing { id } => self.others.swing(id),
+                ServerMsg::BodyHurt { id } => self.others.hurt(id),
+                ServerMsg::BodyGone { id } => self.others.gone(id),
                 ServerMsg::Disconnect { reason } => {
-                    self.disconnected = Some(reason);
+                    // The first one says why; others only say that it happened.
+                    self.disconnected.get_or_insert(reason);
                 }
             }
         }
@@ -1204,9 +1256,9 @@ impl Game {
 
     /// Direction from the eyes to what the crosshair is on.
     fn aim(&self) -> DVec3 {
-        match (self.rig.mode, self.view_cam) {
-            (CameraMode::Shoulder, Some((cam, fwd))) => {
-                camera::aim_dir(&self.world, self.state.eye(), cam, fwd, |b| b.def().selectable)
+        match (self.rig.mode, &self.shot) {
+            (CameraMode::Shoulder, Some(Shot { view: camera::View { camera: cam, .. }, .. })) => {
+                camera::aim_dir(&self.world, self.state.eye(), cam.pos, cam.forward().as_dvec3(), |b| b.def().selectable)
             }
             _ => camera::look_dir(self.yaw, self.pitch),
         }
@@ -1610,6 +1662,9 @@ impl Game {
             return;
         }
 
+        if let Some(shot) = &self.shot {
+            self.others.names(ui, &shot.view.camera, &self.world, (s, w, h));
+        }
         let spectator = self.state.is_spectator();
         if !spectator && !self.console.open {
             // The front view looks back at you: there's nothing to aim at.
@@ -2011,9 +2066,9 @@ mod tests {
         game: Game,
         input: Input,
         last: Instant,
-        _server: oc_server::ServerHandle,
-        _dir: tempfile::TempDir,
-        _turn: Turn,
+        _server: Option<oc_server::ServerHandle>,
+        _dir: Option<tempfile::TempDir>,
+        _turn: Option<Turn>,
     }
 
     /// These run in real time, and go wrong if there's too little of it to go
@@ -2053,16 +2108,15 @@ mod tests {
                 game_mode: mode,
             })
             .unwrap();
-            let settings =
-                Settings { player_name: "tester".into(), view_distance: 3, view_vertical: 2, ..Default::default() };
-            let game = Game::new(
-                server.connect(),
-                Arc::clone(&server.stats),
-                &settings,
-                Workers::new(2, BlockTable::new(|_| 0)),
-                Arc::new(ItemArt::default()),
-            );
-            Self { game, input: Input::default(), last: Instant::now(), _server: server, _dir: dir, _turn: turn }
+            let conn = server.connect();
+            Self { _server: Some(server), _dir: Some(dir), _turn: Some(turn), ..Self::joined(conn, "tester") }
+        }
+
+        /// In a world that somebody else looks after.
+        fn joined(conn: ClientEndpoint, name: &str) -> Self {
+            let settings = Settings { player_name: name.into(), view_distance: 3, view_vertical: 2, ..Default::default() };
+            let game = Game::new(conn, Arc::default(), &settings, Workers::new(2, BlockTable::new(|_| 0)), Arc::new(ItemArt::default()));
+            Self { game, input: Input::default(), last: Instant::now(), _server: None, _dir: None, _turn: None }
         }
 
         /// One real-time frame (the server rate-limits inputs to real time).
@@ -2095,7 +2149,11 @@ mod tests {
         /// A stone room, open to the sky and lit, with you in the middle
         /// facing along -Z.
         fn on_a_platform(mode: GameMode) -> (Self, IVec3) {
-            let mut h = Self::with_mode(mode);
+            Self::with_mode(mode).lifted()
+        }
+
+        fn lifted(self) -> (Self, IVec3) {
+            let mut h = self;
             h.run_until("terrain", 40.0, |g| g.is_idle());
             h.run_until("landing", 10.0, |g| g.state.on_ground || g.state.in_water);
             let p = h.game.state.pos.floor().as_ivec3() + IVec3::Y * 30;
@@ -2121,6 +2179,73 @@ mod tests {
             self.run_until("acks", 5.0, |g| g.pending_edits.is_empty() && g.pending_inv.is_empty());
             self.run_for(0.3);
         }
+    }
+
+    /// Runs two games side by side.
+    fn both(a: &mut Harness, b: &mut Harness, what: &str, mut cond: impl FnMut(&Game, &Game) -> bool) {
+        let start = Instant::now();
+        while !cond(&a.game, &b.game) {
+            assert!(start.elapsed().as_secs_f32() < 30.0, "timed out waiting for {what}");
+            a.frame();
+            b.frame();
+        }
+    }
+
+    #[test]
+    fn two_play_together_over_the_network() {
+        let _turn = Turn::wait();
+        let dir = tempfile::tempdir().unwrap();
+        let req = crate::menu::PlayRequest { name: "Home".into(), dir: dir.path().join("Home"), seed: Some(1234), mode: GameMode::Creative, serve: true };
+        oc_server::access::Access::open(&req.dir).unwrap().change(|r| (r.port, r.new_mode) = (0, GameMode::Creative));
+        let hosting = crate::hosting::Hosting::open(&req, 2).unwrap();
+        hosting.door.access.set_password(Some("sesame")).unwrap();
+        let (mut owner, p) = Harness::joined(hosting.play().unwrap(), "Owner").lifted();
+
+        let invite = oc_net::Invite { host: "127.0.0.1".into(), ..hosting.invite().0 };
+        let me = oc_net::KeyPair::new().unwrap();
+        let visit = |password| oc_net::visit(&invite, &me, "Guest", oc_update::VERSION, password);
+        assert!(matches!(visit(None), Err(oc_net::NoEntry::Refused(oc_server::access::Refusal::Password { .. }))));
+        let joined = visit(Some("sesame")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(joined.world, "Home");
+        let mut guest = Harness::joined(joined.conn, "Guest");
+        both(&mut owner, &mut guest, "the guest's world", |_, g| g.is_idle());
+        assert_eq!((owner.game.role, guest.game.role), (Role::Owner, Role::Player));
+
+        // Going to the owner takes a role.
+        hosting.command("role trusted Guest");
+        both(&mut owner, &mut guest, "the role", |_, g| g.role == Role::Trusted);
+        guest.game.run_command("tp Owner");
+        let sees = |a: &Game, name: &str, b: &Game| a.others.seen().iter().any(|(n, at, _)| n == name && at.distance(b.state.pos) < 0.3);
+        both(&mut owner, &mut guest, "each to see the other", |o, g| {
+            g.state.on_ground && g.state.pos.y as i32 == p.y && sees(o, "Guest", g) && sees(g, "Owner", o)
+        });
+
+        // One walks off, and is seen to.
+        let from = guest.game.state.pos;
+        guest.game.yaw = 0.0;
+        guest.input.key(KeyCode::KeyD, true, false);
+        both(&mut owner, &mut guest, "a walk", |_, g| g.state.pos.distance(from) > 2.0);
+        guest.input.key(KeyCode::KeyD, false, false);
+        both(&mut owner, &mut guest, "the walk to be seen", |o, g| g.state.vel.length() < 0.1 && sees(o, "Guest", g));
+
+        // What one builds the other has too, and sees in their hand.
+        let door = ItemId::by_name("door").unwrap();
+        guest.game.inv_do(InvAction::CreativePick { item: door });
+        guest.game.pitch = -0.75;
+        both(&mut owner, &mut guest, "the thing in their hand", |o, _| o.others.seen().iter().any(|s| s.2 == Some(door)));
+        let spot = guest.game.state.pos.floor().as_ivec3() - IVec3::Z * 2;
+        guest.click(1);
+        assert!(guest.game.world.block(spot).unwrap().is_door(), "it's predicted");
+        both(&mut owner, &mut guest, "the door", |o, _| o.world.block(spot).unwrap().is_door());
+
+        hosting.command("kick Guest");
+        let start = Instant::now();
+        while guest.game.disconnected.is_none() || !owner.game.others.seen().is_empty() {
+            assert!(start.elapsed().as_secs() < 10, "the guest is still there");
+            owner.frame();
+            guest.game.update(0.01, &guest.input, true, true, &mut Clipboard::default(), (2.0, 1600.0, 900.0), &mut NullSink);
+        }
+        assert!(guest.game.disconnected.unwrap().contains("sent away"));
     }
 
     #[test]

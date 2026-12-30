@@ -47,7 +47,7 @@ impl Game {
 
     pub(crate) fn join(mut s: Server, dir: Option<tempfile::TempDir>) -> Self {
         let (c, end) = local_pair();
-        s.handshaking.push((end, std::time::Instant::now()));
+        s.handshaking.push((crate::Arrival { conn: end, guest: None }, std::time::Instant::now()));
         c.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "t".into(), view: ViewDistance { horizontal: 2, vertical: 2 } });
         let mut g = Self { s, c, seq: 0, _dir: dir };
         g.tick(1);

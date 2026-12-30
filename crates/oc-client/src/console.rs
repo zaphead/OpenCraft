@@ -421,7 +421,7 @@ mod tests {
     use super::*;
 
     fn ctx() -> SuggestContext {
-        SuggestContext { players: vec!["Player".into()], target: None }
+        SuggestContext { players: vec!["Player".into()], target: None, role: oc_protocol::Role::Owner }
     }
 
     fn type_text(c: &mut Console, t: &str) {

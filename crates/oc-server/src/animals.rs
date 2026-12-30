@@ -359,6 +359,7 @@ impl Server {
         if !self.can_touch(ci, id) {
             return;
         }
+        self.show_swing(ci);
         let c = &mut self.clients[ci];
         let harm = strike(c.inv.held_tool());
         let from = c.state.pos;

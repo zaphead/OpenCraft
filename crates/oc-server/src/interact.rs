@@ -140,6 +140,7 @@ impl Server {
         }
         self.spill_furnace(pos);
         self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
+        self.show_swing(ci);
         self.broadcast_broken(ci, pos, block);
         if mode == GameMode::Survival {
             // Either half of a door gives it back.
@@ -225,6 +226,7 @@ impl Server {
             }
         }
         self.clients[ci].inv.consume_held(mode);
+        self.show_swing(ci);
         self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
     }
 
@@ -240,6 +242,7 @@ impl Server {
         if ok {
             self.world.claim(at);
             self.clients[ci].inv.turn_bucket(mode);
+            self.show_swing(ci);
         }
         self.clients[ci].send(ServerMsg::EditAck { seq, ok });
     }
@@ -361,6 +364,7 @@ impl Server {
             return;
         }
         self.world.claim(pos);
+        self.show_swing(ci);
         self.clients[ci].send(ServerMsg::EditAck { seq, ok: true });
     }
 

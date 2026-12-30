@@ -205,6 +205,13 @@ fn curl(url: &str) -> Command {
     c
 }
 
+/// This network's address on the internet, as another computer sees it. It
+/// has to be asked: `api.ipify.org` does nothing but answer that.
+pub fn public_address() -> Result<std::net::IpAddr> {
+    let answer = String::from_utf8(fetch("https://api.ipify.org")?)?;
+    answer.trim().parse().context("that wasn't an address")
+}
+
 fn fetch(url: &str) -> Result<Vec<u8>> {
     let out = curl(url).args(["--max-time", "20", "--max-filesize", "100000"]).output()?;
     ensure!(out.status.success(), "{url}: {}", String::from_utf8_lossy(&out.stderr).trim());

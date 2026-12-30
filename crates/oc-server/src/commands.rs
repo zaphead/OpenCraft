@@ -7,7 +7,7 @@ use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
 use oc_core::GameMode;
 use oc_core::entity::Animal;
-use oc_protocol::{ChatKind, ServerMsg, Weather};
+use oc_protocol::{ChatKind, Role, ServerMsg, Weather};
 use oc_worldgen::biome::Kind;
 use oc_worldgen::islands::Isle;
 
@@ -16,6 +16,14 @@ use crate::{DAY_LENGTH_TICKS, Server};
 /// Largest box `/fill` will touch in one go.
 const FILL_LIMIT: i64 = 32_768;
 const MAX_CHAT_LEN: usize = 256;
+
+fn mode_of(p: &Parsed) -> GameMode {
+    match p.literals.first().copied() {
+        Some("survival") => GameMode::Survival,
+        Some("creative") => GameMode::Creative,
+        _ => GameMode::Spectator,
+    }
+}
 
 impl Server {
     /// Somewhere to stand at a place `/goto` knows.
@@ -89,7 +97,7 @@ impl Server {
         let line: String = line.chars().filter(|c| !c.is_control()).take(MAX_CHAT_LEN).collect();
         let line = line.trim().trim_start_matches('/');
         tracing::info!(player = %self.clients[ci].name, "/{line}");
-        let result = commands::parse(line).and_then(|p| self.execute(ci, &p));
+        let result = commands::parse(line).and_then(|p| self.execute(Some(ci), &p));
         match result {
             Ok(Some(msg)) => self.reply(ci, ChatKind::Info, msg),
             Ok(None) => {}
@@ -97,32 +105,134 @@ impl Server {
         }
     }
 
-    fn execute(&mut self, ci: usize, p: &Parsed) -> Result<Option<String>, String> {
-        let origin = self.clients[ci].state.pos.to_array();
-        match p.command {
-            "help" => {
+    /// A command from whoever runs the server, who may not be playing.
+    pub(crate) fn console_command(&mut self, line: String) {
+        let result = commands::parse(line.trim().trim_start_matches('/')).and_then(|p| self.execute(None, &p));
+        match result {
+            Ok(Some(msg)) => self.answer(None, ChatKind::Info, msg),
+            Ok(None) => {}
+            Err(e) => self.answer(None, ChatKind::Error, e),
+        }
+    }
+
+    /// Tells whoever gave a command: a player, or the one at the server.
+    fn answer(&mut self, by: Option<usize>, kind: ChatKind, text: String) {
+        match by {
+            Some(ci) => self.reply(ci, kind, text),
+            None => {
+                if let Some(s) = &self.shared {
+                    s.door.board.tell(kind, &text);
+                }
+            }
+        }
+    }
+
+    fn player_named(&self, name: &str) -> Result<usize, String> {
+        self.clients.iter().position(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no player named '{name}'"))
+    }
+
+    /// `by` is `None` for whoever runs the server, who may do anything that
+    /// doesn't take a body.
+    fn execute(&mut self, by: Option<usize>, p: &Parsed) -> Result<Option<String>, String> {
+        let role = by.map_or(Role::Owner, |ci| self.clients[ci].role);
+        let needs = commands::find(p.command).map_or(Role::Owner, |d| d.role);
+        if role < needs {
+            return Err(match needs {
+                Role::Owner => format!("only an owner may use /{}", p.command),
+                _ => format!("you'd have to be trusted here to use /{}", p.command),
+            });
+        }
+        if let Some(done) = self.look_after_players(p) {
+            return done;
+        }
+        match (p.command, p.text("player")) {
+            ("help", _) => {
                 let lines: Vec<String> = match p.text("command") {
                     Some(name) => {
                         let def = commands::find(name).ok_or_else(|| format!("unknown command '{name}'"))?;
                         std::iter::once(def.help.to_string()).chain(commands::usage_lines(def)).collect()
                     }
-                    None => commands::commands().iter().map(|c| format!("/{:<10} {}", c.name, c.help)).collect(),
+                    None => commands::commands().iter().filter(|c| c.role <= role).map(|c| format!("/{:<10} {}", c.name, c.help)).collect(),
                 };
                 for l in lines {
-                    self.reply(ci, ChatKind::Info, l);
+                    self.answer(by, ChatKind::Info, l);
                 }
-                Ok(None)
+                return Ok(None);
             }
+            ("list", _) => {
+                let names: Vec<&str> = self.clients.iter().map(|c| c.name.as_str()).collect();
+                return Ok(Some(format!("{} online: {}", names.len(), names.join(", "))));
+            }
+            ("say", _) => {
+                let msg = p.text("message").unwrap_or_default();
+                let who = by.map_or("Server", |ci| &self.clients[ci].name);
+                let line = format!("[{who}] {msg}");
+                self.broadcast_chat(ChatKind::Info, line);
+                return Ok(None);
+            }
+            ("gamemode", Some(name)) => {
+                let ci = self.player_named(name)?;
+                if by != Some(ci) && role < Role::Owner {
+                    return Err("only an owner may change how others play".into());
+                }
+                let mode = mode_of(p);
+                self.set_mode(ci, mode);
+                return Ok(Some(format!("{} now plays in {}", self.clients[ci].name, mode.name())));
+            }
+            _ => {}
+        }
+        let world_wide = ["time", "seed", "save", "weather"].contains(&p.command);
+        let ci = match by {
+            Some(ci) => ci,
+            // These never look at who gave them.
+            None if world_wide => usize::MAX,
+            None => return Err(format!("/{} is for somebody who's in the world", p.command)),
+        };
+        self.play(ci, p)
+    }
+
+    /// Commands about who may be here. `None` for any other command.
+    fn look_after_players(&mut self, p: &Parsed) -> Option<Result<Option<String>, String>> {
+        let name = p.text("player").or(p.text("name")).unwrap_or_default();
+        if !["kick", "ban", "unban", "allow", "role", "backup"].contains(&p.command) {
+            return None;
+        }
+        let Some(s) = &self.shared else { return Some(Err("nobody else can join this world".into())) };
+        let access = Arc::clone(&s.door.access);
+        Some(match p.command {
+            "kick" if self.send_away(name, "You were sent away. You can join again.") => Ok(Some(format!("{name} was sent away"))),
+            "kick" => Err(format!("no player named '{name}'")),
+            "ban" => access.set_banned(name, true).map(|name| {
+                self.send_away(&name, "You were banned from this server.");
+                Some(format!("{name} is banned"))
+            }),
+            "unban" => access.set_banned(name, false).map(|name| Some(format!("{name} may come back"))),
+            "allow" => access.allow(name).map(|name| Some(format!("{name} may join"))),
+            "role" => {
+                let role = Role::ALL.into_iter().find(|r| p.is(&[r.name()])).unwrap_or_default();
+                access.set_role(name, role).map(|name| {
+                    self.give_roles();
+                    Some(match role {
+                        Role::Owner => format!("{name} is an owner now"),
+                        Role::Trusted => format!("{name} is trusted now"),
+                        Role::Player => format!("{name} plays without commands now"),
+                    })
+                })
+            }
+            _ => {
+                self.back_up_now();
+                Ok(Some("Backing the world up".into()))
+            }
+        })
+    }
+
+    /// Everything else, by somebody in the world.
+    fn play(&mut self, ci: usize, p: &Parsed) -> Result<Option<String>, String> {
+        let origin = self.clients.get(ci).map_or([0.0; 3], |c| c.state.pos.to_array());
+        match p.command {
             "tp" => {
                 let dest = match p.text("player") {
-                    Some(name) => {
-                        let other = self
-                            .clients
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(name))
-                            .ok_or_else(|| format!("no player named '{name}'"))?;
-                        other.state.pos
-                    }
+                    Some(name) => self.clients[self.player_named(name)?].state.pos,
                     None => DVec3::from_array(p.position(["x", "y", "z"], origin).ok_or("bad position")?),
                 };
                 self.teleport(ci, dest);
@@ -172,11 +282,7 @@ impl Server {
                 Ok(Some(msg))
             }
             "gamemode" => {
-                let mode = match p.literals.first().copied() {
-                    Some("survival") => GameMode::Survival,
-                    Some("creative") => GameMode::Creative,
-                    _ => GameMode::Spectator,
-                };
+                let mode = mode_of(p);
                 self.set_mode(ci, mode);
                 Ok(Some(format!("Game mode: {}", mode.name())))
             }
@@ -274,16 +380,6 @@ impl Server {
                 Ok(Some(format!("Teleported to the {place}")))
             }
             "seed" => Ok(Some(format!("Seed: {}", self.meta.seed))),
-            "say" => {
-                let msg = p.text("message").unwrap_or_default();
-                let line = format!("[{}] {}", self.clients[ci].name, msg);
-                self.broadcast_chat(ChatKind::Info, line);
-                Ok(None)
-            }
-            "list" => {
-                let names: Vec<&str> = self.clients.iter().map(|c| c.name.as_str()).collect();
-                Ok(Some(format!("{} online: {}", names.len(), names.join(", "))))
-            }
             "save" => {
                 self.save(true);
                 Ok(Some("World saved".into()))

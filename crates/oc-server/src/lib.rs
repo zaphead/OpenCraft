@@ -1,10 +1,12 @@
 //! The authoritative OpenCraft server.
 //!
 //! Runs a fixed-rate tick loop on its own thread. Single-player embeds it
-//! in-process; clients connect through `oc_protocol` endpoints, so the same
-//! server will accept remote players once a network transport exists.
+//! in-process; clients connect through `oc_protocol` endpoints. For a shared
+//! world, `oc-net` lets players elsewhere in through its [`Door`].
 
+pub mod access;
 mod animals;
+mod bodies;
 mod commands;
 mod entities;
 mod furnace;
@@ -17,6 +19,9 @@ mod land_tests;
 #[cfg(test)]
 mod play_tests;
 mod rubble;
+mod share;
+#[cfg(test)]
+mod share_tests;
 mod sim;
 pub mod storage;
 mod vitals;
@@ -37,12 +42,15 @@ use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
 use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, Inventory, ViewDistance};
 use oc_protocol::{
-    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, OldIsle, OldLand, PROTOCOL_VERSION, PlayerId, ServerEndpoint, ServerMsg, Vitals,
+    ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, OldIsle, OldLand, PROTOCOL_VERSION, PlayerId, Role, ServerEndpoint, ServerMsg, Vitals,
     WorldTime, local_pair,
 };
 use oc_worldgen::GENERATOR_VERSION;
 use rustc_hash::{FxHashMap, FxHashSet};
+use access::Access;
 use land::Land;
+pub use share::{Board, Door, Flow, Guest, Order, Present};
+use share::{Arrival, Shared};
 use storage::{LEVEL_FORMAT, LevelMeta, SavedPlayer, WorldStorage};
 use world::ServerWorld;
 
@@ -91,8 +99,10 @@ impl ServerStats {
 
 pub struct ServerHandle {
     thread: Option<JoinHandle<()>>,
-    incoming: Sender<ServerEndpoint>,
+    incoming: Sender<Arrival>,
     stop: Arc<AtomicBool>,
+    /// For a shared world.
+    door: Option<Door>,
     pub stats: Arc<ServerStats>,
     pub seed: u64,
 }
@@ -101,8 +111,13 @@ impl ServerHandle {
     /// Opens a new in-process connection.
     pub fn connect(&self) -> ClientEndpoint {
         let (client, server) = local_pair();
-        let _ = self.incoming.send(server);
+        let _ = self.incoming.send(Arrival { conn: server, guest: None });
         client
+    }
+
+    /// The way in for others, if the world is shared.
+    pub fn door(&self) -> Option<&Door> {
+        self.door.as_ref()
     }
 
     /// Saves the world and stops the server thread.
@@ -126,13 +141,13 @@ impl Drop for ServerHandle {
 }
 
 /// Opens the world, ready to tick.
-fn open(config: ServerConfig, incoming: Receiver<ServerEndpoint>) -> Result<Server> {
+fn open(config: ServerConfig, incoming: Receiver<Arrival>) -> Result<Server> {
     open_with(config, incoming, GENERATOR_VERSION, 0)
 }
 
 /// Tests stand in for a later generator with another version and a `twist` to
 /// the seed, which makes all of its land different.
-fn open_with(config: ServerConfig, incoming: Receiver<ServerEndpoint>, generator_version: u32, twist: u64) -> Result<Server> {
+fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_version: u32, twist: u64) -> Result<Server> {
     let seed = config.seed.unwrap_or_else(random_seed);
     let (storage, mut meta) = WorldStorage::open(&config.world_dir, || LevelMeta {
         format: LEVEL_FORMAT,
@@ -172,6 +187,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<ServerEndpoint>, generator
         clients: Vec::new(),
         handshaking: Vec::new(),
         incoming,
+        shared: None,
         next_player: 1,
         stats,
         tick: 0,
@@ -190,16 +206,27 @@ fn open_with(config: ServerConfig, incoming: Receiver<ServerEndpoint>, generator
 
 /// Opens the world and starts the server thread.
 pub fn start(config: ServerConfig) -> Result<ServerHandle> {
+    start_with(config, false)
+}
+
+/// The same, for a world that others may join.
+pub fn start_shared(config: ServerConfig) -> Result<ServerHandle> {
+    start_with(config, true)
+}
+
+fn start_with(config: ServerConfig, shared: bool) -> Result<ServerHandle> {
+    let access = if shared { Some(Arc::new(Access::open(&config.world_dir)?)) } else { None };
     let stop = Arc::new(AtomicBool::new(false));
     let (incoming_tx, incoming_rx) = crossbeam_channel::unbounded();
-    let server = open(config, incoming_rx)?;
+    let mut server = open(config, incoming_rx)?;
+    let door = access.map(|a| server.share(a, incoming_tx.clone()));
     let (stats, world_seed) = (Arc::clone(&server.stats), server.meta.seed);
     let stop2 = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("server".into())
         .spawn(move || server.run(stop2))
         .context("spawning server thread")?;
-    Ok(ServerHandle { thread: Some(thread), incoming: incoming_tx, stop, stats, seed: world_seed })
+    Ok(ServerHandle { thread: Some(thread), incoming: incoming_tx, stop, door, stats, seed: world_seed })
 }
 
 fn random_seed() -> u64 {
@@ -241,6 +268,13 @@ struct Client {
     vitals_dirty: bool,
     /// Height the current fall began at.
     fall_from: f64,
+    role: Role,
+    /// For players elsewhere, who they are and how much land they can take.
+    key: Option<access::Key>,
+    flow: Option<Arc<Flow>>,
+    /// Other players they've been shown, and how they were last shown to them.
+    known_bodies: FxHashSet<PlayerId>,
+    shown: bodies::Shown,
 }
 
 impl Client {
@@ -282,8 +316,9 @@ struct Server {
     storage: Arc<WorldStorage>,
     meta: LevelMeta,
     clients: Vec<Client>,
-    handshaking: Vec<(ServerEndpoint, Instant)>,
-    incoming: Receiver<ServerEndpoint>,
+    handshaking: Vec<(Arrival, Instant)>,
+    incoming: Receiver<Arrival>,
+    shared: Option<Shared>,
     next_player: PlayerId,
     stats: Arc<ServerStats>,
     tick: u64,
@@ -300,6 +335,24 @@ struct Server {
 }
 
 impl Server {
+    /// Opens the world to others.
+    fn share(&mut self, access: Arc<Access>, incoming: Sender<Arrival>) -> Door {
+        for name in self.meta.players.keys() {
+            access.has_things(name);
+        }
+        let (tx, orders) = crossbeam_channel::unbounded();
+        let door = Door {
+            incoming,
+            orders: tx,
+            access,
+            board: Default::default(),
+            stats: Arc::clone(&self.stats),
+            farewell: Arc::new("The server was stopped.".to_string().into()),
+        };
+        self.shared = Some(Shared { door: door.clone(), orders, last_backup: Instant::now(), played: false });
+        door
+    }
+
     fn run(mut self, stop: Arc<AtomicBool>) {
         let tick_len = Duration::from_secs(1) / TICK_RATE;
         let mut next = Instant::now();
@@ -352,6 +405,7 @@ impl Server {
             self.handshaking.push((conn, Instant::now()));
         }
         self.process_handshakes();
+        self.take_orders();
 
         for ci in 0..self.clients.len() {
             self.clients[ci].input_budget = (self.clients[ci].input_budget + (physics::TICK_HZ / TICK_RATE) as f64)
@@ -381,6 +435,8 @@ impl Server {
         self.sync_items();
         self.tick_bags();
         self.tick_animals();
+        self.sync_bodies();
+        self.tend_sharing();
 
         if self.tick.is_multiple_of(TICK_RATE as u64) {
             let time = self.time();
@@ -427,17 +483,17 @@ impl Server {
     fn process_handshakes(&mut self) {
         let mut i = 0;
         while i < self.handshaking.len() {
-            let (conn, since) = &self.handshaking[i];
-            match conn.try_recv() {
+            let (arrival, since) = &self.handshaking[i];
+            match arrival.conn.try_recv() {
                 Ok(Some(ClientMsg::Hello { protocol, name, view })) => {
-                    let (conn, _) = self.handshaking.swap_remove(i);
+                    let (Arrival { conn, guest }, _) = self.handshaking.swap_remove(i);
                     if protocol != PROTOCOL_VERSION {
                         conn.send(ServerMsg::Disconnect {
                             reason: format!("protocol mismatch: server {PROTOCOL_VERSION}, client {protocol}"),
                         });
                         continue;
                     }
-                    self.join(conn, name, view);
+                    self.join(conn, guest, name, view);
                 }
                 Ok(Some(_)) | Err(_) => {
                     self.handshaking.swap_remove(i);
@@ -450,19 +506,32 @@ impl Server {
         }
     }
 
-    fn join(&mut self, conn: ServerEndpoint, name: String, view: ViewDistance) {
+    fn join(&mut self, conn: ServerEndpoint, guest: Option<Guest>, name: String, view: ViewDistance) {
+        // Guests go by the name they were let in under.
+        let name = guest.as_ref().map_or(name, |g| g.name.clone());
         let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
         let name = match name.trim() {
             "" => "Player".to_string(),
             n => n.to_string(),
         };
+        // Back again before it was noticed that their old connection is gone.
+        if let Some(g) = &guest
+            && let Some(old) = self.clients.iter_mut().find(|c| c.name == name && c.key == Some(g.key))
+        {
+            old.send(ServerMsg::Disconnect { reason: "You joined from somewhere else.".into() });
+            old.disconnected = true;
+            self.drop_disconnected();
+        }
         if self.clients.iter().any(|c| c.name == name) {
             conn.send(ServerMsg::Disconnect { reason: format!("{name} is already connected") });
             return;
         }
         let id = self.next_player;
         self.next_player += 1;
-        let default_mode = self.meta.default_mode;
+        let default_mode = match (&guest, &self.shared) {
+            (Some(_), Some(s)) => s.door.access.rules().new_mode,
+            _ => self.meta.default_mode,
+        };
         let (state, yaw, pitch, inv) = match self.meta.players.get(&name) {
             Some(p) => {
                 let mode = p.mode;
@@ -488,7 +557,8 @@ impl Server {
             Some([health, food, air]) if health > 0.0 => Vitals { health, food, air },
             _ => Vitals::FULL,
         };
-        let view = view.clamped();
+        let view = self.view_for(guest.is_some(), view);
+        let (role, key, flow) = guest.map_or((Role::Owner, None, None), |g| (g.role, Some(g.key), Some(g.flow)));
         let mut client = Client {
             id,
             name: name.clone(),
@@ -516,14 +586,32 @@ impl Server {
             vitals,
             vitals_dirty: true,
             fall_from: state.pos.y,
+            role,
+            key,
+            flow,
+            known_bodies: FxHashSet::default(),
+            shown: Default::default(),
         };
-        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), old: self.old_land() });
+        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
         client.state.wind = (self.sim.sky.now.wind * 255.0) as u8;
         client.send(ServerMsg::Weather(self.sim.sky.now));
         tracing::info!(player = id, %name, "player joined");
         self.clients.push(client);
+        if let Some(s) = &self.shared {
+            s.door.access.has_things(&name);
+        }
         self.broadcast_chat(ChatKind::Info, format!("{name} joined the game"));
         self.broadcast_player_list();
+    }
+
+    /// How far somebody is shown, of how far they'd like to be.
+    fn view_for(&self, guest: bool, wish: ViewDistance) -> ViewDistance {
+        let mut v = wish.clamped();
+        if let Some(s) = self.shared.as_ref().filter(|_| guest) {
+            let most = s.door.access.rules().most_view;
+            v = ViewDistance { horizontal: v.horizontal.min(most.horizontal), vertical: v.vertical.min(most.vertical) }.clamped();
+        }
+        v
     }
 
     /// What a client can't work out from the seed.
@@ -556,9 +644,11 @@ impl Server {
             ClientMsg::Strike { id } => self.strike_animal(ci, id),
             ClientMsg::Tend { id } => self.tend_animal(ci, id),
             ClientMsg::SetViewDistance(v) => {
+                let v = self.view_for(self.clients[ci].flow.is_some(), v);
                 let c = &mut self.clients[ci];
-                c.view = v.clamped();
+                c.view = v;
                 c.view_dirty = true;
+                c.send(ServerMsg::View(v));
             }
             ClientMsg::Chat(text) => self.handle_chat(ci, text),
             ClientMsg::Command(line) => self.handle_command(ci, line),
@@ -630,6 +720,9 @@ impl Server {
     }
 
     fn broadcast_chat(&mut self, kind: ChatKind, text: String) {
+        if let Some(s) = &self.shared {
+            s.door.board.tell(kind, &text);
+        }
         for c in &mut self.clients {
             c.send(ServerMsg::Chat { kind, text: text.clone() });
         }
@@ -640,6 +733,7 @@ impl Server {
         for c in &mut self.clients {
             c.send(ServerMsg::PlayerList(names.clone()));
         }
+        self.show_who_is_on();
     }
 
     fn reply(&mut self, ci: usize, kind: ChatKind, text: impl Into<String>) {
@@ -681,6 +775,14 @@ impl Server {
         }
 
         let mut budget = SEND_BUDGET;
+        let flow = self.clients[ci].flow.clone();
+        let mut can_send = flow.as_ref().is_none_or(|f| f.room() > 0);
+        let spend = |n: usize| {
+            flow.as_ref().is_none_or(|f| {
+                f.wait(n);
+                f.room() > 0
+            })
+        };
         let mut can_request = true;
         let mut pending = std::mem::take(&mut self.clients[ci].pending);
         pending.retain(|&p| {
@@ -688,12 +790,13 @@ impl Server {
             if c.sent.contains(&p) {
                 return false;
             }
-            if budget > 0 && self.world.is_ready(p) {
+            if budget > 0 && can_send && self.world.is_ready(p) {
                 budget -= 1;
                 let col = p.column();
                 let c = &mut self.clients[ci];
                 if !c.sent_columns.contains_key(&col) {
                     let heights = self.world.column_mut(col).unwrap().encoded();
+                    spend(heights.len());
                     c.send(ServerMsg::Column { pos: col, heights });
                     c.sent_columns.insert(col, 0);
                     let water: Vec<_> = self.world.water.in_chunk(glam::IVec2::new(p.0.x, p.0.z)).filter(|s| water::water_column(s) == col).copied().collect();
@@ -702,6 +805,7 @@ impl Server {
                     }
                 }
                 let data = self.world.chunk_mut(p).unwrap().encoded();
+                can_send = spend(data.len());
                 c.send(ServerMsg::Chunk { pos: p, data });
                 c.sent.insert(p);
                 *c.sent_columns.get_mut(&col).unwrap() += 1;
@@ -742,6 +846,7 @@ impl Server {
                 }
                 self.meta.players.insert(c.name.clone(), c.saved());
                 self.storage.save_level(&self.meta);
+                self.body_gone(c.id);
                 self.broadcast_chat(ChatKind::Info, format!("{} left the game", c.name));
                 self.broadcast_player_list();
             } else {
@@ -769,8 +874,9 @@ impl Server {
 
     fn shutdown(&mut self) {
         tracing::info!("server stopping; saving world");
+        let farewell = self.shared.as_ref().map_or("server stopped".into(), |s| s.door.farewell.lock().clone());
         for c in &mut self.clients {
-            c.send(ServerMsg::Disconnect { reason: "server stopped".into() });
+            c.send(ServerMsg::Disconnect { reason: farewell.clone() });
         }
         self.world.finish_land(Instant::now() + FINISH_LAND);
         self.save(true);

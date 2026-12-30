@@ -30,6 +30,14 @@ impl Paths {
     pub fn log(&self) -> PathBuf {
         self.root.join("log.txt")
     }
+    /// The servers you know (see `join.rs`), and the key that says who you
+    /// are to them.
+    pub fn servers(&self) -> PathBuf {
+        self.root.join("servers.json")
+    }
+    pub fn key(&self) -> PathBuf {
+        self.root.join("player.key")
+    }
     pub fn worlds(&self) -> PathBuf {
         self.root.join("worlds")
     }

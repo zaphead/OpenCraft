@@ -8,7 +8,8 @@
 //! <world>/chunks/c.X.Y.Z.ocr    8×8×8 chunks per region
 //! <world>/columns/h.X.Z.ocr     16×16 column heightmaps per region (u.X.Z.ocr: upper layer)
 //! <world>/columns/n.X.Z.ocr     what else the generator knew of those columns (upper layer)
-//! <world>/backups/              the world as it was before an update changed it
+//! <world>/backups/              the world as it was before an update changed it, and now and then if it's shared
+//! <world>/server/               for a shared world: its key, and who may join (see `access.rs`)
 //! ```
 //!
 //! Land that people have been to is saved whole, and so is any other chunk
@@ -20,6 +21,7 @@
 //! `LEVEL_FORMAT`, add a step to `convert` that brings a world up from the
 //! format before, and put a sample of the old format in `tests/worlds`.
 
+pub mod backups;
 pub mod region;
 
 use std::collections::BTreeMap;
@@ -169,10 +171,21 @@ fn convert(meta: &mut LevelMeta) {
     debug_assert_eq!(meta.format, LEVEL_FORMAT);
 }
 
+/// Keeps anybody else from opening a world for as long as it's held.
+fn lock(dir: &Path) -> Result<File> {
+    let lock = File::create(dir.join("session.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("world {} is already open in another process", dir.display()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 /// Copies a world into its own `backups` folder before an update changes it.
-fn back_up(dir: &Path, name: &str) -> Result<()> {
+fn back_up(dir: &Path, name: &str) -> Result<String> {
     let backups = dir.join("backups");
-    let to = (1..).map(|n| if n == 1 { backups.join(name) } else { backups.join(format!("{name}-{n}")) }).find(|p| !p.exists()).unwrap();
+    let name = (1..).map(|n| if n == 1 { name.to_string() } else { format!("{name}-{n}") }).find(|n| !backups.join(n).exists()).unwrap();
+    let to = backups.join(&name);
     let part = backups.join("unfinished");
     if part.exists() {
         std::fs::remove_dir_all(&part)?;
@@ -189,10 +202,12 @@ fn back_up(dir: &Path, name: &str) -> Result<()> {
     }
     std::fs::rename(&part, &to)?;
     tracing::info!(to = %to.display(), "backed the world up");
-    Ok(())
+    Ok(name)
 }
 
 enum IoCmd {
+    /// Copies the world aside, then says what the copy is called.
+    BackUp(Box<dyn FnOnce(Result<String>) + Send>),
     /// Marked if the generator would make the same again.
     Chunk(ChunkPos, Arc<[u8]>, bool),
     Column(ColumnPos, Arc<[u8]>),
@@ -462,12 +477,7 @@ impl WorldStorage {
         }
         std::fs::create_dir_all(dir.join("chunks"))?;
         std::fs::create_dir_all(dir.join("columns"))?;
-        let lock = File::create(dir.join("session.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => bail!("world {} is already open in another process", dir.display()),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
+        let lock = lock(dir)?;
 
         let mut meta = if known { read_level_meta(dir)? } else { new_meta() };
         let numbers = Numbering::new(&meta.block_names)
@@ -503,7 +513,12 @@ impl WorldStorage {
     /// Copies the world aside, under a name, before changing it for good.
     pub fn back_up(&self, name: &str) -> Result<()> {
         self.flush();
-        back_up(&self.shared.dir, name)
+        back_up(&self.shared.dir, name).map(drop)
+    }
+
+    /// The same in the background, under today's date; older ones make room.
+    pub fn back_up_dated(&self, done: impl FnOnce(Result<String>) + Send + 'static) {
+        self.send(IoCmd::BackUp(Box::new(done)));
     }
 
     /// Loads a saved chunk. Damaged ones count as missing.
@@ -662,7 +677,7 @@ impl Drop for WorldStorage {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
     {
@@ -702,6 +717,11 @@ fn io_loop(shared: Arc<Shared>, rx: Receiver<IoCmd>) {
                     tracing::error!("writing {name}: {e}");
                 }
             }
+            IoCmd::BackUp(done) => {
+                shared.sync();
+                // Nothing else is written meanwhile, so the copy is of one moment.
+                done(backups::make(&shared.dir));
+            }
             IoCmd::Flush(done) => {
                 shared.sync();
                 let _ = done.send(());
@@ -716,7 +736,7 @@ mod tests {
     use super::*;
     use oc_core::blocks::*;
 
-    fn meta() -> LevelMeta {
+    pub(super) fn meta() -> LevelMeta {
         LevelMeta {
             format: LEVEL_FORMAT,
             seed: 1,

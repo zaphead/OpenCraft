@@ -16,18 +16,25 @@ mod fx;
 mod game;
 mod gui;
 mod guide;
+mod headless;
+mod hosting;
 mod input;
 mod inv_screen;
+mod join;
 mod menu;
 mod mesher;
 mod moving;
+mod others;
+mod platform;
 mod render;
+mod server_window;
 mod settings;
 mod vitals_hud;
 mod waters;
 mod workers;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -52,6 +59,15 @@ pub struct Args {
     /// Open (or create) a world at an explicit folder.
     #[arg(long)]
     pub world_dir: Option<PathBuf>,
+    /// Host the world with this name (or at this folder) for others to join.
+    #[arg(long, value_name = "WORLD", conflicts_with_all = ["world", "world_dir", "continue_", "new"])]
+    pub serve: Option<String>,
+    /// With --serve: no window; commands are read from the terminal.
+    #[arg(long, requires = "serve")]
+    pub headless: bool,
+    /// Join a server, with an invite from its owner.
+    #[arg(long, value_name = "INVITE", conflicts_with_all = ["world", "world_dir", "continue_", "new", "serve"])]
+    pub join: Option<String>,
     /// Seed for a newly created world (number or text). Ignored for existing worlds.
     #[arg(long)]
     pub seed: Option<String>,
@@ -91,7 +107,7 @@ pub struct Args {
     #[arg(long)]
     pub name: Option<String>,
 
-    #[arg(long, default_value_t = 1600)]
+    #[arg(long, default_value_t = 1600, default_value_if("serve", clap::builder::ArgPredicate::IsPresent, "1360"))]
     pub width: u32,
     #[arg(long, default_value_t = 900)]
     pub height: u32,
@@ -107,7 +123,7 @@ pub struct Args {
     #[arg(long, hide = true, value_parser = parse_size)]
     pub offscreen: Option<(u32, u32)>,
     /// Open a menu at startup: title, worlds, create, settings, lighting,
-    /// controls, pause, update.
+    /// controls, pause, update, servers, backups.
     #[arg(long, hide = true)]
     pub open_menu: Option<String>,
     /// Open the chat/command bar at startup with this text.
@@ -211,12 +227,15 @@ impl Args {
             Some("creative") => oc_core::GameMode::Creative,
             _ => oc_core::GameMode::Survival,
         };
-        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed, mode });
-        Ok(if let Some(dir) = &self.world_dir {
+        let req = |name: String, dir: PathBuf| Launch::Play(PlayRequest { name, dir, seed, mode, serve: self.serve.is_some() });
+        let by_path = self.serve.as_deref().map(Path::new).filter(|p| p.is_absolute());
+        Ok(if let Some(invite) = &self.join {
+            Launch::Join(invite.clone())
+        } else if let Some(dir) = self.world_dir.as_deref().or(by_path) {
             let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("world").to_string();
-            req(name, dir.clone())
-        } else if let Some(name) = &self.world {
-            let name = menu::validate_world_name(name).map_err(anyhow::Error::msg).context("--world")?;
+            req(name, dir.to_path_buf())
+        } else if let Some(name) = self.world.as_ref().or(self.serve.as_ref()) {
+            let name = menu::validate_world_name(name).map_err(anyhow::Error::msg).context("the world's name")?;
             req(name.clone(), worlds.join(name))
         } else if self.continue_ {
             match menu::last_played(&worlds) {
@@ -233,6 +252,13 @@ impl Args {
             Launch::Title
         })
     }
+}
+
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the system, or somebody at a terminal, wants the program to end.
+pub fn asked_to_quit() -> bool {
+    QUIT.load(Ordering::Relaxed)
 }
 
 fn main() -> Result<()> {
@@ -276,8 +302,23 @@ fn play(args: &Args) -> Result<()> {
     args.apply_overrides(&mut settings);
     tracing::info!(data = %paths.root.display(), "OpenCraft {}", oc_update::VERSION);
 
+    // Asked nicely, it saves first. Asked twice, it goes at once.
+    if let Err(e) = ctrlc::set_handler(|| {
+        if QUIT.swap(true, Ordering::Relaxed) {
+            std::process::exit(1);
+        }
+    }) {
+        tracing::warn!("can't tell when to quit: {e}");
+    }
+    let launch = args.launch(&paths)?;
+    if args.headless
+        && let Launch::Play(req) = &launch
+    {
+        return headless::run(req, args.gen_threads(), &oc_update::Updater::new(paths.updates()));
+    }
+
     let opts = AppOptions {
-        launch: args.launch(&paths)?,
+        launch,
         paths,
         settings,
         width: args.width,
