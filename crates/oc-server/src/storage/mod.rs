@@ -1,18 +1,27 @@
 //! World persistence.
 //!
 //! ```text
-//! <world>/level.json            seed, time, players, block registry names
+//! <world>/level.json            seed, time, players, the world's block numbers
+//! <world>/land.json             which land is kept for good (see `land.rs`)
 //! <world>/world.bin             what was built and planted, animals, chests, furnaces, lost bags
 //! <world>/session.lock          exclusive lock while a server has the world open
-//! <world>/chunks/c.X.Y.Z.ocr    8×8×8 chunks per region (edited chunks only)
+//! <world>/chunks/c.X.Y.Z.ocr    8×8×8 chunks per region
 //! <world>/columns/h.X.Z.ocr     16×16 column heightmaps per region (u.X.Z.ocr: upper layer)
+//! <world>/columns/n.X.Z.ocr     what else the generator knew of those columns (upper layer)
+//! <world>/backups/              the world as it was before an update changed it, and now and then if it's shared
+//! <world>/server/               for a shared world: its key, and who may join (see `access.rs`)
 //! ```
 //!
-//! Only chunks that differ from the generator are saved; everything else is
-//! regenerated deterministically. Writes happen on a dedicated I/O thread.
-//! Queued-but-unwritten records are served from memory so a chunk unloaded
-//! and reloaded quickly never reads stale data.
+//! Land that people have been to is saved whole, and so is any other chunk
+//! that has changed. The rest is generated again when it's needed. Writes
+//! happen on a dedicated I/O thread. Queued-but-unwritten records are served
+//! from memory so a chunk unloaded and reloaded quickly never reads stale data.
+//!
+//! Worlds have to survive updates. To change what's saved: add one to
+//! `LEVEL_FORMAT`, add a step to `convert` that brings a world up from the
+//! format before, and put a sample of the old format in `tests/worlds`.
 
+pub mod backups;
 pub mod region;
 
 use std::collections::BTreeMap;
@@ -21,13 +30,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
-use glam::IVec3;
+use glam::{IVec2, IVec3};
+use oc_core::blocks::AIR;
 use oc_core::world::Heights;
-use oc_core::{BlockId, BlockStorage, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
+use oc_worldgen::islands::Nature;
+use oc_core::block::Numbering;
+use oc_core::{BlockStorage, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
 use parking_lot::Mutex;
-use region::RegionFile;
+use region::{Data, RegionFile};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -36,8 +48,9 @@ const COLUMN_REGION_BITS: i32 = 4;
 const CHUNK_SLOTS: usize = 1 << (3 * CHUNK_REGION_BITS);
 const COLUMN_SLOTS: usize = 1 << (2 * COLUMN_REGION_BITS);
 const MAX_OPEN_REGIONS: usize = 128;
-/// Worlds of any other format can't be opened.
-pub const LEVEL_FORMAT: u32 = 3;
+pub const LEVEL_FORMAT: u32 = 4;
+/// The oldest format that can still be brought up to date.
+pub const OLDEST_FORMAT: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedPlayer {
@@ -88,7 +101,7 @@ fn is_zero(v: &u16) -> bool {
 
 impl SavedStack {
     pub fn load(&self) -> Option<ItemStack> {
-        let item = ItemId::by_name(&self.item)?;
+        let item = ItemId::saved(&self.item)?;
         (self.count > 0).then_some(ItemStack { item, count: self.count.min(item.def().max_stack), damage: self.damage })
     }
 }
@@ -118,6 +131,7 @@ pub struct LevelMeta {
     pub generator_version: u32,
     pub time_ticks: u64,
     pub spawn: [f64; 3],
+    /// The world's own numbering of blocks: see `Numbering`.
     pub block_names: Vec<String>,
     pub players: BTreeMap<String, SavedPlayer>,
     /// Mode for players joining for the first time.
@@ -135,31 +149,216 @@ pub fn read_level_meta(dir: &Path) -> Result<LevelMeta> {
     let path = dir.join("level.json");
     let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let Format { format } = serde_json::from_slice(&text).context("parsing level.json")?;
-    if format != LEVEL_FORMAT {
-        bail!("this world was made by another version of the game");
+    if format > LEVEL_FORMAT {
+        bail!("this world was last played in a newer version of the game");
+    }
+    if format < OLDEST_FORMAT {
+        bail!("this world was made by a version of the game too old to read");
     }
     serde_json::from_slice(&text).context("parsing level.json")
 }
 
+/// Brings a world's files up to this version's format, one step at a time.
+/// It may be stopped at any point and started over, so nothing here may
+/// depend on being done only once. `level.json` is written last, by the
+/// caller; until then the world still counts as being of the old format.
+fn convert(meta: &mut LevelMeta) {
+    if meta.format == 3 {
+        // Chunks and `world.bin` can be told apart from the older kind, and
+        // `land.json` is made from what was saved when it isn't there.
+        meta.format = 4;
+    }
+    debug_assert_eq!(meta.format, LEVEL_FORMAT);
+}
+
+/// Keeps anybody else from opening a world for as long as it's held.
+fn lock(dir: &Path) -> Result<File> {
+    let lock = File::create(dir.join("session.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("world {} is already open in another process", dir.display()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Copies a world into its own `backups` folder before an update changes it.
+fn back_up(dir: &Path, name: &str) -> Result<String> {
+    let backups = dir.join("backups");
+    let name = (1..).map(|n| if n == 1 { name.to_string() } else { format!("{name}-{n}") }).find(|n| !backups.join(n).exists()).unwrap();
+    let to = backups.join(&name);
+    let part = backups.join("unfinished");
+    if part.exists() {
+        std::fs::remove_dir_all(&part)?;
+    }
+    for sub in ["", "chunks", "columns"] {
+        std::fs::create_dir_all(part.join(sub))?;
+        let Ok(files) = std::fs::read_dir(dir.join(sub)) else { continue };
+        for f in files {
+            let f = f?;
+            if f.file_type()?.is_file() && f.file_name() != "session.lock" {
+                std::fs::copy(f.path(), part.join(sub).join(f.file_name()))?;
+            }
+        }
+    }
+    std::fs::rename(&part, &to)?;
+    tracing::info!(to = %to.display(), "backed the world up");
+    Ok(name)
+}
+
 enum IoCmd {
-    Chunk(ChunkPos, Arc<[u8]>),
+    /// Copies the world aside, then says what the copy is called.
+    BackUp(Box<dyn FnOnce(Result<String>) + Send>),
+    /// Marked if the generator would make the same again.
+    Chunk(ChunkPos, Arc<[u8]>, bool),
     Column(ColumnPos, Arc<[u8]>),
+    /// As generated, for where there's nothing yet.
+    NewChunk(ChunkPos, Arc<[u8]>),
+    NewColumn(ColumnPos, Arc<[u8]>),
+    Nature(ColumnPos, Arc<[u8]>),
     Level(Vec<u8>),
     /// A file of its own, by name.
     Side(&'static str, Vec<u8>),
     Flush(Sender<()>),
 }
 
-type RegionMap<K> = Mutex<FxHashMap<K, Arc<Mutex<RegionFile>>>>;
+type Region = Arc<Mutex<RegionFile>>;
+
+/// Records of one sort, by position, in region files.
+struct Store<P> {
+    dir: PathBuf,
+    slots: usize,
+    /// Region key and slot of a position, and back.
+    place: fn(P) -> (IVec3, usize),
+    find: fn(IVec3, usize) -> P,
+    /// File name of a region, and back.
+    name: fn(IVec3) -> String,
+    parse: fn(&str) -> Option<IVec3>,
+    regions: Mutex<FxHashMap<IVec3, Region>>,
+    pending: Mutex<FxHashMap<P, Arc<[u8]>>>,
+    /// Regions written to since they were last synced.
+    touched: Mutex<FxHashMap<IVec3, Region>>,
+}
+
+/// Where a record was found.
+enum Found {
+    /// Still to be written, as today's blocks.
+    Pending(Arc<[u8]>),
+    Disk(region::Record),
+}
+
+impl<P: Copy + Eq + std::hash::Hash + std::fmt::Debug> Store<P> {
+    fn region(&self, key: IVec3, create: bool) -> std::io::Result<Option<Region>> {
+        let mut m = self.regions.lock();
+        if let Some(r) = m.get(&key) {
+            return Ok(Some(Arc::clone(r)));
+        }
+        let path = self.dir.join((self.name)(key));
+        if !create && !path.exists() {
+            return Ok(None);
+        }
+        if m.len() >= MAX_OPEN_REGIONS {
+            // Close regions nobody else is holding.
+            let idle: Vec<IVec3> = m.iter().filter(|(_, r)| Arc::strong_count(r) == 1).map(|(k, _)| *k).collect();
+            for k in idle.into_iter().take(MAX_OPEN_REGIONS / 2) {
+                m.remove(&k);
+            }
+        }
+        let r = Arc::new(Mutex::new(RegionFile::open(&path, self.slots)?));
+        m.insert(key, Arc::clone(&r));
+        Ok(Some(r))
+    }
+
+    fn has(&self, pos: P) -> bool {
+        self.pending.lock().contains_key(&pos) || self.on_disk(pos)
+    }
+
+    fn on_disk(&self, pos: P) -> bool {
+        let (r, slot) = (self.place)(pos);
+        self.region(r, false).ok().flatten().is_some_and(|r| r.lock().contains(slot))
+    }
+
+    /// A damaged record is logged, a copy of its file is put aside, and it
+    /// counts as missing.
+    fn get(&self, pos: P) -> Option<Found> {
+        if let Some(b) = self.pending.lock().get(&pos).cloned() {
+            return Some(Found::Pending(b));
+        }
+        let (r, slot) = (self.place)(pos);
+        let read = self.region(r, false).and_then(|region| region.map_or(Ok(None), |region| region.lock().read(slot)));
+        read.unwrap_or_else(|e| {
+            self.damaged(pos, &e.to_string());
+            None
+        })
+        .map(Found::Disk)
+    }
+
+    fn damaged(&self, pos: P, why: &str) {
+        let path = self.dir.join((self.name)((self.place)(pos).0));
+        let aside = path.with_extension("damaged");
+        tracing::error!(?pos, "reading {}: {why}", path.display());
+        if !aside.exists()
+            && let Err(e) = std::fs::copy(&path, &aside)
+        {
+            tracing::error!("keeping a copy of it: {e}");
+        }
+    }
+
+    fn write(&self, pos: P, bytes: &Arc<[u8]>, put: impl FnOnce(&mut RegionFile, usize) -> std::io::Result<()>) {
+        let (r, slot) = (self.place)(pos);
+        match self.region(r, true) {
+            Ok(Some(region)) => {
+                if let Err(e) = put(&mut region.lock(), slot) {
+                    tracing::error!(?pos, "writing record: {e}");
+                }
+                self.touched.lock().insert(r, region);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(?pos, "opening region for write: {e}"),
+        }
+        let mut p = self.pending.lock();
+        if p.get(&pos).is_some_and(|b| Arc::ptr_eq(b, bytes)) {
+            p.remove(&pos);
+        }
+    }
+
+    fn sync(&self) {
+        for (_, r) in self.touched.lock().drain() {
+            if let Err(e) = r.lock().sync() {
+                tracing::error!("syncing region: {e}");
+            }
+        }
+    }
+
+    /// Every record on disk.
+    fn all(&self) -> std::io::Result<Vec<P>> {
+        let mut out = Vec::new();
+        for f in std::fs::read_dir(&self.dir)? {
+            let Some(key) = f?.file_name().to_str().and_then(self.parse) else { continue };
+            let Some(region) = self.region(key, false)? else { continue };
+            let region = region.lock();
+            out.extend((0..self.slots).filter(|i| region.contains(*i)).map(|i| (self.find)(key, i)));
+        }
+        Ok(out)
+    }
+
+    fn remove(&self, pos: P) -> std::io::Result<()> {
+        let (r, slot) = (self.place)(pos);
+        if let Some(region) = self.region(r, false)? {
+            region.lock().remove(slot)?;
+            self.touched.lock().insert(r, region);
+        }
+        Ok(())
+    }
+}
 
 struct Shared {
     dir: PathBuf,
-    chunk_regions: RegionMap<IVec3>,
-    column_regions: RegionMap<IVec3>,
-    pending_chunks: Mutex<FxHashMap<ChunkPos, Arc<[u8]>>>,
-    pending_columns: Mutex<FxHashMap<ColumnPos, Arc<[u8]>>>,
-    /// Saved block id -> current id; `None` if the registry is unchanged.
-    remap: Option<Vec<BlockId>>,
+    chunks: Store<ChunkPos>,
+    columns: Store<ColumnPos>,
+    natures: Store<ColumnPos>,
+    numbers: Numbering,
+    /// Whether the world's numbers are not today's.
+    renumber: bool,
 }
 
 pub struct WorldStorage {
@@ -167,6 +366,12 @@ pub struct WorldStorage {
     io_tx: Option<Sender<IoCmd>>,
     io_thread: Option<JoinHandle<()>>,
     _lock: File,
+}
+
+/// Reads whole numbers out of a file name such as `c.-1.3.0.ocr`.
+fn numbers<const N: usize>(name: &str, letter: &str) -> Option<[i32; N]> {
+    let list: Vec<i32> = name.strip_prefix(letter)?.strip_prefix('.')?.strip_suffix(".ocr")?.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    list.try_into().ok()
 }
 
 fn chunk_region(pos: ChunkPos) -> (IVec3, usize) {
@@ -183,53 +388,81 @@ fn column_region(pos: ColumnPos) -> (IVec3, usize) {
     (IVec3::new(r.x, r.y, pos.1 as i32), (l.x | (l.y << COLUMN_REGION_BITS)) as usize)
 }
 
+fn chunk_at(r: IVec3, slot: usize) -> ChunkPos {
+    let (s, m) = (slot as i32, (1 << CHUNK_REGION_BITS) - 1);
+    ChunkPos((r << CHUNK_REGION_BITS) + IVec3::new(s & m, s >> (2 * CHUNK_REGION_BITS), (s >> CHUNK_REGION_BITS) & m))
+}
+
+fn column_at(r: IVec3, slot: usize) -> ColumnPos {
+    let s = slot as i32;
+    ColumnPos((r.truncate() << COLUMN_REGION_BITS) + IVec2::new(s & ((1 << COLUMN_REGION_BITS) - 1), s >> COLUMN_REGION_BITS), r.z as u8)
+}
+
 impl Shared {
-    fn region<K: Copy + Eq + std::hash::Hash>(
-        map: &RegionMap<K>,
-        key: K,
-        path: impl FnOnce() -> PathBuf,
-        slots: usize,
-        create: bool,
-    ) -> std::io::Result<Option<Arc<Mutex<RegionFile>>>> {
-        let mut m = map.lock();
-        if let Some(r) = m.get(&key) {
-            return Ok(Some(Arc::clone(r)));
+    fn new(dir: &Path, numbering: Numbering) -> Self {
+        let columns = |name: fn(IVec3) -> String, parse: fn(&str) -> Option<IVec3>| Store {
+            dir: dir.join("columns"),
+            slots: COLUMN_SLOTS,
+            place: column_region,
+            find: column_at,
+            name,
+            parse,
+            regions: Default::default(),
+            pending: Default::default(),
+            touched: Default::default(),
+        };
+        Self {
+            dir: dir.to_path_buf(),
+            chunks: Store {
+                dir: dir.join("chunks"),
+                slots: CHUNK_SLOTS,
+                place: chunk_region,
+                find: chunk_at,
+                name: |r| format!("c.{}.{}.{}.ocr", r.x, r.y, r.z),
+                parse: |s| numbers(s, "c").map(IVec3::from_array),
+                regions: Default::default(),
+                pending: Default::default(),
+                touched: Default::default(),
+            },
+            columns: columns(
+                |r| format!("{}.{}.{}.ocr", if r.z == 0 { "h" } else { "u" }, r.x, r.y),
+                |s| numbers(s, "h").map(|[x, z]| IVec3::new(x, z, 0)).or_else(|| numbers(s, "u").map(|[x, z]| IVec3::new(x, z, 1))),
+            ),
+            natures: columns(|r| format!("n.{}.{}.ocr", r.x, r.y), |s| numbers(s, "n").map(|[x, z]| IVec3::new(x, z, 1))),
+            renumber: !numbering.is_todays(),
+            numbers: numbering,
         }
-        let path = path();
-        if !create && !path.exists() {
-            return Ok(None);
-        }
-        if m.len() >= MAX_OPEN_REGIONS {
-            // Close regions nobody else is holding.
-            let idle: Vec<K> = m.iter().filter(|(_, r)| Arc::strong_count(r) == 1).map(|(k, _)| *k).collect();
-            for k in idle.into_iter().take(MAX_OPEN_REGIONS / 2) {
-                m.remove(&k);
+    }
+
+    fn sync(&self) {
+        self.chunks.sync();
+        self.columns.sync();
+        self.natures.sync();
+    }
+
+    /// Writes a chunk under the world's own block numbers.
+    fn write_chunk(&self, pos: ChunkPos, bytes: &Arc<[u8]>, as_made: bool) {
+        self.chunks.write(pos, bytes, |region, slot| {
+            // One block all through, as most chunks of sky are.
+            if bytes.len() < 32
+                && let Ok(BlockStorage::Uniform(b)) = codec::decode_blocks(bytes, None)
+            {
+                return region.write_tiny(slot, self.numbers.store[b.0 as usize].0, as_made);
             }
-        }
-        let r = Arc::new(Mutex::new(RegionFile::open(&path, slots)?));
-        m.insert(key, Arc::clone(&r));
-        Ok(Some(r))
+            if self.renumber {
+                let bytes = codec::renumber(bytes, &self.numbers.store).map_err(std::io::Error::other)?;
+                return region.write(slot, &bytes, as_made);
+            }
+            region.write(slot, bytes, as_made)
+        });
     }
+}
 
-    fn chunk_region_file(&self, r: IVec3, create: bool) -> std::io::Result<Option<Arc<Mutex<RegionFile>>>> {
-        Self::region(
-            &self.chunk_regions,
-            r,
-            || self.dir.join("chunks").join(format!("c.{}.{}.{}.ocr", r.x, r.y, r.z)),
-            CHUNK_SLOTS,
-            create,
-        )
-    }
-
-    fn column_region_file(&self, r: IVec3, create: bool) -> std::io::Result<Option<Arc<Mutex<RegionFile>>>> {
-        Self::region(
-            &self.column_regions,
-            r,
-            || self.dir.join("columns").join(format!("{}.{}.{}.ocr", if r.z == 0 { "h" } else { "u" }, r.x, r.y)),
-            COLUMN_SLOTS,
-            create,
-        )
-    }
+/// A chunk from the save.
+pub struct SavedChunk {
+    pub blocks: BlockStorage,
+    /// Whether anything has changed it since it was generated.
+    pub touched: bool,
 }
 
 impl WorldStorage {
@@ -238,47 +471,32 @@ impl WorldStorage {
     pub fn open(dir: &Path, new_meta: impl FnOnce() -> LevelMeta) -> Result<(Self, LevelMeta)> {
         // Before anything is touched: is it one of ours?
         let level_path = dir.join("level.json");
-        if level_path.exists() {
+        let known = level_path.exists();
+        if known {
             read_level_meta(dir)?;
         }
         std::fs::create_dir_all(dir.join("chunks"))?;
         std::fs::create_dir_all(dir.join("columns"))?;
-        let lock = File::create(dir.join("session.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => bail!("world {} is already open in another process", dir.display()),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        let lock = lock(dir)?;
+
+        let mut meta = if known { read_level_meta(dir)? } else { new_meta() };
+        let numbers = Numbering::new(&meta.block_names)
+            .map_err(|name| anyhow!("this world has blocks this version of the game doesn't know ({name})"))?;
+        if known && meta.format < LEVEL_FORMAT {
+            back_up(dir, &format!("format-{}", meta.format)).context("backing the world up before updating it")?;
+            convert(&mut meta);
+        }
+        // New blocks get their numbers here, before anything is saved with them.
+        meta.block_names.clone_from(&numbers.names);
+        let bytes = serde_json::to_vec_pretty(&meta)?;
+        if !std::fs::read(&level_path).is_ok_and(|old| old == bytes) {
+            write_atomic(&level_path, &bytes)?;
         }
 
-        let meta = if level_path.exists() {
-            let mut meta = read_level_meta(dir)?;
-            // New blocks only ever go on the end, so older saves' ids still
-            // hold; from now on this world may contain the new ones too.
-            let current = oc_core::block::registry_names();
-            if current.starts_with(&meta.block_names) {
-                meta.block_names = current;
-            }
-            meta
-        } else {
-            let meta = new_meta();
-            write_atomic(&level_path, &serde_json::to_vec_pretty(&meta)?)?;
-            meta
-        };
-
-        let current = oc_core::block::registry_names();
-        let remap = if meta.block_names == current { None } else { Some(oc_core::block::build_remap(&meta.block_names)) };
-        if remap.is_some() {
-            tracing::info!("block registry changed since this world was saved; remapping ids");
+        let shared = Arc::new(Shared::new(dir, numbers));
+        if shared.renumber {
+            tracing::info!("the list of blocks has changed since this world was made; it keeps its own numbers");
         }
-
-        let shared = Arc::new(Shared {
-            dir: dir.to_path_buf(),
-            chunk_regions: Mutex::new(FxHashMap::default()),
-            column_regions: Mutex::new(FxHashMap::default()),
-            pending_chunks: Mutex::new(FxHashMap::default()),
-            pending_columns: Mutex::new(FxHashMap::default()),
-            remap,
-        });
         let (io_tx, io_rx) = crossbeam_channel::unbounded();
         let io_shared = Arc::clone(&shared);
         let io_thread = std::thread::Builder::new()
@@ -292,71 +510,126 @@ impl WorldStorage {
         &self.shared.dir
     }
 
-    /// Loads a saved chunk. Corrupt data is logged and treated as absent.
-    pub fn load_chunk(&self, pos: ChunkPos) -> Option<BlockStorage> {
-        let pending = self.shared.pending_chunks.lock().get(&pos).cloned();
-        let bytes: Vec<u8> = match pending {
-            Some(b) => {
-                // Pending writes are already in the current id space.
-                return decode_logged(pos, &b, None);
-            }
-            None => {
-                let (r, slot) = chunk_region(pos);
-                let region = match self.shared.chunk_region_file(r, false) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => return None,
-                    Err(e) => {
-                        tracing::error!(?pos, "opening chunk region: {e}");
-                        return None;
-                    }
-                };
-                let res = region.lock().read(slot);
-                match res {
-                    Ok(Some(b)) => b,
-                    Ok(None) => return None,
-                    Err(e) => {
-                        tracing::error!(?pos, "reading chunk: {e}; regenerating");
-                        return None;
-                    }
-                }
-            }
-        };
-        decode_logged(pos, &bytes, self.shared.remap.as_deref())
+    /// Copies the world aside, under a name, before changing it for good.
+    pub fn back_up(&self, name: &str) -> Result<()> {
+        self.flush();
+        back_up(&self.shared.dir, name).map(drop)
     }
 
-    pub fn load_column(&self, pos: ColumnPos) -> Option<Heights> {
-        if let Some(b) = self.shared.pending_columns.lock().get(&pos).cloned() {
-            return codec::decode_heights(&b).ok();
-        }
-        let (r, slot) = column_region(pos);
-        let region = self.shared.column_region_file(r, false).ok().flatten()?;
-        let res = region.lock().read(slot);
-        match res {
-            Ok(Some(b)) => match codec::decode_heights(&b) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    tracing::error!(?pos, "decoding column: {e}");
-                    None
-                }
-            },
-            Ok(None) => None,
+    /// The same in the background, under today's date; older ones make room.
+    pub fn back_up_dated(&self, done: impl FnOnce(Result<String>) + Send + 'static) {
+        self.send(IoCmd::BackUp(Box::new(done)));
+    }
+
+    /// Loads a saved chunk. Damaged ones count as missing.
+    pub fn load_chunk(&self, pos: ChunkPos) -> Option<SavedChunk> {
+        let s = &self.shared;
+        let (blocks, touched) = match s.chunks.get(pos)? {
+            // Queued chunks have today's numbers already. They count as
+            // changed, which at worst has their water looked over once.
+            Found::Pending(b) => (codec::decode_blocks(&b, None), true),
+            Found::Disk(r) => {
+                let blocks = match r.data {
+                    Data::Tiny(id) => Ok(BlockStorage::Uniform(s.numbers.load.get(id as usize).copied().unwrap_or(AIR))),
+                    Data::Bytes(b) => codec::decode_blocks(&b, s.renumber.then_some(&s.numbers.load)),
+                };
+                (blocks, !r.mark)
+            }
+        };
+        match blocks {
+            Ok(blocks) => Some(SavedChunk { blocks, touched }),
             Err(e) => {
-                tracing::error!(?pos, "reading column: {e}");
+                s.chunks.damaged(pos, &e.to_string());
                 None
             }
         }
     }
 
+    pub fn has_chunk(&self, pos: ChunkPos) -> bool {
+        self.shared.chunks.has(pos)
+    }
+
+    pub fn load_column(&self, pos: ColumnPos) -> Option<Heights> {
+        let decoded = match self.shared.columns.get(pos)? {
+            Found::Pending(b) => codec::decode_heights(&b),
+            Found::Disk(region::Record { data: Data::Bytes(b), .. }) => codec::decode_heights(&b),
+            Found::Disk(_) => return None,
+        };
+        decoded.map_err(|e| self.shared.columns.damaged(pos, &e.to_string())).ok()
+    }
+
+    pub fn has_column(&self, pos: ColumnPos) -> bool {
+        self.shared.columns.has(pos)
+    }
+
+    /// What was written down of the generator that made a column.
+    pub fn load_nature(&self, pos: ColumnPos) -> Option<Nature> {
+        let bytes = match self.shared.natures.get(pos)? {
+            Found::Pending(b) => b.to_vec(),
+            Found::Disk(region::Record { data: Data::Bytes(b), .. }) => b,
+            Found::Disk(_) => return None,
+        };
+        // Its first byte says how the rest is laid out.
+        let read = match bytes.split_first() {
+            Some((1, rest)) => postcard::from_bytes(rest).map_err(|e| e.to_string()),
+            _ => Err("of an unknown kind".into()),
+        };
+        read.map_err(|e| self.shared.natures.damaged(pos, &e)).ok()
+    }
+
+    pub fn save_nature(&self, pos: ColumnPos, nature: &Nature) {
+        match postcard::to_extend(nature, vec![1u8]) {
+            Ok(b) => {
+                let encoded: Arc<[u8]> = b.into();
+                self.shared.natures.pending.lock().insert(pos, Arc::clone(&encoded));
+                self.send(IoCmd::Nature(pos, encoded));
+            }
+            Err(e) => tracing::error!(?pos, "writing down a column's nature: {e}"),
+        }
+    }
+
     /// Queues an encoded chunk (see `codec::encode_blocks`) for writing.
-    pub fn save_chunk(&self, pos: ChunkPos, encoded: Arc<[u8]>) {
-        self.shared.pending_chunks.lock().insert(pos, Arc::clone(&encoded));
-        self.send(IoCmd::Chunk(pos, encoded));
+    /// `touched`: something has changed it since it was generated.
+    pub fn save_chunk(&self, pos: ChunkPos, encoded: Arc<[u8]>, touched: bool) {
+        self.shared.chunks.pending.lock().insert(pos, Arc::clone(&encoded));
+        self.send(IoCmd::Chunk(pos, encoded, !touched));
     }
 
     pub fn save_column(&self, pos: ColumnPos, heights: &Heights) {
         let encoded: Arc<[u8]> = codec::encode_heights(heights).into();
-        self.shared.pending_columns.lock().insert(pos, Arc::clone(&encoded));
+        self.shared.columns.pending.lock().insert(pos, Arc::clone(&encoded));
         self.send(IoCmd::Column(pos, encoded));
+    }
+
+    /// Queues a chunk just as it was generated, unless there's one already.
+    /// Finding that out may have to wait for the disk, so it's left to the I/O
+    /// thread. Anyone who asks before then has it generated again.
+    pub fn save_new_chunk(&self, pos: ChunkPos, encoded: Arc<[u8]>) {
+        self.send(IoCmd::NewChunk(pos, encoded));
+    }
+
+    pub fn save_new_column(&self, pos: ColumnPos, heights: &Heights) {
+        self.send(IoCmd::NewColumn(pos, codec::encode_heights(heights).into()));
+    }
+
+    /// Everything on disk; what is still queued doesn't count.
+    pub fn all_chunks(&self) -> std::io::Result<Vec<ChunkPos>> {
+        self.shared.chunks.all()
+    }
+
+    pub fn all_columns(&self) -> std::io::Result<Vec<ColumnPos>> {
+        self.shared.columns.all()
+    }
+
+    /// Forgets a chunk, so that it's generated again.
+    pub fn remove_chunk(&self, pos: ChunkPos) -> std::io::Result<()> {
+        self.shared.chunks.remove(pos)
+    }
+
+    /// Forgets a column's heights and nature.
+    pub fn remove_column(&self, pos: ColumnPos) -> std::io::Result<()> {
+        self.shared.columns.remove(pos)?;
+        if pos.1 == 1 { self.shared.natures.remove(pos) } else { Ok(()) }
     }
 
     pub fn save_level(&self, meta: &LevelMeta) {
@@ -371,8 +644,13 @@ impl WorldStorage {
         self.send(IoCmd::Side(name, bytes));
     }
 
-    pub fn load_side(&self, name: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.shared.dir.join(name)).ok()
+    /// Reads one of them; `None` if there is none.
+    pub fn load_side(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(self.shared.dir.join(name)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {name}")),
+        }
     }
 
     /// Blocks until every queued write is on disk.
@@ -399,17 +677,7 @@ impl Drop for WorldStorage {
     }
 }
 
-fn decode_logged(pos: ChunkPos, bytes: &[u8], remap: Option<&[BlockId]>) -> Option<BlockStorage> {
-    match codec::decode_blocks(bytes, remap) {
-        Ok(b) => Some(b),
-        Err(e) => {
-            tracing::error!(?pos, "decoding saved chunk: {e}; regenerating");
-            None
-        }
-    }
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
     {
@@ -421,72 +689,46 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn io_loop(shared: Arc<Shared>, rx: Receiver<IoCmd>) {
-    let mut touched_chunks: FxHashMap<IVec3, Arc<Mutex<RegionFile>>> = FxHashMap::default();
-    let mut touched_columns: FxHashMap<IVec3, Arc<Mutex<RegionFile>>> = FxHashMap::default();
-    let sync_all = |c: &mut FxHashMap<IVec3, Arc<Mutex<RegionFile>>>, h: &mut FxHashMap<IVec3, Arc<Mutex<RegionFile>>>| {
-        for r in c.values().map(|r| r.lock().sync()).chain(h.values().map(|r| r.lock().sync())) {
-            if let Err(e) = r {
-                tracing::error!("syncing region: {e}");
-            }
-        }
-        c.clear();
-        h.clear();
-    };
     for cmd in rx {
         match cmd {
-            IoCmd::Chunk(pos, bytes) => {
-                let (r, slot) = chunk_region(pos);
-                match shared.chunk_region_file(r, true) {
-                    Ok(Some(region)) => {
-                        if let Err(e) = region.lock().write(slot, &bytes) {
-                            tracing::error!(?pos, "writing chunk: {e}");
-                        }
-                        touched_chunks.insert(r, region);
-                    }
-                    Ok(None) => {}
-                    Err(e) => tracing::error!(?pos, "opening chunk region for write: {e}"),
-                }
-                let mut p = shared.pending_chunks.lock();
-                if p.get(&pos).is_some_and(|b| Arc::ptr_eq(b, &bytes)) {
-                    p.remove(&pos);
+            IoCmd::Chunk(pos, bytes, as_made) => shared.write_chunk(pos, &bytes, as_made),
+            IoCmd::Column(pos, bytes) => shared.columns.write(pos, &bytes, |r, slot| r.write(slot, &bytes, false)),
+            IoCmd::NewChunk(pos, bytes) => {
+                if !shared.chunks.on_disk(pos) {
+                    shared.write_chunk(pos, &bytes, true);
                 }
             }
-            IoCmd::Column(pos, bytes) => {
-                let (r, slot) = column_region(pos);
-                match shared.column_region_file(r, true) {
-                    Ok(Some(region)) => {
-                        if let Err(e) = region.lock().write(slot, &bytes) {
-                            tracing::error!(?pos, "writing column: {e}");
-                        }
-                        touched_columns.insert(r, region);
-                    }
-                    Ok(None) => {}
-                    Err(e) => tracing::error!(?pos, "opening column region for write: {e}"),
-                }
-                let mut p = shared.pending_columns.lock();
-                if p.get(&pos).is_some_and(|b| Arc::ptr_eq(b, &bytes)) {
-                    p.remove(&pos);
+            IoCmd::NewColumn(pos, bytes) => {
+                if !shared.columns.on_disk(pos) {
+                    shared.columns.write(pos, &bytes, |r, slot| r.write(slot, &bytes, false));
                 }
             }
+            IoCmd::Nature(pos, bytes) => shared.natures.write(pos, &bytes, |r, slot| r.write(slot, &bytes, false)),
             IoCmd::Level(bytes) => {
                 // Region data first, so level.json never references unsaved state.
-                sync_all(&mut touched_chunks, &mut touched_columns);
+                shared.sync();
                 if let Err(e) = write_atomic(&shared.dir.join("level.json"), &bytes) {
                     tracing::error!("writing level.json: {e}");
                 }
             }
             IoCmd::Side(name, bytes) => {
+                shared.sync();
                 if let Err(e) = write_atomic(&shared.dir.join(name), &bytes) {
                     tracing::error!("writing {name}: {e}");
                 }
             }
+            IoCmd::BackUp(done) => {
+                shared.sync();
+                // Nothing else is written meanwhile, so the copy is of one moment.
+                done(backups::make(&shared.dir));
+            }
             IoCmd::Flush(done) => {
-                sync_all(&mut touched_chunks, &mut touched_columns);
+                shared.sync();
                 let _ = done.send(());
             }
         }
     }
-    sync_all(&mut touched_chunks, &mut touched_columns);
+    shared.sync();
 }
 
 #[cfg(test)]
@@ -494,7 +736,7 @@ mod tests {
     use super::*;
     use oc_core::blocks::*;
 
-    fn meta() -> LevelMeta {
+    pub(super) fn meta() -> LevelMeta {
         LevelMeta {
             format: LEVEL_FORMAT,
             seed: 1,
@@ -512,24 +754,34 @@ mod tests {
     fn chunks_and_columns_persist_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let pos = ChunkPos::new(-9, 3, 17);
-        let col = ColumnPos::new(-40, 7);
+        let sky = ChunkPos::new(-10, 40, 17);
+        let col = ColumnPos(IVec2::new(-40, 7), 1);
         let mut blocks = BlockStorage::Uniform(STONE);
         blocks.set(5, LAMP);
         let mut heights = Heights::flat(3);
         heights.bottom[7] = -40;
         {
             let (s, _) = WorldStorage::open(dir.path(), meta).unwrap();
-            s.save_chunk(pos, codec::encode_blocks(&blocks).into());
+            s.save_chunk(pos, codec::encode_blocks(&blocks).into(), true);
+            s.save_chunk(sky, codec::encode_blocks(&BlockStorage::Uniform(AIR)).into(), false);
             s.save_column(col, &heights);
             // Served from the pending map even before the I/O thread writes.
-            assert_eq!(s.load_chunk(pos).unwrap().get(5), LAMP);
+            assert_eq!(s.load_chunk(pos).unwrap().blocks.get(5), LAMP);
             s.flush();
         }
         let (s, m) = WorldStorage::open(dir.path(), || panic!("should load existing meta")).unwrap();
         assert_eq!(m.seed, 1);
         let loaded = s.load_chunk(pos).unwrap();
-        assert_eq!(loaded.get(5), LAMP);
-        assert_eq!(loaded.get(6), STONE);
+        assert!(loaded.touched);
+        assert_eq!(loaded.blocks.get(5), LAMP);
+        assert_eq!(loaded.blocks.get(6), STONE);
+        let air = s.load_chunk(sky).unwrap();
+        assert!(!air.touched && air.blocks == BlockStorage::Uniform(AIR));
+        let mut all = s.all_chunks().unwrap();
+        all.sort_by_key(|p| p.0.y);
+        assert_eq!((all, s.all_columns().unwrap()), (vec![pos, sky], vec![col]));
+        s.remove_chunk(sky).unwrap();
+        assert!(!s.has_chunk(sky) && s.has_chunk(pos));
         assert_eq!(s.load_column(col).unwrap(), heights);
         assert!(s.load_chunk(ChunkPos::new(0, 0, 0)).is_none());
     }
@@ -540,9 +792,53 @@ mod tests {
         let old = br#"{ "format": 1, "seed": 5, "kind": "TwoPlaces" }"#;
         std::fs::write(dir.path().join("level.json"), old).unwrap();
         let e = WorldStorage::open(dir.path(), meta).err().expect("refused").to_string();
-        assert!(e.contains("another version"), "{e}");
+        assert!(e.contains("too old"), "{e}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(std::fs::read(dir.path().join("level.json")).unwrap(), old);
+    }
+
+    #[test]
+    fn blocks_stay_themselves_however_the_list_changes() {
+        // Saved when glass and planks had each other's numbers, and before
+        // there was a lamp.
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = oc_core::block::registry_names();
+        let at = |n: &str| names.iter().position(|m| m == n).unwrap();
+        let (glass, planks, lamp) = (at("glass"), at("planks"), at("lamp"));
+        names.swap(glass, planks);
+        names.remove(lamp);
+        let old = LevelMeta { block_names: names, ..meta() };
+        let mut blocks = BlockStorage::Uniform(GLASS);
+        blocks.set(1, PLANKS);
+        blocks.set(2, LAMP);
+        let (mixed, plain) = (ChunkPos::new(0, 0, 0), ChunkPos::new(1, 0, 0));
+        drop(WorldStorage::open(dir.path(), || old).unwrap());
+        // Over and over: what one version saves, the next reads the same.
+        for round in 0..3 {
+            let (s, m) = WorldStorage::open(dir.path(), || panic!("it's there")).unwrap();
+            if round > 0 {
+                let b = s.load_chunk(mixed).unwrap().blocks;
+                assert_eq!((b.get(0), b.get(1), b.get(2)), (GLASS, PLANKS, LAMP), "round {round}");
+                assert_eq!(s.load_chunk(plain).unwrap().blocks, BlockStorage::Uniform(PLANKS));
+            }
+            assert_eq!(m.block_names.last().unwrap(), "lamp", "new ones go on the end");
+            s.save_chunk(mixed, codec::encode_blocks(&blocks).into(), true);
+            s.save_chunk(plain, codec::encode_blocks(&BlockStorage::Uniform(PLANKS)).into(), true);
+            s.save_level(&m);
+        }
+    }
+
+    #[test]
+    fn worlds_from_the_future_are_left_alone() {
+        for change in [|m: &mut LevelMeta| m.format += 1, |m: &mut LevelMeta| m.block_names.push("jetpack_block".into())] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut m = meta();
+            change(&mut m);
+            let bytes = serde_json::to_vec(&m).unwrap();
+            std::fs::write(dir.path().join("level.json"), &bytes).unwrap();
+            assert!(WorldStorage::open(dir.path(), meta).is_err());
+            assert_eq!(std::fs::read(dir.path().join("level.json")).unwrap(), bytes);
+        }
     }
 
     #[test]

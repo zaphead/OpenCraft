@@ -140,6 +140,17 @@ impl BlockTable {
         }
         t
     }
+
+    /// The same for far land: from there leaves, water and small shapes are
+    /// as good as solid.
+    pub fn for_far(&self) -> Self {
+        let mut t = self.clone();
+        for id in BlockId::all().filter(|b| !b.is_air()) {
+            t.kind[id.0 as usize] = KIND_OPAQUE;
+            t.layer[id.0 as usize] = RenderLayer::Opaque;
+        }
+        t
+    }
 }
 
 /// Axis of each face direction and its in-plane (u, v) axes.
@@ -162,6 +173,8 @@ struct Volume {
     opaque: Vec<bool>,
     /// Render layer class per cell (`KIND_*`), so the face scan reads bytes.
     kind: Vec<u8>,
+    /// Shade corners and blend light between cells.
+    soft: bool,
 }
 
 const KIND_INVISIBLE: u8 = 0;
@@ -224,7 +237,7 @@ impl Volume {
         }
         let opaque = blocks.iter().map(|b| b.is_opaque()).collect();
         let kind = blocks.iter().map(|b| table.kind[b.0 as usize]).collect();
-        Self { blocks, light, opaque, kind }
+        Self { blocks, light, opaque, kind, soft: true }
     }
 }
 
@@ -254,6 +267,37 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
     }
 
     let vol = Volume::build(input, table);
+    mesh_faces(&vol, table, &mut out);
+    if has_special {
+        special_blocks(input.pos, &vol, table, &mut out);
+    }
+    out
+}
+
+/// Meshes a chunk's worth of bare cells: far land, whose cells may each stand
+/// for many blocks. `cell` gives what's at a place from -1 to 32 and its light;
+/// `soft` shades their corners.
+pub fn mesh_cells(cell: impl Fn(i32, i32, i32) -> (BlockId, Light), table: &BlockTable, soft: bool) -> MeshData {
+    let mut vol = Volume { blocks: Vec::new(), light: Vec::new(), opaque: Vec::new(), kind: Vec::new(), soft };
+    vol.blocks.reserve(PADDED_VOLUME);
+    vol.light.reserve(PADDED_VOLUME);
+    for y in -1..=N {
+        for z in -1..=N {
+            for x in -1..=N {
+                let (b, l) = cell(x, y, z);
+                vol.blocks.push(b);
+                vol.light.push(l);
+            }
+        }
+    }
+    vol.kind = vol.blocks.iter().map(|b| table.kind[b.0 as usize]).collect();
+    vol.opaque = vol.kind.iter().map(|k| *k == KIND_OPAQUE).collect();
+    let mut out = MeshData::default();
+    mesh_faces(&vol, table, &mut out);
+    out
+}
+
+fn mesh_faces(vol: &Volume, table: &BlockTable, out: &mut MeshData) {
     let mut mask = vec![0u128; (N * N) as usize];
 
     for face in 0..6 {
@@ -296,7 +340,7 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
                         };
                         if visible {
                             let b = vol.blocks[ci];
-                            key = face_key(&vol, table, b, table.layer[b.0 as usize], face, fi, u_off, v_off);
+                            key = face_key(vol, table, b, table.layer[b.0 as usize], face, fi, u_off, v_off);
                             any = true;
                         }
                     }
@@ -318,10 +362,6 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
             });
         }
     }
-    if has_special {
-        special_blocks(input.pos, &vol, table, &mut out);
-    }
-    out
 }
 
 /// Emitters and small shapes (torches) of the centre chunk.
@@ -469,7 +509,10 @@ fn face_key(
     let mut ao = [3u8; 4];
     let mut light: [Light; 4] = [0; 4];
     let f = front as i32;
-    for k in 0..4 {
+    if !vol.soft {
+        light = [vol.light[front]; 4];
+    }
+    for k in 0..if vol.soft { 4 } else { 0 } {
         let (du, dv) = corner_duv(face, k);
         let su = if du == 1 { u_off } else { -u_off };
         let sv = if dv == 1 { v_off } else { -v_off };

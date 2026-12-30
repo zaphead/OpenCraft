@@ -1,0 +1,87 @@
+# Tests on both systems: for every push to staging, every pull request, and
+# before every release. Also leaves a Windows game to try.
+name: Test
+
+on:
+  push:
+    branches: [staging]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --workspace --locked
+
+  windows-game:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-game-${{ hashFiles('Cargo.lock') }}
+      # Without a version it's not a release, and never looks for updates.
+      - name: Build the game
+        run: |
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked -p oc-client
+          mkdir -p out && cp target/release/opencraft.exe out/OpenCraft.exe && ls -lh out
+      - name: Play a little, drawn by Windows itself
+        timeout-minutes: 10
+        run: |
+          data="$(cygpath -w "$PWD/out/data")"
+          for w in title world server; do
+            case $w in
+              title) into= ;;
+              world) into="--world Test --seed 7 --view 4 --screenshot-delay 5" ;;
+              server) into="--serve Test --screenshot-delay 3" ;;
+            esac
+            time out/OpenCraft.exe --data-dir "$data" $into --offscreen 1280x720 --screenshot "$(cygpath -w "$PWD/out/$w.png")" || true
+            cp out/data/log.txt out/$w-log.txt
+            cat out/$w-log.txt
+            [ -s out/$w.png ]
+          done
+          ! grep -E "ERROR|panicked" out/*-log.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: OpenCraft-windows-test
+          path: |
+            out/OpenCraft.exe
+            out/*.png
+            out/*-log.txt
+          retention-days: 14
+      - name: Let it update itself
+        timeout-minutes: 50
+        run: scripts/test-windows-update.sh

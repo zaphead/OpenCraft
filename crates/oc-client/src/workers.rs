@@ -49,6 +49,10 @@ impl Workers {
         Self { pool, tx, rx, table: Arc::new(table) }
     }
 
+    pub fn table(&self) -> &BlockTable {
+        &self.table
+    }
+
     pub fn threads(&self) -> usize {
         self.pool.current_num_threads()
     }

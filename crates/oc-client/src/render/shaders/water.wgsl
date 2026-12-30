@@ -133,7 +133,7 @@ fn shade_water(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
         return vec4<f32>(apply_fog(c, rel), max(a, smoothstep(fog.x, fog.y, dist)));
     }
     let far = smoothstep(fog.x, fog.y, dist);
-    return vec4<f32>(mix(c, fog_color(rel), far), mix(a, 1.0, far));
+    return vec4<f32>(mix(c, haze(rel), far), mix(a, 1.0, far));
 }
 
 // Falling water: the very same water, seen upright. `st`: along its edge and
@@ -174,7 +174,7 @@ fn shade_fall(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, st: vec2<f3
     if g.fog.w > 0.5 {
         return vec4<f32>(apply_fog(c, rel), max(a, far));
     }
-    return vec4<f32>(mix(c, fog_color(rel), far), a);
+    return vec4<f32>(mix(c, haze(rel), far), a);
 }
 
 fn open_light() -> vec3<f32> {

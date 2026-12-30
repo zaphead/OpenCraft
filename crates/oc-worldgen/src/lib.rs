@@ -14,14 +14,16 @@ pub mod islands;
 pub mod noise;
 pub mod trees;
 
-use glam::{DVec3, IVec3};
+use glam::{DVec3, IVec2, IVec3};
 use caves::Caves;
 use islands::Islands;
 use noise::{hash2, splitmix64};
 use oc_core::blocks::*;
 use oc_core::{BlockId, BlockStorage, ChunkPos, ColumnPos, UPPER_LAYER_Y};
+use rustc_hash::FxHashSet;
 
-/// Bump when generation output changes, so saves know chunks are not reproducible.
+/// Bump when generation output changes. Worlds keep the land people have been
+/// to, and new islands stay clear of it: see `oc-server`'s `land` module.
 pub const GENERATOR_VERSION: u32 = 7;
 
 pub(crate) fn hash3(seed: u64, x: i32, y: i32, z: i32) -> u64 {
@@ -36,7 +38,13 @@ pub struct Generator {
 
 impl Generator {
     pub fn new(seed: u64) -> Self {
-        Self { seed, caves: Caves::new(seed), islands: Islands::new(seed) }
+        Self::around(seed, FxHashSet::default())
+    }
+
+    /// As `new`, but with no islands over some columns of chunks: ones that
+    /// hold land an earlier generator made.
+    pub fn around(seed: u64, taken: FxHashSet<IVec2>) -> Self {
+        Self { seed, caves: Caves::new(seed), islands: Islands::around(seed, taken) }
     }
 
     /// Where everything is.

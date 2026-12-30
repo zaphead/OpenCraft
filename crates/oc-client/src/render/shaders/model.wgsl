@@ -145,7 +145,8 @@ struct BoxIn {
     @location(4) az: vec4<f32>,
     // x: mode | flags << 8; y: skin texel origin u | v << 8, or block layers
     // top | bottom << 10 | side << 20; z: skin dims w | h << 8 | d << 16, or
-    // a part's size; w: first skin layer, or a part's lowest corner.
+    // a part's size; w: first skin layer | jacket colour << 16, or a part's
+    // lowest corner.
     @location(5) tex: vec4<u32>,
 };
 
@@ -218,6 +219,7 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
     // Viewed from outside a face: s runs left to right, t top to bottom.
     let st = vec2<f32>(corner.x, 1.0 - corner.y);
     var layer = 0u;
+    var dye = 0u;
     if mode == BOX_SKIN {
         let w = f32(b.tex.z & 255u);
         let h = f32((b.tex.z >> 8u) & 255u);
@@ -235,7 +237,8 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
         }
         out.face_rect = rect;
         out.st = st * rect.zw;
-        layer = b.tex.w;
+        layer = b.tex.w & 0xffffu;
+        dye = b.tex.w >> 16u;
     } else if mode == BOX_ITEM {
         // Texel coordinates from the corner's place in the box: the broad
         // (±Z) faces show the whole rectangle, the others its edge pixels.
@@ -275,7 +278,7 @@ fn vs_box(@builtin(vertex_index) vi: u32, b: BoxIn) -> BoxOut {
             layer = (b.tex.y >> 20u) & 1023u;
         }
     }
-    out.info = vec4<u32>(mode, flags, layer, 0u);
+    out.info = vec4<u32>(mode, flags, layer, dye);
     return out;
 }
 
@@ -295,6 +298,12 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
         let tile = vec2<u32>(floor(tiled));
         let layer = in.info.z + min(tile.y, SKIN_TILES - 1u) * SKIN_TILES + min(tile.x, SKIN_TILES - 1u);
         c = textureSampleGrad(block_tex, block_sampler, fract(tiled), layer, dx, dy);
+        // Another player's jacket: the only teal there is on the skin.
+        let dye = in.info.w;
+        if dye != 0u && min(c.g, c.b) > c.r * 2.5 {
+            let cloth = vec3<f32>(f32(dye & 31u) / 31.0, f32((dye >> 5u) & 63u) / 63.0, f32(dye >> 11u) / 31.0);
+            c = vec4<f32>(cloth * (c.g / 0.147), c.a);
+        }
     } else if mode == BOX_ITEM {
         let uv = clamp(in.st, in.face_rect.xy, in.face_rect.zw) / 16.0;
         c = textureSampleGrad(block_tex, block_sampler, uv, in.info.z, sdx / 16.0, sdy / 16.0);

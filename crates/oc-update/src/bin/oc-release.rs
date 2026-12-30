@@ -5,7 +5,6 @@
 //!     oc-release new-key <secret file> <public file>
 
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -39,7 +38,10 @@ fn main() -> Result<()> {
                 manifest::public_key(&std::fs::read_to_string(secret)?)?
             } else {
                 let (s, p) = manifest::new_key()?;
-                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(secret)?.write_all(s.as_bytes())?;
+                let mut file = std::fs::OpenOptions::new();
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+                file.write(true).create_new(true).open(secret)?.write_all(s.as_bytes())?;
                 p
             };
             std::fs::write(public, key + "\n")?;

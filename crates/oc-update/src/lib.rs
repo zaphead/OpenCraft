@@ -54,7 +54,7 @@ pub struct Updater {
 impl Updater {
     /// Does nothing at all unless this is a released app.
     pub fn new(cache: PathBuf) -> Self {
-        let app = std::env::current_exe().ok().filter(|_| RELEASED && cfg!(target_os = "macos")).and_then(|e| install::bundle_of(&e));
+        let app = std::env::current_exe().ok().filter(|_| RELEASED && cfg!(any(target_os = "macos", windows))).and_then(|e| install::app_of(&e));
         Self { shared: Arc::new(Mutex::new(Shared { status: Status::Quiet, news: None })), app, cache }
     }
 
@@ -94,10 +94,11 @@ impl Updater {
     }
 
     fn look(&self) -> Result<Option<Manifest>> {
-        let at = format!("{HOME}/latest/download/latest.json");
+        let at = format!("{HOME}/latest/download/{}", install::ANNOUNCED_IN);
         let json = fetch(&at)?;
         let signature = if manifest::signed_only() { Some(String::from_utf8(fetch(&format!("{at}.sig"))?)?) } else { None };
         let m = Manifest::open(&json, signature.as_deref())?;
+        ensure!(m.file.ends_with(install::FILE_ENDS), "{:?} isn't for this kind of computer", m.file);
         // One that wouldn't start isn't offered again.
         let failed = install::failed(&self.cache);
         Ok(Some(m).filter(|m| manifest::is_newer(&m.version, VERSION) && failed.as_ref() != Some(&m.version)))
@@ -164,7 +165,7 @@ impl Updater {
     pub fn install(&self, pass: &[String]) -> Result<()> {
         let app = self.app.as_ref().context("this isn't an app that can be updated")?;
         let m = self.news().filter(|_| self.status() == Status::Ready).context("there's nothing to install")?;
-        install::swap(app, &self.cache.join("new/OpenCraft.app"), &m.version)?;
+        install::swap(app, &self.cache.join("new").join(install::APP), &m.version)?;
         if let Err(e) = install::hand_over(app, &m.version, &self.cache, pass) {
             install::swap_back(app)?;
             return Err(e);
@@ -180,18 +181,35 @@ impl Updater {
 
     /// Once the game has drawn something: this version works.
     pub fn say_started(&self) {
-        if self.app.is_some() {
-            install::say_started(&self.cache, VERSION);
+        if let Some(app) = &self.app {
+            install::say_started(app, &self.cache, VERSION);
         }
     }
 }
 
 /// The system's own, which knows its certificates and proxies.
 fn curl(url: &str) -> Command {
+    #[cfg(not(windows))]
     let mut c = Command::new("/usr/bin/curl");
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let mut c = Command::new(windows.join(r"System32\curl.exe"));
+        // CREATE_NO_WINDOW: a black box would flash up otherwise.
+        c.creation_flags(0x0800_0000);
+        c
+    };
     let only = if HOME.starts_with("https:") { "=https" } else { "=http" };
     c.args(["-q", "-fsSL", "--proto", only, "--proto-redir", only, "--connect-timeout", "10", url]).stdin(Stdio::null());
     c
+}
+
+/// This network's address on the internet, as another computer sees it. It
+/// has to be asked: `api.ipify.org` does nothing but answer that.
+pub fn public_address() -> Result<std::net::IpAddr> {
+    let answer = String::from_utf8(fetch("https://api.ipify.org")?)?;
+    answer.trim().parse().context("that wasn't an address")
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>> {

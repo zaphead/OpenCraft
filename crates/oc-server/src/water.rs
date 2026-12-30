@@ -1065,7 +1065,7 @@ impl Server {
 
     fn add_spring(&mut self, p: IVec3) {
         // One that somebody put there gives a brook's worth.
-        let (rate, head, ease) = self.world.generator().islands().spring(p.x, p.z).filter(|s| (0.0..16.0).contains(&(s.1 - p.y as f32))).unwrap_or((2.0, p.y as f32 + 2.5, 1.0));
+        let (rate, head, ease) = self.world.spring(p.x, p.z).filter(|s| (0.0..16.0).contains(&(s.1 - p.y as f32))).unwrap_or((2.0, p.y as f32 + 2.5, 1.0));
         self.sim.water.springs.insert(p, Spring { rate, head, ease });
     }
 
@@ -1075,7 +1075,6 @@ impl Server {
         if arrived.is_empty() {
             return;
         }
-        let land = self.world.generator();
         let columns: FxHashSet<IVec2> = arrived.iter().map(|(p, _)| IVec2::new(p.0.x, p.0.z)).collect();
         for (pos, _) in &arrived {
             let o = pos.origin();
@@ -1092,21 +1091,21 @@ impl Server {
             .map(|(p, _)| *p)
             .collect();
         for c in wet.iter().map(|p| IVec2::new(p.0.x, p.0.z)) {
-            self.sim.shores.0.entry(c).or_insert_with(|| land.islands().lakes_in(c));
+            self.sim.shores.0.entry(c).or_insert_with(|| self.world.lakes_in(c));
         }
         self.with_water(|water, w| {
             for c in &columns {
                 water.load(w, *c);
             }
             for p in &wet {
-                for (at, speed) in land.islands().rivers_in(IVec2::new(p.0.x, p.0.z)) {
+                for (at, speed) in w.rivers_in(IVec2::new(p.0.x, p.0.z)) {
                     if ChunkPos::from_block(at) == *p {
                         water.start_river(w, at, speed);
                     }
                 }
             }
-            for (p, saved) in &arrived {
-                if let Some(c) = w.chunks.get(p).and_then(|c| c.ready()).filter(|_| *saved) {
+            for (p, touched) in &arrived {
+                if let Some(c) = w.chunks.get(p).and_then(|c| c.ready()).filter(|_| *touched) {
                     water.resume(w, &c.blocks, p.origin());
                 }
             }

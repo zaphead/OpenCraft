@@ -20,10 +20,23 @@ impl Paths {
         Self { root }
     }
     pub fn default_root() -> Option<PathBuf> {
-        dirs::data_dir().map(|d| d.join("OpenCraft"))
+        // Worlds are too big for the folder that Windows copies between PCs.
+        dirs::data_local_dir().map(|d| d.join("OpenCraft"))
     }
     pub fn settings(&self) -> PathBuf {
         self.root.join("settings.json")
+    }
+    /// What the game had to say, where there's no terminal to say it in.
+    pub fn log(&self) -> PathBuf {
+        self.root.join("log.txt")
+    }
+    /// The servers you know (see `join.rs`), and the key that says who you
+    /// are to them.
+    pub fn servers(&self) -> PathBuf {
+        self.root.join("servers.json")
+    }
+    pub fn key(&self) -> PathBuf {
+        self.root.join("player.key")
     }
     pub fn worlds(&self) -> PathBuf {
         self.root.join("worlds")
@@ -197,8 +210,8 @@ pub fn key_name(k: KeyCode) -> String {
         ControlRight => "Right Ctrl",
         AltLeft => "Left Option",
         AltRight => "Right Option",
-        SuperLeft => "Left Cmd",
-        SuperRight => "Right Cmd",
+        SuperLeft => if cfg!(windows) { "Left Windows" } else { "Left Cmd" },
+        SuperRight => if cfg!(windows) { "Right Windows" } else { "Right Cmd" },
         Space => "Space",
         Tab => "Tab",
         Enter => "Return",

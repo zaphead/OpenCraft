@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oc_core::ViewDistance;
+use oc_protocol::ClientEndpoint;
+use oc_server::ServerStats;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -15,12 +17,15 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::game::{self, Game, GpuInfo};
 use crate::gui::{Gui, GuiState};
+use crate::hosting::Hosting;
 use crate::input::Input;
+use crate::join;
 use crate::menu::{self, MenuAction, MenuContext, PlayRequest, Screen};
 use crate::mesher::BlockTable;
 use crate::render::ui::UiBatch;
 use crate::fx::ItemArt;
 use crate::render::{Camera, FrameInput, ModelBatch, Renderer, textures};
+use crate::server_window::{BackupsScreen, ServerScreen};
 use crate::settings::{Action, Paths, Settings};
 use crate::workers::Workers;
 use oc_update::{Status, Updater};
@@ -29,6 +34,8 @@ use oc_update::{Status, Updater};
 pub enum Launch {
     Title,
     Play(PlayRequest),
+    /// Join a server by its invite.
+    Join(String),
 }
 
 pub struct AppOptions {
@@ -73,7 +80,10 @@ struct Gfx {
 }
 
 struct Session {
+    /// `None` when it's somebody else's, or hosted from a window here.
     server: Option<oc_server::ServerHandle>,
+    /// It's somebody else's.
+    remote: bool,
     game: Game,
     name: String,
     started: Instant,
@@ -98,6 +108,11 @@ pub struct App {
     ui: UiBatch,
     menus: Vec<Screen>,
     session: Option<Session>,
+    /// The server that's running in this window.
+    hosting: Option<Hosting>,
+    /// Frames still to draw promptly, in a window that otherwise hardly
+    /// changes.
+    stir: u8,
     launch: Option<Launch>,
     grabbed: bool,
     focused: bool,
@@ -105,6 +120,8 @@ pub struct App {
     occluded: bool,
     pacing: Pacing,
     last_frame: Instant,
+    /// When the system was last asked to have a frame drawn.
+    asked: Instant,
     started: Instant,
     /// Settings changed since the last save.
     settings_dirty: bool,
@@ -152,11 +169,14 @@ impl App {
             ui: UiBatch::default(),
             menus: Vec::new(),
             session: None,
+            hosting: None,
+            stir: 0,
             grabbed: false,
             focused: true,
             occluded: false,
             pacing: Pacing::default(),
             last_frame: Instant::now(),
+            asked: Instant::now(),
             started: Instant::now(),
             settings_dirty: false,
             updater: Updater::new(opts.paths.updates()),
@@ -177,6 +197,12 @@ impl App {
             use winit::platform::macos::WindowAttributesExtMacOS;
             // The click that focuses the window must not press a button.
             attrs = attrs.with_accepts_first_mouse(false);
+        }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::IconExtWindows;
+            // The program's own, put there by build.rs.
+            attrs = attrs.with_window_icon(winit::window::Icon::from_resource(1, None).ok());
         }
         if self.opts.offscreen.is_some() {
             attrs = attrs.with_visible(false);
@@ -199,17 +225,31 @@ impl App {
 
         match self.launch.take().unwrap_or(Launch::Title) {
             Launch::Title => {
-                self.menus.push(Screen::title(&self.opts.paths));
+                self.menus = vec![self.home()];
                 if let Some(version) = self.updater.undone() {
                     let body = format!("Version {version} didn't start, so you're back on {}. Nothing is lost.", oc_update::VERSION);
                     self.menus.push(Screen::Message { title: "Update undone".into(), body });
                 }
             }
+            Launch::Play(req) if req.serve => {
+                // A new version that can't open the world makes way for the
+                // old one again, which only comes back if this one quits.
+                let trial = crate::hosting::on_trial(&req.dir);
+                match self.start_hosting(req) {
+                    Err(e) if trial => return Err(e),
+                    Err(e) => self.menus = vec![self.home(), couldnt_open(&e)],
+                    Ok(()) => {}
+                }
+            }
             Launch::Play(req) => {
                 if let Err(e) = self.start_session(req) {
-                    self.menus.push(Screen::title(&self.opts.paths));
-                    self.menus.push(Screen::Message { title: "Couldn't open world".into(), body: format!("{e:#}") });
+                    self.menus = vec![self.home(), couldnt_open(&e)];
                 }
+            }
+            Launch::Join(invite) => {
+                self.menus = vec![self.home(), Screen::Servers(join::ServersScreen::new(&self.opts.paths))];
+                let known = join::known(&self.opts.paths.servers()).into_iter().find(|k| k.invite == invite);
+                self.join(known.unwrap_or(join::Known { invite, ..Default::default() }));
             }
         }
         if let Some(name) = self.opts.open_menu.clone() {
@@ -225,26 +265,69 @@ impl App {
         let screen = match name {
             "title" => Screen::title(&self.opts.paths),
             "worlds" => Screen::Worlds(menu::WorldsScreen::new(&self.opts.paths)),
-            "create" => Screen::CreateWorld(menu::CreateWorldScreen::new(&self.opts.paths)),
+            "create" => Screen::CreateWorld(menu::CreateWorldScreen::new(&self.opts.paths, false)),
             "settings" => Screen::settings(&self.settings),
             "controls" => Screen::controls(),
             "lighting" => Screen::Lighting,
             "update" => Screen::Update,
+            "servers" => Screen::Servers(join::ServersScreen::new(&self.opts.paths)),
             "pause" if self.session.is_some() => Screen::Pause,
             other => {
-                tracing::warn!("unknown menu '{other}' (title, worlds, create, settings, lighting, controls, pause, update)");
+                if let Some(h) = self.hosting.as_ref().filter(|_| other == "backups") {
+                    self.menus.push(Screen::Backups(BackupsScreen::new(h)));
+                    return;
+                }
+                tracing::warn!("unknown menu '{other}' (title, worlds, create, settings, lighting, controls, pause, update, servers, backups)");
                 return;
             }
         };
         if self.session.is_none() && self.menus.is_empty() {
-            self.menus.push(Screen::title(&self.opts.paths));
+            self.menus = vec![self.home()];
         }
         self.menus.push(screen);
     }
 
+    /// What there is when nothing else is open.
+    fn home(&self) -> Screen {
+        match &self.hosting {
+            Some(h) => Screen::Server(Box::new(ServerScreen::new(h))),
+            None => Screen::title(&self.opts.paths),
+        }
+    }
+
+    fn start_hosting(&mut self, req: PlayRequest) -> anyhow::Result<()> {
+        self.end_session();
+        self.hosting = None;
+        self.hosting = Some(Hosting::open(&req, self.opts.gen_threads)?);
+        self.menus = vec![self.home()];
+        self.name_window(None);
+        Ok(())
+    }
+
+    fn name_window(&self, world: Option<&str>) {
+        let Some(gfx) = &self.gfx else { return };
+        gfx.window.set_title(&match (world, &self.hosting) {
+            (Some(w), _) => format!("OpenCraft - {w}"),
+            (None, Some(h)) => format!("OpenCraft server - {}", h.name),
+            (None, None) => "OpenCraft".into(),
+        });
+    }
+
+    /// Starts joining a server; the screen that's shown waits for its answer.
+    fn join(&mut self, server: join::Known) {
+        // The others were steps on the way here.
+        if !matches!(self.menus.last(), Some(Screen::Servers(_))) {
+            self.menus.pop();
+        }
+        let key = oc_net::KeyPair::at(&self.opts.paths.key()).map_err(|e| format!("{e:#}"));
+        self.menus.push(match key.and_then(|k| join::Joining::start(server, k, self.settings.player_name.clone())) {
+            Ok(j) => Screen::Joining(j),
+            Err(body) => Screen::Message { title: "Couldn't join".into(), body },
+        });
+    }
+
     fn start_session(&mut self, req: PlayRequest) -> anyhow::Result<()> {
         self.end_session();
-        let gfx = self.gfx.as_mut().expect("graphics initialised");
         let server = oc_server::start(oc_server::ServerConfig {
             world_dir: req.dir.clone(),
             seed: req.seed,
@@ -252,17 +335,25 @@ impl App {
             autosave_interval: Duration::from_secs(30),
             game_mode: req.mode,
         })?;
+        tracing::info!(world = %req.name, dir = %req.dir.display(), "opening world");
+        let (conn, stats) = (server.connect(), Arc::clone(&server.stats));
+        self.enter(conn, stats, Some(server), false, req.name);
+        Ok(())
+    }
+
+    /// Goes into a world, wherever it is.
+    fn enter(&mut self, conn: ClientEndpoint, stats: Arc<ServerStats>, server: Option<oc_server::ServerHandle>, remote: bool, name: String) {
+        self.end_session();
+        let gfx = self.gfx.as_mut().expect("graphics initialised");
         let workers = Workers::new(self.opts.client_threads, gfx.table.clone());
-        let mut game = Game::new(server.connect(), Arc::clone(&server.stats), &self.settings, workers, Arc::clone(&gfx.art));
+        let mut game = Game::new(conn, stats, &self.settings, workers, Arc::clone(&gfx.art));
         for cmd in self.opts.exec.drain(..) {
             game.run_command(cmd.trim_start_matches('/'));
         }
         gfx.renderer.clear_meshes();
-        gfx.window.set_title(&format!("OpenCraft - {}", req.name));
-        tracing::info!(world = %req.name, dir = %req.dir.display(), "opening world");
-        self.session = Some(Session { server: Some(server), game, name: req.name, started: Instant::now(), reported_loaded: false });
+        self.name_window(Some(&name));
+        self.session = Some(Session { server, remote, game, name, started: Instant::now(), reported_loaded: false });
         self.menus.clear();
-        Ok(())
     }
 
     fn end_session(&mut self) {
@@ -272,8 +363,8 @@ impl App {
         }
         if let Some(gfx) = &mut self.gfx {
             gfx.renderer.clear_meshes();
-            gfx.window.set_title("OpenCraft");
         }
+        self.name_window(None);
     }
 
     fn save_settings(&mut self) {
@@ -364,7 +455,7 @@ impl App {
         if let Some(top) = self.menus.last_mut() {
             top.refresh(&self.opts.paths);
         } else if self.session.is_none() {
-            self.menus.push(Screen::title(&self.opts.paths));
+            self.menus = vec![self.home()];
         }
     }
 
@@ -383,18 +474,37 @@ impl App {
             }
             MenuAction::Play(req) => {
                 let name = req.name.clone();
-                if let Err(e) = self.start_session(req) {
+                if let Err(e) = if req.serve { self.start_hosting(req) } else { self.start_session(req) } {
                     tracing::error!("opening {name}: {e:#}");
-                    self.menus = vec![
-                        Screen::title(&self.opts.paths),
-                        Screen::Message { title: "Couldn't open world".into(), body: format!("{e:#}") },
-                    ];
+                    self.menus = vec![self.home(), couldnt_open(&e)];
                 }
+            }
+            MenuAction::Join(server) => self.join(server),
+            MenuAction::Joined(j) => self.enter(j.conn, Default::default(), None, true, j.world),
+            MenuAction::PlayHosted => {
+                if let Some((conn, stats, name)) = self.hosting.as_ref().and_then(|h| Some((h.play()?, Arc::clone(&h.door.stats), h.name.clone()))) {
+                    self.enter(conn, stats, None, false, name);
+                }
+            }
+            MenuAction::StopServer => {
+                self.end_session();
+                self.hosting = None;
+                self.name_window(None);
+                self.menus = vec![self.home()];
+            }
+            MenuAction::GoBack(backup) => {
+                self.end_session();
+                let Some(h) = self.hosting.take() else { return };
+                let done = h.go_back(&backup);
+                let failed = done.as_ref().err().map(couldnt_open);
+                self.hosting = done.ok();
+                self.name_window(None);
+                self.menus = std::iter::once(self.home()).chain(failed).collect();
             }
             MenuAction::Resume => self.menus.clear(),
             MenuAction::QuitToTitle => {
                 self.end_session();
-                self.menus = vec![Screen::title(&self.opts.paths)];
+                self.menus = vec![self.home()];
             }
             MenuAction::QuitGame => self.exit_requested = true,
             MenuAction::InstallUpdate => self.install_update(),
@@ -405,13 +515,30 @@ impl App {
     fn install_update(&mut self) {
         // An open world is saved before anything is touched.
         self.end_session();
-        let pass: Vec<String> = self.opts.data_dir.iter().flat_map(|d| ["--data-dir".into(), d.display().to_string()]).collect();
-        match self.updater.install(&pass) {
+        let mut pass: Vec<String> = self.opts.data_dir.iter().flat_map(|d| ["--data-dir".into(), d.display().to_string()]).collect();
+        let hosted = self.hosting.take().map(|h| (h.again(), h));
+        let mut ready = Ok(());
+        let mut again = None;
+        if let Some((req, h)) = hosted {
+            pass.extend(["--serve".into(), h.argument(&self.opts.paths.worlds())]);
+            ready = h.make_way(&self.updater.news().map_or_else(String::new, |n| n.version));
+            again = Some(req);
+        }
+        match ready.and_then(|()| self.updater.install(&pass)) {
             Ok(()) => self.exit_requested = true,
             Err(e) => {
                 tracing::error!("installing the update: {e:#}");
                 let body = format!("{e:#}\nNothing has changed: you still have version {}.", oc_update::VERSION);
-                self.menus = vec![Screen::title(&self.opts.paths), Screen::Message { title: "Couldn't update".into(), body }];
+                let trouble = Screen::Message { title: "Couldn't update".into(), body };
+                if let Some(req) = again {
+                    crate::hosting::stay(&req.dir);
+                    match self.start_hosting(req) {
+                        // It'd only try again and again.
+                        Ok(()) => self.hosting.iter().for_each(|h| h.door.access.change(|r| r.update_when_empty = false)),
+                        Err(e) => tracing::error!("opening the world again: {e:#}"),
+                    }
+                }
+                self.menus = vec![self.home(), trouble];
             }
         }
     }
@@ -430,6 +557,11 @@ impl App {
         let now = Instant::now();
         let mut update_ms = 0.0;
         let interval = now - self.last_frame;
+        if self.occluded && self.hardly_changes() {
+            self.last_frame = now;
+            return Ok(());
+        }
+        self.stir = self.stir.saturating_sub(1);
         let dt = interval.as_secs_f32().min(0.25);
         self.last_frame = now;
         let smooth = self.settings.vsync && self.settings.max_fps == 0 && self.settings.smooth_fps && !(self.occluded && self.capture.is_none());
@@ -520,7 +652,10 @@ impl App {
                 paths: &self.opts.paths,
                 settings_changed: false,
                 in_game: self.session.is_some(),
+                remote: self.session.as_ref().is_some_and(|s| s.remote),
                 updater: &self.updater,
+                hosting: self.hosting.as_mut(),
+                data_dir: self.opts.data_dir.as_deref(),
             };
             let mut g = Gui::new(&mut self.ui, &self.input, &mut self.gui, s, wf, hf);
             let action = menu::draw(top, &mut g, &mut ctx);
@@ -534,7 +669,7 @@ impl App {
         if let Some(reason) = self.session.as_ref().and_then(|s| s.game.disconnected.clone()) {
             tracing::warn!("disconnected: {reason}");
             self.end_session();
-            self.menus = vec![Screen::title(&self.opts.paths), Screen::Message { title: "Disconnected".into(), body: reason }];
+            self.menus = vec![self.home(), Screen::Message { title: "Disconnected".into(), body: reason }];
         }
         self.update_capture(now);
         self.input.end_frame();
@@ -578,9 +713,13 @@ impl App {
                     water: None,
                     held_light: None,
                     far: None,
-                    loaded: glam::Vec3::ZERO,
+                    loaded: (0.0, 0.0),
                 };
-                gfx.renderer.render(&frame)?;
+                match gfx.renderer.render(&frame) {
+                    // People may be playing: that matters more than a picture.
+                    Err(e) if self.hosting.is_some() => tracing::error!("drawing the window: {e:#}"),
+                    done => drop(done?),
+                }
             }
         }
         if self.unproven > 0 {
@@ -639,10 +778,21 @@ impl App {
         }
     }
 
+    /// A server's window is only drawn again when there's a reason to, or a
+    /// couple of times a second.
+    fn hardly_changes(&self) -> bool {
+        self.hosting.is_some() && self.session.is_none() && self.capture.is_none()
+    }
+
     fn shutdown(&mut self) {
         self.end_session();
+        self.hosting = None;
         self.save_settings();
     }
+}
+
+fn couldnt_open(e: &anyhow::Error) -> Screen {
+    Screen::Message { title: "Couldn't open world".into(), body: format!("{e:#}") }
 }
 
 /// Darkens the sky behind title menus, heavier towards the bottom.
@@ -690,9 +840,22 @@ impl ApplicationHandler for App {
         if pointer && self.capture.is_some() {
             return;
         }
+        self.stir = 3;
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                let playing = self.hosting.as_ref().is_some_and(|h| h.door.board.here().iter().any(|p| p.delay.is_some()));
+                if playing && !matches!(self.menus.last(), Some(Screen::StopServer)) {
+                    self.end_session();
+                    self.menus = vec![self.home(), Screen::StopServer];
+                } else {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(size) => {
+                // How Windows says that a window has been minimized.
+                if cfg!(windows) {
+                    self.occluded = size.width == 0;
+                }
                 if self.opts.offscreen.is_none()
                     && let Some(g) = &mut self.gfx
                 {
@@ -778,6 +941,19 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if crate::asked_to_quit() {
+            el.exit();
+            return;
+        }
+        // Here, and not with the drawing, which stops while the window is
+        // out of sight.
+        if self.hosting.as_mut().is_some_and(|h| h.tend(&self.updater)) {
+            self.install_update();
+            if self.exit_requested {
+                el.exit();
+                return;
+            }
+        }
         let Some(g) = &self.gfx else { return };
         if self.opts.offscreen.is_some() {
             // Hidden windows are never asked to redraw.
@@ -793,7 +969,9 @@ impl ApplicationHandler for App {
         }
         // Hidden behind other windows: tick slowly instead of rendering
         // frames nobody sees.
-        let period = if self.occluded && self.capture.is_none() {
+        let period = if self.hardly_changes() && self.stir == 0 {
+            Some(Duration::from_millis(500))
+        } else if self.occluded && self.capture.is_none() {
             Some(Duration::from_millis(100))
         } else if self.settings.max_fps > 0 {
             Some(Duration::from_secs_f64(1.0 / self.settings.max_fps as f64))
@@ -807,8 +985,19 @@ impl ApplicationHandler for App {
                 // With vsync, aim a little early: the present waits for the
                 // next refresh anyway, which keeps frames on the beat.
                 let slack = if self.settings.vsync { Duration::from_micros(1500) } else { Duration::ZERO };
-                let due = self.last_frame + p.saturating_sub(slack);
-                if Instant::now() >= due {
+                let now = Instant::now();
+                let due = self.last_frame.max(self.asked) + p.saturating_sub(slack);
+                if now >= due {
+                    self.asked = now;
+                    if cfg!(windows) && self.occluded {
+                        // Windows never asks a minimized window to draw.
+                        el.set_control_flow(ControlFlow::WaitUntil(now + p));
+                        if let Err(e) = self.frame() {
+                            self.error = Some(e);
+                            el.exit();
+                        }
+                        return;
+                    }
                     el.set_control_flow(ControlFlow::Poll);
                     g.window.request_redraw();
                 } else {

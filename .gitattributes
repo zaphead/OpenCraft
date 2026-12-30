@@ -1,0 +1,6 @@
+# The same bytes on every system: tests and hashes depend on it.
+* text=auto eol=lf
+*.ocr binary
+*.bin binary
+*.png binary
+*.ico binary

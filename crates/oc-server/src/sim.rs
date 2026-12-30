@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use anyhow::{Context, Result, bail};
 use glam::{DVec3, IVec3};
 use oc_core::blocks::*;
 use oc_core::entity::Animal;
@@ -22,6 +23,10 @@ use crate::weather::Sky;
 use crate::{SIDES, Server};
 
 const SIM_FILE: &str = "world.bin";
+/// Begins the file, with a byte for its version. Worlds of format 3 have
+/// neither: they start right away with what is now version 1.
+const SIM_MAGIC: &[u8] = b"OCW\0";
+const SIM_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -67,6 +72,11 @@ pub(crate) struct Sim {
 
 /// Saved form, written next to `level.json`. Blocks and items follow the
 /// names they were saved with, so either list can grow.
+///
+/// Its layout is fixed: postcard writes no names, so any change to a field
+/// here, or in a type it holds, makes older files unreadable. To change one,
+/// keep a copy of the old types, read them for the old version in `read`, and
+/// raise `SIM_VERSION`.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     items: Vec<String>,
@@ -90,6 +100,21 @@ pub(crate) struct SavedAnimal {
     pub waits: [u32; 3],
 }
 
+/// Reads the file, whichever version wrote it.
+fn read(bytes: &[u8]) -> Result<Saved> {
+    let (version, body) = match bytes.strip_prefix(SIM_MAGIC) {
+        Some(rest) => rest.split_first().map(|(v, body)| (*v, body)).context("it's cut short")?,
+        None => (1, bytes),
+    };
+    match version {
+        1 => match postcard::take_from_bytes(body)? {
+            (saved, []) => Ok(saved),
+            _ => bail!("there's more in it than there should be"),
+        },
+        v => bail!("it's of version {v}, which this version of the game doesn't know"),
+    }
+}
+
 /// Turns a stack saved under other item ids into today's.
 fn renamed(map: &[Option<ItemId>], s: ItemStack) -> Option<ItemStack> {
     let item = map.get(s.item.0 as usize).copied().flatten()?;
@@ -98,16 +123,15 @@ fn renamed(map: &[Option<ItemId>], s: ItemStack) -> Option<ItemStack> {
 }
 
 impl Server {
-    pub(crate) fn load_sim(&mut self) {
-        let Some(bytes) = self.storage.load_side(SIM_FILE) else { return };
-        let s: Saved = match postcard::from_bytes(&bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("reading {SIM_FILE}: {e}; chests and animals start afresh");
-                return;
-            }
-        };
-        let map: Vec<Option<ItemId>> = s.items.iter().map(|n| ItemId::by_name(n)).collect();
+    /// Fails rather than go on without it: the next save would write over
+    /// everybody's chests.
+    pub(crate) fn load_sim(&mut self) -> Result<()> {
+        let Some(bytes) = self.storage.load_side(SIM_FILE)? else { return Ok(()) };
+        let s = read(&bytes).with_context(|| format!("reading {SIM_FILE}"))?;
+        let map: Vec<Option<ItemId>> = s.items.iter().map(|n| ItemId::saved(n)).collect();
+        if let Some(i) = map.iter().position(Option::is_none) {
+            bail!("this world has things this version of the game doesn't know ({})", s.items[i]);
+        }
         let slot = |s: Slot| s.and_then(|s| renamed(&map, s));
         self.sim = Sim {
             built: unpack_runs(&s.built).collect(),
@@ -126,6 +150,7 @@ impl Server {
             let id = self.items.new_id();
             self.animals.insert(id, Beast::load(a));
         }
+        Ok(())
     }
 
     pub(crate) fn save_sim(&self) {
@@ -142,7 +167,8 @@ impl Server {
             sky: sim.sky,
             looted: sim.looted,
         };
-        match postcard::to_allocvec(&saved) {
+        let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
+        match postcard::to_extend(&saved, head) {
             Ok(b) => self.storage.save_side(SIM_FILE, b),
             Err(e) => tracing::error!("saving {SIM_FILE}: {e}"),
         }

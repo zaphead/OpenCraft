@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use glam::IVec3;
 use oc_core::{BlockId, ItemId};
 
+use crate::Role;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ArgKind {
     /// One axis of a position: `12`, `-3.5`, `~` or `~2` (relative).
@@ -74,6 +76,8 @@ pub struct CommandDef {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
     pub help: &'static str,
+    /// Who may use it.
+    pub role: Role,
     pub root: Node,
 }
 
@@ -90,12 +94,14 @@ fn build() -> Vec<CommandDef> {
             name: "help",
             aliases: &["?"],
             help: "List commands, or explain one",
+            role: Role::Player,
             root: Node::lit("help").exec().then(Node::arg("command", Word).exec()),
         },
         CommandDef {
             name: "tp",
             aliases: &["teleport"],
             help: "Teleport to a position or a player",
+            role: Role::Trusted,
             root: Node::lit("tp")
                 .then(Node::coords(["x", "y", "z"], |z| z.exec()))
                 .then(Node::arg("player", Player).exec()),
@@ -104,18 +110,21 @@ fn build() -> Vec<CommandDef> {
             name: "spawn",
             aliases: &[],
             help: "Teleport to the world spawn",
+            role: Role::Trusted,
             root: Node::lit("spawn").exec(),
         },
         CommandDef {
             name: "setspawn",
             aliases: &[],
             help: "Set the world spawn to where you stand",
+            role: Role::Owner,
             root: Node::lit("setspawn").exec(),
         },
         CommandDef {
             name: "time",
             aliases: &[],
             help: "Query or change the time of day",
+            role: Role::Trusted,
             root: Node::lit("time")
                 .then(
                     Node::lit("set")
@@ -133,35 +142,39 @@ fn build() -> Vec<CommandDef> {
             name: "gamemode",
             aliases: &["gm"],
             help: "Switch between survival, creative and spectator",
-            root: Node::lit("gamemode")
-                .then(Node::lit("survival").exec())
-                .then(Node::lit("creative").exec())
-                .then(Node::lit("spectator").exec()),
+            role: Role::Trusted,
+            root: ["survival", "creative", "spectator"]
+                .into_iter()
+                .fold(Node::lit("gamemode"), |n, m| n.then(Node::lit(m).exec().then(Node::arg("player", Player).exec()))),
         },
         CommandDef {
             name: "give",
             aliases: &[],
             help: "Give yourself items",
+            role: Role::Trusted,
             root: Node::lit("give")
                 .then(Node::arg("item", Item).exec().then(Node::arg("count", Int { min: 1, max: 64 * 36 }).exec())),
         },
-        CommandDef { name: "clear", aliases: &[], help: "Empty your inventory", root: Node::lit("clear").exec() },
+        CommandDef { name: "clear", aliases: &[], help: "Empty your inventory", role: Role::Trusted, root: Node::lit("clear").exec() },
         CommandDef {
             name: "spectator",
             aliases: &[],
             help: "Toggle spectator mode (fly through everything)",
+            role: Role::Trusted,
             root: Node::lit("spectator").exec(),
         },
         CommandDef {
             name: "setblock",
             aliases: &[],
             help: "Place a block at a position",
+            role: Role::Trusted,
             root: Node::lit("setblock").then(Node::coords(["x", "y", "z"], |z| z.then(Node::arg("block", Block).exec()))),
         },
         CommandDef {
             name: "fill",
             aliases: &[],
             help: "Fill a box with a block (up to 32768 blocks)",
+            role: Role::Trusted,
             root: Node::lit("fill").then(Node::coords(["x1", "y1", "z1"], |z1| {
                 z1.then(Node::coords(["x2", "y2", "z2"], |z2| z2.then(Node::arg("block", Block).exec())))
             })),
@@ -170,31 +183,73 @@ fn build() -> Vec<CommandDef> {
             name: "weather",
             aliases: &[],
             help: "Change the weather",
+            role: Role::Trusted,
             root: ["clear", "rain", "storm"].into_iter().fold(Node::lit("weather"), |n, w| n.then(Node::lit(w).exec())),
         },
         CommandDef {
             name: "summon",
             aliases: &[],
             help: "Bring an animal",
+            role: Role::Trusted,
             root: oc_core::entity::Animal::ALL.into_iter().fold(Node::lit("summon"), |n, a| n.then(Node::lit(a.name()).exec())),
         },
         CommandDef {
             name: "goto",
             aliases: &[],
             help: "Teleport to somewhere worth seeing",
+            role: Role::Trusted,
             root: ["home", "mill", "lighthouse", "orchard", "falls", "island", "stony", "meadow", "wildwood", "amberwood", "mesa", "frostpeaks", "toadstool", "crystal", "cloud"]
                 .into_iter()
                 .fold(Node::lit("goto"), |n, p| n.then(Node::lit(p).exec())),
         },
-        CommandDef { name: "seed", aliases: &[], help: "Show the world seed", root: Node::lit("seed").exec() },
+        CommandDef { name: "seed", aliases: &[], help: "Show the world seed", role: Role::Trusted, root: Node::lit("seed").exec() },
         CommandDef {
             name: "say",
             aliases: &[],
             help: "Broadcast a message",
+            role: Role::Trusted,
             root: Node::lit("say").then(Node::arg("message", Greedy).exec()),
         },
-        CommandDef { name: "list", aliases: &[], help: "List connected players", root: Node::lit("list").exec() },
-        CommandDef { name: "save", aliases: &[], help: "Save the world now", root: Node::lit("save").exec() },
+        CommandDef { name: "list", aliases: &[], help: "List connected players", role: Role::Player, root: Node::lit("list").exec() },
+        CommandDef { name: "save", aliases: &[], help: "Save the world now", role: Role::Owner, root: Node::lit("save").exec() },
+        CommandDef { name: "backup", aliases: &[], help: "Set a copy of the world aside", role: Role::Owner, root: Node::lit("backup").exec() },
+        CommandDef {
+            name: "kick",
+            aliases: &[],
+            help: "Send a player away; they can come back",
+            role: Role::Owner,
+            root: Node::lit("kick").then(Node::arg("player", Player).exec()),
+        },
+        CommandDef {
+            name: "ban",
+            aliases: &[],
+            help: "Send a player away for good",
+            role: Role::Owner,
+            root: Node::lit("ban").then(Node::arg("player", Player).exec()),
+        },
+        CommandDef {
+            name: "unban",
+            aliases: &[],
+            help: "Let a banned player back in",
+            role: Role::Owner,
+            root: Node::lit("unban").then(Node::arg("name", Word).exec()),
+        },
+        CommandDef {
+            name: "allow",
+            aliases: &[],
+            help: "Let somebody in who isn't on the list",
+            role: Role::Owner,
+            root: Node::lit("allow").then(Node::arg("name", Word).exec()),
+        },
+        CommandDef {
+            name: "role",
+            aliases: &[],
+            help: "Say what a player may do",
+            role: Role::Owner,
+            root: Role::ALL
+                .into_iter()
+                .fold(Node::lit("role"), |n, r| n.then(Node::lit(r.name()).then(Node::arg("name", Player).exec()))),
+        },
     ]
 }
 
@@ -436,6 +491,8 @@ pub struct SuggestContext {
     pub players: Vec<String>,
     /// The block under the crosshair, offered for coordinates.
     pub target: Option<IVec3>,
+    /// Commands for anyone above this aren't offered.
+    pub role: Role,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -469,7 +526,7 @@ pub fn suggest(line: &str, ctx: &SuggestContext) -> Suggestions {
     if complete.is_empty() {
         // Completing the command name.
         let mut names: Vec<(&str, &CommandDef)> = Vec::new();
-        for c in commands() {
+        for c in commands().iter().filter(|c| c.role <= ctx.role) {
             for n in std::iter::once(&c.name).chain(c.aliases.iter()) {
                 if n.starts_with(&partial.to_ascii_lowercase()) {
                     names.push((n, c));
@@ -482,7 +539,7 @@ pub fn suggest(line: &str, ctx: &SuggestContext) -> Suggestions {
             .filter(|(n, _)| *n != partial)
             .map(|(n, c)| Suggestion { from: partial_from, text: n.to_string(), detail: Some(c.help.to_string()) })
             .collect();
-        if let Some(def) = find(partial) {
+        if let Some(def) = find(partial).filter(|d| d.role <= ctx.role) {
             out.hint = Some(def.help.to_string());
         } else if out.items.is_empty() && !partial.is_empty() {
             out.error = Some(format!("unknown command '{partial}'"));
@@ -490,7 +547,7 @@ pub fn suggest(line: &str, ctx: &SuggestContext) -> Suggestions {
         return out;
     }
 
-    let Some(def) = find(complete[0].1) else {
+    let Some(def) = find(complete[0].1).filter(|d| d.role <= ctx.role) else {
         out.error = Some(format!("unknown command '{}'", complete[0].1));
         return out;
     };
@@ -613,7 +670,7 @@ mod tests {
     use super::*;
 
     fn ctx() -> SuggestContext {
-        SuggestContext { players: vec!["Alice".into(), "Bob".into()], target: Some(IVec3::new(10, 64, -3)) }
+        SuggestContext { players: vec!["Alice".into(), "Bob".into()], target: Some(IVec3::new(10, 64, -3)), role: Role::Owner }
     }
 
     #[test]
@@ -693,6 +750,15 @@ mod tests {
         let names: Vec<_> = s.items.iter().map(|i| i.text.as_str()).collect();
         assert!(names.contains(&"~ ~") && names.contains(&"64 -3"));
         assert!(s.hint.unwrap().starts_with("<y> <z> <block>"));
+    }
+
+    #[test]
+    fn players_are_only_offered_what_they_may_use() {
+        let player = SuggestContext { role: Role::Player, ..ctx() };
+        let names: Vec<_> = suggest("", &player).items.into_iter().map(|i| i.text).collect();
+        assert!(names.contains(&"help".to_string()) && !names.contains(&"give".to_string()) && !names.contains(&"kick".to_string()));
+        assert!(suggest("give ", &player).error.is_some());
+        assert!(suggest("give ", &SuggestContext { role: Role::Trusted, ..ctx() }).error.is_none());
     }
 
     #[test]

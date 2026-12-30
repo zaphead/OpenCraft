@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oc-core", "crates/oc-worldgen", "crates/oc-protocol", "crates/oc-server", "crates/oc-client", "crates/oc-update"]
+members = ["crates/oc-core", "crates/oc-worldgen", "crates/oc-protocol", "crates/oc-server", "crates/oc-net", "crates/oc-client", "crates/oc-update"]
 default-members = ["crates/oc-client"]
 
 [workspace.package]
@@ -14,6 +14,7 @@ oc-core = { path = "crates/oc-core" }
 oc-worldgen = { path = "crates/oc-worldgen" }
 oc-protocol = { path = "crates/oc-protocol" }
 oc-server = { path = "crates/oc-server" }
+oc-net = { path = "crates/oc-net" }
 oc-update = { path = "crates/oc-update" }
 
 glam = { version = "0.34", features = ["serde", "bytemuck"] }
@@ -38,6 +39,9 @@ font8x8 = "0.3"
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 dirs = "6"
+argon2 = "0.6"
+snow = "0.10"
+socket2 = "0.6"
 puffin = "0.19"
 puffin_http = "0.16"
 

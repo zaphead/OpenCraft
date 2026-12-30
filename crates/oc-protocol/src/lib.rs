@@ -2,25 +2,49 @@
 //!
 //! Single-player runs the authoritative server in-process and talks to it
 //! over [`local_pair`], which moves messages through channels without
-//! serialising. Every message is nonetheless serde-serialisable and covered
-//! by the [`wire`] codec, so a socket transport can be added without touching
-//! game code.
+//! serialising. For players elsewhere, `oc-net` stands between such a pair
+//! and a socket, and moves the same messages with the [`wire`] codec.
 
 pub mod commands;
 
 use std::sync::Arc;
 
-use glam::{DVec3, IVec3};
+use glam::{DVec3, IVec2, IVec3};
 use oc_core::entity::Animal;
 use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
-use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemStack, ViewDistance};
+use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
+
+/// What somebody may do on a shared world.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Plays: no commands beyond asking who's on.
+    #[default]
+    Player,
+    /// May use the commands for building and getting about.
+    Trusted,
+    /// May do everything, including who else may.
+    Owner,
+}
+
+impl Role {
+    pub const ALL: [Role; 3] = [Role::Player, Role::Trusted, Role::Owner];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Player => "player",
+            Role::Trusted => "trusted",
+            Role::Owner => "owner",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -55,6 +79,26 @@ pub enum ClientMsg {
     Disconnect,
 }
 
+/// Land from before the terrain generator last changed. The generator leaves
+/// it out, and can't say what's there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OldLand {
+    /// Columns of chunks among the islands that it covers.
+    pub columns: Vec<IVec2>,
+    pub isles: Vec<OldIsle>,
+    /// The mill, the orchard and the lighthouse, if home is part of it.
+    pub home: Option<[IVec3; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OldIsle {
+    pub middle: DVec3,
+    pub radius: f64,
+    /// The word for its kind.
+    pub kind: String,
+    pub great: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ServerMsg {
     Welcome {
@@ -65,7 +109,13 @@ pub enum ServerMsg {
         pitch: f32,
         view: ViewDistance,
         time: WorldTime,
+        role: Role,
+        /// `None` if the generator can tell all there is.
+        old: Option<Box<OldLand>>,
     },
+    /// What a part of the old land looks like from afar: a chunk of cells two
+    /// blocks wide, encoded as any other. `left` more are to come.
+    OldLook { at: IVec3, data: Arc<[u8]>, left: u32 },
     /// Sky heightmap for a column; always sent before the column's first chunk.
     Column { pos: ColumnPos, heights: Arc<[u8]> },
     /// Encoded chunk blocks (see `oc_core::codec`). Shared so one encoding
@@ -118,7 +168,57 @@ pub enum ServerMsg {
     Falling(Vec<Fall>),
     /// Loose ground breaks up and tumbles.
     Rubble(Vec<Piece>),
+    /// What you may do here has changed.
+    Role(Role),
+    /// How far you'll be shown, which may be less than you asked for.
+    View(ViewDistance),
+    /// Another player came near enough to see.
+    BodySpawn { id: PlayerId, name: String, held: Option<ItemId>, pose: BodyPose },
+    /// Other players that moved or looked round this tick.
+    BodyMoves(Vec<(PlayerId, BodyPose)>),
+    BodyHeld { id: PlayerId, held: Option<ItemId> },
+    /// Another player swung their arm.
+    BodySwing { id: PlayerId },
+    /// Another player was hurt.
+    BodyHurt { id: PlayerId },
+    BodyGone { id: PlayerId },
     Disconnect { reason: String },
+}
+
+/// How another player stands.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BodyPose {
+    pub pos: DVec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub flags: u8,
+}
+
+impl BodyPose {
+    pub const ON_GROUND: u8 = 1;
+    pub const FLYING: u8 = 2;
+    pub const SNEAKING: u8 = 4;
+    pub const GLIDING: u8 = 8;
+    pub const IN_WATER: u8 = 16;
+
+    pub fn new(s: &PlayerState, yaw: f32, pitch: f32) -> Self {
+        let flags = [(s.on_ground, Self::ON_GROUND), (s.flying, Self::FLYING), (s.sneaking, Self::SNEAKING), (s.gliding, Self::GLIDING), (s.in_water, Self::IN_WATER)];
+        Self { pos: s.pos, yaw, pitch, flags: flags.iter().filter(|f| f.0).map(|f| f.1).sum() }
+    }
+
+    /// Enough of a player's state to draw them by.
+    pub fn state(&self) -> PlayerState {
+        let has = |f| self.flags & f != 0;
+        PlayerState {
+            pos: self.pos,
+            on_ground: has(Self::ON_GROUND),
+            flying: has(Self::FLYING),
+            sneaking: has(Self::SNEAKING),
+            gliding: has(Self::GLIDING),
+            in_water: has(Self::IN_WATER),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -249,8 +349,7 @@ pub fn moonlight(phase: f64) -> f32 {
     lit.powf(1.7) as f32
 }
 
-/// Message endpoints. Implemented by the in-process transport today and by a
-/// network transport later.
+/// Message endpoints.
 pub trait Connection: Send {
     type Out;
     type In;
@@ -403,9 +502,16 @@ mod tests {
                 pitch: -0.5,
                 view: ViewDistance::default(),
                 time: WorldTime { ticks: 5, day_length: 24000, tick_rate: 20 },
+                role: Role::Trusted,
+                old: Some(Box::new(OldLand {
+                    columns: vec![IVec2::new(-3, 9)],
+                    isles: vec![OldIsle { middle: DVec3::ONE, radius: 80.0, kind: "mesa".into(), great: true }],
+                    home: Some([IVec3::ONE; 3]),
+                })),
             },
             ServerMsg::Column { pos: ColumnPos::new(-1, 2), heights: Arc::from(vec![1u8, 2, 3]) },
             ServerMsg::Chunk { pos: ChunkPos::new(1, -2, 3), data: Arc::from(vec![9u8; 100]) },
+            ServerMsg::OldLook { at: IVec3::new(-1, 16, 2), data: vec![1, 2].into(), left: 3 },
             ServerMsg::UnloadChunk { pos: ChunkPos::new(0, 0, 0) },
             ServerMsg::BlockUpdates(vec![(IVec3::new(1, 2, 3), BlockId(1))]),
             ServerMsg::HeightUpdates { pos: ColumnPos::new(3, 4), cells: vec![(5, -100, i32::MIN)] },
@@ -428,6 +534,14 @@ mod tests {
             ServerMsg::Died { reason: "fell".into() },
             ServerMsg::Creak(vec![IVec3::ONE]),
             ServerMsg::EntitySpawn { id: 8, kind: EntityKind::Bag { chest: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
+            ServerMsg::Role(Role::Owner),
+            ServerMsg::View(ViewDistance { horizontal: 8, vertical: 3 }),
+            ServerMsg::BodySpawn { id: 3, name: "b".into(), held: Some(stack.item), pose: BodyPose { pos: DVec3::ONE, yaw: 1.0, pitch: 0.5, flags: 9 } },
+            ServerMsg::BodyMoves(vec![(3, BodyPose::default())]),
+            ServerMsg::BodyHeld { id: 3, held: None },
+            ServerMsg::BodySwing { id: 3 },
+            ServerMsg::BodyHurt { id: 3 },
+            ServerMsg::BodyGone { id: 3 },
             ServerMsg::Disconnect { reason: "bye".into() },
         ];
         let mut buf = Vec::new();

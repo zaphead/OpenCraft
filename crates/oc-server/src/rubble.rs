@@ -59,6 +59,18 @@ impl Server {
         Some(there || self.sim.pieces.get(&c).is_some_and(|p| p[q + up as usize * 4].is_some()) || self.sim.airborne.contains_key(&c))
     }
 
+    /// Whether something that isn't loose itself is there to stand on. Past
+    /// what's loaded, trust it.
+    fn firm(&self, c: IVec3) -> bool {
+        self.world.block(c).is_none_or(|b| b.def().solid && b.material().loose.is_none())
+    }
+
+    /// Whether a piece lies on firm ground, or on so few others that they
+    /// stand by themselves. However far it drops beside that doesn't matter.
+    fn founded(&self, h: IVec3, repose: i32) -> bool {
+        (1..=repose).any(|k| self.firm(cell(h - IVec3::Y * k).0))
+    }
+
     /// A side a piece at `h` would tumble down.
     fn tumbles(&self, h: IVec3, repose: i32, own: Option<&Breaking>) -> Option<IVec3> {
         let first = scramble(h, self.tick) as usize;
@@ -115,6 +127,11 @@ impl Server {
             self.world.water_top(q) > q.y as f64
         });
         let face = if wet { (face - 1).max(1) } else { face };
+        // A face is only as high as the loose ground in it: what's firm holds
+        // up what's on it, however far down it goes itself.
+        if (1..=face).any(|h| self.firm(p - IVec3::Y * h)) {
+            return Some(false);
+        }
         Some(SIDES.iter().filter(|d| towards.is_none_or(|t| t == **d)).any(|d| (0..=face).all(|h| self.clear(p + *d - IVec3::Y * h) == Some(true))))
     }
 
@@ -153,7 +170,7 @@ impl Server {
                     continue;
                 }
                 let h = low + IVec3::Y * (n - 1);
-                if self.filled(h + IVec3::Y, Some(&own)) != Some(false) || self.tumbles(h, repose, Some(&own)).is_none() {
+                if self.filled(h + IVec3::Y, Some(&own)) != Some(false) || self.founded(h, repose) || self.tumbles(h, repose, Some(&own)).is_none() {
                     continue;
                 }
                 own.left[q] -= 1;

@@ -201,9 +201,9 @@ fn place(frame: Affine3A, offset: Vec3, size: Vec3) -> (Vec3, [Vec3; 3]) {
     (center, axes)
 }
 
-fn skin_box(center: Vec3, axes: [Vec3; 3], part: &Part, light: u32, skin_layer: u16, flags: u32) -> BoxInstance {
+fn skin_box(center: Vec3, axes: [Vec3; 3], part: &Part, light: u32, skin: u32, flags: u32) -> BoxInstance {
     let (origin, dims) = part.tex_words();
-    BoxInstance::new(center, axes, light, [BOX_SKIN | flags, origin, dims, skin_layer as u32])
+    BoxInstance::new(center, axes, light, [BOX_SKIN | flags, origin, dims, skin])
 }
 
 /// Where a held model goes: its grip (or, held flat, its centre) at the
@@ -323,9 +323,11 @@ fn size(p: &Part) -> Vec3 {
 
 /// Adds the body at `feet_rel` (camera-relative feet). Every part casts
 /// traced shadows; `visible` draws it too (first person keeps only the
-/// shadow). Returns the camera-relative position of the right hand.
+/// shadow). `skin` is the skin's first layer, with the jacket's colour above
+/// it (5-6-5 bits, 0 as painted). Returns the camera-relative position of the
+/// right hand.
 #[allow(clippy::too_many_arguments)]
-pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec3, light: u32, skin_layer: u16, held: Held, visible: bool) -> Vec3 {
+pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec3, light: u32, skin: u32, held: Held, visible: bool) -> Vec3 {
     let r = rig(pose, feet_rel, held != Held::Empty);
     let parts: [(Affine3A, Vec3, &Part); 8] = [
         (r.torso, Vec3::new(0.0, 5.0, 0.0), &skin::TORSO),
@@ -341,7 +343,7 @@ pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec
         let (center, axes) = place(frame, offset, size(part));
         out.casters.push(Caster { center, axes });
         if visible {
-            out.boxes.push(skin_box(center, axes, part, light, skin_layer, 0));
+            out.boxes.push(skin_box(center, axes, part, light, skin, 0));
         }
     }
     let mut hand = r.arm_r.transform_point3(Vec3::new(0.0, -9.0, -1.0) * PX);
@@ -376,7 +378,7 @@ pub fn push_body(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, feet_rel: Vec
 /// framed for `VIEW_FOV`; other fields of view are corrected for, so the
 /// hand sits at the same place on screen whatever the setting.
 #[allow(clippy::too_many_arguments)]
-pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec3, fov_y: f32, light: u32, skin_layer: u16, held: Held) -> Vec3 {
+pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec3, fov_y: f32, light: u32, skin: u32, held: Held) -> Vec3 {
     let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
     let up = right.cross(fwd).normalize_or(Vec3::Y);
     let basis = Mat3::from_cols(right, up, -fwd);
@@ -401,7 +403,7 @@ pub fn push_viewmodel(out: &mut ModelBatch, art: &ItemArt, pose: &Pose, fwd: Vec
         Held::Empty => {
             let arm = joint(hand, VIEW_SHOULDER / PX, ry(0.25) * rx(2.1) * rz(0.1));
             let (center, axes) = place(arm, Vec3::new(0.0, -4.0, 0.0), size(&skin::ARM_R));
-            out.boxes.push(skin_box(center, axes, &skin::ARM_R, light, skin_layer, BOX_VIEWMODEL));
+            out.boxes.push(skin_box(center, axes, &skin::ARM_R, light, skin, BOX_VIEWMODEL));
             return arm.transform_point3(FIST * PX);
         }
         // Anything held is drawn on its own, without the arm.

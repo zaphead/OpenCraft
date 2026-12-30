@@ -92,6 +92,11 @@ impl Kind {
         }
     }
 
+    /// The kind that a word stands for.
+    pub fn named(word: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.word() == word)
+    }
+
     /// How far above or below home its great islands float, at the least
     /// and at the most.
     pub(crate) fn heights(self) -> (f64, f64) {

@@ -101,6 +101,8 @@ impl Server {
         }
         c.vitals.health -= harm;
         c.vitals_dirty = true;
+        self.show_hurt(ci);
+        let c = &self.clients[ci];
         if c.vitals.health <= 0.0 {
             self.kill(ci, how, true);
         }

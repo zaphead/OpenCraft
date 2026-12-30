@@ -1,12 +1,15 @@
 //! Chat and command execution. The grammar lives in
 //! `oc_protocol::commands` so clients complete exactly what parses here.
 
+use std::sync::Arc;
+
 use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
 use oc_core::GameMode;
 use oc_core::entity::Animal;
-use oc_protocol::{ChatKind, ServerMsg, Weather};
+use oc_protocol::{ChatKind, Role, ServerMsg, Weather};
 use oc_worldgen::biome::Kind;
+use oc_worldgen::islands::Isle;
 
 use crate::{DAY_LENGTH_TICKS, Server};
 
@@ -14,40 +17,65 @@ use crate::{DAY_LENGTH_TICKS, Server};
 const FILL_LIMIT: i64 = 32_768;
 const MAX_CHAT_LEN: usize = 256;
 
+fn mode_of(p: &Parsed) -> GameMode {
+    match p.literals.first().copied() {
+        Some("survival") => GameMode::Survival,
+        Some("creative") => GameMode::Creative,
+        _ => GameMode::Spectator,
+    }
+}
+
 impl Server {
     /// Somewhere to stand at a place `/goto` knows.
     fn place_named(&self, ci: usize, place: &str) -> Option<DVec3> {
         let generator = self.world.generator();
         let islands = generator.islands();
-        let l = &islands.layout;
+        let l = &self.world.land.places;
         let beside = |c: IVec3, y: i32, dx: i32| DVec3::new((c.x + dx) as f64 + 0.5, (c.y + y) as f64, c.z as f64 + 0.5);
         let me = self.clients[ci].state.pos;
         let here = DVec2::new(me.x, me.z);
-        let near = islands.isles_in(here - 1500.0, here + 1500.0);
         let top = |i: &oc_worldgen::islands::Isle, x: f64, z: f64| {
             islands.outline(i, x, z).map(|(y, ..)| DVec3::new(x.floor() + 0.5, y as f64 + 2.0, z.floor() + 0.5))
+        };
+        // Older islands aren't the generator's any more, but their heights
+        // are written down.
+        struct Great {
+            middle: DVec2,
+            radius: f64,
+            home: bool,
+            kind: Option<Kind>,
+            isle: Option<Arc<Isle>>,
+        }
+        let great = |range: f64| -> Vec<Great> {
+            let new = islands.isles_in(here - range, here + range).into_iter().filter(|i| i.great);
+            let new = new.map(|i| Great { middle: i.center, radius: i.radius, home: i.home, kind: Some(i.kind), isle: Some(i) });
+            let old = self.world.land.old_isles().filter(|i| i.great && i.center.distance(here) < range);
+            let old = old.map(|i| Great { middle: i.center, radius: i.radius, home: i.center == DVec2::ZERO, kind: Kind::named(&i.kind), isle: None });
+            new.chain(old).collect()
+        };
+        let stand = |i: &Great| {
+            (0..40).find_map(|n| {
+                let (x, z) = (i.middle.x + n as f64 * 3.0, i.middle.y);
+                match &i.isle {
+                    Some(isle) => top(isle, x, z),
+                    None => self.world.saved_top(x.floor() as i32, z.floor() as i32).map(|y| DVec3::new(x.floor() + 0.5, y as f64 + 2.0, z.floor() + 0.5)),
+                }
+            })
+        };
+        let nearest = |list: Vec<Great>, fits: &dyn Fn(&Great) -> bool| {
+            list.into_iter().filter(|i| fits(i)).min_by(|a, b| a.middle.distance(here).total_cmp(&b.middle.distance(here)))
         };
         match place {
             "home" => Some(DVec3::from_array(self.meta.spawn)),
             "mill" => Some(beside(l.mill, 14, 6)),
             "lighthouse" => Some(beside(l.lighthouse, 19, 1)),
-            "orchard" => top(near.iter().find(|i| i.home)?, l.orchard.x as f64, l.orchard.z as f64),
-            "falls" => {
-                let home = near.iter().find(|i| i.home)?;
-                let (at, _) = islands.falls(home).next()?;
-                Some(at + DVec3::Y * 3.0)
-            }
+            "orchard" => Some(beside(l.orchard, 2, 0)),
+            "falls" => Some(l.falls + DVec3::Y * 3.0),
             // The nearest big one that you aren't on.
-            "island" => {
-                let others = near.iter().filter(|i| i.great && i.center.distance(here) > i.radius * 1.2);
-                let i = others.min_by(|a, b| a.center.distance(here).total_cmp(&b.center.distance(here)))?;
-                (0..40).find_map(|n| top(i, i.center.x + n as f64 * 3.0, i.center.y))
-            }
+            "island" => stand(&nearest(great(1500.0), &|i| i.middle.distance(here) > i.radius * 1.2)?),
             // The nearest great island of one kind.
             kind if Kind::ALL.iter().any(|k| k.word() == kind) => {
-                let near = islands.isles_in(here - 2600.0, here + 2600.0);
-                let i = near.iter().filter(|i| i.great && !i.home && i.kind.word() == kind).min_by(|a, b| a.center.distance(here).total_cmp(&b.center.distance(here)))?;
-                (0..40).find_map(|n| top(i, i.center.x + n as f64 * 3.0, i.center.y))
+                stand(&nearest(great(2600.0), &|i| !i.home && i.kind.is_some_and(|k| k.word() == kind))?)
             }
             "stony" => Some(DVec3::new(me.x, islands.stony_height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),
             _ => None,
@@ -69,7 +97,7 @@ impl Server {
         let line: String = line.chars().filter(|c| !c.is_control()).take(MAX_CHAT_LEN).collect();
         let line = line.trim().trim_start_matches('/');
         tracing::info!(player = %self.clients[ci].name, "/{line}");
-        let result = commands::parse(line).and_then(|p| self.execute(ci, &p));
+        let result = commands::parse(line).and_then(|p| self.execute(Some(ci), &p));
         match result {
             Ok(Some(msg)) => self.reply(ci, ChatKind::Info, msg),
             Ok(None) => {}
@@ -77,32 +105,134 @@ impl Server {
         }
     }
 
-    fn execute(&mut self, ci: usize, p: &Parsed) -> Result<Option<String>, String> {
-        let origin = self.clients[ci].state.pos.to_array();
-        match p.command {
-            "help" => {
+    /// A command from whoever runs the server, who may not be playing.
+    pub(crate) fn console_command(&mut self, line: String) {
+        let result = commands::parse(line.trim().trim_start_matches('/')).and_then(|p| self.execute(None, &p));
+        match result {
+            Ok(Some(msg)) => self.answer(None, ChatKind::Info, msg),
+            Ok(None) => {}
+            Err(e) => self.answer(None, ChatKind::Error, e),
+        }
+    }
+
+    /// Tells whoever gave a command: a player, or the one at the server.
+    fn answer(&mut self, by: Option<usize>, kind: ChatKind, text: String) {
+        match by {
+            Some(ci) => self.reply(ci, kind, text),
+            None => {
+                if let Some(s) = &self.shared {
+                    s.door.board.tell(kind, &text);
+                }
+            }
+        }
+    }
+
+    fn player_named(&self, name: &str) -> Result<usize, String> {
+        self.clients.iter().position(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no player named '{name}'"))
+    }
+
+    /// `by` is `None` for whoever runs the server, who may do anything that
+    /// doesn't take a body.
+    fn execute(&mut self, by: Option<usize>, p: &Parsed) -> Result<Option<String>, String> {
+        let role = by.map_or(Role::Owner, |ci| self.clients[ci].role);
+        let needs = commands::find(p.command).map_or(Role::Owner, |d| d.role);
+        if role < needs {
+            return Err(match needs {
+                Role::Owner => format!("only an owner may use /{}", p.command),
+                _ => format!("you'd have to be trusted here to use /{}", p.command),
+            });
+        }
+        if let Some(done) = self.look_after_players(p) {
+            return done;
+        }
+        match (p.command, p.text("player")) {
+            ("help", _) => {
                 let lines: Vec<String> = match p.text("command") {
                     Some(name) => {
                         let def = commands::find(name).ok_or_else(|| format!("unknown command '{name}'"))?;
                         std::iter::once(def.help.to_string()).chain(commands::usage_lines(def)).collect()
                     }
-                    None => commands::commands().iter().map(|c| format!("/{:<10} {}", c.name, c.help)).collect(),
+                    None => commands::commands().iter().filter(|c| c.role <= role).map(|c| format!("/{:<10} {}", c.name, c.help)).collect(),
                 };
                 for l in lines {
-                    self.reply(ci, ChatKind::Info, l);
+                    self.answer(by, ChatKind::Info, l);
                 }
-                Ok(None)
+                return Ok(None);
             }
+            ("list", _) => {
+                let names: Vec<&str> = self.clients.iter().map(|c| c.name.as_str()).collect();
+                return Ok(Some(format!("{} online: {}", names.len(), names.join(", "))));
+            }
+            ("say", _) => {
+                let msg = p.text("message").unwrap_or_default();
+                let who = by.map_or("Server", |ci| &self.clients[ci].name);
+                let line = format!("[{who}] {msg}");
+                self.broadcast_chat(ChatKind::Info, line);
+                return Ok(None);
+            }
+            ("gamemode", Some(name)) => {
+                let ci = self.player_named(name)?;
+                if by != Some(ci) && role < Role::Owner {
+                    return Err("only an owner may change how others play".into());
+                }
+                let mode = mode_of(p);
+                self.set_mode(ci, mode);
+                return Ok(Some(format!("{} now plays in {}", self.clients[ci].name, mode.name())));
+            }
+            _ => {}
+        }
+        let world_wide = ["time", "seed", "save", "weather"].contains(&p.command);
+        let ci = match by {
+            Some(ci) => ci,
+            // These never look at who gave them.
+            None if world_wide => usize::MAX,
+            None => return Err(format!("/{} is for somebody who's in the world", p.command)),
+        };
+        self.play(ci, p)
+    }
+
+    /// Commands about who may be here. `None` for any other command.
+    fn look_after_players(&mut self, p: &Parsed) -> Option<Result<Option<String>, String>> {
+        let name = p.text("player").or(p.text("name")).unwrap_or_default();
+        if !["kick", "ban", "unban", "allow", "role", "backup"].contains(&p.command) {
+            return None;
+        }
+        let Some(s) = &self.shared else { return Some(Err("nobody else can join this world".into())) };
+        let access = Arc::clone(&s.door.access);
+        Some(match p.command {
+            "kick" if self.send_away(name, "You were sent away. You can join again.") => Ok(Some(format!("{name} was sent away"))),
+            "kick" => Err(format!("no player named '{name}'")),
+            "ban" => access.set_banned(name, true).map(|name| {
+                self.send_away(&name, "You were banned from this server.");
+                Some(format!("{name} is banned"))
+            }),
+            "unban" => access.set_banned(name, false).map(|name| Some(format!("{name} may come back"))),
+            "allow" => access.allow(name).map(|name| Some(format!("{name} may join"))),
+            "role" => {
+                let role = Role::ALL.into_iter().find(|r| p.is(&[r.name()])).unwrap_or_default();
+                access.set_role(name, role).map(|name| {
+                    self.give_roles();
+                    Some(match role {
+                        Role::Owner => format!("{name} is an owner now"),
+                        Role::Trusted => format!("{name} is trusted now"),
+                        Role::Player => format!("{name} plays without commands now"),
+                    })
+                })
+            }
+            _ => {
+                self.back_up_now();
+                Ok(Some("Backing the world up".into()))
+            }
+        })
+    }
+
+    /// Everything else, by somebody in the world.
+    fn play(&mut self, ci: usize, p: &Parsed) -> Result<Option<String>, String> {
+        let origin = self.clients.get(ci).map_or([0.0; 3], |c| c.state.pos.to_array());
+        match p.command {
             "tp" => {
                 let dest = match p.text("player") {
-                    Some(name) => {
-                        let other = self
-                            .clients
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(name))
-                            .ok_or_else(|| format!("no player named '{name}'"))?;
-                        other.state.pos
-                    }
+                    Some(name) => self.clients[self.player_named(name)?].state.pos,
                     None => DVec3::from_array(p.position(["x", "y", "z"], origin).ok_or("bad position")?),
                 };
                 self.teleport(ci, dest);
@@ -152,11 +282,7 @@ impl Server {
                 Ok(Some(msg))
             }
             "gamemode" => {
-                let mode = match p.literals.first().copied() {
-                    Some("survival") => GameMode::Survival,
-                    Some("creative") => GameMode::Creative,
-                    _ => GameMode::Spectator,
-                };
+                let mode = mode_of(p);
                 self.set_mode(ci, mode);
                 Ok(Some(format!("Game mode: {}", mode.name())))
             }
@@ -185,6 +311,7 @@ impl Server {
                 let pos = p.block_pos(["x", "y", "z"], origin).ok_or("bad position")?;
                 let block = p.block("block").ok_or("bad block")?;
                 if self.set_blocks(&[(pos, block)]) == 1 {
+                    self.world.claim(pos);
                     if !block.is_opaque() {
                         self.pop_unsupported(pos, false);
                     }
@@ -215,6 +342,7 @@ impl Server {
                 if n == 0 {
                     return Err("that area isn't loaded".into());
                 }
+                changes.iter().for_each(|(p, _)| self.world.claim(*p));
                 // Torches on the faces of what was cleared fall, as they would
                 // if the blocks were broken by hand (in or next to the area).
                 if !block.is_opaque() {
@@ -252,16 +380,6 @@ impl Server {
                 Ok(Some(format!("Teleported to the {place}")))
             }
             "seed" => Ok(Some(format!("Seed: {}", self.meta.seed))),
-            "say" => {
-                let msg = p.text("message").unwrap_or_default();
-                let line = format!("[{}] {}", self.clients[ci].name, msg);
-                self.broadcast_chat(ChatKind::Info, line);
-                Ok(None)
-            }
-            "list" => {
-                let names: Vec<&str> = self.clients.iter().map(|c| c.name.as_str()).collect();
-                Ok(Some(format!("{} online: {}", names.len(), names.join(", "))))
-            }
             "save" => {
                 self.save(true);
                 Ok(Some("World saved".into()))

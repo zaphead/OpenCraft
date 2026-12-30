@@ -3,15 +3,30 @@
 A voxel sandbox in Rust: endless floating islands, a thousand blocks above a
 dry, stony world. Cubic chunks, voxel editing, coloured
 light with ray-traced shadows, and a client/server split built for
-multiplayer from day one. Custom renderer on wgpu (Metal on macOS).
+multiplayer from day one. Custom renderer on wgpu (Metal on macOS, Vulkan
+or DirectX 12 on Windows).
 
 ## Download
 
-[OpenCraft.dmg](https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg)
-is the newest version, for Macs with Apple Silicon. Open it and drag OpenCraft
-into Applications. The game tells you on its title screen when there's a newer
-one, and updates itself if you say so. Every push to `main` makes a release;
-see [docs/releasing.md](docs/releasing.md).
+- **Mac** (Apple Silicon):
+  [OpenCraft.dmg](https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.dmg).
+  Open it and drag OpenCraft into Applications.
+- **Windows** (10 or 11):
+  [OpenCraft.exe](https://github.com/zaphead/OpenCraft/releases/latest/download/OpenCraft.exe).
+  Put it where you want it and open it. It isn't signed, so Windows may say it
+  protected your PC: choose More info, then Run anyway.
+
+The game tells you on its title screen when there's a newer version, and
+updates itself if you say so. Every push to `main` makes a release; see
+[docs/releasing.md](docs/releasing.md).
+
+## Play together
+
+On the title screen choose Multiplayer. **Host...** opens one of your worlds
+to others, in a window that shows the invite to send them, who's on, and the
+rules. **Enter an Invite...** joins somebody else's. A server can start when you
+log in and updates itself once nobody is on. How to set one up, including
+your router: [docs/server.md](docs/server.md).
 
 ## Run
 
@@ -29,10 +44,12 @@ Useful flags (`--help` for all):
 | `--continue` | skip the menus: open the most recently played world (or create one) |
 | `--world <name>` | open or create `worlds/<name>` |
 | `--world-dir <path>` | open or create a world in an explicit folder |
+| `--serve <name>` | host a world in a server window; with `--headless`, without a window and with commands from the terminal |
+| `--join <invite>` | join a server |
 | `--seed <number or text>` | seed for a newly created world |
 | `--mode <survival\|creative>` | game mode for a newly created world (default survival) |
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
-| `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`) |
+| `--data-dir <path>` | settings/worlds/screenshots folder (default `~/Library/Application Support/OpenCraft`, on Windows `%LOCALAPPDATA%\OpenCraft`) |
 | `--view`, `--view-vertical`, `--fov`, `--sensitivity`, `--brightness`, `--name`, `--no-vsync`, `--max-fps <n>` | override settings for this run |
 | `--lighting <fast\|fancy>` | lighting preset for this run |
 | `--camera <first\|shoulder\|front>` | camera to start in |
@@ -72,6 +89,11 @@ its position.
 `give <item> [count]`, `clear`,
 `setblock <x y z> <block>`, `fill <x1 y1 z1> <x2 y2 z2> <block>`, `seed`,
 `say <message>`, `list`, `save`.
+
+On a server, what you may use depends on your role: a player has `help` and
+`list`, somebody trusted has everything for building and getting about, and
+an owner also has `save`, `backup`, `kick <player>`, `ban <name>`,
+`unban <name>`, `allow <name>` and `role <player|trusted|owner> <name>`.
 
 For the islands: `goto <home|mill|lighthouse|orchard|falls|island|stony>`
 (`island` is the nearest big one you aren't on), `goto <meadow|wildwood|
@@ -206,7 +228,7 @@ What is in the game today:
   underneath, with coal and a little iron.
 - **Beyond**: islands without end, from a few blocks across to bigger than
   home. Iron gets richer further out. Rope bridges reach the near ones, and a
-  glider the rest. Land out to 1,500 blocks is drawn as a simple far mesh.
+  glider the rest. Land shows out to 1,500 blocks, where the haze takes it.
 - **Eight kinds of country**, each at its own height, and every kind is next to
   home. Four natural ones besides the meadow: Wildwood (old forest cut by
   gorges, low down), Amberwood (autumn woods on giant steps), Red Mesa
@@ -244,7 +266,8 @@ What is in the game today:
   windows, lamps. What you place or disturb needs support, and each material
   reaches only so far before it falls. Natural ground is stable until it's
   disturbed.
-- **Loose ground**: dirt stands 3 high, sand and gravel only 1, stone stays.
+- **Loose ground**: dirt stands 3 high, sand and gravel only 1, stone stays
+  and holds up what's on it, however deep you dig beside or below.
   What can't stand breaks into eight half-size pieces that tumble down, shed
   dust and pile up in a slope you can walk on, dig and build over. Half a
   block's worth or more can be picked up again.
@@ -335,16 +358,20 @@ crates/
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
                furnaces, water (water.rs), loose ground (rubble.rs)
+  oc-net       joining over the network: encryption, keys, invites, pacing
   oc-update    finds, checks and installs new versions; makes release files
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,
                menus (menu.rs on the gui.rs widgets), console, settings,
+               hosting a world (hosting.rs, server_window.rs, headless.rs),
+               joining one (join.rs), other players (others.rs),
                player body and animation (body/), cameras (camera.rs)
 ```
 
 The singleplayer client starts an `oc-server` in-process and talks to it over
-a channel `Connection`. Every message already has a wire encoding
-(`oc_protocol::wire`, postcard + length framing), so a network transport
-is a new `Connection` impl, not a redesign.
+a channel `Connection`. A hosted world is the same server, shared: `oc-net`
+listens on one TCP port, sees to who may come in, and passes their messages
+(`oc_protocol::wire`, postcard + length framing) on over the same kind of
+channel. See [docs/server.md](docs/server.md#how-it-works).
 
 ### World
 
@@ -365,8 +392,10 @@ is a new `Connection` impl, not a redesign.
 - Inputs are validated: rate-limited to real time, edits checked for reach
   and loaded terrain.
 - Saves go to region files: 8³ chunks per file, copy-on-write sectors,
-  CRC-checked. Only edited chunks are written; untouched terrain is
-  regenerated from the seed. A `session.lock` file prevents two
+  CRC-checked. Every island somebody comes near is saved whole, in the
+  background, so that it stays as it is when an update changes the terrain
+  generator. Land only seen from afar is regenerated from the seed. A
+  `session.lock` file prevents two
   processes opening one world.
 
 ### Client
@@ -384,6 +413,11 @@ is a new `Connection` impl, not a redesign.
 - Rendering uses reverse-Z with an infinite far plane and camera-relative
   coordinates (f64 world positions, so there is no precision loss far from
   the origin). Culling is per chunk (frustum) and per face direction.
+- Land beyond the loaded chunks is drawn as chunks too, of cells 1, 2, 4 and
+  then 8 blocks a side the further off it is. They come from the same terrain
+  generator, mesher and shaders, so textures, light and shadows carry on.
+  Neighbouring sizes dissolve into each other. A few background threads make
+  only what's new as you travel (`far.rs`).
 
 ## Performance (M1 Pro, release)
 
@@ -412,6 +446,15 @@ cargo test -p oc-client --release -- --ignored --nocapture pipeline_throughput  
   test covers every variant, so extend it alongside.
 - **Generation**: `oc-worldgen` must stay deterministic per `(seed, chunk)`.
   Bump `GENERATOR_VERSION` when its output changes.
-- **Worlds**: there is no backwards compatibility. Bump `LEVEL_FORMAT` in
-  `oc-server/src/storage/mod.rs` when saves change; older worlds are then
-  listed but can't be opened, and their files are left alone.
+- **Worlds** have to survive every update, from format 3 on:
+  - When what's saved changes, add one to `LEVEL_FORMAT` in
+    `oc-server/src/storage/mod.rs` and a step to `convert` beside it. The world
+    is copied to its `backups` folder first. Then make a sample of the new
+    format with `cargo test -p oc-server write_sample_world -- --ignored`; the
+    tests open the samples of every format there has been.
+  - `world.bin` holds no field names, so any change to a type in it needs a
+    new `SIM_VERSION` and a reader for the old one (`oc-server/src/sim.rs`).
+  - A block or item that's renamed or removed needs a line in `RENAMED` in
+    `oc-core/src/block.rs` or `item.rs`. Worlds with unknown ones don't open.
+  - Land people have been to is saved, so a new generator only changes the
+    rest: see `oc-server/src/land.rs`.

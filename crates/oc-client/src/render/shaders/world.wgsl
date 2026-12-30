@@ -19,6 +19,8 @@ struct VsOut {
     @location(6) @interpolate(flat) emissive: u32,
     // TINT | SHUFFLE
     @location(7) @interpolate(flat) flags: u32,
+    // See `dissolved`.
+    @location(8) @interpolate(flat) note: f32,
 };
 
 // Greenery: its colour drifts from place to place.
@@ -154,7 +156,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         let origin = vec3<f32>(f32(w0 & 63u), f32((w0 >> 6u) & 63u), f32((w0 >> 12u) & 63u));
         let size = vec2<f32>(f32(((w0 >> 21u) & 31u) + 1u), f32(((w0 >> 26u) & 31u) + 1u));
         let duv = corner_duv(face, k, false);
-        local = origin + FACE_U[face] * duv.x * size.x + FACE_V[face] * duv.y * size.y;
+        // Far land has bigger cells, each showing as many textures as blocks.
+        let cell = max(floor(-draw_offsets[ii].w), 1.0);
+        local = (origin + FACE_U[face] * duv.x * size.x + FACE_V[face] * duv.y * size.y) * cell;
         out.uv = face_uv(face, local);
         out.ao = f32((w1 >> (k * 2u)) & 3u) / 3.0;
         out.emissive = (w1 >> 22u) & 1u;
@@ -173,6 +177,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     out.light = unpack_light(l);
     out.face = face;
     out.rel = rel;
+    out.note = draw_offsets[ii].w;
     return out;
 }
 
@@ -210,6 +215,19 @@ fn tinted(c: vec3<f32>, in: VsOut) -> vec3<f32> {
     return c * mix(vec3<f32>(1.0), t, green);
 }
 
+// Far water is a solid block, coloured as `shade_water` would have it from
+// there: deep, with the sky in it at a slant.
+fn surface_color(c: vec3<f32>, in: VsOut) -> vec3<f32> {
+    if in.note > 0.0 || in.layer != u32(g.weather.z) {
+        return tinted(c, in);
+    }
+    let v = normalize(in.rel);
+    let f = 0.02 + 0.98 * pow(1.0 - abs(v.y), 5.0);
+    let day = g.ambient.rgb + g.light_color.rgb * max(g.light_dir.y, 0.0) + vec3<f32>(1e-4);
+    let sky = min(sky_base(vec3<f32>(v.x, abs(v.y), v.z)) / day, vec3<f32>(1.0));
+    return mix(vec3<f32>(0.075, 0.235, 0.27), sky, f);
+}
+
 // G-buffer output: lighting happens later, once per pixel.
 struct GBuffer {
     // rgb: albedo with ambient occlusion applied, a: see `pack_surface`
@@ -232,14 +250,18 @@ fn gbuffer(albedo: vec3<f32>, in: VsOut) -> GBuffer {
 @fragment
 fn gs_opaque(in: VsOut) -> GBuffer {
     let c = block_color(in);
-    return gbuffer(tinted(c.rgb, in), in);
+    return gbuffer(surface_color(c.rgb, in), in);
 }
 
 @fragment
 fn gs_cutout(in: VsOut) -> GBuffer {
-    let c = block_color(in);
-    if c.a < 0.5 {
+    if dissolved(in.clip.xy, in.rel, in.note) {
         discard;
     }
-    return gbuffer(tinted(c.rgb, in), in);
+    let c = block_color(in);
+    // Far leaves are solid.
+    if c.a < 0.5 && in.note > 0.0 {
+        discard;
+    }
+    return gbuffer(surface_color(c.rgb, in), in);
 }

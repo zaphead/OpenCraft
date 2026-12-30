@@ -179,7 +179,6 @@ pub struct Pipelines {
     pub boxes: wgpu::RenderPipeline,
     pub crack: wgpu::RenderPipeline,
     pub lines: wgpu::RenderPipeline,
-    pub far: wgpu::RenderPipeline,
     pub falls: wgpu::RenderPipeline,
     pub drafts: wgpu::RenderPipeline,
     pub rain: wgpu::RenderPipeline,
@@ -395,17 +394,6 @@ impl Pipelines {
         };
         let sheet_light = water_light("light on sheets", "vs_sheet", super::water::SHEET_LAYOUT);
         let curtain_light = water_light("light on curtains", "vs_curtain", super::water::CURTAIN_LAYOUT);
-        let far = b.render(
-            "far land",
-            &globals_only,
-            &distance_module,
-            "vs_far",
-            "fs_far",
-            &[Some(super::distance::FAR_LAYOUT)],
-            tri(None),
-            depth_state(true, greater),
-            &targets(HDR_FORMAT, None),
-        );
 
         let g_targets: Vec<Option<wgpu::ColorTargetState>> = GBUFFER_FORMATS
             .iter()
@@ -467,7 +455,7 @@ impl Pipelines {
             )
         });
 
-        Self { sheets, curtains, sheet_light, curtain_light, model, boxes, crack, lines, far, falls, drafts, rain, ui, deferred, post, shafts }
+        Self { sheets, curtains, sheet_light, curtain_light, model, boxes, crack, lines, falls, drafts, rain, ui, deferred, post, shafts }
     }
 }
 

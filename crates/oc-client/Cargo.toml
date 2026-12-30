@@ -12,6 +12,7 @@ path = "src/main.rs"
 oc-core.workspace = true
 oc-protocol.workspace = true
 oc-server.workspace = true
+oc-net.workspace = true
 oc-update.workspace = true
 oc-worldgen.workspace = true
 wgpu.workspace = true
@@ -31,7 +32,19 @@ font8x8.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ctrlc = { version = "3", features = ["termination"] }
 arboard = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSProcessInfo", "NSString"] }
+
+# Only does anything when building on Windows, but build scripts can't say so.
+[build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

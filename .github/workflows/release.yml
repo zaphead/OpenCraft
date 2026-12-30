@@ -1,5 +1,6 @@
-# Every push to main is tested and becomes a release: a DMG to install, and
-# what the game's own updater needs. See docs/releasing.md.
+# Every push to main is tested and becomes a release: a DMG for the
+# Mac, a program for Windows, and what the game's own updater needs. See
+# docs/releasing.md.
 name: Release
 
 on:
@@ -20,19 +21,7 @@ env:
 jobs:
   test:
     if: github.repository == 'zaphead/OpenCraft'
-    runs-on: macos-15
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup update stable --no-self-update && rustup default stable
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --workspace --locked
+    uses: ./.github/workflows/test.yml
 
   package:
     if: github.repository == 'zaphead/OpenCraft'
@@ -85,15 +74,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  package-windows:
+    if: github.repository == 'zaphead/OpenCraft'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      # Compiled before any secret is in reach.
+      - shell: bash
+        run: RUSTFLAGS="-C target-feature=+crt-static" OPENCRAFT_VERSION="0.1.$GITHUB_RUN_NUMBER" cargo build --release --locked -p oc-client -p oc-update
+
+      - name: Package
+        shell: bash
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: |
+          last="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+          git log --no-merges --format=%s -n 8 ${last:+"$last..HEAD"} | scripts/package-windows.sh "0.1.$GITHUB_RUN_NUMBER"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: |
+            target/dist/OpenCraft*
+            target/dist/latest-windows.json*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
-    needs: [test, package]
+    needs: [test, package, package-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: release
+          pattern: release*
+          merge-multiple: true
           path: dist
       - name: Publish
         env:
@@ -104,7 +132,10 @@ jobs:
           {
             jq -r '.notes[] | "- " + .' dist/latest.json
             echo
-            echo "**To install:** download OpenCraft.dmg, open it, and drag OpenCraft into Applications. Needs an Apple Silicon Mac."
+            echo "**Mac** (Apple Silicon): download OpenCraft.dmg, open it, and drag OpenCraft into Applications."
+            echo
+            echo "**Windows** (10 or 11): download OpenCraft.exe, put it where you want it, and open it. If Windows says it protected your PC, choose More info, then Run anyway."
+            echo
             echo "The game updates itself from then on."
           } > notes.md
           # Seen by nobody until everything is up.

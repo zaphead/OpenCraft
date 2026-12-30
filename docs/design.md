@@ -58,7 +58,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Falling to the stony world | Kills, and leaves no bag. A glider lands you alive. Dying any other way leaves a bag. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
 | Iron | A little at home, more further out, so there is a reason to travel. |
-| Loose ground | Dirt holds a face 3 high, sand and gravel 1, stone stands. What gives way breaks into half-size pieces that spill and pile up. |
+| Loose ground | Dirt holds a face 3 high, sand and gravel 1, stone stands and holds up what is on it. The height counts from the first firm block below. What gives way breaks into half-size pieces that spill and pile up. |
 | What gets checked for support? | Only blocks players placed or disturbed. Natural ground is stable. |
 | One world or two? | One continuous world. The islands sit around y 1000, the stone near y 0. |
 | The clock | One clock for both. Mood comes from light and weather. |
@@ -67,7 +67,8 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Walking | One-block ledges are stepped up without jumping, as a setting. |
 | How do you know what to do? | You explore. No goals or achievements for now. |
 | Texture style | Plain 16-pixel art, a few flat tones each, painted in code. Nothing copied from another game. |
-| Old worlds | No backwards compatibility while the game is taking shape. |
+| Old worlds | They survive updates. Islands you have been near stay exactly as they were, close up and from afar; ones you never came close to may change with a new version. |
+| Playing together | Somebody hosts a world on their own computer, from the same app. Friends join with an invite, and a password if there is one. New players start in survival without commands. Names belong to whoever used them first. |
 
 ## Later
 

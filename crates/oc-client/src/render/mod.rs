@@ -41,7 +41,7 @@ use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::far::FarLand;
+use crate::far::{self, FarChunk, FarLand};
 use crate::waters::Waters;
 use crate::mesher::{GROUP_COUNT, GROUP_CUTOUT, GROUP_PLANTS, MeshData};
 use arena::{Alloc, QUAD_BYTES, QuadArena};
@@ -242,6 +242,7 @@ struct LineVertex {
     color: [f32; 4],
 }
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub pos: DVec3,
     pub yaw: f32,
@@ -301,8 +302,8 @@ pub struct FrameInput<'a> {
     pub held_light: Option<HeldLight>,
     /// The land beyond the loaded chunks.
     pub far: Option<&'a FarLand>,
-    /// Radius and half height of what is loaded around the camera.
-    pub loaded: Vec3,
+    /// Radius and half height of what is loaded and drawn around the camera.
+    pub loaded: (f32, f32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -311,6 +312,7 @@ pub struct RenderStats {
     pub draws: u32,
     pub quads: u64,
     pub meshes: usize,
+    pub far_meshes: usize,
     pub mesh_bytes: u64,
     pub mesh_capacity: u64,
     pub preset: &'static str,
@@ -329,6 +331,7 @@ impl Default for RenderStats {
             draws: 0,
             quads: 0,
             meshes: 0,
+            far_meshes: 0,
             mesh_bytes: 0,
             mesh_capacity: 0,
             preset: "",
@@ -379,6 +382,43 @@ impl GrowBuffer {
             queue.write_buffer(&self.buffer, 0, data);
         }
         grew
+    }
+}
+
+/// Seconds far land takes to appear when it comes late.
+const FAR_FADE: f32 = 0.6;
+
+/// Something of the terrain to draw.
+#[derive(Clone, Copy, Debug)]
+enum Piece {
+    Near(ChunkPos),
+    /// And how much of it has appeared, 0 to 1.
+    Far(FarChunk, f32),
+}
+
+/// How much of a box the loaded chunks answer for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Share {
+    None,
+    Some,
+    All,
+}
+
+/// Over how many blocks, across and up, the loaded chunks dissolve into far
+/// land at their edge; as `EDGE` in common.wgsl.
+const EDGE: (f32, f32) = (56.0, 28.0);
+
+fn loaded_share(lo: Vec3, hi: Vec3, loaded: (f32, f32)) -> Share {
+    // As `loaded_edge` in common.wgsl, at the nearest and furthest it gets.
+    let edge = |p: Vec3| ((p.x.hypot(p.z) - loaded.0) / EDGE.0).max((p.y - loaded.1) / EDGE.1);
+    let near = edge(Vec3::ZERO.clamp(lo, hi).abs());
+    let far = edge(lo.abs().max(hi.abs()));
+    if near > 0.1 {
+        Share::None
+    } else if far < -1.1 {
+        Share::All
+    } else {
+        Share::Some
     }
 }
 
@@ -512,8 +552,10 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     arena: QuadArena,
     meshes: FxHashMap<ChunkPos, ChunkMesh>,
+    /// Land beyond those, and when each came.
+    far_meshes: FxHashMap<FarChunk, (ChunkMesh, Instant)>,
     /// Visible chunks by distance, reused between frames.
-    visible_scratch: Vec<(f32, ChunkPos)>,
+    visible_scratch: Vec<(f32, Piece, bool)>,
     multi_draw: bool,
     screenshot: Option<PathBuf>,
     can_capture: bool,
@@ -749,6 +791,7 @@ impl Renderer {
             timer,
             arena,
             meshes: FxHashMap::default(),
+            far_meshes: FxHashMap::default(),
             visible_scratch: Vec::new(),
             multi_draw,
             screenshot: None,
@@ -842,6 +885,9 @@ impl Renderer {
         for (_, m) in self.meshes.drain() {
             self.arena.free(m.alloc);
         }
+        for (_, (m, _)) in self.far_meshes.drain() {
+            self.arena.free(m.alloc);
+        }
         self.emitters.clear();
         self.water.clear();
         self.voxels = VoxelGrid::new(&self.device);
@@ -864,13 +910,33 @@ impl Renderer {
     pub fn upload_mesh(&mut self, pos: ChunkPos, mesh: &MeshData) {
         self.remove_mesh(pos);
         self.emitters.set(pos, &mesh.emitters);
-        if mesh.quad_count() == 0 {
-            return;
+        if let Some(m) = self.store(mesh) {
+            self.meshes.insert(pos, m);
         }
+    }
+
+    pub fn upload_far(&mut self, chunk: FarChunk, mesh: &MeshData) {
+        self.remove_far(chunk);
+        if let Some(m) = self.store(mesh) {
+            self.far_meshes.insert(chunk, (m, Instant::now()));
+        }
+    }
+
+    pub fn remove_far(&mut self, chunk: FarChunk) {
+        if let Some((m, _)) = self.far_meshes.remove(&chunk) {
+            self.arena.free(m.alloc);
+        }
+    }
+
+    /// Copies a mesh to the GPU, if there's anything in it.
+    fn store(&mut self, mesh: &MeshData) -> Option<ChunkMesh> {
         let total = mesh.quad_count() as u32;
+        if total == 0 {
+            return None;
+        }
         let Some(alloc) = self.arena.alloc(&self.device, &self.layouts.page, total) else {
-            tracing::error!(?pos, total, "mesh arena allocation failed");
-            return;
+            tracing::error!(total, "mesh arena allocation failed");
+            return None;
         };
         let mut offsets = [0u32; GROUP_COUNT + 1];
         let mut bytes: Vec<u8> = Vec::with_capacity(total as usize * QUAD_BYTES as usize);
@@ -879,7 +945,7 @@ impl Renderer {
             bytes.extend_from_slice(bytemuck::cast_slice(quads));
         }
         self.arena.upload(&self.queue, alloc, &bytes);
-        self.meshes.insert(pos, ChunkMesh { alloc, offsets });
+        Some(ChunkMesh { alloc, offsets })
     }
 
     pub fn remove_mesh(&mut self, pos: ChunkPos) {
@@ -897,6 +963,7 @@ impl Renderer {
         let cfg = self.lighting;
         let mut stats = RenderStats {
             meshes: self.meshes.len(),
+            far_meshes: self.far_meshes.len(),
             mesh_bytes: self.arena.used_bytes(),
             mesh_capacity: self.arena.capacity_bytes(),
             preset: cfg.preset.label(),
@@ -1028,7 +1095,7 @@ impl Renderer {
             occ_sphere,
             occ,
             weather: [sky.wind, sky.rain, self.water_layers[1] as f32, self.water_layers[0] as f32],
-            loaded: frame.loaded.with_z(sky.overcast).extend(0.0).to_array(),
+            loaded: [frame.loaded.0, frame.loaded.1, sky.overcast, if self.far_meshes.is_empty() { 0.0 } else { 1.0 }],
             far_origin: frame.far.map_or(Vec3::ZERO, |f| (f.origin - cam.pos).as_vec3()).extend(0.0).to_array(),
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -1042,39 +1109,67 @@ impl Renderer {
         let mut offsets: Vec<[f32; 4]> = Vec::with_capacity(self.meshes.len());
         let pages = self.arena.pages.len();
         let mut draws = TerrainDraws { opaque: vec![Vec::new(); pages], cutout: vec![Vec::new(); pages], ..Default::default() };
-        let size = CHUNK_SIZE as f32;
         // Front to back, so the depth test rejects hidden fragments before
         // they're shaded.
         let mut visible = std::mem::take(&mut self.visible_scratch);
         visible.clear();
+        let any_far = !self.far_meshes.is_empty();
         for pos in self.meshes.keys() {
-            let rel = (pos.origin().as_dvec3() - cam.pos).as_vec3();
-            if aabb_visible(&planes, rel, rel + Vec3::splat(size)) {
-                let d = (rel + Vec3::splat(size / 2.0)).length_squared();
-                visible.push((d, *pos));
+            let lo = (pos.origin().as_dvec3() - cam.pos).as_vec3();
+            let hi = lo + Vec3::splat(CHUNK_SIZE as f32);
+            let mixed = match loaded_share(lo, hi, frame.loaded) {
+                _ if !any_far => false,
+                Share::None => continue,
+                share => share == Share::Some,
+            };
+            if aabb_visible(&planes, lo, hi) {
+                visible.push(((lo + hi).length_squared() / 4.0, Piece::Near(*pos), mixed));
             }
+        }
+        for (chunk, (_, born)) in &self.far_meshes {
+            let lo = (chunk.origin() - cam.pos).as_vec3();
+            let hi = lo + Vec3::splat(chunk.size() as f32);
+            let (nearest, furthest) = far::distances(lo, hi);
+            let (from, to) = far::shown_between(chunk.cell);
+            // Nothing is left of it in the haze.
+            let to = if sky.underwater { to } else { to.min(sky.fog_end) };
+            let beyond = loaded_share(lo, hi, frame.loaded);
+            if nearest > to || furthest < from || beyond == Share::All || !aabb_visible(&planes, lo, hi) {
+                continue;
+            }
+            let there = ((now - *born).as_secs_f32() / FAR_FADE).min(1.0);
+            let whole = far::whole_between(chunk.cell, nearest, furthest);
+            visible.push(((lo + hi).length_squared() / 4.0, Piece::Far(*chunk, there), !whole || beyond == Share::Some || there < 1.0));
         }
         visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         // How far off grass and flowers are drawn.
         let plants = if cfg.far_plants { 180.0 } else { 90.0 };
-        for &(_, pos) in &visible {
-            let mesh = &self.meshes[&pos];
-            let rel = (pos.origin().as_dvec3() - cam.pos).as_vec3();
+        for &(_, piece, mixed) in &visible {
+            let (mesh, origin, size, note) = match piece {
+                Piece::Near(pos) => (&self.meshes[&pos], pos.origin().as_dvec3(), CHUNK_SIZE as f32, plants),
+                // Whole numbers are the size of its cells; the rest, how much
+                // of it is still to come.
+                Piece::Far(c, there) => (&self.far_meshes[&c].0, c.origin(), c.size() as f32, -(c.cell as f32 + 0.5 * (1.0 - there))),
+            };
+            let rel = (origin - cam.pos).as_vec3();
             let max = rel + Vec3::splat(size);
             let slot = offsets.len() as u32;
-            offsets.push([rel.x, rel.y, rel.z, plants]);
+            offsets.push([rel.x, rel.y, rel.z, note]);
             stats.visible_chunks += 1;
             // A face direction is only visible from its front side.
-            let dir_visible = [max.x - size < 0.0, rel.x + size > 0.0, max.y - size < 0.0, rel.y + size > 0.0, max.z - size < 0.0, rel.z + size > 0.0];
+            let dir_visible = [rel.x < 0.0, max.x > 0.0, rel.y < 0.0, max.y > 0.0, rel.z < 0.0, max.z > 0.0];
             let page = mesh.alloc.page;
-            for (g, &visible) in dir_visible.iter().enumerate() {
-                if visible {
-                    push_draws(&mut draws.opaque[page], mesh.group(g), slot, &mut stats);
+            // What's dissolving leaves out pixels, which only the cutout
+            // pipeline can: it costs more, so the rest goes without.
+            let solid = if mixed { &mut draws.cutout[page] } else { &mut draws.opaque[page] };
+            for (g, &seen) in dir_visible.iter().enumerate() {
+                if seen {
+                    push_draws(solid, mesh.group(g), slot, &mut stats);
                 }
             }
             push_draws(&mut draws.cutout[page], mesh.group(GROUP_CUTOUT), slot, &mut stats);
             // The nearest corner decides, so none vanish before they've shrunk.
-            if rel.max(-max).max(Vec3::ZERO).length() < plants {
+            if matches!(piece, Piece::Near(_)) && rel.max(-max).max(Vec3::ZERO).length() < plants {
                 push_draws(&mut draws.cutout[page], mesh.group(GROUP_PLANTS), slot, &mut stats);
             }
         }
@@ -1232,7 +1327,6 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.globals_bg, &[]);
             overlays.draw_models(&mut pass, p, &mut stats);
-            self.distance.draw_far(&mut pass, p);
             if !wet {
                 overlays.draw_lines(&mut pass, p);
             }

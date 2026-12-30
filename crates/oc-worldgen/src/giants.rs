@@ -282,41 +282,6 @@ impl Giant {
             });
         }
     }
-
-    /// Two boxes that stand for it from far off: the middle of each, half its
-    /// size, and what it's made of.
-    pub fn sketch(&self) -> Vec<(DVec3, DVec3, BlockId)> {
-        let foot = self.root.as_dvec3() + DVec3::new(0.5, 1.0, 0.5);
-        let post = |tall: f64, r: f64, b: BlockId| (foot + DVec3::Y * tall * 0.5, DVec3::new(r, tall * 0.5, r), b);
-        match self.kind {
-            GiantKind::Elder => {
-                let tall = self.between(1, 17.0, 27.0);
-                vec![post(tall, 2.0, HARDWOOD_LOG), (foot + DVec3::Y * tall, DVec3::new(9.0, 4.0, 9.0), HARDWOOD_LEAVES)]
-            }
-            GiantKind::Maple => {
-                let tall = self.between(1, 10.0, 15.0);
-                let leaf = [AMBER_LEAVES, SCARLET_LEAVES, GOLDEN_LEAVES][self.shape as usize % 3];
-                vec![(foot + DVec3::Y * tall, DVec3::new(6.0, 3.5, 6.0), leaf)]
-            }
-            GiantKind::Toadstool => {
-                let (tall, r, high) = self.cap();
-                let skin = if self.u(6) < 0.55 { RED_CAP } else { VIOLET_CAP };
-                let c = foot + at(self.u(5) * TAU, (tall * 0.16).min(15.0 - r), tall + high * 0.3);
-                vec![post(tall, 1.2, MUSHROOM_STEM), (c, DVec3::new(r * 0.86, high * 0.42, r * 0.86), skin)]
-            }
-            GiantKind::Spire => {
-                let big = self.u(1);
-                let skin = if self.u(6) < 0.55 { SKY_QUARTZ } else { DAWN_QUARTZ };
-                vec![post(7.0 + 20.0 * big, 1.2 + 2.0 * big, skin), post(4.0 + 9.0 * big, 3.0 + 3.0 * big, skin)]
-            }
-            GiantKind::Hoodoo => vec![post(self.between(1, 8.0, 21.0), 2.4, RED_ROCK)],
-            GiantKind::Arch => Vec::new(),
-            GiantKind::Puff => {
-                let (up, r) = (self.between(1, 9.0, 32.0), self.between(2, 2.4, 5.5));
-                vec![(foot + DVec3::Y * up, DVec3::new(r, r * 0.4, r), [CLOUD, ROSE_CLOUD, DUSK_CLOUD, CLOUD][(self.shape >> 5) as usize % 4])]
-            }
-        }
-    }
 }
 
 #[cfg(test)]

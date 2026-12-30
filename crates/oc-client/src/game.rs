@@ -20,7 +20,7 @@ use oc_core::{
 };
 use oc_protocol::commands::SuggestContext;
 use oc_protocol::{
-    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, ServerMsg, Weather, WorldTime,
+    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -37,9 +37,10 @@ use crate::body::{self, Animator, Held};
 use crate::camera::{self, CameraMode, CameraRig};
 use crate::render::{Camera, FrameInput, HeldLight, ModelBatch, RenderStats, Renderer, Selection, SkyParams};
 use crate::fx::{DroppedItems, Flames, ItemArt, Particles, push_crack};
-use crate::far::FarWatch;
+use crate::far::{FarChunk, FarNews, FarWatch};
 use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
+use crate::others::Others;
 use crate::creatures::Creatures;
 use crate::waters::Waters;
 use crate::vitals_hud::Condition;
@@ -48,6 +49,8 @@ use crate::vitals_hud::Condition;
 pub trait MeshSink {
     fn upload_mesh(&mut self, pos: ChunkPos, mesh: &MeshData);
     fn remove_mesh(&mut self, pos: ChunkPos);
+    fn upload_far(&mut self, chunk: FarChunk, mesh: &MeshData);
+    fn remove_far(&mut self, chunk: FarChunk);
 }
 
 impl MeshSink for Renderer {
@@ -56,6 +59,12 @@ impl MeshSink for Renderer {
     }
     fn remove_mesh(&mut self, pos: ChunkPos) {
         Renderer::remove_mesh(self, pos);
+    }
+    fn upload_far(&mut self, chunk: FarChunk, mesh: &MeshData) {
+        Renderer::upload_far(self, chunk, mesh);
+    }
+    fn remove_far(&mut self, chunk: FarChunk) {
+        Renderer::remove_far(self, chunk);
     }
 }
 
@@ -145,6 +154,16 @@ impl FrameTimes {
     }
 }
 
+/// Where a frame is seen from, and where that puts you.
+#[derive(Clone, Copy)]
+struct Shot {
+    view: camera::View,
+    /// Seconds since the one before.
+    dt: f32,
+    pos: DVec3,
+    eye: DVec3,
+}
+
 pub struct Game {
     conn: ClientEndpoint,
     server_stats: Arc<ServerStats>,
@@ -186,6 +205,7 @@ pub struct Game {
     /// The animal under the crosshair, nearer than any block.
     beast: Option<EntityId>,
     creatures: Creatures,
+    others: Others,
     you: Condition,
     /// The weather as last told, and as shown: it comes and goes gradually.
     weather_told: Weather,
@@ -200,6 +220,9 @@ pub struct Game {
     step_lag: f64,
     /// The land beyond the loaded chunks.
     far: Option<FarWatch>,
+    /// How much of the view has been meshed, for far land to stand in for the
+    /// rest.
+    ready: Ready,
     last_break: Option<Instant>,
     last_place: Option<Instant>,
     /// The last go with a bucket the server hasn't answered, and whether it
@@ -207,6 +230,7 @@ pub struct Game {
     pending_bucket: Option<(u32, bool)>,
 
     my_id: PlayerId,
+    role: Role,
     /// Predicted inventory: the server's snapshot plus pending actions.
     inv: Inventory,
     server_inv: Inventory,
@@ -243,8 +267,8 @@ pub struct Game {
     rig: CameraRig,
     anim: Animator,
     last_frame: Instant,
-    /// Last frame's camera position and direction, for aiming over the shoulder.
-    view_cam: Option<(DVec3, DVec3)>,
+    /// Where this frame is seen from.
+    shot: Option<Shot>,
 }
 
 /// Water, standing or falling, or the air that takes its place: the chunk's
@@ -292,6 +316,7 @@ impl Game {
             target: None,
             beast: None,
             creatures: Creatures::default(),
+            others: Others::default(),
             you: Condition::default(),
             weather_told: Weather::default(),
             weather: Weather::default(),
@@ -301,10 +326,12 @@ impl Game {
             ambience: Default::default(),
             step_lag: 0.0,
             far: None,
+            ready: Ready::default(),
             last_break: None,
             last_place: None,
             pending_bucket: None,
             my_id: 0,
+            role: Role::Player,
             inv: Inventory::default(),
             server_inv: Inventory::default(),
             pending_inv: VecDeque::new(),
@@ -336,7 +363,7 @@ impl Game {
             rig: CameraRig::default(),
             anim: Animator::default(),
             last_frame: Instant::now(),
-            view_cam: None,
+            shot: None,
         }
     }
 
@@ -355,8 +382,8 @@ impl Game {
     pub fn apply_settings(&mut self, settings: &Settings) {
         let view = view_of(settings);
         if view != view_of(&self.settings) {
+            // It takes effect once the server says how much of that there'll be.
             self.conn.send(ClientMsg::SetViewDistance(view));
-            self.view = view;
         }
         self.settings = settings.clone();
     }
@@ -503,7 +530,7 @@ impl Game {
     }
 
     fn suggest_context(&self) -> SuggestContext {
-        SuggestContext { players: self.players.clone(), target: self.target.map(|t| t.block) }
+        SuggestContext { players: self.players.clone(), target: self.target.map(|t| t.block), role: self.role }
     }
 
     /// Sends a command (without the leading '/') to the server once the
@@ -631,7 +658,11 @@ impl Game {
         }
         self.step_lag *= (-dt as f64 * 13.0).exp();
         if let Some(far) = &mut self.far {
-            far.update(self.state.pos);
+            far.update(self.state.pos, reach_of(self.view), |news| match news {
+                FarNews::Made(c, mesh) => renderer.upload_far(c, &mesh),
+                FarNews::Gone(c) => renderer.remove_far(c),
+                FarNews::Land(_) => {}
+            });
         }
         let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
         if let Some(land) = land.filter(|_| !self.state.is_spectator()) {
@@ -649,10 +680,14 @@ impl Game {
             }
         }
         self.schedule_meshes(renderer);
+        self.ready.update(dt, self.view, self.player_chunk());
         let now = Instant::now();
         while self.toasts.front().is_some_and(|(_, t)| now - *t > TOAST_TIME) {
             self.toasts.pop_front();
         }
+        let digs = &self.others_digs;
+        self.others.update(dt, |id| digs.contains_key(&id));
+        self.place_camera();
     }
 
     /// Bound one-shot actions and the hotbar.
@@ -722,7 +757,8 @@ impl Game {
         }
     }
 
-    pub fn frame<'a>(&'a mut self, ui: &'a UiBatch) -> FrameInput<'a> {
+    /// Settles where this frame is seen from.
+    fn place_camera(&mut self) -> Shot {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(1e-4, 0.1);
         self.last_frame = now;
@@ -732,8 +768,18 @@ impl Game {
         let spectator = self.state.is_spectator();
         let fov = self.settings.fov.to_radians();
         let view = self.rig.update(dt as f64, eye, self.yaw, self.pitch, fov, &self.world, !spectator);
+        let shot = Shot { view, dt, pos, eye };
+        self.shot = Some(shot);
+        shot
+    }
+
+    pub fn frame<'a>(&'a mut self, ui: &'a UiBatch) -> FrameInput<'a> {
+        let Shot { view, dt, pos, eye } = match self.shot {
+            Some(s) => s,
+            None => self.place_camera(),
+        };
         let cam = view.camera;
-        self.view_cam = Some((cam.pos, cam.forward().as_dvec3()));
+        let spectator = self.state.is_spectator();
         // The body faces where you aim whenever you act, and over the
         // shoulder whenever you move (handled by the animator's speed check).
         let busy = self.dig.is_some() || self.anim.swinging() || (self.rig.mode == CameraMode::Shoulder && self.target.is_some());
@@ -766,19 +812,23 @@ impl Game {
         if !spectator {
             let light = crate::fx::light_at(&self.world, pos + DVec3::Y * 1.2);
             let feet_rel = (pos - cam.pos).as_vec3();
-            let body_hand = body::push_body(&mut self.models, &self.art, &pose, feet_rel, light, self.art.skin, held, view.body_visible);
+            let body_hand = body::push_body(&mut self.models, &self.art, &pose, feet_rel, light, self.art.skin as u32, held, view.body_visible);
             hand = cam.pos + body_hand.as_dvec3();
-            self.creatures.cast(&mut self.models, cam.pos);
             let ahead = if self.rig.mode == CameraMode::FirstPerson { 0.7 } else { 0.0 };
             body::push_glider(&mut self.models, &self.art, pose.body_yaw, feet_rel, ahead, light, pose.glide, pose.time);
             if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden && !self.state.gliding {
                 let light = crate::fx::light_at(&self.world, eye);
-                let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin, held);
+                let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin as u32, held);
                 hand = cam.pos + vm_hand.as_dvec3();
             }
         }
         let torch = held_stack.and_then(|s| s.item.shown_block()) == Some(oc_core::blocks::TORCH);
-        self.flames.held = (torch && view.body_visible && !spectator && !self.state.gliding).then_some(hand);
+        self.flames.held.clear();
+        if torch && view.body_visible && !spectator && !self.state.gliding {
+            self.flames.held.push(hand);
+        }
+        self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
+        self.creatures.cast(&mut self.models, cam.pos);
         let held_light = held_stack
             .and_then(|s| s.item.shown_block())
             .map(|b| b.def().emission)
@@ -801,7 +851,7 @@ impl Game {
         }
         FrameInput {
             far: self.far.as_ref().and_then(|f| f.land()).map(|l| &**l),
-            loaded: Vec3::new((self.view.horizontal as f32 - 1.0) * 32.0, (self.view.vertical as f32 - 0.5) * 32.0, 0.0),
+            loaded: self.ready.reach(self.view),
             camera: cam,
             sky,
             selection: if self.state.is_spectator() || self.hud_hidden {
@@ -851,8 +901,9 @@ impl Game {
                 }
             };
             match msg {
-                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time } => {
-                    self.far = Some(FarWatch::new(seed));
+                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, role, old } => {
+                    self.role = role;
+                    self.far = Some(FarWatch::new(seed, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
                     self.my_id = player;
                     self.joined = true;
                     self.state = state;
@@ -867,6 +918,11 @@ impl Game {
                     Err(e) => tracing::error!(?pos, "bad column payload: {e}"),
                 },
                 ServerMsg::Chunk { pos, data } => self.receive_chunk(pos, data),
+                ServerMsg::OldLook { at, data, left } => {
+                    if let Some(far) = &self.far {
+                        far.old_look(at, data, left);
+                    }
+                }
                 ServerMsg::UnloadChunk { pos } => self.unload_chunk(pos, renderer),
                 ServerMsg::BlockUpdates(updates) => {
                     for (p, b) in updates {
@@ -938,8 +994,26 @@ impl Game {
                         }
                     }
                 }
+                ServerMsg::Role(role) => {
+                    if self.joined && role != self.role {
+                        self.toast(match role {
+                            Role::Player => "You can no longer use most commands",
+                            Role::Trusted => "You can use commands now",
+                            Role::Owner => "You're an owner of this server now",
+                        });
+                    }
+                    self.role = role;
+                }
+                ServerMsg::View(view) => self.view = view,
+                ServerMsg::BodySpawn { id, name, held, pose } => self.others.spawn(id, name, held, pose),
+                ServerMsg::BodyMoves(moves) => moves.into_iter().for_each(|(id, pose)| self.others.moved(id, pose)),
+                ServerMsg::BodyHeld { id, held } => self.others.holds(id, held),
+                ServerMsg::BodySwing { id } => self.others.swing(id),
+                ServerMsg::BodyHurt { id } => self.others.hurt(id),
+                ServerMsg::BodyGone { id } => self.others.gone(id),
                 ServerMsg::Disconnect { reason } => {
-                    self.disconnected = Some(reason);
+                    // The first one says why; others only say that it happened.
+                    self.disconnected.get_or_insert(reason);
                 }
             }
         }
@@ -974,6 +1048,7 @@ impl Game {
             return;
         }
         renderer.remove_mesh(pos);
+        self.ready.meshed.remove(&pos);
         self.waters.look(IVec2::new(pos.0.x, pos.0.z));
         self.moving.forget(pos);
         self.flames.forget(pos);
@@ -1018,6 +1093,7 @@ impl Game {
                     self.meshing.remove(&pos);
                     self.mesh_micros = self.mesh_micros * 0.95 + micros as f32 * 0.05;
                     if self.world.has_chunk(pos) {
+                        self.ready.meshed.insert(pos);
                         renderer.upload_mesh(pos, &mesh);
                         self.flames.set(pos, &mesh.emitters);
                         let base = pos.origin();
@@ -1185,9 +1261,9 @@ impl Game {
 
     /// Direction from the eyes to what the crosshair is on.
     fn aim(&self) -> DVec3 {
-        match (self.rig.mode, self.view_cam) {
-            (CameraMode::Shoulder, Some((cam, fwd))) => {
-                camera::aim_dir(&self.world, self.state.eye(), cam, fwd, |b| b.def().selectable)
+        match (self.rig.mode, &self.shot) {
+            (CameraMode::Shoulder, Some(Shot { view: camera::View { camera: cam, .. }, .. })) => {
+                camera::aim_dir(&self.world, self.state.eye(), cam.pos, cam.forward().as_dvec3(), |b| b.def().selectable)
             }
             _ => camera::look_dir(self.yaw, self.pitch),
         }
@@ -1542,6 +1618,7 @@ impl Game {
         }
         for pos in empty {
             self.dirty.remove(&pos);
+            self.ready.meshed.insert(pos);
             renderer.remove_mesh(pos);
         }
         candidates.sort_unstable_by_key(|c| (c.0, c.1));
@@ -1590,6 +1667,9 @@ impl Game {
             return;
         }
 
+        if let Some(shot) = &self.shot {
+            self.others.names(ui, &shot.view.camera, &self.world, (s, w, h));
+        }
         let spectator = self.state.is_spectator();
         if !spectator && !self.console.open {
             // The front view looks back at you: there's nothing to aim at.
@@ -1827,7 +1907,7 @@ impl Game {
             self.weather.rain,
             self.weather.wind,
             self.creatures.len(),
-            self.far.as_ref().and_then(|f| f.land()).map_or("not made yet".into(), |l| format!("{:.0}k quads", l.indices.len() as f64 / 6e3))
+            format_args!("{} chunks from {:.0}% of view", self.last_render.far_meshes, self.ready.share * 100.0)
         ));
         if let Some(d) = self.dig {
             lines.push(format!("Mining {:.0}%", d.progress * 100.0));
@@ -1858,6 +1938,58 @@ fn screen_of(b: BlockId, pos: IVec3) -> Option<ScreenKind> {
 
 fn view_of(s: &Settings) -> ViewDistance {
     ViewDistance { horizontal: s.view_distance, vertical: s.view_vertical }.clamped()
+}
+
+/// Radius and half height of what a view surely takes in, wherever in its
+/// chunk you are.
+fn reach_of(view: ViewDistance) -> (f32, f32) {
+    ((view.horizontal as f32 - 1.0) * 32.0, (view.vertical as f32 - 0.5) * 32.0)
+}
+
+/// Keeps track of how far out everything around you has been meshed.
+#[derive(Default)]
+struct Ready {
+    meshed: FxHashSet<ChunkPos>,
+    /// The chunks in view as offsets, those that hold the reach back soonest
+    /// first, each with the share of it that's left without that chunk.
+    order: Vec<(f32, IVec3)>,
+    of: Option<(ViewDistance, ChunkPos)>,
+    /// How many of those are there.
+    done: usize,
+    /// The share of the view that's drawn. It grows gently and shrinks at once.
+    share: f32,
+}
+
+impl Ready {
+    /// Below this share it's better to see things appear than nothing: far
+    /// land doesn't go any further in (`far::INNER`).
+    const LEAST: f32 = crate::far::INNER + 0.05;
+
+    fn update(&mut self, dt: f32, view: ViewDistance, center: ChunkPos) {
+        if self.of.is_none_or(|(v, _)| v != view) {
+            let (across, up) = reach_of(view);
+            let share = |d: IVec3| {
+                let flat = Vec3::new(d.x as f32, 0.0, d.z as f32).abs() - Vec3::new(1.0, 0.0, 1.0);
+                (flat.max(Vec3::ZERO).length() * 32.0 / across).max((d.y.abs() as f32 - 1.0) * 32.0 / up)
+            };
+            self.order = view.positions_by_distance(ChunkPos::default()).into_iter().map(|p| (share(p.0), p.0)).filter(|(s, _)| *s < 1.0).collect();
+            self.order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        if self.of != Some((view, center)) {
+            self.of = Some((view, center));
+            self.done = 0;
+        }
+        while self.order.get(self.done).is_some_and(|(_, d)| self.meshed.contains(&center.offset(*d))) {
+            self.done += 1;
+        }
+        let there = self.order.get(self.done).map_or(1.0, |(s, _)| *s).max(Self::LEAST);
+        self.share = (self.share.max(Self::LEAST) + dt * 0.8).min(there);
+    }
+
+    fn reach(&self, view: ViewDistance) -> (f32, f32) {
+        let (across, up) = reach_of(view);
+        (across * self.share, up * self.share)
+    }
 }
 
 /// Sky colours, sun and fog for a time of day (0 = sunrise, 0.25 = noon) and
@@ -1931,14 +2063,38 @@ mod tests {
     impl MeshSink for NullSink {
         fn upload_mesh(&mut self, _: ChunkPos, _: &MeshData) {}
         fn remove_mesh(&mut self, _: ChunkPos) {}
+        fn upload_far(&mut self, _: FarChunk, _: &MeshData) {}
+        fn remove_far(&mut self, _: FarChunk) {}
     }
 
     struct Harness {
         game: Game,
         input: Input,
         last: Instant,
-        _server: oc_server::ServerHandle,
-        _dir: tempfile::TempDir,
+        _server: Option<oc_server::ServerHandle>,
+        _dir: Option<tempfile::TempDir>,
+        _turn: Option<Turn>,
+    }
+
+    /// These run in real time, and go wrong if there's too little of it to go
+    /// round, so only a few of them do at once.
+    struct Turn;
+    static PLAYING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+    impl Turn {
+        fn wait() -> Self {
+            let most = std::thread::available_parallelism().map_or(1, |n| n.get() / 3).max(1);
+            let playing = PLAYING.0.lock().unwrap_or_else(|e| e.into_inner());
+            *PLAYING.1.wait_while(playing, |n| *n >= most).unwrap_or_else(|e| e.into_inner()) += 1;
+            Turn
+        }
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            *PLAYING.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            PLAYING.1.notify_one();
+        }
     }
 
     impl Harness {
@@ -1947,6 +2103,7 @@ mod tests {
         }
 
         fn with_mode(mode: GameMode) -> Self {
+            let turn = Turn::wait();
             let dir = tempfile::tempdir().unwrap();
             let server = oc_server::start(oc_server::ServerConfig {
                 world_dir: dir.path().join("world"),
@@ -1956,16 +2113,15 @@ mod tests {
                 game_mode: mode,
             })
             .unwrap();
-            let settings =
-                Settings { player_name: "tester".into(), view_distance: 3, view_vertical: 2, ..Default::default() };
-            let game = Game::new(
-                server.connect(),
-                Arc::clone(&server.stats),
-                &settings,
-                Workers::new(2, BlockTable::new(|_| 0)),
-                Arc::new(ItemArt::default()),
-            );
-            Self { game, input: Input::default(), last: Instant::now(), _server: server, _dir: dir }
+            let conn = server.connect();
+            Self { _server: Some(server), _dir: Some(dir), _turn: Some(turn), ..Self::joined(conn, "tester") }
+        }
+
+        /// In a world that somebody else looks after.
+        fn joined(conn: ClientEndpoint, name: &str) -> Self {
+            let settings = Settings { player_name: name.into(), view_distance: 3, view_vertical: 2, ..Default::default() };
+            let game = Game::new(conn, Arc::default(), &settings, Workers::new(2, BlockTable::new(|_| 0)), Arc::new(ItemArt::default()));
+            Self { game, input: Input::default(), last: Instant::now(), _server: None, _dir: None, _turn: None }
         }
 
         /// One real-time frame (the server rate-limits inputs to real time).
@@ -1998,7 +2154,11 @@ mod tests {
         /// A stone room, open to the sky and lit, with you in the middle
         /// facing along -Z.
         fn on_a_platform(mode: GameMode) -> (Self, IVec3) {
-            let mut h = Self::with_mode(mode);
+            Self::with_mode(mode).lifted()
+        }
+
+        fn lifted(self) -> (Self, IVec3) {
+            let mut h = self;
             h.run_until("terrain", 40.0, |g| g.is_idle());
             h.run_until("landing", 10.0, |g| g.state.on_ground || g.state.in_water);
             let p = h.game.state.pos.floor().as_ivec3() + IVec3::Y * 30;
@@ -2024,6 +2184,73 @@ mod tests {
             self.run_until("acks", 5.0, |g| g.pending_edits.is_empty() && g.pending_inv.is_empty());
             self.run_for(0.3);
         }
+    }
+
+    /// Runs two games side by side.
+    fn both(a: &mut Harness, b: &mut Harness, what: &str, mut cond: impl FnMut(&Game, &Game) -> bool) {
+        let start = Instant::now();
+        while !cond(&a.game, &b.game) {
+            assert!(start.elapsed().as_secs_f32() < 30.0, "timed out waiting for {what}");
+            a.frame();
+            b.frame();
+        }
+    }
+
+    #[test]
+    fn two_play_together_over_the_network() {
+        let _turn = Turn::wait();
+        let dir = tempfile::tempdir().unwrap();
+        let req = crate::menu::PlayRequest { name: "Home".into(), dir: dir.path().join("Home"), seed: Some(1234), mode: GameMode::Creative, serve: true };
+        oc_server::access::Access::open(&req.dir).unwrap().change(|r| (r.port, r.new_mode) = (0, GameMode::Creative));
+        let hosting = crate::hosting::Hosting::open(&req, 2).unwrap();
+        hosting.door.access.set_password(Some("sesame")).unwrap();
+        let (mut owner, p) = Harness::joined(hosting.play().unwrap(), "Owner").lifted();
+
+        let invite = oc_net::Invite { host: "127.0.0.1".into(), ..hosting.invite().0 };
+        let me = oc_net::KeyPair::new().unwrap();
+        let visit = |password| oc_net::visit(&invite, &me, "Guest", oc_update::VERSION, password);
+        assert!(matches!(visit(None), Err(oc_net::NoEntry::Refused(oc_server::access::Refusal::Password { .. }))));
+        let joined = visit(Some("sesame")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(joined.world, "Home");
+        let mut guest = Harness::joined(joined.conn, "Guest");
+        both(&mut owner, &mut guest, "the guest's world", |_, g| g.is_idle());
+        assert_eq!((owner.game.role, guest.game.role), (Role::Owner, Role::Player));
+
+        // Going to the owner takes a role.
+        hosting.command("role trusted Guest");
+        both(&mut owner, &mut guest, "the role", |_, g| g.role == Role::Trusted);
+        guest.game.run_command("tp Owner");
+        let sees = |a: &Game, name: &str, b: &Game| a.others.seen().iter().any(|(n, at, _)| n == name && at.distance(b.state.pos) < 0.3);
+        both(&mut owner, &mut guest, "each to see the other", |o, g| {
+            g.state.on_ground && g.state.pos.y as i32 == p.y && sees(o, "Guest", g) && sees(g, "Owner", o)
+        });
+
+        // One walks off, and is seen to.
+        let from = guest.game.state.pos;
+        guest.game.yaw = 0.0;
+        guest.input.key(KeyCode::KeyD, true, false);
+        both(&mut owner, &mut guest, "a walk", |_, g| g.state.pos.distance(from) > 2.0);
+        guest.input.key(KeyCode::KeyD, false, false);
+        both(&mut owner, &mut guest, "the walk to be seen", |o, g| g.state.vel.length() < 0.1 && sees(o, "Guest", g));
+
+        // What one builds the other has too, and sees in their hand.
+        let door = ItemId::by_name("door").unwrap();
+        guest.game.inv_do(InvAction::CreativePick { item: door });
+        guest.game.pitch = -0.75;
+        both(&mut owner, &mut guest, "the thing in their hand", |o, _| o.others.seen().iter().any(|s| s.2 == Some(door)));
+        let spot = guest.game.state.pos.floor().as_ivec3() - IVec3::Z * 2;
+        guest.click(1);
+        assert!(guest.game.world.block(spot).unwrap().is_door(), "it's predicted");
+        both(&mut owner, &mut guest, "the door", |o, _| o.world.block(spot).unwrap().is_door());
+
+        hosting.command("kick Guest");
+        let start = Instant::now();
+        while guest.game.disconnected.is_none() || !owner.game.others.seen().is_empty() {
+            assert!(start.elapsed().as_secs() < 10, "the guest is still there");
+            owner.frame();
+            guest.game.update(0.01, &guest.input, true, true, &mut Clipboard::default(), (2.0, 1600.0, 900.0), &mut NullSink);
+        }
+        assert!(guest.game.disconnected.unwrap().contains("sent away"));
     }
 
     #[test]

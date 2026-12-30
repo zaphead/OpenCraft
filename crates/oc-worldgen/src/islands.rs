@@ -24,7 +24,12 @@ use crate::caves::Caves;
 use crate::{builders, hash3};
 
 mod deep;
+mod nature;
+pub mod old;
 mod shape;
+pub mod sketch;
+
+pub use nature::{Nature, columns_within};
 
 use deep::Hall;
 use shape::{Form, Gaps, NO_GAPS, Side, Zone};
@@ -261,6 +266,9 @@ pub struct Islands {
     forest: Simplex,
     stony: Simplex,
     pub layout: Layout,
+    /// Columns of chunks that hold land from before the generator changed.
+    /// Nothing is put there.
+    taken: FxHashSet<IVec2>,
     groups: Mutex<FxHashMap<(i32, i32), Arc<Group>>>,
     columns: Mutex<FxHashMap<IVec2, Arc<Column>>>,
 }
@@ -369,6 +377,11 @@ impl Isle {
 
 impl Islands {
     pub fn new(seed: u64) -> Self {
+        Self::around(seed, FxHashSet::default())
+    }
+
+    /// As `new`, with some columns of chunks left empty.
+    pub fn around(seed: u64, taken: FxHashSet<IVec2>) -> Self {
         let s = |k: u64| Simplex::new(splitmix64(seed ^ splitmix64(k + 100)));
         let mut w = Self {
             seed,
@@ -390,6 +403,7 @@ impl Islands {
                 lamps: Vec::new(),
                 quiet: Vec::new(),
             },
+            taken,
             groups: Default::default(),
             columns: Default::default(),
         };
@@ -687,7 +701,18 @@ impl Islands {
         }
         great.hall = self.find_hall(&great);
         great.mouths = self.mouths(&great);
-        let isles = std::iter::once(great).chain(strings).chain(around).map(Arc::new).collect();
+        let mut drafts = drafts;
+        let mut isles: Vec<Arc<Isle>> = std::iter::once(great).chain(strings).chain(around).map(Arc::new).collect();
+        if !self.taken.is_empty() {
+            isles.retain(|i| self.is_free(i.center, i.reach()));
+            // Rising air needs both the island it's beside and the one it's for.
+            let ends = [(cx, cz), (cx + 1, cz), (cx, cz + 1)].map(|(x, z)| self.great(x, z));
+            drafts.retain(|d| {
+                let from = ends.iter().min_by(|a, b| a.center.distance(d.center).total_cmp(&b.center.distance(d.center)));
+                let to = ends.iter().find(|e| e.center == d.to);
+                self.is_free(d.center, DRAFT_RADIUS + 1.0) && [from, to].iter().flatten().all(|e| self.is_free(e.center, e.reach()))
+            });
+        }
         let g = Arc::new(Group { isles, drafts });
         let mut cache = self.groups.lock();
         make_room(&mut cache, GROUP_CACHE);
@@ -732,6 +757,15 @@ impl Islands {
             }
         }
         out
+    }
+
+    fn is_free(&self, center: DVec2, reach: f64) -> bool {
+        self.taken.is_empty() || !columns_within(center, reach).any(|c| self.taken.contains(&c))
+    }
+
+    /// Whether the island you start on is this generator's own.
+    pub fn has_home(&self) -> bool {
+        self.taken.is_empty() || self.group(0, 0).isles.iter().any(|i| i.home)
     }
 
     // -- the ground ----------------------------------------------------------------
@@ -1479,7 +1513,7 @@ impl Islands {
         let l = &self.layout;
         let near = |c: IVec3, r: i32| (o + 16 - c).abs().cmple(IVec3::new(r, 28, r) + 16).all();
         let (mill, light) = (near(l.mill, 20), near(l.lighthouse, 6));
-        if !mill && !light {
+        if !mill && !light || !self.has_home() {
             return;
         }
         for (i, b) in blocks.iter_mut().enumerate() {
@@ -1532,33 +1566,6 @@ impl Islands {
             let cover = if g.water.is_some() { WATER } else if g.ice { ICE } else { self.cover(isle, g.kind, x, z, g.top) };
             (g.water.map_or(g.top, |w| w.cell()), g.bottom, cover, g.kind)
         })
-    }
-
-    /// What stands on an island, as boxes to be seen from far off: the middle
-    /// of each, half its size, and what it's made of.
-    pub fn skyline(&self, isle: &Arc<Isle>) -> Vec<(DVec3, DVec3, BlockId)> {
-        let isles = std::slice::from_ref(isle);
-        let cells = |size: i32| {
-            let reach = isle.radius * 1.36;
-            let of = |v: f64| (v / size as f64).floor() as i32;
-            let (x, z) = (of(isle.center.x - reach)..=of(isle.center.x + reach), of(isle.center.y - reach)..=of(isle.center.y + reach));
-            z.flat_map(move |cz| x.clone().map(move |cx| (cx, cz)))
-        };
-        let mut out: Vec<_> = cells(GIANT_CELL).filter_map(|(cx, cz)| self.giant_at(isles, cx, cz)).flat_map(|g| g.sketch()).collect();
-        out.extend(cells(TREE_CELL).filter_map(|(cx, cz)| self.tree_at(isles, cx, cz)).map(|t| {
-            let (r, half, leaf) = match t.kind {
-                TreeKind::GreatOak => (4.2, 2.8, LEAVES),
-                TreeKind::Blossom => (3.2, 1.6, BLOSSOM_LEAVES),
-                TreeKind::Hardwood => (2.8, 3.2, HARDWOOD_LEAVES),
-                TreeKind::Fir => (1.9, 4.5, NEEDLES),
-                TreeKind::SnowFir => (1.9, 4.5, SNOWY_NEEDLES),
-                TreeKind::Amber => (2.6, 2.6, t.autumn()),
-                TreeKind::Oak | TreeKind::Pale | TreeKind::Fruit => (2.4, 2.2, LEAVES),
-            };
-            let up = if matches!(t.kind, TreeKind::Fir | TreeKind::SnowFir) { t.height as f64 * 0.75 } else { t.height as f64 };
-            (t.root.as_dvec3() + DVec3::new(0.5, 1.0 + up, 0.5), DVec3::new(r, half, r), leaf)
-        }));
-        out
     }
 
     /// An island's falls: the middle of each, its half width, and the height
@@ -1617,11 +1624,6 @@ impl Islands {
     /// springs; for tests and measuring.
     pub fn home_lakes(&self) -> Vec<(IVec3, bool)> {
         self.great(0, 0).lakes.iter().map(|l| (whole(l.center, l.level), l.spring)).collect()
-    }
-
-    /// How wooded an island looks from far away, 0 to 1.
-    pub fn greenery(&self, isle: &Isle, x: f64, z: f64) -> f64 {
-        self.wooded(self.zone(isle, DVec2::new(x, z)).kind, x as i32, z as i32)
     }
 
     // -- the stony world -------------------------------------------------------------------

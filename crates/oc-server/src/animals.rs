@@ -162,7 +162,7 @@ impl Server {
                 continue;
             }
             let Some(home) = spots.into_iter().find(|p| on_pasture(self, *p)) else { continue };
-            let Some(place) = self.world.generator().islands().kind_at(home.x, home.z) else { continue };
+            let Some(place) = self.world.kind_at(home.x, home.z) else { continue };
             let natives = natives(place);
             let kind = natives[(seed >> 8) as usize % natives.len()];
             // Foxes and snails keep to themselves.
@@ -359,6 +359,7 @@ impl Server {
         if !self.can_touch(ci, id) {
             return;
         }
+        self.show_swing(ci);
         let c = &mut self.clients[ci];
         let harm = strike(c.inv.held_tool());
         let from = c.state.pos;
