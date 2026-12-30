@@ -16,7 +16,7 @@ use oc_protocol::{EntityId, LiftHeld, RidePose, RideReport};
 use rustc_hash::FxHashMap;
 
 use crate::creatures::enters;
-use crate::body::push_parachute;
+use crate::body::{Lines, SHOULDERS, hang, push_parachute};
 use crate::fx::{FLAME_HALF, ItemArt, Particles, light_at};
 use crate::gui::{self, Color};
 use crate::render::{BOX_EMISSIVE, BOX_ITEM, BOX_PART, BoxInstance, Caster, MAX_OCCLUDERS, ModelBatch};
@@ -51,6 +51,7 @@ struct Ride {
     along: Vec3,
     /// How far open its parachute is, for a bag.
     chute: f32,
+    lines: Lines,
     /// How high up its winch is, for a lift.
     winch: Option<i32>,
 }
@@ -146,7 +147,7 @@ impl Ride {
 impl Rides {
     /// Also tells of one that has changed: its fire lit, or gone out.
     pub fn spawn(&mut self, id: EntityId, kind: RideKind, pose: RidePose, lit: bool, winch: Option<i32>) {
-        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, along: Vec3::ZERO, chute: 0.0, winch });
+        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, along: Vec3::ZERO, chute: 0.0, lines: Lines::default(), winch });
         (r.kind, r.lit, r.winch) = (kind, lit, winch);
     }
 
@@ -183,6 +184,7 @@ impl Rides {
             let climb = gone.y;
             r.along += (gone.with_y(0.0).clamp_length_max(20.0).as_vec3() - r.along) * (1.0 - (-dt * 4.0).exp());
             r.climb += (climb.clamp(-60.0, 60.0) - r.climb) * (1.0 - (-dt as f64 * 6.0).exp());
+            r.lines.update(dt, (r.now.pos - before).as_vec3(), r.chute > 0.05);
             r.chute += ((r.lit as u8 as f32) - r.chute) * (1.0 - (-dt * if r.lit { 2.5 } else { 6.0 }).exp());
         }
         for (id, at) in self.carried().collect::<Vec<_>>() {
@@ -405,9 +407,11 @@ impl Rides {
                     &[(0.6, Vec3::new(0.5, 0.55, 0.45))]
                 }
                 RideKind::Bag => {
-                    push_bag(out, art, frame, light);
-                    let hung = (r.now.pos - eye).as_vec3() - Vec3::Y * 0.5;
-                    push_parachute(out, art, r.now.yaw, hung, false, light, r.chute, time);
+                    let (at, low) = ((r.now.pos - eye).as_vec3(), 0.5);
+                    let lines = r.lines.turn();
+                    let hung = hang(at, SHOULDERS - low, Quat::IDENTITY.slerp(lines, r.chute));
+                    push_bag(out, art, hung * Affine3A::from_rotation_y(r.now.yaw), light);
+                    push_parachute(out, art, r.now.yaw, at - Vec3::Y * low, lines, false, light, r.chute, time);
                     &[(0.4, Vec3::new(0.4, 0.4, 0.4))]
                 }
                 RideKind::Lift => {

@@ -1072,15 +1072,19 @@ impl Game {
                 look_round: held(Action::Sneak),
                 zoom: held(Action::Use),
                 settle: input.action_pressed(st, Action::Jump) || input.action_pressed(st, Action::LockCannon),
+                over: None,
             };
-            if input.action_pressed(st, Action::ZoomMap)
-                && let Some(sight) = &mut self.sight
-            {
-                sight.zoom();
+            for (key, out) in [(Action::ZoomIn, false), (Action::ZoomOut, true)] {
+                if input.action_pressed(st, key)
+                    && let Some(sight) = &mut self.sight
+                {
+                    sight.zoom(out);
+                }
             }
         }
         let foot = self.rides.pose(id).map_or(0.0, |p| p.pos.y);
         let up = self.sight.as_ref().and_then(Sight::ends_at).map_or(0.0, |y| y - foot);
+        work.over = self.sight.as_ref().and_then(Sight::over);
         let still = locked || self.rides.lit(id);
         let g = match &mut self.gunner {
             Some(g) if g.id == id => g,
@@ -1198,7 +1202,7 @@ impl Game {
             let near = self.rig.mode == CameraMode::FirstPerson;
             // In first person it hangs the way you look.
             let yaw = if near { self.yaw } else { pose.body_yaw };
-            body::push_parachute(&mut self.models, &self.art, yaw, feet_rel, near, light, pose.chute, pose.time);
+            body::push_parachute(&mut self.models, &self.art, yaw, feet_rel, pose.lines, near, light, pose.chute, pose.time);
             if self.rig.mode == CameraMode::FirstPerson && !self.hud_hidden && !self.state.parachuting && self.gunner.is_none() {
                 let light = crate::fx::light_at(&self.world, eye);
                 let vm_hand = body::push_viewmodel(&mut self.models, &self.art, &pose, cam.forward(), cam.fov_y, light, self.art.skin as u32, held);
@@ -2295,7 +2299,7 @@ impl Game {
                 if let (Some((_, _, path)), Some(sight), Some(shot)) = (self.gun(), &self.sight, &self.shot) {
                     let locked = self.gunner.as_ref().and_then(Gunner::locked);
                     sight.draw(ui, path, locked, &shot.view.camera, (s, w, h));
-                    sight.draw_map(ui, path, locked, &self.settings.binding(Action::ZoomMap).label(), (s, w, h));
+                    sight.draw_map(ui, path, locked, &[Action::ZoomIn, Action::ZoomOut].map(|a| self.settings.binding(a).label()), (s, w, h));
                 }
             }
             // The held item's name, briefly, after switching.
@@ -3322,6 +3326,19 @@ mod tests {
         h.run_until("no lock", 5.0, |g| !locked(g));
         press(&mut h, KeyCode::Digit3);
         h.run_until("its power", 5.0, |g| matches!(g.rides.report, Some(RideReport::Cannon { aim, .. }) if aim.power == 30));
+
+        // One nearby and not as high, shot at some quite other way: the ring over
+        // it on the map is enough to be drawn to the best way there.
+        let foot = h.game.rides.pose(cannon).unwrap().pos;
+        let at = foot.floor().as_ivec3() + IVec3::new(86, 57, 10);
+        h.game.run_command(&format!("setblock {} {} {} beacon", at.x, at.y, at.z));
+        let there = |g: &Game| locks(g).into_iter().find(|l| l.beacon == at);
+        h.run_until("a way to the second beacon", 20.0, |g| there(g).is_some());
+        let lock = there(&h.game).unwrap();
+        let other = |a: &Aim| a.along().angle_between(lock.aim.along()).min(a.along().angle_between(lock.dir)) > 0.15;
+        let aim = oc_core::cannon::aims_at(foot, at.as_dvec3() + DVec3::new(0.5, 1.0, 0.5)).into_iter().find(other).expect("another way");
+        h.game.conn.send(ClientMsg::Aim(aim));
+        h.run_until("the barrel on the second beacon", 8.0, |g| g.gunner.as_ref().is_some_and(|g| g.locked() == Some(at) && g.aim() == lock.aim));
     }
 
     #[test]

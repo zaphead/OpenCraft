@@ -62,6 +62,7 @@ pub struct Animator {
     sneak: f32,
     air: f32,
     chute: f32,
+    lines: Lines,
     /// Swing progress 0..1; 1 when idle.
     swing: f32,
     equip: f32,
@@ -84,9 +85,63 @@ pub struct Pose {
     pub air: f32,
     /// Hanging from a parachute, 0..1.
     pub chute: f32,
+    /// Which way its lines run, turned from straight up.
+    pub lines: Quat,
     pub swing: f32,
     pub equip: f32,
     pub time: f32,
+}
+
+/// Which way a parachute pulls on whoever hangs from it: back along the way
+/// they go while that's fast, and up once it has slowed them down.
+#[derive(Debug)]
+pub struct Lines {
+    vel: Vec3,
+    to: Vec3,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self { vel: Vec3::ZERO, to: Vec3::Y }
+    }
+}
+
+/// Blocks a second at which it pulls back as hard as a body weighs.
+const HEAVY: f32 = 14.0;
+/// Faster than anything goes that isn't put somewhere else.
+const TOO_FAST: f32 = 400.0;
+
+impl Lines {
+    /// Whatever hangs from it went by `step`. While it's folded, it's ready
+    /// to open the right way.
+    pub fn update(&mut self, dt: f32, step: Vec3, open: bool) {
+        let vel = step / dt.max(1e-4);
+        if vel.length() < TOO_FAST {
+            self.vel += (vel - self.vel) * (1.0 - (-20.0 * dt).exp());
+        }
+        let pull = Vec3::Y - self.vel * self.vel.length() / (HEAVY * HEAVY);
+        let to = pull.normalize_or(self.to);
+        if !open {
+            self.to = to;
+            return;
+        }
+        // It swings there, over the side if that's the other way round.
+        let angle = self.to.angle_between(to);
+        if angle > 1e-3 {
+            let axis = self.to.cross(to).try_normalize().unwrap_or_else(|| self.to.any_orthonormal_vector());
+            self.to = (Quat::from_axis_angle(axis, angle * (1.0 - (-6.0 * dt).exp())) * self.to).normalize();
+        }
+    }
+
+    pub fn turn(&self) -> Quat {
+        Quat::from_rotation_arc(Vec3::Y, self.to)
+    }
+}
+
+/// Turns something that stands at `at` along with the lines it hangs from,
+/// `high` above that.
+pub fn hang(at: Vec3, high: f32, lines: Quat) -> Affine3A {
+    Affine3A::from_rotation_translation(lines, at + Vec3::Y * high) * Affine3A::from_translation(-Vec3::Y * high)
 }
 
 fn approach(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
@@ -109,6 +164,7 @@ impl Animator {
         }
         let step = self.prev_feet.map_or(DVec3::ZERO, |p| feet - p);
         self.prev_feet = Some(feet);
+        self.lines.update(dt, step.as_vec3(), self.chute > 0.05);
         // Teleports shouldn't spin the legs.
         // Nor does being carried along.
         let carried = state.ride.is_some();
@@ -162,6 +218,7 @@ impl Animator {
             sneak: self.sneak,
             air: self.air,
             chute: self.chute,
+            lines: self.lines.turn(),
             swing: self.swing,
             equip: self.equip,
             time: self.time,
@@ -264,7 +321,8 @@ fn rig(pose: &Pose, feet_rel: Vec3, holding: bool) -> Rig {
     let swing = swing_curve(pose.swing);
     // Under a parachute the arms are up on its lines, and the legs hang.
     let g = pose.chute;
-    let root = Affine3A::from_rotation_translation(ry(pose.body_yaw), feet_rel - Vec3::Y * (pose.sneak * 1.6 * PX));
+    let hung = hang(feet_rel, SHOULDERS, Quat::IDENTITY.slerp(pose.lines, g));
+    let root = hung * Affine3A::from_rotation_translation(ry(pose.body_yaw), Vec3::NEG_Y * (pose.sneak * 1.6 * PX));
     // The torso twists toward the swinging arm.
     let torso = joint(root, Vec3::new(0.0, 11.0, 0.0), ry(-swing * 0.25) * rx(-lean - g * 0.06));
     let head = joint(torso, Vec3::new(0.0, 10.0, 0.0), ry(pose.head_yaw + swing * 0.25) * rx(pose.head_pitch + lean + g * 0.06));
@@ -284,18 +342,21 @@ fn rig(pose: &Pose, feet_rel: Vec3, holding: bool) -> Rig {
 
 /// How far round the arms go to hold a parachute's lines.
 const CHUTE_REACH: f32 = 2.8;
+/// How high up its lines are held.
+pub const SHOULDERS: f32 = 1.4;
 
 /// The open parachute: a canopy of cloth drawn down at its edges, on lines
-/// from the shoulders. `open`: 0 folded to 1 full. `near` brings it down and
+/// from the shoulders, which run as `lines` has them. `open`: 0 folded to 1
+/// full. `near` brings it down and
 /// forward, to show along the top of the view in first person.
 #[allow(clippy::too_many_arguments)]
-pub fn push_parachute(out: &mut ModelBatch, art: &ItemArt, yaw: f32, feet_rel: Vec3, near: bool, light: u32, open: f32, time: f32) {
+pub fn push_parachute(out: &mut ModelBatch, art: &ItemArt, yaw: f32, feet_rel: Vec3, lines: Quat, near: bool, light: u32, open: f32, time: f32) {
     if open < 0.05 {
         return;
     }
     // It swings a little, about the shoulders.
     let swing = rx((time * 1.1).sin() * 0.035) * rz((time * 0.8).cos() * 0.045);
-    let body = Affine3A::from_rotation_translation(ry(yaw) * swing, feet_rel + Vec3::Y * 1.4);
+    let body = Affine3A::from_rotation_translation(lines * ry(yaw) * swing, feet_rel + Vec3::Y * SHOULDERS);
     let at = if near { Vec3::new(0.0, 1.75, -0.75) } else { Vec3::new(0.0, 2.7, 0.0) };
     // It fills from a bundle outwards.
     let wide = 0.25 + 0.75 * open;
@@ -526,6 +587,49 @@ mod tests {
         assert!((hi.y - PLAYER_HEIGHT as f32).abs() < 0.02, "head at the top: {hi}");
         // Roughly the width of the collision box, plus the arms and pack.
         assert!(hi.x - lo.x < 1.1 && hi.z - lo.z < 0.7, "{lo} {hi}");
+    }
+
+    #[test]
+    fn a_parachute_opens_against_the_way_you_go_and_rights_itself() {
+        const DT: f32 = 1.0 / 60.0;
+        // As the physics slows whoever hangs from one.
+        let slow = |v: &mut Vec3, across: f32| {
+            let k = |rate: f32| 1.0 - (-rate * DT).exp();
+            v.x += (across - v.x) * k(1.2);
+            v.z += -v.z * k(1.2);
+            v.y += (-4.0 - v.y) * k(if v.y < -4.0 { 4.5 } else { 2.2 });
+        };
+        for (vel, across) in [(Vec3::new(90.0, 0.0, 0.0), 0.0), (Vec3::new(18.0, 140.0, 3.0), 0.0), (Vec3::new(0.0, 120.0, 0.0), 0.0), (Vec3::new(30.0, -90.0, 0.0), 3.5), (Vec3::new(0.0, -30.0, 0.0), 3.5)] {
+            let (mut l, mut v) = (Lines::default(), vel);
+            (0..60).for_each(|_| l.update(DT, vel * DT, false));
+            assert!(l.to.angle_between(-vel) < 0.12, "{vel} pulls it to {}", l.to);
+            for i in 0..60 * 8 {
+                slow(&mut v, across);
+                let was = l.turn();
+                l.update(DT, v * DT, true);
+                assert!(was.angle_between(l.turn()) < 0.35, "it leaps after {i} frames from {vel}");
+            }
+            // Gliding along, it leans back just a little.
+            assert!(l.to.angle_between(Vec3::Y) < 0.1, "{vel} ends with {}", l.to);
+        }
+        // Being put somewhere else doesn't throw it about.
+        let mut l = Lines::default();
+        l.update(DT, Vec3::X * 900.0, true);
+        assert!(l.to.angle_between(Vec3::Y) < 1e-3);
+    }
+
+    #[test]
+    fn whoever_hangs_from_a_parachute_turns_with_it() {
+        let lines = Quat::from_rotation_arc(Vec3::Y, Vec3::X);
+        let pose = Pose { chute: 1.0, lines, ..standing() };
+        let r = rig(&pose, Vec3::ZERO, false);
+        let up = Vec3::Y * SHOULDERS;
+        let head = r.head.transform_point3(Vec3::Y * 7.0 * PX);
+        let foot = r.leg_l.transform_point3(Vec3::NEG_Y * 11.0 * PX);
+        assert!((head - up).x > 0.3 && (head - up).y.abs() < 0.2 && (foot - up).x < -1.0, "head {head}, foot {foot}");
+        // Folded away, they're upright.
+        let r = rig(&Pose { chute: 0.0, ..pose }, Vec3::ZERO, false);
+        assert!(r.head.transform_point3(Vec3::Y * 7.0 * PX).y > 1.7);
     }
 
     #[test]

@@ -88,6 +88,8 @@ pub struct Sight {
     chart: Chart,
     /// Where it ends, all told, how high up, and what for.
     ends: Option<(u32, f64, Ends)>,
+    /// The beacon that lies in the ring on the map.
+    over: Option<IVec3>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,7 +180,7 @@ impl Sight {
                 }
             })
             .expect("sight thread");
-        Self { tell, news, asked: None, surveys: Arc::default(), learnt: 0, foot: None, ways: FxHashMap::default(), unsure: 0.0, locks: Vec::new(), far: None, chart: Chart::new(art.colours.clone()), ends: None }
+        Self { tell, news, asked: None, surveys: Arc::default(), learnt: 0, foot: None, ways: FxHashMap::default(), unsure: 0.0, locks: Vec::new(), far: None, chart: Chart::new(art.colours.clone()), ends: None, over: None }
     }
 
     /// What the server tells of the land that the seed doesn't know.
@@ -271,6 +273,9 @@ impl Sight {
         };
         let Some((step, ..)) = self.ends else { return };
         let (land, to) = shows(path, step);
+        let off = |s: &&Survey| DVec2::new(s.beacon.x as f64 + 0.5, s.beacon.z as f64 + 0.5).distance(to);
+        let there = |s: &&Survey| (s.beacon.y >= UPPER_LAYER_Y) == (land == Layer::Islands) && away(foot, s.beacon) && off(s) < self.chart.ring();
+        self.over = self.surveys.iter().filter(there).min_by(|a, b| off(a).total_cmp(&off(b))).map(|s| s.beacon);
         if let Some(list) = self.chart.update(dt, land, to, &self.surveys) {
             let _ = self.tell.send(Word::Squares(self.learnt, list));
         }
@@ -286,17 +291,23 @@ impl Sight {
         &self.locks
     }
 
-    /// Whether there's a beacon that way, but no clear way there.
+    /// The beacon that lies in the ring on the map.
+    pub fn over(&self) -> Option<IVec3> {
+        self.over
+    }
+
+    /// Whether there's a beacon that way, or in the ring on the map, but no
+    /// clear way there.
     pub fn shut(&self, dir: Vec3) -> bool {
         let Some(foot) = self.foot else { return false };
-        let near = |s: &&Survey| away(foot, s.beacon) && (top_center(s.beacon) - foot - DVec3::Y * PIVOT).angle_between(dir.as_dvec3()) < DRAWN;
+        let near = |s: &&Survey| away(foot, s.beacon) && (self.over == Some(s.beacon) || (top_center(s.beacon) - foot - DVec3::Y * PIVOT).angle_between(dir.as_dvec3()) < DRAWN);
         let open = |s: &Survey| self.locks.iter().any(|l| l.beacon == s.beacon);
         self.surveys.iter().filter(near).any(|s| self.ways.contains_key(&s.beacon) && !open(s))
     }
 
     /// Shows more of the land on the map, or less.
-    pub fn zoom(&mut self) {
-        self.chart.zoom();
+    pub fn zoom(&mut self, out: bool) {
+        self.chart.zoom(out);
     }
 
     pub fn picture(&self) -> &Picture {
@@ -383,10 +394,11 @@ impl Sight {
         }
     }
 
-    /// Draws the map at the side of the screen. `key` zooms it.
-    pub fn draw_map(&self, ui: &mut UiBatch, path: Path, locked: Option<IVec3>, key: &str, size: (f32, f32, f32)) {
+    /// Draws the map at the side of the screen. `keys` zoom it
+    /// in and out.
+    pub fn draw_map(&self, ui: &mut UiBatch, path: Path, locked: Option<IVec3>, keys: &[String; 2], size: (f32, f32, f32)) {
         let Some((step, _, ends)) = self.ends else { return };
-        self.chart.show(ui, (path, step), ring(ends, locked), &self.surveys, key, size);
+        self.chart.show(ui, (path, step), ring(ends, locked), &self.surveys, keys, size);
     }
 }
 

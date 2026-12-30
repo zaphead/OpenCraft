@@ -68,7 +68,7 @@ Useful flags (`--help` for all):
 | G | field guide; over an item, its page |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
-| At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold right click to zoom in, hold sneak to look round without turning it, M zooms the map, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
+| At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold right click to zoom in, hold sneak to look round without turning it, = and - zoom the map in and out, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
 | On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
 | On a skiff | WASD flies it, Space goes up, sneak goes down and lands, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
@@ -279,6 +279,7 @@ What is in the game today:
 - **Getting about**: rope bridges lay themselves on from the end of the last
   piece, and ladders and ropes climb. A parachute (cloth and rope) opens at any
   height and lets you down at about 4 blocks a second, steering only a little.
+  It trails out behind you the way you're going, and swings upright as you slow.
 - **The balloon** (cloth, iron, rope and a chest) carries one person and nine
   slots of cargo. A coal fire takes it up 5 blocks a second, about 100 blocks
   to a piece, so 11 pieces reach home from the stony world. It drifts with the
@@ -300,9 +301,9 @@ What is in the game today:
   on one small battery.
 - **Beacons** (copper, glass and sulfur) show in every cannon's sight, with the
   ground 32 blocks around them just as it is: trees, houses and all. The rest
-  of the map is worked out from the world's seed. Look near a beacon and the
-  cannon snaps to it, with the least power that gets there, as long as nothing
-  is in the way. Brackets around it show that there's a clear shot. Pull the
+  of the map is worked out from the world's seed. Look near a beacon, or rest
+  the ring on it on the map, and the cannon snaps to it, with the least power
+  that gets there, as long as nothing is in the way. Brackets around it show that there's a clear shot. Pull the
   mouse away, use WASD or change the power to aim by hand again. Beacons within
   100 blocks of the cannon are left out, so one for the way back can stand
   beside it.

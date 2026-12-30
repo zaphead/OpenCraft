@@ -78,12 +78,13 @@ pub enum Action {
     CycleCamera,
     SwapShoulder,
     Guide,
-    ZoomMap,
+    ZoomIn,
+    ZoomOut,
     LockCannon,
 }
 
 impl Action {
-    pub const ALL: [Action; 27] = [
+    pub const ALL: [Action; 28] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -109,7 +110,8 @@ impl Action {
         Action::Fullscreen,
         Action::CycleCamera,
         Action::SwapShoulder,
-        Action::ZoomMap,
+        Action::ZoomIn,
+        Action::ZoomOut,
         Action::LockCannon,
     ];
 
@@ -140,7 +142,8 @@ impl Action {
             Action::Fullscreen => "Fullscreen",
             Action::CycleCamera => "Change camera",
             Action::SwapShoulder => "Swap shoulder",
-            Action::ZoomMap => "Zoom a cannon's map",
+            Action::ZoomIn => "Zoom a cannon's map in",
+            Action::ZoomOut => "Zoom a cannon's map out",
             Action::LockCannon => "Lock a cannon",
         }
     }
@@ -173,7 +176,8 @@ impl Action {
             Action::Fullscreen => F11,
             Action::CycleCamera => F5,
             Action::SwapShoulder => KeyX,
-            Action::ZoomMap => KeyM,
+            Action::ZoomIn => Equal,
+            Action::ZoomOut => Minus,
             Action::LockCannon => KeyL,
         })
     }
@@ -293,6 +297,7 @@ pub struct Settings {
     pub auto_step: bool,
     /// The compass, and the names of islands as you reach them.
     pub show_guide: bool,
+    #[serde(deserialize_with = "known")]
     pub bindings: BTreeMap<Action, Binding>,
     pub lighting: crate::render::LightingConfig,
 }
@@ -436,6 +441,13 @@ impl Settings {
     }
 }
 
+/// The bindings this version of the game knows. One for something it has no
+/// more, or hasn't yet, mustn't cost anybody the rest of their settings.
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<Action, Binding>, D::Error> {
+    let all = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+    Ok(all.into_iter().filter_map(|(a, b)| Some((serde_json::from_value(a.into()).ok()?, serde_json::from_value(b).ok()?))).collect())
+}
+
 /// Printable ASCII, at most 16 characters, no surrounding spaces.
 pub fn sanitize_name(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(16).collect()
@@ -477,8 +489,9 @@ mod tests {
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
 
-        // Old/partial file: missing fields and bindings fall back to defaults.
-        std::fs::write(&path, r#"{"fov": 500, "bindings": {"Forward": {"Key": "ArrowUp"}}}"#).unwrap();
+        // Old/partial file: missing fields and bindings fall back to defaults,
+        // and what isn't known is left out.
+        std::fs::write(&path, r#"{"fov": 500, "bindings": {"Forward": {"Key": "ArrowUp"}, "ZoomMap": {"Key": "KeyM"}, "Back": {"Paw": 3}}}"#).unwrap();
         let s = Settings::load(&path);
         assert_eq!(s.fov, FOV_RANGE.1);
         assert_eq!(s.binding(Action::Forward), Binding::Key(KeyCode::ArrowUp));

@@ -37,6 +37,8 @@ const CALM: f64 = 0.7;
 /// shows.
 const PULL_OFF: f64 = 0.12;
 const GIVES: f64 = 0.3;
+/// Seconds the ring has to rest on a beacon on the map to be drawn to it.
+const REST: f64 = 0.12;
 
 /// A beacon that can be shot at, and how.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,7 +49,8 @@ pub struct Lock {
     pub dir: DVec3,
 }
 
-/// What's done with the keys, the mouse and the wheel in a frame.
+/// What's done with the keys, the mouse and the wheel in a frame, and what
+/// that has led to.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Work {
     /// To the right and away, -1 to 1 each.
@@ -62,6 +65,8 @@ pub struct Work {
     /// It's being fired, or locked: the server has to know at once how it's
     /// set.
     pub settle: bool,
+    /// The beacon the ring lies over on the map.
+    pub over: Option<IVec3>,
 }
 
 pub struct Gunner {
@@ -77,6 +82,10 @@ pub struct Gunner {
     /// go out of sight before it draws again.
     lock: Option<Lock>,
     left: Option<IVec3>,
+    /// The beacon the ring lies over on the map, and for how long nothing has
+    /// moved it on purpose.
+    over: Option<IVec3>,
+    over_for: f64,
     pull: [f64; 2],
     /// How far the mouse has turned since the last frame, and how fast it
     /// has been.
@@ -103,6 +112,8 @@ impl Gunner {
             round: false,
             lock: None,
             left: None,
+            over: None,
+            over_for: 0.0,
             pull: [0.0; 2],
             turned: 0.0,
             speed: 0.0,
@@ -214,11 +225,18 @@ impl Gunner {
         let off = |l: &Lock| here.angle_between(l.aim.along()).min(here.angle_between(l.dir)) * nearer;
         if self.lock.is_none() {
             if let Some(left) = self.left
+                && self.over != Some(left)
                 && !locks.iter().any(|l| l.beacon == left && off(l) < DRAWN * 1.25)
             {
                 self.left = None;
             }
-            if self.speed < CALM {
+            // However it got there: the best way isn't always the one that
+            // was found by hand.
+            let over = self.over.filter(|b| self.over_for >= REST && self.left != Some(*b));
+            self.lock = locks.iter().find(|l| over == Some(l.beacon)).copied();
+            if self.lock.is_some() {
+                self.pull = [0.0; 2];
+            } else if self.speed < CALM {
                 self.lock = locks.iter().filter(|l| self.left != Some(l.beacon) && off(l) < DRAWN).min_by(|a, b| off(a).total_cmp(&off(b))).copied();
                 self.pull = [0.0; 2];
             }
@@ -302,6 +320,9 @@ impl Gunner {
             self.pull = [0.0; 2];
             self.let_go();
         }
+        let by_hand = work.push != [0.0; 2] || more != 0.0 || work.power.is_some();
+        self.over_for = if by_hand || work.over != self.over { 0.0 } else { self.over_for + dt };
+        self.over = work.over;
         self.power = work.power.map_or(self.power + more, |p| p as f64).clamp(0.0, FULL as f64);
         if by != [0.0; 2] {
             (self.yaw, self.pitch) = slide(self.yaw, self.pitch, self.power.round() as u8, up, by[0], by[1]);
@@ -412,6 +433,41 @@ mod tests {
         g.update(DT, all, start(), true, 0.0, &[]);
         g.look(1.0, 0.0);
         assert_eq!((g.update(DT, all, start(), true, 0.0, &[]), g.aim()), (None, start()));
+    }
+
+    #[test]
+    fn a_beacon_under_the_ring_on_the_map_draws_it_from_any_aim() {
+        let mut f = Far::new();
+        // A flat shot at full power comes down there too.
+        let aim = Aim { turn: 290 * NOTCHES, tilt: 82 * NOTCHES, power: 80 };
+        let flat = Aim { turn: 290 * NOTCHES, tilt: 45 * NOTCHES, power: 100 };
+        let beacon = IVec3::new(-300, 1000, -90);
+        f.locks = vec![Lock { beacon, aim, dir: aim.along() }];
+        f.has = flat;
+        f.run(30, Work::default());
+        assert_eq!((f.g.locked(), f.g.aim()), (None, flat));
+        let over = Work { over: Some(beacon), ..Work::default() };
+        // Not in passing, nor while the ring is being pushed along.
+        f.run(3, over);
+        f.run(5, Work::default());
+        f.run(30, Work { push: [0.0, 1.0], ..over });
+        assert_eq!(f.g.locked(), None);
+        f.run(60, over);
+        assert_eq!((f.g.locked(), f.g.aim()), (Some(beacon), aim));
+        // Taken off it by hand it stays off, until the ring has been elsewhere.
+        f.run(1, Work { wheel: 1.0, ..over });
+        f.run(60, over);
+        assert_eq!((f.g.locked(), f.g.aim().power), (None, 81));
+        f.has = flat;
+        f.run(5, Work::default());
+        f.run(60, over);
+        assert_eq!((f.g.locked(), f.g.aim()), (Some(beacon), aim));
+        // One that can't be shot at does nothing.
+        f.run(30, over);
+        f.locks.clear();
+        f.has = flat;
+        f.run(60, over);
+        assert_eq!((f.g.locked(), f.g.aim()), (None, flat));
     }
 
     #[test]

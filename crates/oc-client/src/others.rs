@@ -192,7 +192,7 @@ impl Others {
             if d2 > SHADOWS * SHADOWS || before + CASTERS > MAX_OCCLUDERS {
                 out.casters.truncate(before);
             }
-            body::push_parachute(out, art, pose.body_yaw, feet, false, light, pose.chute, pose.time);
+            body::push_parachute(out, art, pose.body_yaw, feet, pose.lines, false, light, pose.chute, pose.time);
             if stack.is_some_and(|s| s.item.shown_block() == Some(oc_core::blocks::TORCH)) {
                 torches.push(eye + hand.as_dvec3());
             }

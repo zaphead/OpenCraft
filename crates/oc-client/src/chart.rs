@@ -98,9 +98,14 @@ impl Chart {
         &self.picture
     }
 
-    /// Shows more of the land, and after the most of it, the least.
-    pub fn zoom(&mut self) {
-        self.zoom = (self.zoom + 1) % CELLS.len();
+    /// Shows more of the land, or less but finer, as far as that goes.
+    pub fn zoom(&mut self, out: bool) {
+        self.zoom = if out { (self.zoom + 1).min(CELLS.len() - 1) } else { self.zoom.saturating_sub(1) };
+    }
+
+    /// How many blocks the ring reaches on it.
+    pub fn ring(&self) -> f64 {
+        (5.0 / FRAME as f64 * self.across).max(8.0)
     }
 
     pub fn got(&mut self, square: Square, tops: Tops) {
@@ -245,8 +250,8 @@ impl Chart {
     }
 
     /// Draws the map at the right of the screen, with a shot that ends after
-    /// `step`, and its ring in `ring`. `key` zooms it.
-    pub fn show(&self, ui: &mut UiBatch, (path, step): (Path, u32), ring: Color, surveys: &[Survey], key: &str, (s, w, h): (f32, f32, f32)) {
+    /// `step`, and its ring in `ring`. `keys` zoom it in and out.
+    pub fn show(&self, ui: &mut UiBatch, (path, step): (Path, u32), ring: Color, surveys: &[Survey], keys: &[String; 2], (s, w, h): (f32, f32, f32)) {
         let (Some((_, at)), Some((land, cell, first))) = (self.at, self.shows) else { return };
         let side = (FRAME * s).round();
         let (x0, y0) = ((w - side - 10.0 * s).round(), ((h - side) / 2.0).round());
@@ -293,7 +298,7 @@ impl Chart {
         let small = s * 0.75;
         let y = y0 + side + 5.0 * s;
         let across = format!("{} blocks", CELLS[self.zoom] * ACROSS);
-        ui.label(x0, y, small, gui::MUTED, &format!("{key}: zoom"));
+        ui.label(x0, y, small, gui::MUTED, &format!("{} {}: zoom", keys[0], keys[1]));
         ui.label(x0 + side - UiBatch::text_width(&across, small), y, small, gui::MUTED, &across);
     }
 }
@@ -328,7 +333,7 @@ mod tests {
         for i in 0..400 {
             to.x += if i < 200 { 3.0 } else { 0.0 };
             if i == 100 {
-                c.zoom();
+                c.zoom(true);
             }
             if let Some(more) = c.update(0.016, Layer::Islands, to, &[]) {
                 fill(&mut c, more, |_| None);
