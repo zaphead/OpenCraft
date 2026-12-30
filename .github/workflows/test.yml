@@ -38,8 +38,8 @@ jobs:
       - run: cargo test --workspace --locked --exclude oc-client
       # Those that play the game do so in real time, and go wrong when others
       # keep the machine busy, so they come one at a time and by themselves.
-      - run: cargo test --locked -p oc-client -- --skip game::tests::
-      - run: cargo test --locked -p oc-client -- game::tests:: --test-threads=1
+      - run: 'cargo test --locked -p oc-client -- --skip game::tests::'
+      - run: 'cargo test --locked -p oc-client -- game::tests:: --test-threads=1'
 
   windows-game:
     runs-on: windows-2025
