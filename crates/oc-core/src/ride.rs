@@ -36,6 +36,9 @@ pub enum RideKind {
     Lift,
     /// A cannon that fires on a charge instead of powder.
     ElectricCannon,
+    /// Hovers over land and water, and flies from island to island, on a
+    /// charge (see [`crate::skiff`]).
+    Skiff,
 }
 
 /// A part of a ride that bumps into things: half as wide, and from how high
@@ -72,6 +75,16 @@ static ELECTRIC_CANNON: RideDef = RideDef { name: "electric_cannon", display: "E
 static SHOT: RideDef = RideDef { name: "shot", display: "Shot", placed: false, seats: &[DVec3::ZERO], hull: &[(0.3, 0.0, 1.8)], hold: 0, special: 0 };
 static CARGO_BAG: RideDef = RideDef { name: "cargo_bag", display: "Cargo Bag", placed: false, seats: &[], hull: &[(0.45, 0.0, 0.95)], hold: CHEST, special: 0 };
 static LIFT: RideDef = RideDef { name: "lift_platform", display: "Lift Platform", placed: true, seats: &lift::SEATS, hull: &[(1.5, 0.0, lift::FLOOR)], hold: CHEST, special: 0 };
+/// The helm is towards the bow, and whoever comes along stands behind.
+static SKIFF: RideDef = RideDef {
+    name: "hover_skiff",
+    display: "Hover Skiff",
+    placed: true,
+    seats: &[DVec3::new(0.0, 0.375, -0.2), DVec3::new(0.0, 0.375, 0.7)],
+    hull: &[(1.3, 0.0, 1.2), (0.9, 1.2, 2.2)],
+    hold: 0,
+    special: 0,
+};
 
 /// The slot of a hold that feeds the fire.
 pub const HOLD_FUEL: usize = 0;
@@ -96,7 +109,7 @@ pub fn burn_secs(item: ItemId) -> Option<f64> {
 }
 
 impl RideKind {
-    pub const ALL: [RideKind; 6] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag, RideKind::Lift, RideKind::ElectricCannon];
+    pub const ALL: [RideKind; 7] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag, RideKind::Lift, RideKind::ElectricCannon, RideKind::Skiff];
 
     pub fn def(self) -> &'static RideDef {
         match self {
@@ -109,6 +122,7 @@ impl RideKind {
             RideKind::Bag => &CARGO_BAG,
             RideKind::Lift => &LIFT,
             RideKind::ElectricCannon => &ELECTRIC_CANNON,
+            RideKind::Skiff => &SKIFF,
         }
     }
 
@@ -144,7 +158,7 @@ impl RideKind {
             RideKind::Balloon => slot != HOLD_FUEL || recipe::fuel(item).is_some(),
             RideKind::Cannon => cannon::takes(slot, item),
             RideKind::ElectricCannon => slot != cannon::POWDER && cannon::takes(slot, item),
-            RideKind::Shot | RideKind::Bag | RideKind::Lift => true,
+            RideKind::Shot | RideKind::Bag | RideKind::Lift | RideKind::Skiff => true,
         }
     }
 
@@ -166,7 +180,9 @@ impl RideKind {
             let r = w[0].0.min(w[1].0);
             Aabb { min: at + DVec3::new(-r, w[0].2, -r), max: at + DVec3::new(r, w[1].1, r) }
         });
-        self.boxes(at).chain(gaps)
+        // Nothing of a skiff stands as high as the people on it.
+        let parts = if self == RideKind::Skiff { 1 } else { hull.len() };
+        self.boxes(at).take(parts).chain(gaps)
     }
 
     /// Whether it fits somewhere.
@@ -217,7 +233,7 @@ pub struct BalloonHelm {
     pub wind: f64,
 }
 
-fn ease(from: f64, to: f64, rate: f64, dt: f64) -> f64 {
+pub(crate) fn ease(from: f64, to: f64, rate: f64, dt: f64) -> f64 {
     from + (to - from) * (1.0 - (-rate * dt).exp())
 }
 

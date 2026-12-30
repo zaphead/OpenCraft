@@ -28,6 +28,8 @@ mod power_tests;
 #[cfg(test)]
 mod big_power_tests;
 #[cfg(test)]
+mod skiff_tests;
+#[cfg(test)]
 mod land_tests;
 #[cfg(test)]
 mod play_tests;
@@ -37,6 +39,7 @@ mod share;
 #[cfg(test)]
 mod share_tests;
 mod sim;
+mod skiff;
 pub mod storage;
 mod vitals;
 mod water;

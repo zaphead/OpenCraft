@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -253,6 +253,18 @@ pub enum RideReport {
         /// How much of the power it needs its grid gives it, 0 to 1.
         level: f32,
         held: Option<LiftHeld>,
+    },
+    Skiff {
+        /// Watt-hours in it, and the watts it draws.
+        has: f32,
+        draws: f32,
+        /// Set down, and whether there's something right under it.
+        down: bool,
+        over: bool,
+        /// The last dock it stood on, and how well the grid of the one it's on
+        /// now runs.
+        dock: Option<IVec3>,
+        level: Option<f32>,
     },
 }
 
@@ -641,6 +653,7 @@ mod tests {
             ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Powder(9), bag: true }),
             ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Charge { has: 90.5, level: Some(0.4) }, bag: false }),
             ServerMsg::Riding(RideReport::Shot { over: true }),
+            ServerMsg::Riding(RideReport::Skiff { has: 640.5, draws: 400.0, down: false, over: true, dock: Some(IVec3::new(4, 1001, -9)), level: None }),
             ServerMsg::Riding(RideReport::Lift { to: -40, level: 0.5, held: Some(LiftHeld::NoPower) }),
             ServerMsg::Loads { ride: 5, loads: vec![(9, DVec3::Y)] },
             ServerMsg::InTheWay(IVec3::NEG_ONE),

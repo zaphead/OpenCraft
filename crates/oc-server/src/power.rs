@@ -12,7 +12,7 @@ use oc_core::blocks::*;
 use oc_core::power::{GridReading, Idle, PartReading, Reading, Role, Sums, TICKS_PER_HOUR, lamp_step, rating, sunlight};
 use oc_core::wire::{self, BODY, Node};
 use oc_core::world::BlockAccess;
-use oc_core::{BlockId, ChunkPos, FACE_DIRS, GameMode, ItemId, ItemStack, Slot, UPPER_LAYER_Y, mill, wheel};
+use oc_core::{BlockId, ChunkPos, FACE_DIRS, GameMode, ItemId, ItemStack, RideKind, Slot, UPPER_LAYER_Y, mill, wheel};
 use oc_protocol::{ChatKind, ServerMsg};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,7 @@ struct Grid {
     doors: Vec<IVec3>,
     pumps: Vec<IVec3>,
     chargers: Vec<IVec3>,
+    docks: Vec<IVec3>,
     /// Somebody is near, or on their way with its lift.
     runs: bool,
     now: GridReading,
@@ -146,6 +147,8 @@ pub(crate) struct Power {
     /// Things that aren't blocks but fill up from a grid: a place on it, and
     /// the watts they draw.
     pub plugs: Vec<(IVec3, f32)>,
+    /// The docks that a skiff stands on, and how full it is, 0 to 1.
+    pub docked: FxHashMap<IVec3, f32>,
 }
 
 /// Saved form: blocks by names of its own, for a cell may be out of reach of
@@ -338,6 +341,7 @@ impl Power {
                 _ if role == Some(Role::Fuel) => g.burners.push(p),
                 GENERATOR | SOLAR_PANEL => g.sources.push(p),
                 TOOL_CHARGER => g.chargers.push(p),
+                SKIFF_DOCK => g.docks.push(p),
                 ELECTRIC_LAMP => g.lamps.push(p),
                 PUMP => g.pumps.push(p),
                 AUTO_DOOR if !b.is_door_top() => g.doors.push(p),
@@ -686,12 +690,13 @@ impl Server {
         let power = &self.sim.power;
         let Some(g) = power.grids.get(&id) else { return };
         let mut now = Vec::new();
-        for p in g.lamps.iter().chain(&g.batteries).chain(&g.burners).chain(&g.chargers) {
+        for p in g.lamps.iter().chain(&g.batteries).chain(&g.burners).chain(&g.chargers).chain(&g.docks) {
             let part = power.parts[p];
             let want = match (part.block.lamp_step(), part.block.family()) {
                 (Some(step), _) => part.block.with_lamp_step(lamp_step(level, step)),
                 (_, EMBERSTONE_GENERATOR) => part.block.at_work(part.makes > 0.5),
                 (_, TOOL_CHARGER) => part.as_charger(),
+                (_, SKIFF_DOCK) => part.block.with_skiff(power.docked.get(p).map(|s| *s >= 1.0)),
                 _ => part.block.with_charge(part.charge as f32 / part.block.rating().map_or(1.0, |r| r.capacity)),
             };
             if want != part.block || self.world.block(*p).is_some_and(|b| b != want && b.family() == want.family()) {
@@ -877,6 +882,10 @@ impl Server {
             (TOOL_CHARGER, _) => {
                 let tool = part.holds.and_then(|s| Some((s.item, 1.0 - s.damage as f32 / s.item.tool()?.durability as f32)));
                 PartReading::Charger { draws: draws(part.busy), tool }
+            }
+            (SKIFF_DOCK, _) => {
+                let skiff = power.docked.get(&p).and_then(|s| Some((RideKind::Skiff.item()?, *s)));
+                PartReading::Charger { draws: draws(power.plugs.iter().any(|(q, _)| *q == p)), tool: skiff }
             }
             (SMALL_BATTERY | BIG_BATTERY, _) => PartReading::Battery(part.charge as f32),
             (ELECTRIC_LAMP, _) => PartReading::Device(draws(true)),

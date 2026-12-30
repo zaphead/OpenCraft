@@ -713,9 +713,10 @@ impl Game {
         }
         self.work_sight();
         self.rides.smoke(dt, &mut self.particles, &self.art);
+        self.rides.spray(dt, &self.world, &mut self.particles, &self.art);
         self.update_target();
         self.wires.update(&self.world, self.state.pos, self.inv.held().map(|s| s.item));
-        if self.wires.point(self.target.map(|t| (t.block, t.id))) {
+        if self.wires.point(self.electric()) {
             self.conn.send(ClientMsg::Watch(self.wires.watched()));
         }
         self.break_cooldown = (self.break_cooldown - dt).max(0.0);
@@ -910,6 +911,16 @@ impl Game {
                 false => vec![(gui::TEXT, "On your way up".into())],
             },
             Some(RideReport::Lift { .. }) => self.rides.say_lift(id, &keys).unwrap_or_default(),
+            Some(RideReport::Skiff { .. }) => {
+                let steer = [Action::Forward, Action::Left, Action::Back, Action::Right].map(|a| self.settings.binding(a).label()).join(" ");
+                let [up, down, _, out] = keys;
+                let helm = self.state.ride.is_some_and(|s| s.place == 0);
+                let mut lines = self.rides.say_skiff(id, endless, self.yaw, helm, &[steer, up, down, out]).unwrap_or_default();
+                if !new {
+                    lines.pop();
+                }
+                lines
+            }
             _ => self.rides.say(id, endless, &keys).into_iter().flatten().take(1 + new as usize).collect(),
         }
     }
@@ -930,6 +941,17 @@ impl Game {
         }
         self.leaving = None;
         self.conn.send(ClientMsg::GetOut);
+    }
+
+    /// What to read the power of: the block pointed at, or the dock that a
+    /// skiff pointed at stands on, which it hides.
+    fn electric(&self) -> Option<(IVec3, BlockId)> {
+        let dock = || {
+            let id = self.craft.filter(|id| self.rides.kind(*id) == Some(RideKind::Skiff))?;
+            let p = oc_core::skiff::docks(&self.world, self.rides.pose(id)?.pos).next()?;
+            Some((p, self.world.block(p)?))
+        };
+        self.target.map(|t| (t.block, t.id)).or_else(dock)
     }
 
     /// Says why the fire won't light.
@@ -1237,6 +1259,13 @@ impl Game {
                         && self.state.mode == GameMode::Survival
                     {
                         self.toast("That was the last of the fuel");
+                    }
+                    if let (Some(RideReport::Skiff { has: had, .. }), RideReport::Skiff { has, down: false, .. }) = (had, now)
+                        && had > 0.0
+                        && has <= 0.0
+                        && self.state.mode == GameMode::Survival
+                    {
+                        self.toast("The battery is flat");
                     }
                 }
                 ServerMsg::Bang { pos, along, electric } => self.particles.bang(pos, along, electric, &self.art),
@@ -2101,9 +2130,13 @@ impl Game {
                         let way = if self.craft.is_some_and(|id| self.rides.sends_up(id)) { "up" } else { "down" };
                         vec![format!("{use_}: send it {way}"), format!("{sneak} + {use_}: cargo")]
                     }
+                    RideKind::Skiff => vec![format!("{use_}: get on")],
                     _ => vec![format!("{use_}: get into the {}", kind.def().name), format!("{sneak} + {use_}: cargo")],
                 };
-                lines.push(format!("{}: take it apart", key(Action::Attack)));
+                lines.push(match kind {
+                    RideKind::Skiff => format!("{}: take it apart, and lose its charge", key(Action::Attack)),
+                    _ => format!("{}: take it apart", key(Action::Attack)),
+                });
                 for (i, text) in lines.iter().enumerate() {
                     let tw = UiBatch::text_width(text, s);
                     ui.label(((w - tw) / 2.0).round(), h / 2.0 + (14.0 + 11.0 * i as f32) * s, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
@@ -2113,9 +2146,10 @@ impl Game {
             // And how anything electric in view is doing.
             if self.screen.is_none()
                 && self.rig.mode != CameraMode::Front
-                && let Some(lines) = self.target.and_then(|t| self.wires.say(t.id))
+                && let Some(lines) = self.electric().and_then(|(_, id)| self.wires.say(id))
             {
-                crate::wires::panel(ui, &lines, self.wires.level(), s, w, h);
+                let below = if self.craft.is_some() { 2 } else { 0 };
+                crate::wires::panel(ui, &lines, self.wires.level(), below, s, w, h);
             }
 
             // Hotbar.
@@ -2848,6 +2882,42 @@ mod tests {
         h.run_until("getting in", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id }); false });
         let lines = |g: &Game| g.ride_lines(id, false).into_iter().map(|l| l.1).collect::<Vec<_>>();
         h.run_until("how full it is", 3.0, |g| lines(g).contains(&"Has 200 of 200 Wh".to_string()));
+    }
+
+    #[test]
+    fn a_skiff_is_flown_off_its_dock_and_tells_the_way_back() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Creative);
+        let [bat, wire, dock] = [IVec3::new(-2, 0, -3), IVec3::new(-1, 0, -3), IVec3::new(0, 0, -3)].map(|d| p + d);
+        for (q, name) in [(bat, "big_battery"), (wire, "wire_07"), (dock, "skiff_dock")] {
+            h.game.run_command(&format!("setblock {} {} {} {name}", q.x, q.y, q.z));
+        }
+        let at = dock.as_dvec3() + DVec3::new(0.5, 0.25, 0.5);
+        h.run_until("the dock", 5.0, |g| g.world.block(dock) == Some(oc_core::blocks::SKIFF_DOCK));
+        h.game.run_command("summon hover_skiff");
+        h.run_until("the skiff", 5.0, |g| g.rides.nearest(at).is_some());
+        let id = h.game.rides.nearest(at).unwrap();
+        // Looked at, it tells of the dock under it, which can't be seen.
+        let to = at + DVec3::Y * 0.3 - h.game.state.eye();
+        (h.game.yaw, h.game.pitch) = ((-to.x).atan2(-to.z) as f32, (to.y / to.with_y(0.0).length()).atan() as f32);
+        h.run_until("how full it is", 5.0, |g| g.craft == Some(id) && g.electric().and_then(|(_, b)| g.wires.say(b)).is_some_and(|l| l[0].1 == "Hover Skiff: full"));
+        h.click(1);
+        h.run_until("getting on", 5.0, |g| g.state.ride.is_some());
+        h.game.run_command("gamemode survival");
+        let says = |g: &Game| g.ride_lines(id, false).into_iter().map(|l| l.1).collect::<Vec<_>>().join("|");
+        h.run_until("what it has", 5.0, |g| says(g) == "1000 of 1000 Wh, for 2000 blocks: full");
+        // Up and away from it, looking back at where it was.
+        (h.game.yaw, h.game.pitch) = (0.0, 0.0);
+        h.input.key(KeyCode::Space, true, false);
+        h.run_for(3.0);
+        h.input.key(KeyCode::Space, false, false);
+        assert!(h.game.state.pos.y > at.y + 8.0 && !h.game.rides.landed(), "at {}", h.game.state.pos);
+        h.input.key(KeyCode::KeyW, true, false);
+        h.run_until("some way off", 10.0, |g| g.state.pos.z < at.z - 40.0);
+        let now = says(&h.game);
+        assert!(now.contains(" Wh, for 19") && now.contains("|Its dock is ") && now.contains(" blocks behind you"), "{now}");
+        // Getting off up here takes asking twice.
+        h.game.get_out();
+        assert!(h.game.state.ride.is_some() && h.game.leaving.is_some());
     }
 
     #[test]

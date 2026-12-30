@@ -106,6 +106,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("pump", "", "Takes in the water that touches it and sends it down its pipes, uphill if need be."),
     ("pipe", "", "Leads water from a pump. It pours out wherever a pipe ends."),
     ("electric_furnace", "", "Smelts as well as a blown fire, steel too, with no fuel at all. It draws 150 W."),
+    ("skiff_dock", "", "Run a wire to it, and set a hover skiff down on it to charge."),
     ("tool_charger", "", "Use a drill or a saw on it to put it in, and use it again to take it out."),
     ("lift_winch", "", "Hang a platform under it and put cable in. Needs a clear shaft 3 by 3, and up to 1 kW."),
     ("lift_landing", "", "Set it in the ground right below the winch. The lift stops on it, and comes when it's used."),
@@ -147,6 +148,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("parachute", "", "Jump in the air to open it, from any height. It lands you gently, and rising air lifts it."),
     ("balloon", "", "Set it down in the open and climb in. It goes up on a coal fire, and drifts with the wind."),
     ("cannon", "", "Fires you, or a bag of cargo, right up to the islands. Load it with powder, and mind the sight."),
+    ("hover_skiff", "", "Hovers over land and water, and flies between islands. Seats two. Charge it on a dock."),
     ("electric_cannon", "", "A cannon that needs no powder, only a wire up to it. It charges in 20 seconds."),
     ("cargo_bag", "", "Load it into a cannon. It holds 27 stacks, and comes down by a parachute of its own."),
     ("lift_platform", "", "Use it on a winch to hang it there. It carries whatever stands on it, up and down."),
@@ -227,6 +229,7 @@ pub fn electric(item: ItemId) -> Option<String> {
         Role::Device if r.capacity > 0.0 => format!("Draws {watts} while {}, and holds {}", r.draws_when, power::watt_hours(r.capacity)),
         Role::Device => format!("Draws {watts} while {}", r.draws_when),
         Role::Battery => format!("Holds {}, {} in or out", power::watt_hours(r.capacity), power::watts(r.most)),
+        Role::Vehicle => format!("Holds {}, for {:.0} blocks on the level", power::watt_hours(r.capacity), crate::skiff::range(r.capacity)),
         Role::Tool => format!("Holds {}", power::watt_hours(r.capacity)),
     })
 }

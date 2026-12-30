@@ -29,7 +29,7 @@ pub(crate) struct Ride {
     pub seats: Vec<Option<String>>,
     pub hold: Vec<Slot>,
     /// Seconds what's on the fire has left, or the watt-hours in an electric
-    /// cannon, and whether it's lit.
+    /// cannon or a skiff, and whether it's lit.
     pub fire: f64,
     pub lit: bool,
     /// Ticks a cannon's fuse has left, and for how long each of its cranks
@@ -40,6 +40,9 @@ pub(crate) struct Ride {
     /// that.
     pub wired: Option<f64>,
     pub fills: bool,
+    /// The watts a skiff draws, and whether there's ground right under it.
+    pub draws: f32,
+    pub over: bool,
     pub more: More,
     pub trip: Trip,
     sent: RidePose,
@@ -76,6 +79,8 @@ impl Ride {
             cranks: [(0, 0); 2],
             wired: None,
             fills: false,
+            draws: 0.0,
+            over: false,
             sent: RidePose { pos, yaw, pitch: cannon::pitch(&more) },
             more,
             trip: Trip::default(),
@@ -141,6 +146,11 @@ impl Ride {
         EntityKind::Ride { kind: self.kind, yaw: self.body.yaw, pitch: cannon::pitch(&self.more), lit, winch: lift.map(|l| l.winch.y) }
     }
 
+    /// Whether it's safe to step out of it.
+    fn landed(&self) -> bool {
+        self.body.on_ground || self.over
+    }
+
     fn report(&self) -> RideReport {
         if let Some(r) = self.lift_report() {
             return r;
@@ -152,6 +162,9 @@ impl Ride {
                     _ => Load::Powder(self.hold[POWDER].map_or(0, |s| s.count)),
                 };
                 RideReport::Cannon { aim: *aim, load, bag: self.hold[BAG].is_some() }
+            }
+            (RideKind::Skiff, _) => {
+                RideReport::Skiff { has: self.fire as f32, draws: self.draws, down: self.body.on_ground, over: self.over, dock: self.dock(), level: self.wired.map(|l| l as f32) }
             }
             (RideKind::Shot, More::Flight(f)) => RideReport::Shot { over: f.over() },
             _ => RideReport::Balloon { fuel: self.fuel() as f32, landed: self.body.on_ground },
@@ -289,7 +302,7 @@ impl Server {
         }
         let Some(id) = self.unseat(ci) else { return };
         let (from, vel, landed) = match self.rides.get(&id) {
-            Some(r) => (self.clients[ci].state.pos, r.body.vel, r.body.on_ground),
+            Some(r) => (self.clients[ci].state.pos, r.body.vel, r.landed()),
             None => (self.clients[ci].state.pos, DVec3::ZERO, false),
         };
         let look = self.clients[ci].yaw as f64;
@@ -299,7 +312,7 @@ impl Server {
                 // Straight ahead first, then to either side of that.
                 let turn = look + ((i + 1) / 2) as f64 * if i % 2 == 0 { 1.0 } else { -1.0 } * std::f64::consts::FRAC_PI_4;
                 let at = from + DVec3::new(-turn.sin(), 0.0, -turn.cos()) * *r;
-                [0.0, 1.0, -1.0].iter().map(|up| DVec3::new(at.x, from.y.floor() + up, at.z)).find(|p| room(*p) && !room(*p - DVec3::Y * 0.6))
+                [0.0, 1.0, -1.0, -2.0].iter().map(|up| DVec3::new(at.x, from.y.floor() + up, at.z)).find(|p| room(*p) && !room(*p - DVec3::Y * 0.6))
             })
         };
         let at = if landed { beside() } else { None };
@@ -314,7 +327,7 @@ impl Server {
 
     /// Whoever leaves the game while it's up in the air keeps their place.
     pub(crate) fn leave_ride(&mut self, ci: usize) {
-        let landed = self.clients[ci].state.ride.is_some_and(|s| self.rides.get(&s.ride).is_none_or(|r| r.body.on_ground));
+        let landed = self.clients[ci].state.ride.is_some_and(|s| self.rides.get(&s.ride).is_none_or(Ride::landed));
         if landed {
             self.get_out(ci);
         }
@@ -323,11 +336,12 @@ impl Server {
     pub(crate) fn tick_rides(&mut self) {
         let dt = 1.0 / TICK_RATE as f64;
         self.sim.power.plugs.clear();
+        self.sim.power.docked.clear();
         for id in self.rides.keys().copied().collect::<Vec<_>>() {
             // What stands on a lift goes where that goes.
             if self.aloft.contains_key(&id) {
                 if let Some(r) = self.rides.get_mut(&id) {
-                    (r.wired, r.fills) = (None, false);
+                    (r.wired, r.fills, r.draws) = (None, false, 0.0);
                 }
                 continue;
             }
@@ -343,6 +357,10 @@ impl Server {
                 }
                 RideKind::Bag => {
                     self.fly_bag(&mut r, dt);
+                    true
+                }
+                RideKind::Skiff => {
+                    self.fly_skiff(id, &mut r, dt);
                     true
                 }
                 RideKind::Shot => self.fly_shot(&mut r),
@@ -432,6 +450,16 @@ impl Server {
                 (Some(RideReport::Cannon { aim: old, load: Load::Charge { has: had, level: at }, bag: was }), RideReport::Cannon { aim, load: Load::Charge { has, level }, bag }) => {
                     let about = |a: f32, b: f32, by: f32| (a - b).abs() < by && (a == b || b < oc_core::cannon::holds());
                     old == aim && was == bag && about(had, has, 2.0) && at.is_some() == level.is_some() && (at.unwrap_or(0.0) - level.unwrap_or(0.0)).abs() < 0.01
+                }
+                (Some(RideReport::Skiff { has: had, draws: drew, down: was, over: near, dock: from, level: at }), RideReport::Skiff { has, draws, down, over, dock, level }) => {
+                    let full = has >= oc_core::skiff::holds();
+                    (was, near, from) == (down, over, dock)
+                        && (had - has).abs() < 1.0
+                        && (had == has || has > 0.0 && !full)
+                        && (drew - draws).abs() < 20.0
+                        && (drew == 0.0) == (draws == 0.0)
+                        && at.is_some() == level.is_some()
+                        && (at.unwrap_or(0.0) - level.unwrap_or(0.0)).abs() < 0.01
                 }
                 (old, _) => old == Some(now),
             };

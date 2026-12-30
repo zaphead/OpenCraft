@@ -1200,6 +1200,49 @@ fn tool_charger_top(x: u32, y: u32) -> Rgba {
     if (2..14).contains(&x) && (2..14).contains(&y) { pal(&[0x33373E, 0x3A3E45], rnd(x, y, 867)) } else { casing(x, y) }
 }
 
+/// A dock from above: a dark mat with a light in its raised middle.
+fn skiff_dock_at(x: u32, y: u32, light: u32) -> Rgba {
+    let (dx, dy) = (x.min(15 - x), y.min(15 - y));
+    match (dx.min(dy), dx, dy) {
+        (0 | 1, ..) => casing(x, y),
+        (_, 7, 7) => hex(light),
+        (_, 6.., 6..) => hex(0x2B2F36),
+        // A floatstone pad, with copper let into its corners.
+        (4.., 4, 4) => hex(0xBD7F60),
+        (4.., ..) => pal(&[0xA9B3C3, 0xB4BDCB, 0xBFC8D5], patches(x, y, 873)),
+        _ => pal(&[0x33373E, 0x3A3E45], rnd(x, y, 875)),
+    }
+}
+
+fn skiff_dock(x: u32, y: u32) -> Rgba {
+    skiff_dock_at(x, y, 0x4A4E55)
+}
+
+fn skiff_dock_busy(x: u32, y: u32) -> Rgba {
+    skiff_dock_at(x, y, 0xE0A045)
+}
+
+fn skiff_dock_full(x: u32, y: u32) -> Rgba {
+    skiff_dock_at(x, y, 0x86C06B)
+}
+
+/// Only its lowest rows show.
+fn skiff_dock_side(x: u32, y: u32) -> Rgba {
+    match y {
+        15 => hex(0x474B52),
+        13 => hex(0x7F858E),
+        _ => pal(&CASING, patches(x, y, 877) * 0.8),
+    }
+}
+
+/// The skiff from its side, with a glow under it.
+fn hover_skiff(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "", " kkkkk", "kwwwwwk", " kkbkk", "  kbk    kkkkkkk", "  kbk    kwwwwwk", "  kbk    kbkkkbk", "  kbk    kbrrrbk", "kkkbkkkkkkbrrrbk", "kwwwwwwwwwwwwwwk", "kvvvvvvvvvvvvvvk", "kffffgfffffgfffk", " kffffffgfffffk", "  kkkkkkkkkkkk", "   cccc  cccc",
+    ];
+    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x7A838E), (b'b', 0x99A2AD), (b'w', 0x8A5A3A), (b'v', 0x66402A), (b'r', 0xC47650), (b'f', 0xB4BDCB), (b'g', 0x8FB4E2), (b'c', 0xBFE3F0)], x, y)
+}
+
 /// The cannon, with copper wound round its barrel.
 fn electric_cannon(x: u32, y: u32) -> Rgba {
     let rows = [
@@ -1358,6 +1401,11 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("tool_charger_side", tool_charger_side),
     ("tool_charger_top", tool_charger_top),
     ("electric_cannon", electric_cannon),
+    ("skiff_dock", skiff_dock),
+    ("skiff_dock_busy", skiff_dock_busy),
+    ("skiff_dock_full", skiff_dock_full),
+    ("skiff_dock_side", skiff_dock_side),
+    ("hover_skiff", hover_skiff),
     ("charge", charge),
     ("mill_cloth", mill_cloth),
 ];

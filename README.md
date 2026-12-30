@@ -70,6 +70,7 @@ Useful flags (`--help` for all):
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
 | At a cannon | A/D turn it, W/S tilt it, 1–9 or the wheel set the charge, Space fires it and stops it again, E loads it, R gets out |
 | On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
+| On a skiff | WASD flies it, Space goes up, sneak goes down and lands, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
 | V | toggle spectator (noclip flight) |
@@ -106,7 +107,7 @@ amberwood|mesa|frostpeaks|toadstool|crystal|cloud>` for the nearest of a kind,
 world,
 `weather <clear|rain|storm>` and
 `summon <cow|sheep|pig|chicken|fox|goat|snail|balloon|cannon|
-electric_cannon>`. At a cannon, `aim <turn> <tilt> <charge>` sets it, in
+electric_cannon|hover_skiff>`. At a cannon, `aim <turn> <tilt> <charge>` sets it, in
 degrees and a charge of 1 to 9.
 
 The grammar is one tree in `oc-protocol/src/commands.rs`: the server parses
@@ -308,6 +309,18 @@ What is in the game today:
   blocks a second, 1,000 blocks in 34 seconds; at half power that takes a
   minute. With no power it hangs where it is, and never drops. If something is
   in its shaft it won't leave, and marks it in red.
+- **The hover skiff** (hardwood, floatstone, steel, a generator and two small
+  batteries) carries two. It keeps a little over a block above land and water,
+  follows the ground, and flies level off an edge, at up to 16 blocks a
+  second. Up among the islands it can climb, 5 blocks a second. Below y 512 it
+  only hovers, so it's no way back up from the stony world, but a lift can
+  carry it. It draws 100 W to stay up, 400 W at full speed and 100 W more
+  while it climbs. The 1 kWh it holds is good for 2,000 blocks on the level:
+  to a neighbouring island and back, but not much further. It tells how far it
+  still gets, where its dock is, and when to turn back. Flat, it sinks gently,
+  so nobody falls. A **skiff dock** (iron, copper and wire) with a wire to it
+  fills a skiff that is set down on it, at 200 W, in a little over 4 minutes.
+  A new one is empty, and taking one apart loses its charge.
 - **Fire**: what you light burns down. A torch lasts 10 minutes, a pumpkin
   lantern 20 and a lantern 40, but only while somebody is within 64 blocks. It
   dims for its last tenth and then goes out where it is. Flint and steel (flint
@@ -453,7 +466,7 @@ crates/
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
                furnaces, water (water.rs), loose ground (rubble.rs),
-               electricity (power.rs), cannons (cannon.rs), lifts (lift.rs)
+               electricity (power.rs), cannons (cannon.rs), lifts (lift.rs), skiffs (skiff.rs)
   oc-net       joining over the network: encryption, keys, invites, pacing
   oc-update    finds, checks and installs new versions; makes release files
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,

@@ -1,7 +1,7 @@
 //! Hung wires, and what you're told of whatever electric thing you point at.
 
 use glam::{DVec3, IVec3, Vec3};
-use oc_core::blocks::{GENERATOR, INSULATOR, WATER_WHEEL, WINDMILL};
+use oc_core::blocks::{GENERATOR, INSULATOR, WATER_WHEEL, WINDMILL, SKIFF_DOCK};
 use oc_core::power::{GridReading, Idle, PartReading, Reading, watt_hours, watts};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{BlockId, ItemId, wire};
@@ -120,7 +120,7 @@ impl Wires {
     pub fn say(&self, block: BlockId) -> Option<Vec<(Color, String)>> {
         let r = self.reading.as_ref()?;
         let name = ItemId::for_block(block.family()).map_or("", |i| i.def().display);
-        let mut lines = vec![(gui::TEXT, part_words(name, r.part, block == GENERATOR))];
+        let mut lines = vec![(gui::TEXT, part_words(name, r.part, block.family()))];
         match (&r.grid, turns(block)) {
             (_, true) => {}
             (None, _) => lines.push((gui::MUTED, "Not wired to anything".into())),
@@ -139,7 +139,8 @@ fn turns(b: BlockId) -> bool {
     matches!(b, WATER_WHEEL | WINDMILL)
 }
 
-fn part_words(name: &str, part: PartReading, turned: bool) -> String {
+fn part_words(name: &str, part: PartReading, block: BlockId) -> String {
+    let turned = block == GENERATOR;
     match part {
         PartReading::Wire => name.into(),
         PartReading::Idle(why) => format!(
@@ -159,6 +160,7 @@ fn part_words(name: &str, part: PartReading, turned: bool) -> String {
         PartReading::Source { makes, most } => format!("{name}: {} of {}", watts(makes), watts(most)),
         PartReading::Fuel { makes, left } if makes < 0.5 => format!("{name}: {} left, not needed now", watt_hours(left)),
         PartReading::Fuel { makes, left } => format!("{name}: {}, {} left", watts(makes), watt_hours(left)),
+        PartReading::Charger { tool: None, .. } if block == SKIFF_DOCK => format!("{name}: set a hover skiff down on it"),
         PartReading::Charger { tool: None, .. } => format!("{name}: use a drill or a saw on it"),
         PartReading::Charger { draws, tool: Some((i, share)) } => {
             let tool = i.def().display;
@@ -210,10 +212,11 @@ fn grid_words(g: &GridReading) -> Vec<(Color, String)> {
 }
 
 /// The readout, under the crosshair.
-pub fn panel(ui: &mut UiBatch, lines: &[(Color, String)], level: Option<f32>, s: f32, w: f32, h: f32) {
+/// `below` that many lines on what's in view.
+pub fn panel(ui: &mut UiBatch, lines: &[(Color, String)], level: Option<f32>, below: usize, s: f32, w: f32, h: f32) {
     let wide = lines.iter().map(|l| UiBatch::text_width(&l.1, s)).fold(0.0, f32::max) + 12.0 * s;
     let high = (lines.len() as f32 * 11.0 + 6.0 + if level.is_some() { 5.0 } else { 0.0 }) * s;
-    let (x, y) = (((w - wide) / 2.0).round(), (h / 2.0 + 18.0 * s).round());
+    let (x, y) = (((w - wide) / 2.0).round(), (h / 2.0 + (18.0 + 11.0 * below as f32) * s).round());
     ui.rect(x, y, wide, high, [0, 0, 0, 120]);
     for (i, (c, text)) in lines.iter().enumerate() {
         let tw = UiBatch::text_width(text, s);

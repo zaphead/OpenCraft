@@ -41,6 +41,8 @@ pub(crate) enum More {
     Cannon(Aim),
     Flight(Flight),
     Lift(Lift),
+    /// A skiff that has been on a dock, and which that was.
+    Skiff { dock: IVec3 },
 }
 
 /// Something on its way out of a cannon.

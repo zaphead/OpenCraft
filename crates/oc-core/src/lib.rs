@@ -23,6 +23,7 @@ pub mod raycast;
 pub mod ride;
 pub mod rubble;
 pub mod recipe;
+pub mod skiff;
 pub mod storage;
 pub mod view;
 pub mod water;

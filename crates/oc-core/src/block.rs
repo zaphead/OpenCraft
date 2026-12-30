@@ -534,7 +534,7 @@ const GAUGES: [&str; 5] = ["battery_0", "battery_1", "battery_2", "battery_3", "
 
 /// Electric parts have too many forms to list one by one. Each is a run of
 /// ids after those of the heaps: its name, how many, and which is which.
-const RUNS: [(&str, usize); 12] = [
+const RUNS: [(&str, usize); 13] = [
     // By the faces it's on.
     ("wire", 63),
     // By face, and then by brightness, whether they're on, and hours.
@@ -554,8 +554,11 @@ const RUNS: [(&str, usize); 12] = [
     // By side, and what's in it: nothing, a drill, a full one, or a saw, or a
     // full one of those.
     ("tool_charger", 4 * 5),
+    // With nothing on it, and at work, and done.
+    ("skiff_dock", 3),
 ];
 const BIG_GAUGES: [&str; 5] = ["big_battery_0", "big_battery_1", "big_battery_2", "big_battery_3", "big_battery_4"];
+const DOCKS: [&str; 3] = ["skiff_dock", "skiff_dock_busy", "skiff_dock_full"];
 const CHARGERS: [&str; 3] = ["tool_charger", "tool_charger_busy", "tool_charger_full"];
 
 const fn run_form(run: usize, v: u8) -> BlockDef {
@@ -582,6 +585,10 @@ const fn run_form(run: usize, v: u8) -> BlockDef {
             let front = CHARGERS[if v < 4 { 0 } else { 2 - v as usize / 4 % 2 }];
             let textures = faces("tool_charger_top", "electric_furnace_side", "tool_charger_side").front(v % 4, front);
             BlockDef { textures, ..shaped("tool_charger_side", &CHARGER_BOXES[v as usize % 4 / 2]) }.mined(2.0, PICK, false)
+        }
+        12 => {
+            let b = BlockDef { textures: faces(DOCKS[v as usize], "skiff_dock_side", "skiff_dock_side"), ..shaped("skiff_dock_side", &DOCK_BOXES) };
+            b.mined(2.0, PICK, false).glows([[0; 3], [9, 6, 3], [4, 9, 4]][v as usize])
         }
         _ => {
             let b = cube(faces("electric_furnace_top", "electric_furnace_top", "electric_furnace_side").front(v % 4, if v < 4 { "electric_furnace" } else { "electric_furnace_lit" }));
@@ -666,6 +673,7 @@ mod runs {
     pub const BIG_BATTERY: BlockId = run_id(9);
     pub const EMBERSTONE_GENERATOR: BlockId = run_id(10);
     pub const TOOL_CHARGER: BlockId = run_id(11);
+    pub const SKIFF_DOCK: BlockId = run_id(12);
 }
 
 /// Defines the table and a constant per block, numbered in order.
@@ -1222,6 +1230,8 @@ static CHARGER_BOXES: [[SubBox; 3]; 2] = [
     [([0, 0, 0], [16, 9, 16]), ([5, 9, 2], [11, 12, 4]), ([5, 9, 12], [11, 12, 14])],
     [([0, 0, 0], [16, 9, 16]), ([2, 9, 5], [4, 12, 11]), ([12, 9, 5], [14, 12, 11])],
 ];
+/// A plate to set a skiff down on.
+static DOCK_BOXES: [SubBox; 2] = [([0, 0, 0], [16, 3, 16]), ([4, 3, 4], [12, 4, 12])];
 static WHEEL_BOXES: [SubBox; 8] = [
     ([5, 5, 5], [11, 11, 11]),
     ([7, 0, 0], [9, 16, 3]),
@@ -1413,6 +1423,11 @@ impl BlockId {
             (_, 1 | 2) => Some(ToolKind::Drill),
             _ => Some(ToolKind::Saw),
         }
+    }
+
+    /// A dock with nothing on it, or with a skiff, and whether that's full.
+    pub fn with_skiff(self, full: Option<bool>) -> BlockId {
+        self.with_variant(full.map_or(0, |f| 1 + f as u8))
     }
 
     // --- lights that burn down -----------------------------------------------

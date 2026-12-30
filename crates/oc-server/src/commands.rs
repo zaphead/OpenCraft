@@ -385,6 +385,10 @@ impl Server {
                             ride.fire = oc_core::cannon::holds() as f64;
                             ""
                         }
+                        RideKind::Skiff => {
+                            ride.fire = oc_core::skiff::holds() as f64;
+                            ""
+                        }
                         RideKind::Cannon => "powder",
                         _ => "coal",
                     };

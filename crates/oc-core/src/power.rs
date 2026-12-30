@@ -27,6 +27,9 @@ pub enum Role {
     Battery,
     /// Works on a charge of its own, which it's given at home.
     Tool,
+    /// The same, but it carries people. Its watts are what it draws going
+    /// straight on at its best.
+    Vehicle,
 }
 
 /// What there is to know of something electric.
@@ -69,6 +72,10 @@ const fn tool(name: &'static str, capacity: f32) -> Rating {
     Rating { role: Role::Tool, ..battery(name, capacity, 0.0) }
 }
 
+const fn vehicle(name: &'static str, watts: f32, capacity: f32) -> Rating {
+    Rating { role: Role::Vehicle, watts, ..battery(name, capacity, 0.0) }
+}
+
 const fn battery(name: &'static str, capacity: f32, most: f32) -> Rating {
     Rating { name, role: Role::Battery, watts: 0.0, runs_on: "", level_changes: "", draws_when: "", capacity, most }
 }
@@ -84,13 +91,26 @@ pub const RATINGS: &[Rating] = &[
     device("pump", 50.0, "flow", "it has water to move"),
     device("tool_charger", 50.0, "how fast it charges", "it charges a tool"),
     device("electric_furnace", 150.0, "how fast it smelts", "it smelts"),
+    device("skiff_dock", 200.0, "how fast it charges", "it charges a skiff"),
     filling(device("electric_cannon", 500.0, "how fast it charges", "it charges"), 200.0),
     device("lift_winch", 1000.0, "top speed", "it moves"),
     battery("small_battery", 600.0, 200.0),
     battery("big_battery", 6000.0, 1000.0),
     tool("drill", 100.0),
     tool("saw", 100.0),
+    vehicle("hover_skiff", SKIFF_HOVERS + SKIFF_GOES, 1000.0),
 ];
+
+/// What a skiff draws to stay up, for going at its best besides, and for
+/// climbing on top of that.
+const SKIFF_HOVERS: f32 = 100.0;
+const SKIFF_GOES: f32 = 300.0;
+const SKIFF_CLIMBS: f32 = 100.0;
+
+/// The watts it draws at a share of its best speed.
+pub fn skiff_draws(speed: f32, climbs: bool) -> f32 {
+    SKIFF_HOVERS + SKIFF_GOES * speed.clamp(0.0, 1.0) + if climbs { SKIFF_CLIMBS } else { 0.0 }
+}
 
 /// "50 W", or "1.6 kW".
 pub fn watts(w: f32) -> String {
@@ -297,6 +317,7 @@ mod tests {
                 Role::Device => assert!(r.watts > 0.0 && !r.level_changes.is_empty() && !r.draws_when.is_empty()),
                 Role::Fuel => assert!(r.watts > 0.0 && r.capacity > 0.0 && ItemId::by_name(r.runs_on).is_some()),
                 Role::Battery => assert!(r.capacity > 0.0 && r.most > 0.0),
+                Role::Vehicle => assert!(r.watts > 0.0 && r.capacity > 0.0 && crate::RideKind::of(item).is_some()),
                 Role::Tool => assert!(r.capacity > 0.0 && item.tool().is_some_and(|t| t.kind.is_charged())),
             }
         }

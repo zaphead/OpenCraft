@@ -78,9 +78,10 @@ stay: it takes a lot of building and a kilowatt, and carries everything.
 | Wiring | Laid on faces by hand, or hung between insulators. What looks joined is joined. |
 | Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. Electric lamps never burn out, but need power. Crops need the sun or a good light. |
 | Enemies | None. |
-| Getting about | Rope bridges. A parachute to go down, and rising air to lift it. A balloon to go up, then a cannon, then a lift. Nothing that flies wherever you like. |
+| Getting about | Rope bridges. A parachute to go down, and rising air to lift it. A balloon to go up, then a cannon, then a lift. A hover skiff between neighbouring islands. Nothing that flies wherever you like: a skiff goes as far as its charge, and can't climb from the stony world. |
 | Aiming a cannon | By sight and by numbers. A shot has one path, worked out the same way by the sight and by the server, so the sight never lies about the way, only about trees and buildings it has not been told of. A beacon tells it of those. |
 | The lift | Fast if you have the power: 35 blocks a second, and slower by as much as the grid falls short. It gathers and loses speed gently. It never drops or leaves anybody, and it doesn't set off unless its whole shaft is clear. |
+| The hover skiff | Small, for two, and only as good as the power at home. A charge gets it to the next great island and back, not further. It hovers by itself and never drops anybody: flat, it sinks gently. It can go into a pack, but its charge can't. |
 | Falling to the stony world | Kills. A parachute lands you alive. A bag with your things always waits where you died, and the compass shows it. |
 | Vehicles | One system for all of them (`oc-core/src/ride.rs`): the server moves them, whoever sits in one goes along, and a seat is kept for whoever leaves the game in mid-air. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. Later, an electric furnace does it alone. |
@@ -99,4 +100,4 @@ stay: it takes a lot of building and a kilowatt, and carries everything.
 
 ## Later
 
-A hover skiff, and one day outer space.
+One day outer space.

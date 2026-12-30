@@ -17,7 +17,7 @@ use crate::{Server, ServerConfig};
 pub(crate) struct Game {
     pub(crate) s: Server,
     pub(crate) c: ClientEndpoint,
-    seq: u32,
+    pub(crate) seq: u32,
     _dir: Option<tempfile::TempDir>,
 }
 

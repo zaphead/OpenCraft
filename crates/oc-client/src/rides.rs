@@ -4,11 +4,13 @@
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_4;
 
-use glam::{Affine3A, DVec3, Quat, Vec3};
+use glam::{Affine3A, DQuat, DVec3, Quat, Vec3};
 use oc_core::cannon::PIVOT;
 use oc_core::ride::BALLOON_CLIMB;
 use oc_core::lift;
-use oc_core::world::VoxelWorld;
+use oc_core::power::{self, watts};
+use oc_core::skiff;
+use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{RideKind, Seat, blocks};
 use oc_protocol::{EntityId, LiftHeld, RidePose, RideReport};
 use rustc_hash::FxHashMap;
@@ -34,6 +36,8 @@ const LEAP: f64 = 12.0;
 const SMOKES: f64 = 25.0;
 /// How far off they cast shadows.
 const SHADOWS: f64 = 90.0;
+/// This near to where a skiff can't climb, whoever flies it is warned.
+const LOW: f64 = 60.0;
 
 struct Ride {
     kind: RideKind,
@@ -43,6 +47,8 @@ struct Ride {
     now: RidePose,
     /// Blocks a second, upwards, as shown.
     climb: f64,
+    /// How fast it goes along, as shown: a skiff leans with it.
+    along: Vec3,
     /// How far open its parachute is, for a bag.
     chute: f32,
     /// How high up its winch is, for a lift.
@@ -92,7 +98,7 @@ impl Ride {
             }
             // It has no fuse.
             RideKind::ElectricCannon => None,
-            RideKind::Shot | RideKind::Bag | RideKind::Lift => None,
+            RideKind::Shot | RideKind::Bag | RideKind::Lift | RideKind::Skiff => None,
         }
     }
 }
@@ -137,7 +143,7 @@ impl Ride {
 impl Rides {
     /// Also tells of one that has changed: its fire lit, or gone out.
     pub fn spawn(&mut self, id: EntityId, kind: RideKind, pose: RidePose, lit: bool, winch: Option<i32>) {
-        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, chute: 0.0, winch });
+        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, along: Vec3::ZERO, chute: 0.0, winch });
         (r.kind, r.lit, r.winch) = (kind, lit, winch);
     }
 
@@ -168,9 +174,11 @@ impl Rides {
     pub fn update(&mut self, dt: f32) {
         self.clock.run(dt as f64);
         for r in self.all.values_mut() {
-            let before = r.now.pos.y;
+            let before = r.now.pos;
             r.now = r.at(self.clock.now);
-            let climb = (r.now.pos.y - before) / (dt as f64).max(1e-4);
+            let gone = (r.now.pos - before) / (dt as f64).max(1e-4);
+            let climb = gone.y;
+            r.along += (gone.with_y(0.0).clamp_length_max(20.0).as_vec3() - r.along) * (1.0 - (-dt * 4.0).exp());
             r.climb += (climb.clamp(-60.0, 60.0) - r.climb) * (1.0 - (-dt as f64 * 6.0).exp());
             r.chute += ((r.lit as u8 as f32) - r.chute) * (1.0 - (-dt * if r.lit { 2.5 } else { 6.0 }).exp());
         }
@@ -194,6 +202,24 @@ impl Rides {
         }
     }
 
+    /// Skiffs throw up spray behind them, low over water.
+    pub fn spray(&self, dt: f32, world: &VoxelWorld, particles: &mut Particles, art: &ItemArt) {
+        for r in self.all.values().filter(|r| r.kind == RideKind::Skiff && r.lit) {
+            let speed = r.along.length();
+            if speed < 3.0 {
+                continue;
+            }
+            // Off the end of each of its floats.
+            for side in [-0.64, 0.64] {
+                let under = r.now.pos + DQuat::from_rotation_y(r.now.yaw as f64) * DVec3::new(side, 0.0, 1.2);
+                let water = (0..3).find_map(|k| Some(world.water_top((under - DVec3::Y * k as f64).floor().as_ivec3())).filter(|t| t.is_finite() && *t <= r.now.pos.y + 0.1));
+                if let Some(top) = water {
+                    particles.splash(under.with_y(top), 2.5, dt, speed / 8.0, art);
+                }
+            }
+        }
+    }
+
     /// Where one is, as shown.
     pub fn pose(&self, id: EntityId) -> Option<RidePose> {
         self.all.get(&id).map(|r| r.now)
@@ -201,7 +227,7 @@ impl Rides {
 
     /// Whether the one you're in stands on something.
     pub fn landed(&self) -> bool {
-        matches!(self.report, Some(RideReport::Balloon { landed: true, .. } | RideReport::Cannon { .. }))
+        matches!(self.report, Some(RideReport::Balloon { landed: true, .. } | RideReport::Cannon { .. } | RideReport::Skiff { over: true, .. }))
     }
 
     /// Whether it's a balloon with nothing left to burn.
@@ -287,6 +313,65 @@ impl Rides {
         Some(lines)
     }
 
+    /// What to say to whoever is on a skiff that looks along `yaw`. `keys`
+    /// names the keys to steer, go up, go down and get out; without `helm`
+    /// they're only along for the ride.
+    pub fn say_skiff(&self, id: EntityId, endless: bool, yaw: f32, helm: bool, keys: &[String; 4]) -> Option<Vec<(Color, String)>> {
+        let at = self.all.get(&id)?.now.pos;
+        let Some(RideReport::Skiff { has, draws, down, over, dock, level }) = self.report else { return None };
+        let mut lines = Vec::new();
+        let flat = !endless && has <= 0.0;
+        let most = skiff::holds();
+        let goes_in = power::rating("skiff_dock").map_or(0.0, |r| r.watts) * level.unwrap_or(0.0);
+        if flat && !down {
+            lines.push((gui::WARN, "Flat: it sinks gently, and still steers a little".into()));
+        } else if !endless {
+            let blocks = (skiff::range(has) / 10.0).floor() * 10.0;
+            let has = if flat { "Flat".into() } else { format!("{:.0} of {most:.0} Wh, for {blocks:.0} blocks", has.floor()) };
+            let more = match level {
+                _ if !down && draws > 0.0 => format!(", draws {}", watts((draws / 10.0).round() * 10.0)),
+                Some(_) if self.full() => ": full".into(),
+                Some(_) if goes_in < 0.5 => ". There's no power on its dock".into(),
+                Some(_) => format!(", {} going in", watts(goes_in)),
+                None if flat => ": it charges on a skiff dock with a wire to it".into(),
+                None => String::new(),
+            };
+            lines.push((if flat { gui::WARN } else { gui::TEXT }, has + &more));
+        }
+        if let Some(to) = dock.map(|p| p.as_dvec3() + DVec3::new(0.5, 0.25, 0.5)).filter(|to| level.is_none() && to.distance(at) > 24.0) {
+            let way = to - at;
+            let far = (way.with_y(0.0).length() / 10.0).round() * 10.0;
+            let side = turn((-way.x).atan2(-way.z) as f32 - yaw);
+            let side = match side.abs() {
+                a if a < FRAC_PI_4 => "ahead",
+                a if a > 3.0 * FRAC_PI_4 => "behind you",
+                _ if side > 0.0 => "to the left",
+                _ => "to the right",
+            };
+            let needs = skiff::takes(at, to);
+            // From below there's no climbing back up to it.
+            let reach = has >= needs && (skiff::flies_at(at.y) || to.y < at.y + skiff::HOVER);
+            lines.push(match () {
+                _ if endless || reach && has > needs * 1.25 + 40.0 => (gui::MUTED, format!("Its dock is {far:.0} blocks {side}")),
+                _ if reach => (gui::WARN, format!("Turn back now to reach its dock, {far:.0} blocks {side}")),
+                _ => (gui::WARN, format!("Its dock is out of reach, {far:.0} blocks {side}")),
+            });
+        }
+        if !down && !flat && !skiff::flies_at(at.y) {
+            lines.push((gui::WARN, "Down here it hovers, but can't climb".into()));
+        } else if !over && !flat && !skiff::flies_at(at.y - LOW) {
+            lines.push((gui::WARN, "Any lower, and it can't climb again".into()));
+        }
+        let [steer, up, down, out] = keys;
+        lines.push((gui::MUTED, if helm { format!("{steer}: fly   {up}: up   {down}: down   {out}: get out") } else { format!("{out}: get out") }));
+        Some(lines)
+    }
+
+    /// Whether the skiff you're in can't take any more.
+    fn full(&self) -> bool {
+        matches!(self.report, Some(RideReport::Skiff { has, .. }) if has >= skiff::holds())
+    }
+
     /// Where fires burn is added to `flames`.
     pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3, time: f32, flames: &mut Vec<DVec3>) {
         let mut near: Vec<(f64, &Ride)> = self.all.values().map(|r| (r.now.pos.distance_squared(eye), r)).collect();
@@ -315,6 +400,10 @@ impl Rides {
                     let up = r.winch.map_or(0.0, |w| (w as f64 - r.now.pos.y) as f32);
                     push_line(out, frame, Vec3::Y * YOKE, Vec3::Y * up.max(YOKE), 0.07, art.extra("gunmetal") as u32, light);
                     &[(0.125, Vec3::new(1.5, 0.125, 1.5))]
+                }
+                RideKind::Skiff => {
+                    push_skiff(out, art, frame * lean(r.along, r.now.yaw), light, r.lit);
+                    &[(0.3, Vec3::new(0.78, 0.18, 1.25))]
                 }
                 RideKind::Shot => &[],
             };
@@ -478,6 +567,57 @@ fn push_bag(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
     part([0.0, 0.79, 0.0], [0.19, 0.03, 0.19], line);
 }
 
+/// How a skiff leans, about its middle, at some speed: its bow comes up a
+/// little, and it leans into a slide.
+fn lean(along: Vec3, yaw: f32) -> Affine3A {
+    let by = Quat::from_rotation_y(-yaw) * along * 0.0045;
+    let turn = Quat::from_rotation_x(-by.z) * Quat::from_rotation_z(-by.x);
+    let about = Vec3::Y * 0.3;
+    Affine3A::from_translation(about) * Affine3A::from_quat(turn) * Affine3A::from_translation(-about)
+}
+
+/// Its bow is towards -Z.
+fn push_skiff(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32, runs: bool) {
+    let face = |b| art.faces(b)[2] as u32;
+    let (wood, stone, copper) = (face(blocks::HARDWOOD_PLANKS), face(blocks::FLOATSTONE), face(blocks::WIRE));
+    let [steel, dark, glow] = ["gunmetal", "dark", "charge"].map(|n| art.extra(n) as u32);
+    let mut part = |center: [f32; 3], half: [f32; 3], layer: u32, light: u32| {
+        let corner = std::array::from_fn(|i| ((center[i] - half[i]) * 16.0 + 64.0).round() as u32 % 16);
+        push_part(out, frame, center.into(), half.into(), layer, corner, light);
+    };
+    // The deck, narrower at the bow, with a steel edge at both ends.
+    part([0.0, 0.3125, 0.1], [0.5, 0.0625, 1.0], wood, light);
+    part([0.0, 0.3125, -1.03], [0.38, 0.0625, 0.13], wood, light);
+    part([0.0, 0.3, -1.19], [0.3, 0.05, 0.03], steel, light);
+    // A float down each side, drawn in at its ends, and lit from below.
+    let lit = oc_core::pack_light(15, [15; 3]) as u32;
+    for side in [-1.0, 1.0] {
+        part([side * 0.64, 0.22, 0.05], [0.16, 0.16, 0.95], stone, light);
+        part([side * 0.62, 0.25, -1.03], [0.12, 0.11, 0.13], stone, light);
+        part([side * 0.62, 0.25, 1.1], [0.12, 0.11, 0.1], stone, light);
+        for z in [-0.6, 0.7] {
+            part([side * 0.64, 0.22, z], [0.175, 0.175, 0.05], steel, light);
+        }
+        let (layer, light) = if runs { (glow, lit) } else { (dark, light) };
+        part([side * 0.64, 0.04, 0.05], [0.09, 0.02, 0.8], layer, light);
+        // Something to hold on to, for whoever stands behind.
+        part([side * 0.68, 0.64, 0.4], [0.025, 0.27, 0.025], steel, light);
+        part([side * 0.68, 0.64, 1.0], [0.025, 0.27, 0.025], steel, light);
+        part([side * 0.68, 0.93, 0.7], [0.035, 0.03, 0.36], wood, light);
+    }
+    // The motor, with copper wound round it.
+    part([0.0, 0.52, 1.12], [0.26, 0.145, 0.14], steel, light);
+    part([0.0, 0.52, 1.12], [0.12, 0.16, 0.155], copper, light);
+    // The helm: a post, a bar, and a lamp that says it runs.
+    part([0.0, 0.8, -0.72], [0.045, 0.43, 0.045], steel, light);
+    part([0.0, 0.42, -0.72], [0.12, 0.045, 0.12], steel, light);
+    part([0.0, 1.22, -0.72], [0.2, 0.03, 0.03], steel, light);
+    for side in [-1.0, 1.0] {
+        part([side * 0.28, 1.22, -0.72], [0.09, 0.04, 0.04], wood, light);
+    }
+    part([0.0, 1.27, -0.72], [0.06, 0.02, 0.05], if runs { glow } else { dark }, if runs { lit } else { light });
+}
+
 /// Where a lift's four cords come together.
 const YOKE: f32 = 2.95;
 
@@ -596,11 +736,12 @@ mod tests {
     #[test]
     fn rides_are_drawn_inside_the_boxes_they_bump_with() {
         let art = ItemArt::default();
-        let mut drawn: Vec<(RideKind, ModelBatch)> = [RideKind::Balloon, RideKind::Cannon, RideKind::Bag, RideKind::ElectricCannon].map(|k| (k, ModelBatch::default())).into();
+        let mut drawn: Vec<(RideKind, ModelBatch)> = [RideKind::Balloon, RideKind::Cannon, RideKind::Bag, RideKind::ElectricCannon, RideKind::Skiff].map(|k| (k, ModelBatch::default())).into();
         push_balloon(&mut drawn[0].1, &art, Affine3A::IDENTITY, 0, false);
         push_cannon(&mut drawn[1].1, &art, Affine3A::IDENTITY, 0.0, None, 0);
         push_cannon(&mut drawn[3].1, &art, Affine3A::IDENTITY, 0.0, Some(false), 0);
         push_bag(&mut drawn[2].1, &art, Affine3A::IDENTITY, 0);
+        push_skiff(&mut drawn[4].1, &art, Affine3A::IDENTITY, 0, true);
         for (kind, out) in drawn {
             let (lo, hi) = kind.around(DVec3::ZERO);
             for b in &out.boxes {
@@ -616,6 +757,25 @@ mod tests {
                 assert!(min.cmpge(lo.as_vec3() - 0.06).all() && max.cmple(hi.as_vec3() + 0.06).all(), "{kind:?}: {min} to {max}");
             }
         }
+    }
+
+    #[test]
+    fn a_skiff_tells_how_far_it_gets_and_when_to_turn_back() {
+        let mut r = Rides::default();
+        r.spawn(3, RideKind::Skiff, pose(1000.0), true, None);
+        let dock = |x| Some(glam::IVec3::new(x, 990, 0));
+        let mut say = |y: f64, has: f32, dock, over, yaw| {
+            r.all.get_mut(&3).unwrap().now = pose(y);
+            r.report = Some(RideReport::Skiff { has, draws: 400.0, down: false, over, dock, level: None });
+            r.say_skiff(3, false, yaw, true, &["W", "A", "B", "C"].map(String::from)).unwrap().into_iter().map(|l| l.1).collect::<Vec<_>>().join("|")
+        };
+        assert!(say(1000.0, 640.5, dock(600), true, 0.0).starts_with("640 of 1000 Wh, for 1280 blocks, draws 400 W|Its dock is 600 blocks to the right|W: fly"));
+        assert!(say(1000.0, 320.0, dock(600), true, std::f32::consts::FRAC_PI_2).contains("Turn back now to reach its dock, 600 blocks behind you"));
+        assert!(say(1000.0, 200.0, dock(-600), true, std::f32::consts::FRAC_PI_2).contains("out of reach, 600 blocks ahead"));
+        assert!(say(400.0, 900.0, dock(100), false, 0.0).contains("out of reach"), "it can't climb from there");
+        assert!(say(400.0, 900.0, None, true, 0.0).contains("can't climb") && say(550.0, 900.0, None, false, 0.0).contains("Any lower"));
+        assert!(!say(550.0, 900.0, None, true, 0.0).contains("lower"), "over ground it can't sink");
+        assert!(say(1000.0, 0.0, None, false, 0.0).starts_with("Flat: it sinks"));
     }
 
     #[test]

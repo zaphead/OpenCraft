@@ -95,6 +95,9 @@ static RECIPES: &[RecipeDef] = &[
     shaped(&["SSG", "  B"], &[('S', "steel"), ('G', "generator"), ('B', "small_battery")], "drill", 1),
     shaped(&["SSG", "S B"], &[('S', "steel"), ('G', "generator"), ('B', "small_battery")], "saw", 1),
     shaped(&["CCC", "WKW", " B "], &[('C', "copper"), ('W', "wire"), ('K', "cannon"), ('B', "small_battery")], "electric_cannon", 1),
+    // The skiff.
+    shaped(&["G S", "BHB", "FFF"], &[('G', "generator"), ('S', "steel"), ('B', "small_battery"), ('H', "hardwood_planks"), ('F', "floatstone")], "hover_skiff", 1),
+    shaped(&["CWC", "III"], &[('C', "copper"), ('W', "wire"), ('I', "iron")], "skiff_dock", 1),
     // The lift.
     shaped(&["HFH", "SGS", "HCH"], &[('H', "hardwood_log"), ('F', "floatstone"), ('S', "steel"), ('G', "generator"), ('C', "copper")], "lift_winch", 1),
     shaped(&["S S", "HHH", "HHH"], &[('S', "steel"), ('H', "hardwood_planks")], "lift_platform", 1),
