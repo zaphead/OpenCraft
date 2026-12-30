@@ -81,10 +81,11 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     LockCannon,
+    Zoom,
 }
 
 impl Action {
-    pub const ALL: [Action; 28] = [
+    pub const ALL: [Action; 29] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -110,6 +111,7 @@ impl Action {
         Action::Fullscreen,
         Action::CycleCamera,
         Action::SwapShoulder,
+        Action::Zoom,
         Action::ZoomIn,
         Action::ZoomOut,
         Action::LockCannon,
@@ -142,6 +144,7 @@ impl Action {
             Action::Fullscreen => "Fullscreen",
             Action::CycleCamera => "Change camera",
             Action::SwapShoulder => "Swap shoulder",
+            Action::Zoom => "Look closer",
             Action::ZoomIn => "Zoom a cannon's map in",
             Action::ZoomOut => "Zoom a cannon's map out",
             Action::LockCannon => "Lock a cannon",
@@ -176,6 +179,7 @@ impl Action {
             Action::Fullscreen => F11,
             Action::CycleCamera => F5,
             Action::SwapShoulder => KeyX,
+            Action::Zoom => KeyC,
             Action::ZoomIn => Equal,
             Action::ZoomOut => Minus,
             Action::LockCannon => KeyL,

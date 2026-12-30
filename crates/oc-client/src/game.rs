@@ -45,7 +45,7 @@ use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
 use crate::others::Others;
 use crate::rides::Rides;
-use crate::gunner::{Gunner, Work};
+use crate::gunner::{Gunner, Work, closer};
 use crate::sight::Sight;
 use crate::creatures::Creatures;
 use crate::waters::Waters;
@@ -112,6 +112,8 @@ const INTEGRATE_BUDGET: (Duration, Duration) = (Duration::from_millis(6), Durati
 const MESSAGE_BUDGET: (Duration, Duration) = (Duration::from_millis(4), Duration::from_micros(1500));
 const MAX_PREDICTION_HISTORY: usize = 240;
 
+/// How much nearer things look with the zoom key held.
+const ZOOM: f64 = 4.0;
 /// Radians of turn per pixel of mouse motion at 100% sensitivity.
 const BASE_SENSITIVITY: f32 = 0.0025;
 /// How long you're reminded how to work what you've got into.
@@ -264,6 +266,8 @@ pub struct Game {
     old_columns: Vec<glam::IVec2>,
     old_looks: Vec<(IVec3, Arc<[u8]>)>,
     gunner: Option<Gunner>,
+    /// How far you have zoomed in, 0 to 1.
+    zoom: f64,
     /// Where your things lie.
     lost: Vec<DVec3>,
     /// The land beyond the loaded chunks.
@@ -382,6 +386,7 @@ impl Game {
             old_columns: Vec::new(),
             old_looks: Vec::new(),
             gunner: None,
+            zoom: 0.0,
             wires: Wires::default(),
             craft: None,
             aboard: None,
@@ -465,8 +470,14 @@ impl Game {
         }
     }
 
+    /// How many times nearer things look.
+    fn nearer(&self) -> f64 {
+        ZOOM.powf(self.zoom)
+    }
+
     pub fn look(&mut self, dx: f64, dy: f64) {
-        let s = BASE_SENSITIVITY * self.settings.mouse_sensitivity;
+        // Zoomed in, what you look at goes by no faster.
+        let s = BASE_SENSITIVITY * self.settings.mouse_sensitivity / self.nearer() as f32;
         let dy = if self.settings.invert_y { -dy } else { dy };
         if let Some(g) = &mut self.gunner {
             g.look(-dx * s as f64, -dy * s as f64);
@@ -730,6 +741,9 @@ impl Game {
 
         // Before the key that fires it is told of, or it would fire as it was.
         self.work_cannon(dt, input, controls);
+        // A cannon has a zoom of its own.
+        let zoom = controls && self.gunner.is_none() && input.action_held(&self.settings, Action::Zoom);
+        self.zoom += (zoom as u8 as f64 - self.zoom) * (1.0 - (-dt as f64 * 14.0).exp());
         self.simulate(dt as f64, input, controls);
         self.rides.update(dt);
         if let Some(g) = &self.gunner {
@@ -903,9 +917,9 @@ impl Game {
                 let aim = self.gun().map_or(aim, |g| g.1);
                 let on = if self.gunner.as_ref().is_some_and(|g| g.locked().is_some()) { "   On the beacon" } else { "" };
                 let mut lines = vec![(gui::ACCENT, crate::sight::settings(aim) + on)];
-                if locked {
-                    lines.push((gui::ACCENT, format!("Locked   {}: unlock", self.settings.binding(Action::LockCannon).label())));
-                }
+                // This stays, for it isn't only of use at first.
+                let lock = self.settings.binding(Action::LockCannon).label();
+                lines.push(if locked { (gui::ACCENT, format!("Locked   {lock}: unlock")) } else { (gui::TEXT, format!("{lock}: lock it like this")) });
                 if let (Some((.., path)), Some(sight)) = (self.gun(), &self.sight) {
                     lines.push(sight.say(path, if bag { "a bag" } else { "you" }));
                 }
@@ -937,8 +951,8 @@ impl Game {
                 if new {
                     let aims = [Action::Forward, Action::Left, Action::Back, Action::Right].map(|a| self.settings.binding(a).label()).join(" ");
                     let fuse = if lit { "stop" } else { "fire" };
-                    let [zoom, round, lock] = [Action::Use, Action::Sneak, Action::LockCannon].map(|a| self.settings.binding(a).label());
-                    lines.push((gui::MUTED, format!("Mouse: aim   Wheel or 0-9: power   {aims}: move the ring   {zoom}: zoom   {lock}: lock")));
+                    let [zoom, round] = [Action::Zoom, Action::Sneak].map(|a| self.settings.binding(a).label());
+                    lines.push((gui::MUTED, format!("Mouse: aim   Wheel or 0-9: power   {aims}: move the ring   {zoom}: zoom")));
                     lines.push((gui::MUTED, format!("{round}: look round   {jump}: {fuse}   {load}: load   {out}: get out")));
                 }
                 lines
@@ -1070,7 +1084,7 @@ impl Game {
                 // 1 to 9 are tenths, and 0 comes after those.
                 power: DIGITS.iter().chain(&[KeyCode::Digit0]).position(|k| input.pressed(*k)).map(|i| (i as u8 + 1) * 10),
                 look_round: held(Action::Sneak),
-                zoom: held(Action::Use),
+                zoom: held(Action::Use) || held(Action::Zoom),
                 settle: input.action_pressed(st, Action::Jump) || input.action_pressed(st, Action::LockCannon),
                 over: None,
             };
@@ -1144,7 +1158,7 @@ impl Game {
         let eye = pos + DVec3::Y * self.state.eye_height();
         let spectator = self.state.is_spectator();
         let fov = self.settings.fov.to_radians();
-        let fov = self.gunner.as_ref().map_or(fov, |g| g.fov(fov));
+        let fov = closer(self.gunner.as_ref().map_or(fov, |g| g.fov(fov)), self.nearer());
         let mut view = self.rig.update(dt as f64, eye, self.yaw, self.pitch, fov, &self.world, !spectator);
         // At a cannon you look over its barrel, if there's room.
         if self.rig.mode == CameraMode::FirstPerson
@@ -3226,6 +3240,26 @@ mod tests {
         let g = &h.game;
         assert!(g.state.ride.is_none() && g.state.on_ground && (last.y - (c.y as f64 + 1.25)).abs() < 1e-6, "{last} {:?}", g.state.ride);
         assert!((last - from).with_y(0.0).length() < 0.15 && g.corrections < 3, "{} corrections", g.corrections);
+    }
+
+    #[test]
+    fn the_zoom_key_brings_things_nearer_while_it_is_held() {
+        let mut h = Harness::new();
+        h.run_for(0.2);
+        let turned = |h: &mut Harness| {
+            let was = h.game.yaw;
+            h.game.look(-10.0, 0.0);
+            crate::rides::turn(h.game.yaw - was).abs()
+        };
+        let (wide, quick) = (h.game.place_camera().view.camera.fov_y, turned(&mut h));
+        h.input.key(KeyCode::KeyC, true, false);
+        h.run_for(0.8);
+        let (narrow, slow) = (h.game.place_camera().view.camera.fov_y, turned(&mut h));
+        let by = (wide * 0.5).tan() / (narrow * 0.5).tan();
+        assert!((by - ZOOM as f32).abs() < 0.05 && (quick / slow - ZOOM as f32).abs() < 0.05, "{by} times nearer, and {} times slower", quick / slow);
+        h.input.key(KeyCode::KeyC, false, false);
+        h.run_for(0.8);
+        assert!((h.game.place_camera().view.camera.fov_y - wide).abs() < 0.01);
     }
 
     #[test]

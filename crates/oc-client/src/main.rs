@@ -151,6 +151,9 @@ pub struct Args {
     /// Hold the walk-forward key once the world loads (for captures).
     #[arg(long, hide = true)]
     pub hold_forward: bool,
+    /// Hold the zoom key once the world loads (for captures).
+    #[arg(long, hide = true)]
+    pub zoom: bool,
     /// Tap jump whenever falling, to open a parachute (for captures).
     #[arg(long, hide = true)]
     pub parachute: bool,
@@ -345,6 +348,7 @@ fn play(args: &Args) -> Result<()> {
         open_screen: args.open_screen.clone(),
         hold_attack: args.hold_attack,
         hold_forward: args.hold_forward,
+        zoom: args.zoom,
         parachute: args.parachute,
         board: args.board,
         hold_look: args.board,

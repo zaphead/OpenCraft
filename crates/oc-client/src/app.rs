@@ -57,6 +57,7 @@ pub struct AppOptions {
     pub open_screen: Option<String>,
     pub hold_attack: bool,
     pub hold_forward: bool,
+    pub zoom: bool,
     pub parachute: bool,
     pub board: bool,
     pub hold_look: bool,
@@ -613,6 +614,11 @@ impl App {
             }
             if self.opts.hold_forward
                 && let crate::settings::Binding::Key(k) = self.settings.binding(crate::settings::Action::Forward)
+            {
+                self.input.key(k, true, true);
+            }
+            if self.opts.zoom
+                && let crate::settings::Binding::Key(k) = self.settings.binding(crate::settings::Action::Zoom)
             {
                 self.input.key(k, true, true);
             }

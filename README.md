@@ -65,10 +65,11 @@ Useful flags (`--help` for all):
 | Left Shift / Left Ctrl | sprint / sneak (fly down) |
 | Left / right / middle click | break (hold in survival) / place or use / pick block |
 | E | inventory and 2×2 crafting (creative: item palette) |
+| C | hold to look closer, anywhere |
 | G | field guide; over an item, its page |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
-| At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold right click to zoom in, hold sneak to look round without turning it, = and - zoom the map in and out, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
+| At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold C or right click to zoom in, hold sneak to look round without turning it, = and - zoom the map in and out, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
 | On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
 | On a skiff | WASD flies it, Space goes up, sneak goes down and lands, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |

@@ -40,6 +40,12 @@ const GIVES: f64 = 0.3;
 /// Seconds the ring has to rest on a beacon on the map to be drawn to it.
 const REST: f64 = 0.12;
 
+/// How wide a view is that shows things so many times nearer than one that's
+/// `fov` wide.
+pub fn closer(fov: f32, by: f64) -> f32 {
+    2.0 * ((fov * 0.5).tan() / by as f32).atan()
+}
+
 /// A beacon that can be shot at, and how.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lock {
@@ -166,7 +172,7 @@ impl Gunner {
 
     /// How wide the view is, for one that's `fov` wide on foot.
     pub fn fov(&self, fov: f32) -> f32 {
-        2.0 * ((fov * 0.5).tan() / self.nearer() as f32).atan()
+        closer(fov, self.nearer())
     }
 
     fn nearer(&self) -> f64 {
