@@ -918,6 +918,11 @@ impl Game {
                     Err(e) => tracing::error!(?pos, "bad column payload: {e}"),
                 },
                 ServerMsg::Chunk { pos, data } => self.receive_chunk(pos, data),
+                ServerMsg::OldLook { at, data, left } => {
+                    if let Some(far) = &self.far {
+                        far.old_look(at, data, left);
+                    }
+                }
                 ServerMsg::UnloadChunk { pos } => self.unload_chunk(pos, renderer),
                 ServerMsg::BlockUpdates(updates) => {
                     for (p, b) in updates {

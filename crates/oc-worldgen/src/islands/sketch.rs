@@ -36,8 +36,23 @@ pub struct Sketch {
 }
 
 impl Sketch {
-    fn new(low: i32, high: i32) -> Self {
+    pub(super) fn new(low: i32, high: i32) -> Self {
         Self { low, blocks: vec![AIR; (high - low + 1).max(0) as usize * AREA] }
+    }
+
+    /// The same with room for more above and below.
+    pub(super) fn stretched(self, low: i32, high: i32) -> Self {
+        let (low, high) = (low.min(self.low), high.max(self.low + self.layers() - 1));
+        let mut out = Self::new(low, high);
+        let from = (self.low - low) as usize * AREA;
+        out.blocks[from..from + self.blocks.len()].copy_from_slice(&self.blocks);
+        out
+    }
+
+    pub(super) fn put(&mut self, x: i32, y: i32, z: i32, b: BlockId) {
+        if let Some(i) = self.index(x, y, z) {
+            self.blocks[i] = b;
+        }
     }
 
     pub fn layers(&self) -> i32 {
@@ -63,7 +78,7 @@ fn top_cell(y: i32, cell: i32) -> i32 {
 
 /// Which of the blocks in one cell gives it its colour: skin before what it
 /// grows on.
-fn showy(b: BlockId) -> u8 {
+pub(super) fn showy(b: BlockId) -> u8 {
     match b {
         LOG | PALE_LOG | HARDWOOD_LOG | MUSHROOM_STEM => 0,
         _ if b.def().emits() => 1,

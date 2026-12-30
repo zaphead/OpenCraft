@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Lets a real game update itself on Windows, twice: to a version that works,
-# and to one that doesn't start and has to be undone. For a throwaway checkout,
+# and to one that doesn't start and has to be undone. Then the same for a world
+# that's being hosted, which the bad version damages first. For a throwaway checkout,
 # such as in CI: it puts a key of its own in the place of the real one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,6 +26,11 @@ fn main() {
     if std::env::args().any(|a| a == "--version") {
         println!("opencraft 0.1.3");
     } else {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--serve") {
+            let data = &args[args.iter().position(|a| a == "--data-dir").unwrap() + 1];
+            std::fs::write(std::path::Path::new(data).join("worlds/Home/level.json"), "{}").unwrap();
+        }
         std::process::exit(1);
     }
 }
@@ -76,3 +82,23 @@ stop
 [ "$(tr -d '\r\n' <"$DATA/updates/failed")" = 0.1.3 ]
 echo "went back to 0.1.2 when 0.1.3 didn't start"
 [ "$(ls "$WORK/here")" = OpenCraft.exe ] || { ls "$WORK/here"; exit 1; }
+
+# The same with a world that others may be in.
+open() { (exec 3<>/dev/tcp/127.0.0.1/4747) 2>/dev/null; }
+serves() { "$1" && open && [ ! -e "$DATA/worlds/Home/server/updating.json" ]; }
+serve() { "$GAME" --serve Home --seed 77 --update-now --data-dir "$(cygpath -w "$DATA")" >"$WORK/$1.log" 2>&1 & }
+rm -rf "$DATA"
+offer 0.1.2
+cp "$WORK/0.1.1.exe" "$GAME"
+serve third
+await "the server's update" serves updated
+stop
+[ "$(ls "$DATA/worlds/Home/backups" | wc -l)" = 1 ]
+echo "a server updated itself to 0.1.2, and serves again"
+
+offer 0.1.3
+serve fourth
+await "the server's broken update to be undone" serves undone
+stop
+grep -q '"seed": *77' "$DATA/worlds/Home/level.json"
+echo "a server went back to 0.1.2, with its world as it was"

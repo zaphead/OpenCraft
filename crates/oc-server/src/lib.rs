@@ -14,6 +14,7 @@ mod growth;
 mod interact;
 mod jobs;
 mod land;
+mod old_look;
 #[cfg(test)]
 mod land_tests;
 #[cfg(test)]
@@ -40,7 +41,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
-use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, Inventory, ViewDistance};
+use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, InvAction, Inventory, ViewDistance, Window};
 use oc_protocol::{
     ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, OldIsle, OldLand, PROTOCOL_VERSION, PlayerId, Role, ServerEndpoint, ServerMsg, Vitals,
     WorldTime, local_pair,
@@ -140,6 +141,19 @@ impl Drop for ServerHandle {
     }
 }
 
+/// Whether the places in a message are any the game itself could mean. The
+/// rest of the server needn't mind sums that overflow, then.
+fn makes_sense(msg: &ClientMsg) -> bool {
+    const EDGE: i32 = 1 << 28;
+    let near = |p: &IVec3| p.cmpge(IVec3::splat(-EDGE)).all() && p.cmple(IVec3::splat(EDGE)).all();
+    match msg {
+        ClientMsg::StartDig { pos } | ClientMsg::BreakBlock { pos, .. } | ClientMsg::Use { pos, .. } => near(pos),
+        ClientMsg::PlaceBlock { hit, normal, .. } => near(hit) && near(normal) && normal.abs().element_sum() == 1,
+        ClientMsg::Inventory { action: InvAction::Open(Window::CraftingTable(p) | Window::Chest(p) | Window::Furnace(p)), .. } => near(p),
+        _ => true,
+    }
+}
+
 /// Opens the world, ready to tick.
 fn open(config: ServerConfig, incoming: Receiver<Arrival>) -> Result<Server> {
     open_with(config, incoming, GENERATOR_VERSION, 0)
@@ -180,6 +194,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
     let stats = Arc::new(ServerStats::default());
     let storage = Arc::new(storage);
     let threads = config.worker_threads.max(1);
+    let old_look = old_look::OldLooks::start(&storage, land.old_columns());
     let mut server = Server {
         world: ServerWorld::new(Arc::clone(&generator), Arc::clone(&storage), land, threads),
         storage,
@@ -199,6 +214,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
         animals: FxHashMap::default(),
         chests: FxHashMap::default(),
         bags: FxHashMap::default(),
+        old_look,
     };
     server.load_sim()?;
     Ok(server)
@@ -274,6 +290,8 @@ struct Client {
     flow: Option<Arc<Flow>>,
     /// Other players they've been shown, and how they were last shown to them.
     known_bodies: FxHashSet<PlayerId>,
+    /// What they don't have yet of `Server::old_look`, once they've begun.
+    old_looks_left: Option<Vec<u32>>,
     shown: bodies::Shown,
 }
 
@@ -332,6 +350,7 @@ struct Server {
     /// Contents of chests, by position.
     chests: FxHashMap<IVec3, Vec<oc_core::Slot>>,
     bags: FxHashMap<EntityId, vitals::Bag>,
+    old_look: Option<old_look::OldLooks>,
 }
 
 impl Server {
@@ -590,6 +609,7 @@ impl Server {
             key,
             flow,
             known_bodies: FxHashSet::default(),
+            old_looks_left: None,
             shown: Default::default(),
         };
         client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
@@ -632,6 +652,9 @@ impl Server {
     }
 
     fn handle_message(&mut self, ci: usize, msg: ClientMsg) {
+        if !makes_sense(&msg) {
+            return;
+        }
         match msg {
             ClientMsg::Hello { .. } => {}
             ClientMsg::Input(cmd) => self.handle_input(ci, cmd),
@@ -817,6 +840,9 @@ impl Server {
             true
         });
         self.clients[ci].pending = pending;
+        if budget > 0 && can_send {
+            self.send_old_look(ci);
+        }
     }
 
     fn sweep(&mut self) {
@@ -937,6 +963,12 @@ mod tests {
             }
         }
 
+        /// What a block was last said to be.
+        fn told(&self, p: IVec3) -> Option<BlockId> {
+            self.updates.iter().rev().find(|(at, _)| *at == p).map(|(_, b)| *b)
+        }
+
+        #[track_caller]
         fn pump_until(&mut self, timeout: Duration, mut done: impl FnMut(&Self) -> bool) {
             let deadline = Instant::now() + timeout;
             while Instant::now() < deadline && !done(self) {
@@ -1114,7 +1146,7 @@ mod tests {
         c.conn.send(ClientMsg::StartDig { pos: head });
         c.conn.send(ClientMsg::BreakBlock { seq: 1, pos: head });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&1));
-        c.pump_until(Duration::from_secs(5), |c| c.updates.last() == Some(&(head, GLASS)));
+        c.pump_until(Duration::from_secs(5), |c| c.told(head) == Some(GLASS));
 
         // Mining for the full time breaks it and drops an item, which falls
         // onto the player and is collected.
@@ -1123,7 +1155,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs_f32(need + 0.1));
         c.conn.send(ClientMsg::BreakBlock { seq: 2, pos: head });
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&2));
-        c.pump_until(Duration::from_secs(5), |c| c.updates.last() == Some(&(head, AIR)));
+        c.pump_until(Duration::from_secs(5), |c| c.told(head) == Some(AIR));
         let me = c.player;
         c.pump_until(Duration::from_secs(5), |c| c.collected.iter().any(|(_, who)| *who == Some(me)));
         c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(glass) == 1));
@@ -1182,12 +1214,12 @@ mod tests {
         c.pump_until(Duration::from_secs(5), |c| c.acks.contains(&31));
         // On the wall: accepted, and it lights up.
         c.conn.send(ClientMsg::PlaceBlock { seq: 32, hit: wall, normal: IVec3::NEG_X, look: 0 });
-        c.pump_until(Duration::from_secs(5), |c| c.updates.last() == Some(&(spot, WALL_TORCH_PX)));
+        c.pump_until(Duration::from_secs(5), |c| c.told(spot) == Some(WALL_TORCH_PX));
         assert!(!c.updates.iter().any(|(_, b)| *b == TORCH));
         c.pump_until(Duration::from_secs(5), |c| c.inv.as_ref().is_some_and(|(_, inv)| inv.count(torch) == 2));
         run(&mut c, "gamemode creative");
         c.conn.send(ClientMsg::BreakBlock { seq: 33, pos: wall });
-        c.pump_until(Duration::from_secs(5), |c| c.updates.contains(&(wall, AIR)) && c.updates.last() == Some(&(spot, AIR)));
+        c.pump_until(Duration::from_secs(5), |c| c.updates.contains(&(wall, AIR)) && c.told(spot) == Some(AIR));
         run(&mut c, "gamemode survival");
         handle.shutdown();
 

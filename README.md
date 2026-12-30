@@ -20,6 +20,14 @@ The game tells you on its title screen when there's a newer version, and
 updates itself if you say so. Every push to `main` makes a release; see
 [docs/releasing.md](docs/releasing.md).
 
+## Play together
+
+On the title screen choose Multiplayer. **Host...** opens one of your worlds
+to others, in a window that shows the invite to send them, who's on, and the
+rules. **Enter an Invite...** joins somebody else's. A server can start when you
+log in and updates itself once nobody is on. How to set one up, including
+your router: [docs/server.md](docs/server.md).
+
 ## Run
 
 ```bash
@@ -36,6 +44,8 @@ Useful flags (`--help` for all):
 | `--continue` | skip the menus: open the most recently played world (or create one) |
 | `--world <name>` | open or create `worlds/<name>` |
 | `--world-dir <path>` | open or create a world in an explicit folder |
+| `--serve <name>` | host a world in a server window; with `--headless`, without a window and with commands from the terminal |
+| `--join <invite>` | join a server |
 | `--seed <number or text>` | seed for a newly created world |
 | `--mode <survival\|creative>` | game mode for a newly created world (default survival) |
 | `--exec "<command>"` | run a command once joined, repeatable (`--exec "time set midnight"`) |
@@ -79,6 +89,11 @@ its position.
 `give <item> [count]`, `clear`,
 `setblock <x y z> <block>`, `fill <x1 y1 z1> <x2 y2 z2> <block>`, `seed`,
 `say <message>`, `list`, `save`.
+
+On a server, what you may use depends on your role: a player has `help` and
+`list`, somebody trusted has everything for building and getting about, and
+an owner also has `save`, `backup`, `kick <player>`, `ban <name>`,
+`unban <name>`, `allow <name>` and `role <player|trusted|owner> <name>`.
 
 For the islands: `goto <home|mill|lighthouse|orchard|falls|island|stony>`
 (`island` is the nearest big one you aren't on), `goto <meadow|wildwood|
@@ -343,16 +358,20 @@ crates/
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
                furnaces, water (water.rs), loose ground (rubble.rs)
+  oc-net       joining over the network: encryption, keys, invites, pacing
   oc-update    finds, checks and installs new versions; makes release files
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,
                menus (menu.rs on the gui.rs widgets), console, settings,
+               hosting a world (hosting.rs, server_window.rs, headless.rs),
+               joining one (join.rs), other players (others.rs),
                player body and animation (body/), cameras (camera.rs)
 ```
 
 The singleplayer client starts an `oc-server` in-process and talks to it over
-a channel `Connection`. Every message already has a wire encoding
-(`oc_protocol::wire`, postcard + length framing), so a network transport
-is a new `Connection` impl, not a redesign.
+a channel `Connection`. A hosted world is the same server, shared: `oc-net`
+listens on one TCP port, sees to who may come in, and passes their messages
+(`oc_protocol::wire`, postcard + length framing) on over the same kind of
+channel. See [docs/server.md](docs/server.md#how-it-works).
 
 ### World
 

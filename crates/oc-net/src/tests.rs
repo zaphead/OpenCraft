@@ -5,7 +5,10 @@ use std::net::{IpAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use oc_core::{ChunkPos, GameMode, ViewDistance};
+use glam::IVec3;
+use oc_core::inventory::Button;
+use oc_core::physics::InputCmd;
+use oc_core::{ChunkPos, GameMode, InvAction, ItemId, SlotRef, ViewDistance, Window};
 use oc_protocol::{ClientEndpoint, ClientMsg, Connection, PROTOCOL_VERSION, ServerMsg};
 use oc_server::access::Refusal;
 use oc_server::{Order, ServerConfig, ServerHandle};
@@ -244,4 +247,124 @@ fn keys_are_kept_to_oneself() {
     std::fs::write(&file, "gibberish").unwrap();
     assert!(KeyPair::at(Path::new(&file)).is_err(), "never swapped for a new one unasked");
     let _: IpAddr = local_address().unwrap_or("127.0.0.1".into()).parse().unwrap();
+}
+
+const COMMANDS: [&str; 14] = [
+    "gamemode survival",
+    "gamemode creative",
+    "gamemode creative",
+    "spectator",
+    "spawn",
+    "tp ~ ~2 ~",
+    "tp 1e300 0 -1e300",
+    "tp 2147483647 -2147483648 2147483647",
+    "setblock 2147483647 2147483647 -2147483648 water",
+    "fill -2147483648 -2147483648 -2147483648 2147483647 2147483647 2147483647 stone",
+    "fill ~ ~ ~ ~9999999 ~ ~ sand",
+    "time add 18446744073709551615",
+    "give dirt 4294967295",
+    "goto island",
+];
+
+/// Everything a player could send, with anything at all in it.
+fn nonsense(r: &mut impl FnMut() -> u64, seq: u32, me: IVec3) -> ClientMsg {
+    let near = |r: &mut dyn FnMut() -> u64| {
+        let any = |r: &mut dyn FnMut() -> u64| IVec3::new(r() as i32, r() as i32, r() as i32);
+        match r() % 12 {
+            0 => IVec3::MAX,
+            1 => IVec3::MIN,
+            2 => any(r),
+            _ => me + any(r) % 5,
+        }
+    };
+    let slot = match r() % 5 {
+        0 => SlotRef::Inv(r() as u8),
+        1 => SlotRef::Grid(r() as u8 % 12),
+        2 => SlotRef::Output,
+        3 => SlotRef::Chest(r() as u8 % 30),
+        _ => SlotRef::Inv(r() as u8 % 36),
+    };
+    let item = ItemId(if r().is_multiple_of(6) { r() as u16 } else { r() as u16 % 160 });
+    let yes = r().is_multiple_of(2);
+    let button = if yes { Button::Left } else { Button::Right };
+    let inv = |action| ClientMsg::Inventory { seq, action };
+    let float = |r: &mut dyn FnMut() -> u64| f32::from_bits(r() as u32);
+    match r() % 22 {
+        0 | 1 => ClientMsg::Input(InputCmd {
+            seq,
+            yaw: float(r),
+            pitch: float(r),
+            forward: r() as i8,
+            strafe: r() as i8,
+            buttons: r() as u8,
+            speed_level: r() as u8,
+        }),
+        2 => ClientMsg::StartDig { pos: near(r) },
+        3 | 4 => ClientMsg::BreakBlock { seq, pos: near(r) },
+        5 | 6 => ClientMsg::PlaceBlock { seq, hit: near(r), normal: if yes { near(r) } else { IVec3::Y }, look: r() as u8 % 6 },
+        7 => ClientMsg::Use { seq, pos: near(r) },
+        8 => ClientMsg::Strike { id: r() % 200 },
+        9 => ClientMsg::Tend { id: r() % 200 },
+        10 => inv(InvAction::Select(r() as u8)),
+        11 => inv(InvAction::Click { slot, button, shift: r().is_multiple_of(2) }),
+        12 => inv(InvAction::Collect { slot }),
+        13 => inv(InvAction::Swap { slot, hotbar: r() as u8 % 12 }),
+        14 => inv(InvAction::DropSlot { slot, all: yes }),
+        15 => inv(InvAction::Spread { slots: vec![slot; r() as usize % 40], one_each: yes }),
+        16 => inv(InvAction::CreativeTake { item, full: yes }),
+        17 => inv(InvAction::CreativePick { item }),
+        18 => inv(InvAction::Open(if yes { Window::Chest(near(r)) } else { Window::Furnace(near(r)) })),
+        19 => inv(if yes { InvAction::Close } else { InvAction::Eat }),
+        20 => ClientMsg::SetViewDistance(ViewDistance { horizontal: r() as u8, vertical: r() as u8 }),
+        _ => match r() % 60 {
+            0 | 2 | 3 => ClientMsg::Command(COMMANDS[r() as usize % COMMANDS.len()].into()),
+            1 => ClientMsg::Chat("\u{1F600}\0\n".repeat(r() as usize % 300)),
+            _ => ClientMsg::AbortDig,
+        },
+    }
+}
+
+#[test]
+fn one_player_sending_nonsense_doesnt_spoil_it_for_another() {
+    let s = fresh();
+    s.door().access.change(|r| r.new_mode = GameMode::Creative);
+    let (ann, bob) = (KeyPair::new().unwrap(), KeyPair::new().unwrap());
+    let (a, b) = (s.join(&ann, "Ann", None).unwrap(), s.join(&bob, "Bob", None).unwrap());
+    hello(&a, NEAR);
+    hello(&b, NEAR);
+    let mut me = wait(&b, 10, |m| if let ServerMsg::Welcome { state, .. } = m { Some(state.pos.floor().as_ivec3()) } else { None });
+    s.door().access.set_role("Bob", oc_protocol::Role::Trusted).unwrap();
+    s.door().order(Order::Roles);
+    // Another number, another stream.
+    let mut x = std::env::var("NONSENSE").ok().and_then(|n| n.parse().ok()).unwrap_or(0x9E37_79B9_7F4A_7C15u64);
+    let mut random = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let (t, mut sent, mut chat) = (Instant::now(), 0u32, 0);
+    while t.elapsed() < Duration::from_secs(8) {
+        for _ in 0..20 {
+            sent += 1;
+            assert!(b.send(nonsense(&mut random, sent, me)));
+        }
+        while let Some(m) = b.try_recv().expect("still connected") {
+            match m {
+                ServerMsg::PlayerState { state, .. } => me = state.pos.floor().as_ivec3(),
+                ServerMsg::Disconnect { reason } => panic!("sent away: {reason}"),
+                _ => {}
+            }
+        }
+        // And the other one's words come back promptly.
+        if sent % 2000 == 0 {
+            chat += 1;
+            let (said, now) = (format!("still here {chat}"), Instant::now());
+            a.send(ClientMsg::Chat(said.clone()));
+            wait(&a, 5, |m| matches!(m, ServerMsg::Chat { text, .. } if text.contains(&said)).then_some(()));
+            assert!(now.elapsed() < Duration::from_secs(2), "it took {:?}", now.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sent > 10_000 && chat > 3, "{sent} sent, {chat} said");
 }

@@ -35,9 +35,9 @@ On Windows, `scripts/package-windows.sh` does the same from Git Bash.
 
 `.github/workflows/test.yml` runs for every push to `staging`, every pull
 request and before every release: all the tests on a Mac and on Windows. On
-Windows it also draws the title screen and a world, and lets a real game update
-itself, once to a version that works and once to one that doesn't start. The
-game it built and its pictures are kept for two weeks under "Artifacts" on the
+Windows it also draws the title screen, a world and a server's window, and lets a real game update
+itself, once to a version that works and once to one that doesn't start, and a
+hosted world do the same. The game it built and its pictures are kept for two weeks under "Artifacts" on the
 run's page, to try on a PC before anything is released.
 
 ## How the game updates itself
@@ -55,6 +55,13 @@ run's page, to try on a PC before anything is released.
 5. The old program waits for the game to quit and opens the new one. When that
    has drawn its first frames, the old one is removed. If it quits before
    then, the old one is put back and opened, and says so.
+
+A server does steps 3 to 5 by itself once nobody has been on for two minutes,
+unless that's turned off. It backs the world up first and leaves
+`server/updating.json` in it, saying which version it came from and which
+backup is from just before. If the new version can't open the world it quits,
+the old one is put back, and finding its own version in that note it puts the
+backup back too. Once the new version has the world open it removes the note.
 
 The app has to be somewhere it may write, such as Applications, and not in the
 DMG.

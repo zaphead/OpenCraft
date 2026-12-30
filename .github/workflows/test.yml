@@ -61,8 +61,12 @@ jobs:
         timeout-minutes: 10
         run: |
           data="$(cygpath -w "$PWD/out/data")"
-          for w in title world; do
-            [ $w = world ] && into="--world Test --seed 7 --view 4 --screenshot-delay 5" || into=
+          for w in title world server; do
+            case $w in
+              title) into= ;;
+              world) into="--world Test --seed 7 --view 4 --screenshot-delay 5" ;;
+              server) into="--serve Test --screenshot-delay 3" ;;
+            esac
             time out/OpenCraft.exe --data-dir "$data" $into --offscreen 1280x720 --screenshot "$(cygpath -w "$PWD/out/$w.png")" || true
             cp out/data/log.txt out/$w-log.txt
             cat out/$w-log.txt

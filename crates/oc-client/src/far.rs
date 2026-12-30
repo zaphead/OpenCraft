@@ -13,7 +13,8 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::{DVec2, DVec3, IVec2, IVec3, Vec3};
 use oc_core::blocks::AIR;
-use oc_core::{CHUNK_SIZE, Light};
+use oc_core::{CHUNK_SIZE, Light, codec};
+use oc_worldgen::islands::old::{OLD_SIZE, OldLook};
 use oc_worldgen::islands::sketch::{Layer, SKETCH_SIDE};
 use oc_protocol::OldLand;
 use oc_worldgen::islands::{ISLAND_Y, Islands, Kind};
@@ -44,6 +45,10 @@ pub const INNER: f32 = 0.55;
 const PER_FRAME: usize = 24;
 /// Threads making it.
 const THREADS: usize = 3;
+/// Parts of the old land that are drawn at once, as they come in.
+const OLD_AT_ONCE: usize = 64;
+/// More than any world has of them; about a gigabyte.
+const OLD_MOST: usize = 12_000;
 /// Cells this big and bigger go without soft shading in their corners. The haze
 /// hides it, and their faces merge into far fewer.
 const PLAIN: i32 = 4;
@@ -152,6 +157,12 @@ struct Ask {
     loaded: (f32, f32),
 }
 
+enum Task {
+    Go(Ask),
+    /// What old land looks like: see `ServerMsg::OldLook`.
+    Old { at: IVec3, data: Arc<[u8]>, left: u32 },
+}
+
 pub enum FarNews {
     Made(FarChunk, Box<MeshData>),
     Gone(FarChunk),
@@ -160,7 +171,7 @@ pub enum FarNews {
 
 /// Keeps the far land made around wherever you are.
 pub struct FarWatch {
-    ask: Sender<Ask>,
+    ask: Sender<Task>,
     news: Receiver<FarNews>,
     asked: Option<Ask>,
     /// The turn being asked for, so that work on an older one can stop.
@@ -171,7 +182,7 @@ pub struct FarWatch {
 impl FarWatch {
     /// `old`: land that this version's generator has no part in.
     pub fn new(seed: u64, old: OldLand, table: &BlockTable) -> Self {
-        let (ask, asks) = unbounded::<Ask>();
+        let (ask, asks) = unbounded::<Task>();
         let (tell, news) = unbounded();
         let turn = Arc::new(AtomicU64::new(0));
         let (table, latest) = (table.for_far(), Arc::clone(&turn));
@@ -179,10 +190,19 @@ impl FarWatch {
             .name("far-land".into())
             .spawn(move || {
                 let mut maker = Maker::new(seed, old, table, tell, latest);
-                while let Ok(ask) = asks.recv() {
+                let mut here = None;
+                while let Ok(task) = asks.recv() {
                     // Only where you are now matters.
-                    let ask = asks.try_iter().last().unwrap_or(ask);
-                    if !maker.follow(ask) {
+                    let mut anew = false;
+                    for task in std::iter::once(task).chain(asks.try_iter()) {
+                        match task {
+                            Task::Go(ask) => (here, anew) = (Some(ask), true),
+                            Task::Old { at, data, left } => anew |= maker.learn(at, &data, left),
+                        }
+                    }
+                    if let Some(ask) = here.filter(|_| anew)
+                        && !maker.follow(ask)
+                    {
                         break;
                     }
                 }
@@ -199,7 +219,7 @@ impl FarWatch {
             let ask = Ask { turn, eye, loaded };
             self.asked = Some(ask);
             // The thread only ends with us.
-            let _ = self.ask.send(ask);
+            let _ = self.ask.send(Task::Go(ask));
         }
         let mut made = 0;
         while made < PER_FRAME
@@ -213,6 +233,11 @@ impl FarWatch {
                 }
             }
         }
+    }
+
+    /// A part of the old land arrived.
+    pub fn old_look(&self, at: IVec3, data: Arc<[u8]>, left: u32) {
+        let _ = self.ask.send(Task::Old { at, data, left });
     }
 
     pub fn land(&self) -> Option<&Arc<FarLand>> {
@@ -230,6 +255,11 @@ impl Drop for FarWatch {
 struct Maker {
     islands: Islands,
     old: OldLand,
+    look: OldLook,
+    /// Parts of it that aren't drawn yet.
+    fresh: Vec<IVec3>,
+    /// What was drawn without them, and stays until it's drawn anew.
+    stale: FxHashMap<Pile, Vec<FarChunk>>,
     table: BlockTable,
     pool: rayon::ThreadPool,
     /// What's been made, and the chunks that came of it.
@@ -248,7 +278,36 @@ impl Maker {
             .build()
             .expect("far land pool");
         let islands = Islands::around(seed, old.columns.iter().copied().collect());
-        Self { islands, old, table, pool, made: FxHashMap::default(), tell, latest, land_at: None, version: 0 }
+        let (look, fresh, stale) = Default::default();
+        Self { islands, old, look, fresh, stale, table, pool, made: FxHashMap::default(), tell, latest, land_at: None, version: 0 }
+    }
+
+    /// Takes in a part of the old land. True once there's enough of it, or
+    /// all, to draw.
+    fn learn(&mut self, at: IVec3, data: &[u8], left: u32) -> bool {
+        match codec::decode_blocks(data, None) {
+            Ok(b) if self.look.len() < OLD_MOST => {
+                self.look.add(at, b);
+                self.fresh.push(at);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("old land that can't be read: {e}"),
+        }
+        if self.fresh.is_empty() || left > 0 && self.fresh.len() < OLD_AT_ONCE {
+            return false;
+        }
+        // A cell more all round, for the sides that show.
+        let new: Vec<(IVec2, IVec2)> = self.fresh.drain(..).map(|p| IVec2::new(p.x, p.z) * OLD_SIZE).map(|o| (o, o + OLD_SIZE)).collect();
+        let touched = |p: &Pile| {
+            let (lo, size) = (p.at * p.cell * CHUNK_SIZE - p.cell, (CHUNK_SIZE + 2) * p.cell);
+            p.layer == Layer::Islands && new.iter().any(|(a, b)| lo.cmplt(*b).all() && (lo + size).cmpgt(*a).all())
+        };
+        let old: Vec<Pile> = self.made.keys().filter(|p| touched(p)).copied().collect();
+        for p in old {
+            let chunks = self.made.remove(&p).unwrap_or_default();
+            self.stale.entry(p).or_default().extend(chunks);
+        }
+        true
     }
 
     /// Makes what's missing around a place and drops what's left behind.
@@ -262,15 +321,15 @@ impl Maker {
                 return false;
             }
         }
-        let gone: Vec<Pile> = self.made.keys().filter(|p| self.needed(p, &ask, KEEP).is_none()).copied().collect();
+        let gone: Vec<Pile> = self.made.keys().chain(self.stale.keys()).filter(|p| self.needed(p, &ask, KEEP).is_none()).copied().collect();
         for pile in gone {
-            for c in self.made.remove(&pile).into_iter().flatten() {
+            for c in self.made.remove(&pile).or_else(|| self.stale.remove(&pile)).into_iter().flatten() {
                 let _ = self.tell.send(FarNews::Gone(c));
             }
         }
         let t = Instant::now();
         let missing = self.missing(&ask);
-        let (islands, table, tell, latest) = (&self.islands, &self.table, &self.tell, &self.latest);
+        let (islands, look, table, tell, latest) = (&self.islands, &self.look, &self.table, &self.tell, &self.latest);
         // In small groups, so the nearest do come first.
         let mut count = (0, 0);
         for some in missing.chunks(THREADS * 4) {
@@ -280,7 +339,7 @@ impl Maker {
             let made: Vec<(Pile, Vec<FarChunk>)> = self.pool.install(|| {
                 some.par_iter()
                     .map(|&pile| {
-                        let chunks = build(islands, table, pile);
+                        let chunks = build(islands, look, table, pile);
                         let names = chunks.iter().map(|(c, _)| *c).collect();
                         for (c, mesh) in chunks {
                             let _ = tell.send(FarNews::Made(c, mesh));
@@ -291,6 +350,11 @@ impl Maker {
             });
             count.0 += made.len();
             count.1 += made.iter().map(|(_, c)| c.len()).sum::<usize>();
+            for (pile, chunks) in &made {
+                for c in self.stale.remove(pile).into_iter().flatten().filter(|c| !chunks.contains(c)) {
+                    let _ = tell.send(FarNews::Gone(c));
+                }
+            }
             self.made.extend(made);
         }
         tracing::debug!(piles = count.0, chunks = count.1, ms = t.elapsed().as_millis() as u64, "made far land");
@@ -312,7 +376,9 @@ impl Maker {
         if distances(a, b).0 > far + spare {
             return None;
         }
-        let (low, high) = self.islands.sketch_span(pile.layer, lo, lo + size)?;
+        let new = self.islands.sketch_span(pile.layer, lo, lo + size);
+        let old = if pile.layer == Layer::Islands { self.look.span(lo, lo + size) } else { None };
+        let (low, high) = new.into_iter().chain(old).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
         let (a, b) = across(low as f64, high as f64);
         let (nearest, furthest) = distances(a, b);
         let hidden = within(a, b, (ask.loaded.0 * INNER - spare, ask.loaded.1 * INNER - spare * 0.5));
@@ -377,8 +443,10 @@ impl Maker {
 }
 
 /// Draws a pile and meshes what there is of it.
-fn build(islands: &Islands, table: &BlockTable, pile: Pile) -> Vec<(FarChunk, Box<MeshData>)> {
-    let Some(sketch) = islands.sketch(pile.layer, pile.at, pile.cell) else { return Vec::new() };
+fn build(islands: &Islands, look: &OldLook, table: &BlockTable, pile: Pile) -> Vec<(FarChunk, Box<MeshData>)> {
+    let sketch = islands.sketch(pile.layer, pile.at, pile.cell);
+    let sketch = if pile.layer == Layer::Islands { look.draw_over(sketch, pile.at, pile.cell) } else { sketch };
+    let Some(sketch) = sketch else { return Vec::new() };
     let (low, high) = (sketch.low, sketch.low + sketch.layers());
     // Open to the sky above the top of each column; below that, a softer
     // light from all round.
@@ -457,6 +525,35 @@ mod tests {
         let now: FxHashSet<_> = m.made.values().flatten().collect();
         assert!(now.len() == there.len() && there.keys().all(|c| now.contains(c)));
         assert!(now.len() < wanted.len() * 2, "{} kept, {} wanted", now.len(), wanted.len());
+    }
+
+    #[test]
+    fn old_land_is_drawn_as_it_comes_in() {
+        use oc_core::blocks::STONE;
+        let eye = DVec3::new(0.0, 1060.0, 0.0);
+        let (mut m, news) = maker(7);
+        let mut there = There::default();
+        walk(&mut m, &news, &mut there, &[eye]);
+        let before = there.clone();
+        // A block of stone where there was nothing but air, and one that
+        // can't be read.
+        let at = IVec3::new(5, 40, 5);
+        assert!(!m.learn(at, &codec::encode_blocks(&oc_core::BlockStorage::Uniform(STONE)), 1), "there's more to come");
+        assert!(m.learn(IVec3::ZERO, &[9, 9], 0));
+        let turn = m.latest.load(Ordering::Relaxed);
+        assert!(m.follow(Ask { turn, eye, loaded: LOADED }));
+        for n in news.try_iter() {
+            match n {
+                FarNews::Made(c, mesh) => drop(there.insert(c, mesh.quad_count())),
+                FarNews::Gone(c) => drop(there.remove(&c)),
+                FarNews::Land(_) => {}
+            }
+        }
+        let (lo, hi) = ((at * OLD_SIZE).as_dvec3(), ((at + 1) * OLD_SIZE).as_dvec3());
+        let covers = |c: &FarChunk| c.origin().cmplt(hi).all() && (c.origin() + c.size() as f64).cmpgt(lo).all();
+        assert!(!before.keys().any(covers) && there.keys().any(covers));
+        assert!(before.iter().all(|(c, n)| there.get(c) == Some(n)), "the rest is as it was");
+        assert!(m.stale.is_empty());
     }
 
     #[test]

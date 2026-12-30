@@ -7,7 +7,9 @@ use glam::{DVec3, IVec2, IVec3};
 use oc_core::entity::Animal;
 use oc_core::inventory::Button;
 use oc_core::world::BlockAccess;
-use oc_core::{CHUNK_AREA, CHUNK_VOLUME, ChunkPos, ColumnPos, GameMode, InvAction, ItemStack, SlotRef, Window, blocks::*};
+use oc_core::{BlockId, CHUNK_AREA, CHUNK_VOLUME, ChunkPos, ColumnPos, GameMode, InvAction, ItemStack, SlotRef, Window, blocks::*, codec};
+use oc_protocol::ServerMsg;
+use oc_worldgen::islands::old::OldLook;
 use oc_worldgen::biome::Kind;
 use oc_worldgen::islands::columns_within;
 use oc_worldgen::{GENERATOR_VERSION, Generator};
@@ -258,6 +260,9 @@ fn land_people_have_been_to_outlives_the_generator() {
         let new = generator.islands();
         assert!(!new.has_home() && kept.iter().all(|c| new.span(c.0).is_none()));
         let msg = g.s.old_land().unwrap();
+        if later == 1 {
+            old_land_is_seen_from_afar(&mut g, was.as_ref().unwrap());
+        }
         assert!(msg.home.is_some() && msg.isles.iter().any(|i| i.middle.x == 0.0 && i.kind == "meadow"));
 
         // It's still home: rivers run, animals would know it, and so on.
@@ -328,6 +333,42 @@ fn land_only_seen_from_afar_is_made_anew() {
     for p in g.s.storage.all_chunks().unwrap() {
         assert!(g.s.world.land.keeps(p.column()), "{p:?} was left behind");
     }
+}
+
+/// Whoever joins gets to know what it looks like, as it is on disk.
+fn old_land_is_seen_from_afar(g: &mut Game, now: &FxHashMap<ChunkPos, SavedChunk>) {
+    let start = Instant::now();
+    let mut look = OldLook::default();
+    let (mut bytes, mut done) = (0, false);
+    while !done {
+        assert!(start.elapsed() < Duration::from_secs(60), "it never came");
+        std::thread::sleep(Duration::from_millis(2));
+        for m in g.tick(1) {
+            if let ServerMsg::OldLook { at, data, left } = m {
+                look.add(at, codec::decode_blocks(&data, None).unwrap());
+                (bytes, done) = (bytes + data.len(), left == 0);
+            }
+        }
+    }
+    println!("{} parts, {bytes} bytes, after {:?}", look.len(), start.elapsed());
+    assert!(look.len() > 50 && bytes < look.len() * 12_000, "{} parts, {bytes} bytes", look.len());
+    // The ground is as high as it is, give or take.
+    let (mut close, mut all) = (0, 0);
+    for x in (-60..60).step_by(6) {
+        let at = IVec2::new(x, x / 2);
+        let cube = |b: BlockId| b != AIR && (b.is_water() || b.def().shape == oc_core::block::Shape::Cube);
+        let top = (900..1300).rev().find(|y| {
+            let p = IVec3::new(at.x, *y, at.y);
+            now.get(&ChunkPos::from_block(p)).is_some_and(|c| cube(c.blocks.get(oc_core::local_index(p.x & 31, p.y & 31, p.z & 31))))
+        });
+        let chunk = at.div_euclid(IVec2::splat(64));
+        let s = look.draw_over(None, chunk, 2).unwrap();
+        let c = (at - chunk * 64) / 2;
+        let seen = (s.low..s.low + s.layers()).rev().find(|y| s.at(c.x, *y, c.y) != AIR).map(|y| y * 2 + 2);
+        all += 1;
+        close += top.zip(seen).is_some_and(|(a, b)| (a + 1 - b).abs() <= 4) as i32;
+    }
+    assert!(close * 10 >= all * 8, "{close} of {all}");
 }
 
 #[test]
