@@ -58,7 +58,7 @@ can land. It is a place to fill in later, and a way back up is still to come.
 | Falling to the stony world | Kills, and leaves no bag. A glider lands you alive. Dying any other way leaves a bag. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
 | Iron | A little at home, more further out, so there is a reason to travel. |
-| Loose ground | Dirt holds a face 3 high, sand and gravel 1, stone stands. What gives way breaks into half-size pieces that spill and pile up. |
+| Loose ground | Dirt holds a face 3 high, sand and gravel 1, stone stands and holds up what is on it. The height counts from the first firm block below. What gives way breaks into half-size pieces that spill and pile up. |
 | What gets checked for support? | Only blocks players placed or disturbed. Natural ground is stable. |
 | One world or two? | One continuous world. The islands sit around y 1000, the stone near y 0. |
 | The clock | One clock for both. Mood comes from light and weather. |

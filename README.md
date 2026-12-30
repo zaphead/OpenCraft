@@ -244,7 +244,8 @@ What is in the game today:
   windows, lamps. What you place or disturb needs support, and each material
   reaches only so far before it falls. Natural ground is stable until it's
   disturbed.
-- **Loose ground**: dirt stands 3 high, sand and gravel only 1, stone stays.
+- **Loose ground**: dirt stands 3 high, sand and gravel only 1, stone stays
+  and holds up what's on it, however deep you dig beside or below.
   What can't stand breaks into eight half-size pieces that tumble down, shed
   dust and pile up in a slope you can walk on, dig and build over. Half a
   block's worth or more can be picked up again.

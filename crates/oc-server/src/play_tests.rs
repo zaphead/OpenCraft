@@ -260,6 +260,53 @@ fn a_bank_slumps_when_its_wall_goes() {
 }
 
 #[test]
+fn stone_holds_up_the_loose_ground_on_it() {
+    let mut g = Game::new();
+    g.mode(GameMode::Creative);
+    let (base, cells) = yard(&mut g, 7, 12);
+    // Layers of loose ground, each as high as it stands, on six of stone.
+    let layer = |b: BlockId, n: i32| -> Vec<_> {
+        let on = |p: &&IVec3| (p.x - base.x).abs() <= 3 && (p.z - base.z).abs() <= 3 && (1..=6 + n).contains(&(p.y - base.y));
+        cells.iter().filter(on).map(|p| (*p, if p.y - base.y <= 6 { STONE } else { b })).collect()
+    };
+    for (b, n) in [(DIRT, 3), (SAND, 1), (GRAVEL, 1), (CLAY, 4)] {
+        g.s.set_blocks(&layer(b, n));
+        g.tick(5);
+        // A shaft down beside it, then a tunnel under a roof of stone.
+        let shaft: Vec<_> = (1..=6 + n).map(|y| (base + IVec3::new(0, y, 0), AIR)).collect();
+        g.s.set_blocks(&shaft);
+        let tunnel: Vec<_> = (1..=3).flat_map(|x| (1..=5).map(move |y| (base + IVec3::new(x, y, 0), AIR))).collect();
+        g.s.set_blocks(&tunnel);
+        let msgs = g.tick(40);
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::Rubble(_))), "{} slides", b.def().name);
+        // With the roof gone too, what was on it comes down, and only that.
+        g.s.set_blocks(&[(base + IVec3::new(2, 6, 0), AIR)]);
+        g.tick(80);
+        assert_eq!(g.block(base + IVec3::new(2, 7, 0)), AIR);
+        assert_eq!(g.block(base + IVec3::new(-2, 7, 0)), b);
+        g.s.set_blocks(&cells.iter().filter(|p| p.y > base.y).map(|p| (*p, AIR)).collect::<Vec<_>>());
+        g.tick(80);
+        g.s.set_blocks(&cells.iter().filter(|p| p.y > base.y).map(|p| (*p, AIR)).collect::<Vec<_>>());
+        g.tick(5);
+    }
+    // One block more than it can hold still slides off the top.
+    g.s.set_blocks(&layer(DIRT, 4));
+    g.tick(5);
+    assert_ne!(g.block(base + IVec3::new(3, 10, 0)), DIRT);
+    assert_eq!(g.block(base + IVec3::new(3, 9, 0)), DIRT);
+    // Loose pieces stay on a ledge of stone when the stone beside it goes.
+    g.s.set_blocks(&cells.iter().filter(|p| p.y > base.y).map(|p| (*p, AIR)).collect::<Vec<_>>());
+    g.tick(80);
+    g.s.set_blocks(&layer(DIRT, 0));
+    let heap = oc_core::rubble::heap(SAND, [1, 1, 1, 1]);
+    let at = base + IVec3::new(0, 7, 0);
+    g.s.set_blocks(&[(at, heap)]);
+    g.s.set_blocks(&(1..=6).map(|y| (base + IVec3::new(1, y, 0), AIR)).collect::<Vec<_>>());
+    g.tick(40);
+    assert_eq!(g.block(at), heap);
+}
+
+#[test]
 fn a_pile_rests_at_a_slope_and_stays_there() {
     let mut g = Game::new();
     g.mode(GameMode::Creative);
