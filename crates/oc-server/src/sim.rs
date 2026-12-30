@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::animals::Beast;
+use crate::cannon::More;
 use crate::furnace::Furnace;
 use crate::power::{Power, SavedPower};
 use crate::rides::{Ride, SavedRide};
@@ -29,7 +30,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 5;
+const SIM_VERSION: u8 = 6;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -76,6 +77,7 @@ pub(crate) struct Sim {
     /// Lights that burn down, and the seconds each has left.
     pub fires: FxHashMap<IVec3, u32>,
     pub power: Power,
+    pub beacons: FxHashSet<IVec3>,
 }
 
 /// Saved form, written next to `level.json`. Blocks and items follow the
@@ -113,6 +115,10 @@ struct Later {
     emptied: Vec<IVec3>,
     /// Version 5: everything electric.
     power: SavedPower,
+    /// Version 6: what else there is to know of each ride, in the same order,
+    /// and where beacons are.
+    more: Vec<More>,
+    beacons: Vec<IVec3>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,6 +156,8 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         rides: next(&mut rest, version >= 3)?,
         emptied: next(&mut rest, version >= 4)?,
         power: next(&mut rest, version >= 5)?,
+        more: next(&mut rest, version >= 6)?,
+        beacons: next(&mut rest, version >= 6)?,
     };
     if !rest.is_empty() {
         bail!("there's more in it than there should be");
@@ -185,6 +193,7 @@ impl Server {
             emptied: later.emptied.into_iter().collect(),
             fires: later.fires.into_iter().collect(),
             power: Power::load(later.power).context("this world has electric parts this version of the game doesn't know")?,
+            beacons: later.beacons.into_iter().collect(),
             ..Default::default()
         };
         self.chests = s.chests.into_iter().map(|(p, c)| (p, c.into_iter().map(slot).collect())).collect();
@@ -192,9 +201,9 @@ impl Server {
         for ((pos, chest, items), owner) in s.bags.into_iter().zip(owners) {
             self.add_bag(pos, items.into_iter().filter_map(|s| renamed(&map, s)).collect(), chest, owner);
         }
-        for r in later.rides {
+        for (r, more) in later.rides.into_iter().zip(later.more.into_iter().chain(std::iter::repeat(More::Nothing))) {
             let what = r.kind.clone();
-            let Some(ride) = Ride::load(SavedRide { hold: r.hold.into_iter().map(slot).collect(), ..r }) else {
+            let Some(ride) = Ride::load(SavedRide { hold: r.hold.into_iter().map(slot).collect(), ..r }, more) else {
                 bail!("this world has things this version of the game doesn't know ({what})");
             };
             self.add_ride(ride);
@@ -226,6 +235,8 @@ impl Server {
             rides: self.rides.values().map(Ride::save).collect(),
             emptied: sim.emptied.iter().copied().collect(),
             power: sim.power.save(),
+            more: self.rides.values().map(|r| r.more.clone()).collect(),
+            beacons: sim.beacons.iter().copied().collect(),
         };
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
         // A struct is its fields one after another, so this can be read back
@@ -268,6 +279,9 @@ impl Server {
     fn note_edits(&mut self, edits: &[Edit]) {
         let mut halves = Vec::new();
         for e in edits {
+            if e.old == BEACON || e.new == BEACON {
+                self.note_beacon(e.pos, self.world.block(e.pos).unwrap_or(e.new));
+            }
             // Half a door is no door.
             if let Some((off, _)) = e.old.other_half()
                 && !e.new.is_door()

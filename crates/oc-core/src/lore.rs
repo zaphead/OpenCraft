@@ -101,6 +101,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("auto_door", "", "Opens for whoever comes near, if it's wired up. By hand otherwise."),
     ("pump", "", "Takes in the water that touches it and sends it down its pipes, uphill if need be."),
     ("pipe", "", "Leads water from a pump. It pours out wherever a pipe ends."),
+    ("beacon", "", "Set one where you mean to land. A cannon's sight shows the ground around it clearly."),
     ("tilled_soil", "Use a hoe on dirt or grass.", "Seeds go in it. Near water it stays damp, and things grow faster."),
     // Materials.
     ("stick", "Often falls from trees with the leaves.", "Handles, ladders and torches."),
@@ -113,9 +114,10 @@ const LORE: &[(&str, &str, &str)] = &[
     ("raw_copper", "From copper ore, dug with a stone pickaxe or better.", "Smelt it into copper."),
     ("copper", "", "Soft and red. Wire, and everything electric."),
     ("sulfur", "Dig the yellow crust round steam vents.", "Burns fiercely. Half of what goes into powder."),
+    ("powder", "", "Each piece in a cannon's charge makes the shot go faster."),
     ("resin", "Use the oozing trunks of the Amberwood's broad trees. It gathers again in time.", "Sticky, and it keeps the wet out."),
     ("leather", "Cows, goats and foxes.", "Bellows."),
-    ("cloth", "", "Parachutes and balloons."),
+    ("cloth", "", "Parachutes, balloons and cargo bags."),
     ("brick", "", "Four make a block of bricks."),
     // Food, and what it grows from.
     ("wheat_seeds", "Break tall grass. Ripe wheat gives more.", "Grows into wheat on tilled soil. Chickens eat it."),
@@ -133,6 +135,8 @@ const LORE: &[(&str, &str, &str)] = &[
     ("flint_and_steel", "", "Use it on a torch or lantern that is dim or out, and it burns like new."),
     ("parachute", "", "Jump in the air to open it, from any height. It lands you gently, and rising air lifts it."),
     ("balloon", "", "Set it down in the open and climb in. It goes up on a coal fire, and drifts with the wind."),
+    ("cannon", "", "Fires you, or a bag of cargo, right up to the islands. Load it with powder, and mind the sight."),
+    ("cargo_bag", "", "Load it into a cannon. It holds 27 stacks, and comes down by a parachute of its own."),
     ("bucket", "", "Scoops up a block's worth of water."),
     ("water_bucket", "Use a bucket on water.", "Pours out a block's worth of water."),
 ];

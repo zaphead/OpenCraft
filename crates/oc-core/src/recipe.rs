@@ -68,6 +68,10 @@ static RECIPES: &[RecipeDef] = &[
     shapeless(&["wool"], "cloth", 2),
     shaped(&["CCC", "R R"], &[('C', "cloth"), ('R', "rope")], "parachute", 1),
     shaped(&["CCC", "CIC", "RBR"], &[('C', "cloth"), ('I', "iron"), ('R', "rope"), ('B', "chest")], "balloon", 1),
+    shaped(&["S", "C"], &[('S', "sulfur"), ('C', "#coal")], "powder", 4),
+    shaped(&["SS ", "HSS", "H H"], &[('S', "steel"), ('H', "hardwood_log")], "cannon", 1),
+    shaped(&["R R", "C C", "CCC"], &[('C', "cloth"), ('R', "rope")], "cargo_bag", 1),
+    shaped(&[" G ", "CSC"], &[('G', "glass"), ('C', "copper"), ('S', "sulfur")], "beacon", 1),
     // Electric.
     shapeless(&["copper"], "wire", 4),
     shapeless(&["glass", "stick"], "insulator", 4),
@@ -386,7 +390,7 @@ mod tests {
                 }
             }
         }
-        for want in ["steel_pickaxe", "parachute", "balloon", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
+        for want in ["steel_pickaxe", "parachute", "balloon", "cannon", "powder", "cargo_bag", "beacon", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
             assert!(have.contains(&ItemId::by_name(want).unwrap()), "no way to make {want}");
         }
         for r in crate::power::RATINGS {

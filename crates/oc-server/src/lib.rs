@@ -7,6 +7,7 @@
 pub mod access;
 mod animals;
 mod bodies;
+mod cannon;
 mod commands;
 mod entities;
 mod fires;
@@ -17,6 +18,8 @@ mod jobs;
 mod land;
 mod old_look;
 mod power;
+#[cfg(test)]
+mod cannon_tests;
 #[cfg(test)]
 mod power_tests;
 #[cfg(test)]
@@ -312,6 +315,8 @@ struct Client {
     missed: u8,
     /// Something electric they're pointing at.
     watch: Option<IVec3>,
+    /// What they've been told of the ground around beacons.
+    surveys: Option<Vec<oc_protocol::Survey>>,
 }
 
 impl Client {
@@ -471,6 +476,7 @@ impl Server {
         self.check_windows();
         self.tick_sim();
         self.tick_rides();
+        self.tick_beacons();
         self.tick_vitals();
         self.tick_items();
         self.sync_items();
@@ -641,6 +647,7 @@ impl Server {
             taps: 0,
             missed: 0,
             watch: None,
+            surveys: None,
             found: saved.iter().flat_map(|p| &p.found).filter_map(|n| ItemId::saved(n)).collect(),
         };
         client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
@@ -705,6 +712,7 @@ impl Server {
             ClientMsg::Tend { id } if self.rides.contains_key(&id) => self.board(ci, id),
             ClientMsg::Tend { id } => self.tend_animal(ci, id),
             ClientMsg::GetOut => self.get_out(ci),
+            ClientMsg::Charge(n) => self.set_charge(ci, n),
             ClientMsg::SetViewDistance(v) => {
                 let v = self.view_for(self.clients[ci].flow.is_some(), v);
                 let c = &mut self.clients[ci];
@@ -897,7 +905,8 @@ impl Server {
             self.clients.iter().filter_map(|c| c.center.map(|ctr| (ctr, c.view.expanded(2)))).collect();
         let pinned: FxHashSet<ColumnPos> =
             self.clients.iter().flat_map(|c| c.sent_columns.keys().copied()).collect();
-        self.world.sweep(|p| views.iter().any(|(ctr, v)| v.contains(*ctr, p)), |c| pinned.contains(&c));
+        let flights = self.pinned();
+        self.world.sweep(|p| flights.contains(&p) || views.iter().any(|(ctr, v)| v.contains(*ctr, p)), |c| pinned.contains(&c));
         self.sweep_water();
     }
 

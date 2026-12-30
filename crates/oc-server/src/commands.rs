@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
+use oc_core::cannon::{Aim, NOTCHES};
 use oc_core::entity::Animal;
-use oc_core::ride::HOLD_FUEL;
 use oc_core::{GameMode, ItemId, ItemStack, RideKind};
 use oc_protocol::{ChatKind, Role, ServerMsg, Weather};
 use oc_worldgen::biome::Kind;
@@ -380,8 +380,9 @@ impl Server {
                         return Err(format!("there's no room for a {} there", kind.def().name));
                     }
                     let mut ride = Ride::new(kind, at, c.yaw);
-                    if let Some(fuel) = ride.hold.get_mut(HOLD_FUEL) {
-                        *fuel = ItemId::by_name("coal").map(|i| ItemStack::new(i, i.def().max_stack));
+                    let burns = if kind == RideKind::Cannon { "powder" } else { "coal" };
+                    if let Some(first) = ride.hold.first_mut() {
+                        *first = ItemId::by_name(burns).map(|i| ItemStack::new(i, i.def().max_stack));
                     }
                     self.add_ride(ride);
                     return Ok(Some(format!("Here is a {}", kind.def().name)));
@@ -389,6 +390,14 @@ impl Server {
                 let kind = Animal::ALL.into_iter().find(|a| p.literals.first() == Some(&a.name())).ok_or("no such animal")?;
                 self.add_animal(kind, at, false);
                 Ok(Some(format!("Here is a {}", kind.name())))
+            }
+            "aim" => {
+                let [turn, tilt, charge] = ["turn", "tilt", "charge"].map(|n| p.int(n).unwrap_or(0) as u16);
+                let aim = Aim { turn: turn * NOTCHES, tilt: tilt * NOTCHES, charge: charge as u8 };
+                if !self.set_aim(ci, |_| aim) {
+                    return Err("you aren't at a cannon, or its fuse is lit".into());
+                }
+                Ok(Some(format!("Aimed {turn} degrees round and {tilt} up, with {charge} powder")))
             }
             "goto" => {
                 let place = p.literals.first().copied().unwrap_or("home");

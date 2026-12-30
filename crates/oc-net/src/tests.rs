@@ -320,6 +320,7 @@ fn nonsense(r: &mut impl FnMut() -> u64, seq: u32, me: IVec3) -> ClientMsg {
         22 => ClientMsg::Watch(yes.then(|| near(r))),
         _ => match r() % 60 {
             0 | 2 | 3 => ClientMsg::Command(COMMANDS[r() as usize % COMMANDS.len()].into()),
+            4 => ClientMsg::Charge(r() as u8),
             1 => ClientMsg::Chat("\u{1F600}\0\n".repeat(r() as usize % 300)),
             _ => ClientMsg::AbortDig,
         },

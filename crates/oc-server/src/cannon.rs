@@ -1,0 +1,461 @@
+//! The cannon at work: cranking it round, lighting it, flying what it fires
+//! and setting that down, and beacons, which show those who aim one what the
+//! ground is like.
+//!
+//! Before a shot leaves, all the land along its way is loaded, so it's known
+//! where it ends. That land stays loaded till it's down.
+
+use glam::{DVec3, IVec3};
+use oc_core::blocks::{AIR, BEACON};
+use oc_core::cannon::{Aim, BAG, CARGO, FLOOR, LAST, OPENS, POWDER, Path, STEPS, as_a_fall, cranks};
+use oc_core::coords::{CHUNK_MASK, column_index};
+use oc_core::physics::{Aabb, any_solid, buttons};
+use oc_core::place::foul_air;
+use oc_core::ride::{move_ride, step_bag};
+use oc_core::world::BlockAccess;
+use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, RideKind, Seat};
+use oc_protocol::{ChatKind, EntityId, NOTHING, SURVEY, ServerMsg, Survey};
+use rustc_hash::FxHashSet;
+use serde::{Deserialize, Serialize};
+
+use crate::rides::Ride;
+use crate::vitals::SAFE_FALL;
+use crate::{Server, TICK_RATE};
+
+/// Ticks a fuse burns for.
+const FUSE: u32 = TICK_RATE;
+/// Nothing may stand this close to the end of the barrel.
+const MUZZLE: f64 = 2.5;
+/// Steps of a path to a tick.
+const STRIDE: u32 = STEPS / TICK_RATE;
+/// From how far off a cannon knows of beacons, and of how many.
+const BEACONS: (f64, usize) = (2000.0, 8);
+
+/// What a ride has to remember besides what they all do.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) enum More {
+    #[default]
+    Nothing,
+    Cannon(Aim),
+    Flight(Flight),
+}
+
+/// Something on its way out of a cannon.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Flight {
+    pub path: Path,
+    pub step: u32,
+    /// The last step before it meets something, and where that is.
+    pub ends: u32,
+    pub ring: DVec3,
+    /// How far the wind has taken it, once its parachute is open.
+    pub blown: Option<DVec3>,
+}
+
+impl Flight {
+    fn new(path: Path, ends: u32) -> Self {
+        Self { path, step: 0, ends, ring: path.at(ends), blown: None }
+    }
+
+    /// When a bag opens its parachute.
+    fn opens(&self) -> u32 {
+        self.path.down_to(self.ring.y + OPENS).min(self.ends)
+    }
+
+    /// Whether it's as good as over the top.
+    pub fn over(&self) -> bool {
+        self.path.vel_at(self.step).y < 5.0
+    }
+}
+
+/// How far above its underside something flies along its path.
+fn middle(kind: RideKind) -> DVec3 {
+    DVec3::Y * kind.def().hull[0].2 / 2.0
+}
+
+/// What a shot stops at.
+fn stops(b: BlockId) -> bool {
+    b.def().solid || b.is_water()
+}
+
+impl Server {
+    fn tell(&mut self, ci: usize, text: impl Into<String>) {
+        self.clients[ci].send(ServerMsg::Chat { kind: ChatKind::Info, text: text.into() });
+    }
+
+    /// The last step before a shot meets something, as soon as all the land
+    /// on the way there is loaded.
+    fn trace(&mut self, path: &Path) -> Option<u32> {
+        let mut missing = Vec::new();
+        let last = path.down_to(FLOOR);
+        let world = &self.world;
+        let found = path.follow(0, last, |c| match world.block(c) {
+            Some(b) => stops(b).then_some(()),
+            None => {
+                let p = ChunkPos::from_block(c);
+                if missing.last() != Some(&p) {
+                    missing.push(p);
+                }
+                None
+            }
+        });
+        // More is asked for as there's room.
+        let ready = missing.is_empty();
+        missing.into_iter().all(|p| self.world.request(p));
+        ready.then(|| found.map_or(last, |(step, _)| step))
+    }
+
+    /// Lets one down onto the ground, if that's gone from under it.
+    fn drop_ride(&self, r: &mut Ride, dt: f64) {
+        let (lo, hi) = r.kind.around(r.body.pos);
+        let there = |p: DVec3| self.world.block(p.floor().as_ivec3()).is_some();
+        if there(lo - 1.0) && there(hi + 1.0) {
+            r.body.vel = DVec3::Y * (r.body.vel.y - 32.0 * dt).max(-30.0);
+            move_ride(r.kind, &mut r.body, &self.world, dt);
+        }
+    }
+
+    pub(crate) fn set_charge(&mut self, ci: usize, charge: u8) {
+        self.set_aim(ci, |aim| Aim { charge, ..aim });
+    }
+
+    /// Changes how the cannon somebody is at is set. False if there's none,
+    /// or it's too late.
+    pub(crate) fn set_aim(&mut self, ci: usize, change: impl Fn(Aim) -> Aim) -> bool {
+        if let Some(Seat { ride, .. }) = self.clients[ci].state.ride
+            && let Some(r) = self.rides.get_mut(&ride)
+            && !r.lit
+            && let More::Cannon(aim) = &mut r.more
+        {
+            *aim = change(*aim).sound();
+            return true;
+        }
+        false
+    }
+
+    /// A tick at a cannon: whoever sits there turns its cranks and lights
+    /// it, and when the fuse has burnt down it fires.
+    pub(crate) fn work_cannon(&mut self, id: EntityId, r: &mut Ride, dt: f64) {
+        self.drop_ride(r, dt);
+        let More::Cannon(aim) = r.more else {
+            r.more = More::Cannon(Aim::facing(r.body.yaw));
+            return;
+        };
+        let gunner = r.seats[0].as_ref().and_then(|name| self.clients.iter().position(|c| c.name == *name && !c.disconnected));
+        let Some(ci) = gunner else {
+            r.changed |= std::mem::take(&mut r.lit);
+            return;
+        };
+        let cmd = self.clients[ci].last_cmd;
+        let struck = std::mem::take(&mut self.clients[ci].taps) & buttons::JUMP != 0;
+        if !r.lit {
+            let [right, up] = [cmd.strafe, cmd.forward].map(|d| d.signum() as i32);
+            for (crank, way) in r.cranks.iter_mut().zip([right, up]) {
+                *crank = if way == 0 || crank.0 != way { (way, way.unsigned_abs()) } else { (way, crank.1.saturating_add(1)) };
+            }
+            let turned = r.cranks.map(|(way, held)| way * cranks(held));
+            let aim = aim.cranked(turned[0], turned[1]);
+            r.more = More::Cannon(aim);
+            r.body.yaw = aim.yaw() as f32;
+            if struck && self.can_fire(ci, r, aim) {
+                (r.lit, r.changed, r.fuse) = (true, true, FUSE);
+            }
+            return;
+        }
+        if struck {
+            (r.lit, r.changed) = (false, true);
+            self.tell(ci, "You put the fuse out");
+            return;
+        }
+        r.fuse = r.fuse.saturating_sub(1);
+        let path = aim.path(r.body.pos);
+        // It smoulders on till it's known where the shot will land.
+        if let Some(ends) = self.trace(&path)
+            && r.fuse == 0
+        {
+            (r.lit, r.changed) = (false, true);
+            self.fire(ci, id, r, aim, Flight::new(path, ends));
+        }
+    }
+
+    /// Whether it's ready, or else why not.
+    fn can_fire(&mut self, ci: usize, r: &Ride, aim: Aim) -> bool {
+        let path = aim.path(r.body.pos);
+        let powder = r.hold[POWDER].map_or(0, |s| s.count);
+        let free = self.clients[ci].state.mode == GameMode::Creative;
+        let blocked = path.follow(0, STEPS, |c| self.world.block(c).is_some_and(stops).then_some(())).is_some_and(|(s, _)| path.at(s).distance(path.from) < MUZZLE);
+        let why = if !free && powder < aim.charge {
+            format!("That takes {} powder, and there's {powder} in it", aim.charge)
+        } else if blocked {
+            "Something's right in front of the barrel".into()
+        } else if foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3()) {
+            "No fire burns in this bad air".into()
+        } else {
+            return true;
+        };
+        self.tell(ci, why);
+        false
+    }
+
+    fn fire(&mut self, ci: usize, id: EntityId, r: &mut Ride, aim: Aim, flight: Flight) {
+        if self.clients[ci].state.mode != GameMode::Creative {
+            let left = r.hold[POWDER].filter(|s| s.count >= aim.charge);
+            // Somebody took it out while the fuse burned.
+            let Some(s) = left else {
+                self.tell(ci, "It fizzles: there isn't enough powder left");
+                return;
+            };
+            r.hold[POWDER] = Some(oc_core::ItemStack { count: s.count - aim.charge, ..s }).filter(|s| s.count > 0);
+        }
+        let from = ChunkPos::from_block(flight.path.from.floor().as_ivec3());
+        let along = aim.along();
+        for c in self.clients.iter_mut().filter(|c| c.sent.contains(&from)) {
+            c.send(ServerMsg::Bang { pos: flight.path.from, along: along.as_vec3() });
+        }
+        let kind = if r.hold[BAG].is_some() { RideKind::Bag } else { RideKind::Shot };
+        let mut shot = Ride::new(kind, flight.path.from - middle(kind), r.body.yaw);
+        shot.body.vel = flight.path.vel;
+        shot.more = More::Flight(flight);
+        if kind == RideKind::Bag {
+            r.hold[BAG] = r.hold[BAG].map(|s| oc_core::ItemStack { count: s.count - 1, ..s }).filter(|s| s.count > 0);
+            for (to, from) in shot.hold.iter_mut().zip(&mut r.hold[CARGO..]) {
+                *to = from.take();
+            }
+            self.add_ride(shot);
+            return;
+        }
+        shot.seats[0] = r.seats[0].take();
+        let at = shot.body.pos;
+        let ride = self.add_ride(shot);
+        let c = &mut self.clients[ci];
+        debug_assert_eq!(c.state.ride.map(|s| s.ride), Some(id));
+        c.state.ride = Some(Seat { ride, place: 0 });
+        c.state.pos = at;
+        c.teleport = true;
+        self.abort_dig(ci);
+    }
+
+    /// Takes a shot along its way for a tick. Gives where it meets something,
+    /// or waits there if the land isn't loaded yet.
+    fn fly_on(&mut self, f: &mut Flight) -> Option<IVec3> {
+        let to = f.step + STRIDE;
+        let world = &self.world;
+        let met = f.path.follow(f.step, to, |c| match world.block(c) {
+            Some(b) if stops(b) => Some(Ok(c)),
+            Some(_) => None,
+            None => Some(Err(c)),
+        });
+        match met {
+            None => f.step = to,
+            Some((s, Err(c))) => {
+                f.step = f.step.max(s);
+                self.world.request(ChunkPos::from_block(c));
+            }
+            Some((s, Ok(c))) => {
+                f.step = f.step.max(s);
+                return Some(c);
+            }
+        }
+        (f.step >= LAST).then(|| f.path.at(f.step).floor().as_ivec3())
+    }
+
+    /// Somebody in the air. False once they're out of it.
+    pub(crate) fn fly_shot(&mut self, r: &mut Ride) -> bool {
+        let More::Flight(f) = &mut r.more else { return false };
+        let Some(name) = &r.seats[0] else { return false };
+        // They've left the game for now: they hang there till they're back.
+        let Some(ci) = self.clients.iter().position(|c| c.name == *name && !c.disconnected) else {
+            r.body.vel = DVec3::ZERO;
+            return true;
+        };
+        let met = self.fly_on(f);
+        let vel = f.path.vel_at(f.step);
+        let c = &mut self.clients[ci];
+        let struck = std::mem::take(&mut c.taps) & buttons::JUMP != 0;
+        let opened = met.is_none() && struck && f.over() && c.state.has_parachute;
+        (r.body.pos, r.body.vel) = (f.path.at(f.step) - middle(r.kind), vel);
+        if met.is_none() && !opened {
+            return true;
+        }
+        // Out of it, on their own feet: where there's room, back the way they
+        // came if need be.
+        let room = |at: DVec3| !any_solid(&self.world, &Aabb::player(at));
+        let back = (0..60).map(|i| f.path.at(f.step.saturating_sub(i * 4)) - middle(RideKind::Shot));
+        let at = back.flat_map(|p| [p, p + DVec3::Y * 0.5, p + DVec3::Y]).find(|p| room(*p)).unwrap_or(r.body.pos);
+        let c = &mut self.clients[ci];
+        (c.state.ride, c.state.pos, c.state.on_ground) = (None, at, false);
+        c.state.vel = if opened { vel } else { DVec3::ZERO };
+        c.state.parachuting = opened;
+        c.fall_from = at.y;
+        (c.teleport, c.state_changed) = (true, true);
+        if let Some(cell) = met {
+            let hit = self.world.block(cell).unwrap_or(AIR);
+            let fell = as_a_fall(vel.length());
+            if hit.is_water() {
+                // Which softens it as it does any fall.
+                c.fall_from += fell;
+                c.state.vel = vel.clamp_length_max(20.0);
+            } else if !hit.is_cloud() && !hit.bounces() {
+                self.hurt(ci, (fell - SAFE_FALL).floor() as f32, "flew into the ground");
+            }
+        }
+        false
+    }
+
+    /// A bag in the air, or lying where it came down.
+    pub(crate) fn fly_bag(&mut self, r: &mut Ride, dt: f64) {
+        let More::Flight(f) = &mut r.more else { return self.drop_ride(r, dt) };
+        let Some(blown) = &mut f.blown else {
+            let opens = f.opens();
+            let met = self.fly_on(f).is_some();
+            f.step = if met { f.step } else { f.step.min(opens) };
+            (r.body.pos, r.body.vel) = (f.path.at(f.step) - middle(r.kind), f.path.vel_at(f.step));
+            if met || f.step >= opens {
+                f.blown = Some(DVec3::ZERO);
+                (r.lit, r.changed) = (true, true);
+                // Its corners may be in what its middle has just missed.
+                let back = (0..60).map(|i| f.path.at(f.step.saturating_sub(i * 4)) - middle(r.kind));
+                r.body.pos = back.flat_map(|p| [p, p + DVec3::Y * 0.5]).find(|p| r.kind.fits(&self.world, *p)).unwrap_or(r.body.pos);
+            }
+            return;
+        };
+        let (lo, hi) = r.kind.around(r.body.pos);
+        let near = [lo - 1.0, hi + 1.0, DVec3::new(lo.x, hi.y, hi.z), DVec3::new(hi.x, lo.y - 1.0, lo.z)].map(|p| ChunkPos::from_block(p.floor().as_ivec3()));
+        let missing: Vec<_> = near.into_iter().filter(|p| self.world.block(p.origin()).is_none()).collect();
+        if !missing.is_empty() {
+            missing.into_iter().all(|p| self.world.request(p));
+            return;
+        }
+        let wind = self.sim.sky.now.wind as f64;
+        step_bag(&mut r.body, f.ring, blown, wind, &self.world, dt);
+        if r.body.on_ground {
+            r.more = More::Nothing;
+            (r.lit, r.changed) = (false, true);
+        }
+    }
+
+    /// Land that has to stay loaded for what's in the air, or about to be.
+    pub(crate) fn pinned(&self) -> FxHashSet<ChunkPos> {
+        let mut out = FxHashSet::default();
+        let mut along = |path: &Path, from: u32, to: u32| {
+            path.follow(from, to, |c| {
+                out.insert(ChunkPos::from_block(c));
+                None::<()>
+            });
+        };
+        let mut near = Vec::new();
+        for r in self.rides.values() {
+            match &r.more {
+                More::Cannon(aim) if r.lit => {
+                    let path = aim.path(r.body.pos);
+                    along(&path, 0, path.down_to(FLOOR));
+                }
+                // Not for ever, for somebody who isn't there.
+                More::Flight(_) if r.kind == RideKind::Shot && !r.seats[0].as_ref().is_some_and(|n| self.clients.iter().any(|c| c.name == *n)) => {}
+                More::Flight(f) => {
+                    along(&f.path, f.step, f.ends);
+                    near.extend([r.body.pos, f.ring].map(|p| ChunkPos::from_block(p.floor().as_ivec3())));
+                }
+                _ => {}
+            }
+        }
+        for b in self.near_gunners() {
+            near.push(ChunkPos::from_block(b));
+        }
+        out.extend(near.into_iter().flat_map(|p| (0..27).map(move |i| p.offset(IVec3::new(i % 3, i / 3 % 3, i / 9) - 1))));
+        out
+    }
+
+    // -- beacons -------------------------------------------------------------------------
+
+    pub(crate) fn note_beacon(&mut self, pos: IVec3, now: BlockId) {
+        if now == BEACON {
+            self.sim.beacons.insert(pos);
+        } else {
+            self.sim.beacons.remove(&pos);
+        }
+    }
+
+    /// Beacons that show in the sight of a cannon standing at `at`, nearest
+    /// first.
+    fn beacons_near(&self, at: DVec3) -> Vec<IVec3> {
+        let far = |b: &IVec3| (b.as_dvec3() - at).with_y(0.0).length();
+        let mut out: Vec<IVec3> = self.sim.beacons.iter().copied().filter(|b| far(b) < BEACONS.0).collect();
+        out.sort_by(|a, b| far(a).total_cmp(&far(b)).then(a.to_array().cmp(&b.to_array())));
+        out.truncate(BEACONS.1);
+        out
+    }
+
+    fn near_gunners(&self) -> FxHashSet<IVec3> {
+        self.rides.values().filter(|r| r.kind == RideKind::Cannon && r.seats[0].is_some()).flat_map(|r| self.beacons_near(r.body.pos)).collect()
+    }
+
+    /// Shows whoever sits at a cannon the ground around the beacons near it,
+    /// and again whenever it has changed.
+    pub(crate) fn tick_beacons(&mut self) {
+        if !self.tick.is_multiple_of(TICK_RATE as u64 / 2) {
+            return;
+        }
+        for ci in 0..self.clients.len() {
+            let at = self.clients[ci].state.ride.and_then(|s| self.rides.get(&s.ride)).filter(|r| r.kind == RideKind::Cannon).map(|r| r.body.pos);
+            let Some(at) = at else {
+                self.clients[ci].surveys = None;
+                continue;
+            };
+            // Whatever isn't loaded yet comes along later.
+            let known = |s: &Server, b| s.clients[ci].surveys.as_ref()?.iter().find(|k| k.beacon == b).cloned();
+            let now: Vec<Survey> = self.beacons_near(at).into_iter().filter_map(|b| self.survey(b).or_else(|| known(self, b))).collect();
+            let c = &mut self.clients[ci];
+            if c.surveys.as_ref() != Some(&now) {
+                c.send(ServerMsg::Beacons(now.clone()));
+                c.surveys = Some(now);
+            }
+        }
+    }
+
+    fn survey(&mut self, beacon: IVec3) -> Option<Survey> {
+        let corner = beacon.with_y(0) - IVec3::new(SURVEY / 2, 0, SURVEY / 2);
+        let mut ready = self.world.request(ChunkPos::from_block(beacon)) && self.world.block(beacon).is_some();
+        if ready && self.world.block(beacon) != Some(BEACON) {
+            self.sim.beacons.remove(&beacon);
+            return None;
+        }
+        let mut tops = Vec::with_capacity((SURVEY * SURVEY) as usize);
+        for i in 0..SURVEY * SURVEY {
+            let (x, z) = (corner.x + i % SURVEY, corner.z + i / SURVEY);
+            let col = ColumnPos::from_block(x, beacon.y, z);
+            let Some(column) = self.world.column_mut(col) else {
+                self.world.request(ChunkPos::from_block(IVec3::new(x, beacon.y, z)));
+                ready = false;
+                continue;
+            };
+            let (top, bottom) = column.heights.span(column_index(x & CHUNK_MASK, z & CHUNK_MASK));
+            if bottom == i32::MAX {
+                tops.push((NOTHING, AIR));
+                continue;
+            }
+            let p = IVec3::new(x, top, z);
+            match self.world.block(p) {
+                Some(b) => tops.push((top as i16, b)),
+                None => {
+                    self.world.request(ChunkPos::from_block(p));
+                    ready = false;
+                }
+            }
+        }
+        ready.then_some(Survey { beacon, corner: glam::IVec2::new(corner.x, corner.z), tops })
+    }
+}
+
+/// How far up a ride points.
+pub(crate) fn pitch(more: &More) -> f32 {
+    match more {
+        More::Cannon(aim) => aim.tilt_degrees().to_radians() as f32,
+        _ => 0.0,
+    }
+}
+
+/// What there is to remember of a ride just made.
+pub(crate) fn starts(kind: RideKind, yaw: f32) -> More {
+    if kind == RideKind::Cannon { More::Cannon(Aim::facing(yaw)) } else { More::Nothing }
+}

@@ -274,8 +274,8 @@ impl Server {
                     && self.in_reach(ci, pos, REACH)
                     && !self.clients.iter().any(|o| o.inv.window == w)
             }
-            InvAction::Open(w @ Window::Hold(id)) => {
-                self.rides.get(&id).is_some_and(|r| !r.hold.is_empty()) && self.beside_ride(ci, id) && !self.clients.iter().any(|o| o.inv.window == w)
+            InvAction::Open(w @ Window::Hold(id, kind)) => {
+                self.rides.get(&id).is_some_and(|r| r.kind == kind && !r.hold.is_empty()) && self.beside_ride(ci, id) && !self.clients.iter().any(|o| o.inv.window == w)
             }
             InvAction::Eat => mode != GameMode::Spectator && self.eat(ci),
             InvAction::Open(Window::None) => false,
@@ -304,7 +304,7 @@ impl Server {
             Window::Chest(pos) => {
                 self.chests.insert(pos, self.clients[ci].inv.chest.clone());
             }
-            Window::Hold(id) => {
+            Window::Hold(id, _) => {
                 if let Some(r) = self.rides.get_mut(&id) {
                     let chest = &mut self.clients[ci].inv.chest;
                     if opened {
@@ -418,7 +418,7 @@ impl Server {
                     self.world.block(pos) != Some(blocks::CRAFTING_TABLE) || !self.in_reach(ci, pos, TABLE_REACH)
                 }
                 w @ (Window::Chest(pos) | Window::Furnace(pos)) => !self.holds_window(w) || !self.in_reach(ci, pos, TABLE_REACH),
-                Window::Hold(id) => !self.beside_ride(ci, id),
+                Window::Hold(id, _) => !self.beside_ride(ci, id),
                 Window::Inventory => c.state.mode == GameMode::Spectator,
                 Window::None => false,
             };

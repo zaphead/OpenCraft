@@ -31,6 +31,7 @@ mod render;
 mod rides;
 mod server_window;
 mod settings;
+mod sight;
 mod vitals_hud;
 mod waters;
 mod wires;
@@ -151,6 +152,9 @@ pub struct Args {
     /// Tap jump whenever falling, to open a parachute (for captures).
     #[arg(long, hide = true)]
     pub parachute: bool,
+    /// Get into the nearest ride (for captures).
+    #[arg(long, hide = true)]
+    pub board: bool,
     /// Get into the nearest ride and light its fire (for captures).
     #[arg(long, hide = true)]
     pub ride: bool,
@@ -340,6 +344,8 @@ fn play(args: &Args) -> Result<()> {
         hold_attack: args.hold_attack,
         hold_forward: args.hold_forward,
         parachute: args.parachute,
+        board: args.board,
+        hold_look: args.board,
         ride: args.ride,
         drop: args.drop,
         camera: args.camera,

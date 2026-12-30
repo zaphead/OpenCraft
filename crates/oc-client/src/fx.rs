@@ -202,9 +202,9 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
 }
 
 /// Hides and cloth, for animals, sails and parachutes; and fire, and what it gives off.
-const EXTRA_NAMES: [&str; 23] = [
+const EXTRA_NAMES: [&str; 25] = [
     "flame_0", "smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool", "fox_hide",
-    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold",
+    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold", "gunmetal", "canvas",
 ];
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.
@@ -214,6 +214,8 @@ pub struct ItemArt {
     pub block_faces: Vec<[u16; 3]>,
     /// Per block: its other sides.
     pub(crate) sides: Vec<u16>,
+    /// Per block: what colour it is from far above.
+    pub colours: Vec<[u8; 3]>,
     /// Textures that belong to no block or item.
     pub(crate) extra: FxHashMap<&'static str, u16>,
     /// Per item: its sprite layer (block items use their faces instead).
@@ -234,6 +236,9 @@ impl ItemArt {
             })
             .collect();
         let sides = BlockId::all().map(|b| t.layer(b.def().textures.side)).collect();
+        // The smallest of its pictures is a single dot.
+        let dot = |layer: u16| t.mips.last().and_then(|m| m.get(layer as usize)).map_or([0; 3], |p| [p[0], p[1], p[2]]);
+        let colours = block_faces.iter().map(|f| dot(f[0])).collect();
         let sprites = ItemId::all().map(|i| if i.def().texture.is_empty() { 0 } else { t.layer(i.def().texture) }).collect();
         let models = ItemId::all()
             .map(|i| {
@@ -264,7 +269,7 @@ impl ItemArt {
             })
             .collect();
         let extra = EXTRA_NAMES.into_iter().map(|n| (n, t.layer(n))).collect();
-        Self { block_faces, sides, extra, sprites, cracks: CRACK_NAMES.map(|n| t.layer(n)), skin: t.layer("skin_0"), models }
+        Self { block_faces, sides, colours, extra, sprites, cracks: CRACK_NAMES.map(|n| t.layer(n)), skin: t.layer("skin_0"), models }
     }
 
     /// The layer of one of [`EXTRA_NAMES`].
@@ -873,6 +878,45 @@ impl Particles {
                 layer: art.extra(if lit { "spark" } else { "smoke" }),
                 uv: self.patch(),
                 kind: if lit { Kind::Spark } else { Kind::Smoke },
+            };
+            self.push(p);
+        }
+    }
+
+    /// A cannon going off.
+    pub fn bang(&mut self, pos: DVec3, along: Vec3, art: &ItemArt) {
+        for i in 0..90 {
+            let off = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5);
+            let fire = i % 3 == 0;
+            let fast = if fire { 9.0 + self.rand() * 8.0 } else { 1.5 + self.rand() * 7.0 };
+            let p = Particle {
+                pos: pos + (off * 0.3).as_dvec3(),
+                vel: along * fast + off * if fire { 7.0 } else { 3.4 },
+                age: 0.0,
+                life: if fire { 0.25 + self.rand() * 0.35 } else { 1.6 + self.rand() * 2.2 },
+                size: if fire { 0.03 + self.rand() * 0.03 } else { 0.12 + self.rand() * 0.16 },
+                layer: art.extra(if fire { "spark" } else { "smoke" }),
+                uv: self.patch(),
+                kind: if fire { Kind::Spark } else { Kind::Smoke },
+            };
+            self.push(p);
+        }
+    }
+
+    /// Smoke left hanging between two places something flew through.
+    pub fn trail(&mut self, from: DVec3, to: DVec3, art: &ItemArt) {
+        let n = (from.distance(to) * 0.6).ceil().min(12.0);
+        for i in 0..n as i32 {
+            let off = Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5);
+            let p = Particle {
+                pos: from.lerp(to, (i as f64 + self.rand() as f64) / n) + (off * 0.4).as_dvec3(),
+                vel: off * 0.6,
+                age: 0.0,
+                life: 1.2 + self.rand() * 1.4,
+                size: 0.08 + self.rand() * 0.1,
+                layer: art.extra("smoke"),
+                uv: self.patch(),
+                kind: Kind::Smoke,
             };
             self.push(p);
         }

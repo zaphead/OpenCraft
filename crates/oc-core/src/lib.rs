@@ -5,6 +5,7 @@
 //! exact same code.
 
 pub mod block;
+pub mod cannon;
 pub mod codec;
 pub mod coords;
 pub mod entity;

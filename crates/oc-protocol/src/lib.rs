@@ -9,7 +9,8 @@ pub mod commands;
 
 use std::sync::Arc;
 
-use glam::{DVec3, IVec2, IVec3};
+use glam::{DVec3, IVec2, IVec3, Vec3};
+use oc_core::cannon::Aim;
 use oc_core::entity::Animal;
 use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
@@ -17,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -80,6 +81,8 @@ pub enum ClientMsg {
     Tend { id: EntityId },
     /// Gets out of the ride you're in.
     GetOut,
+    /// Sets how much powder the cannon you're at uses.
+    Charge(u8),
     SetViewDistance(ViewDistance),
     /// A chat line, broadcast to everyone.
     Chat(String),
@@ -160,6 +163,10 @@ pub enum ServerMsg {
     RideMoves { tick: u64, moves: Vec<(EntityId, RidePose)> },
     /// How the ride you're in is doing.
     Riding(RideReport),
+    /// A cannon went off: where its barrel ends, and which way it points.
+    Bang { pos: DVec3, along: Vec3 },
+    /// What the ground is like around the beacons near a cannon you're at.
+    Beacons(Vec<Survey>),
     /// Where your things are lying, for the compass.
     Lost(Vec<DVec3>),
     /// An entity left view or was removed; `collector` picked it up.
@@ -208,21 +215,46 @@ pub enum ServerMsg {
     Disconnect { reason: String },
 }
 
-/// Where a ride is, and which way it's turned.
+/// Where a ride is, which way it's turned, and how far up it points.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RidePose {
     pub pos: DVec3,
     pub yaw: f32,
+    pub pitch: f32,
 }
 
 /// What whoever is in a ride should know about it.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct RideReport {
-    /// Seconds of burning it has fuel for.
-    pub fuel: f32,
-    /// Standing on something, so it's safe to get out.
-    pub landed: bool,
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RideReport {
+    Balloon {
+        /// Seconds of burning it has fuel for.
+        fuel: f32,
+        /// Standing on something, so it's safe to get out.
+        landed: bool,
+    },
+    Cannon {
+        aim: Aim,
+        /// Pieces of powder in it.
+        powder: u8,
+        /// It has a bag to fire, rather than you.
+        bag: bool,
+    },
+    /// Flying through the air, and whether it's time for a parachute.
+    Shot { over: bool },
 }
+
+/// The ground around a beacon: the highest block of each column, row by row
+/// from its corner, [`SURVEY`] wide.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Survey {
+    pub beacon: IVec3,
+    pub corner: IVec2,
+    pub tops: Vec<(i16, BlockId)>,
+}
+
+pub const SURVEY: i32 = 64;
+/// The height there of nothing at all.
+pub const NOTHING: i16 = i16::MIN;
 
 /// How another player stands.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -346,8 +378,9 @@ pub enum EntityKind {
     /// Somebody's things, or a chest that lost its footing.
     Bag { chest: bool },
     Animal { kind: Animal, young: bool, shorn: bool },
-    /// Something to ride in, with its fire lit or out.
-    Ride { kind: RideKind, yaw: f32, lit: bool },
+    /// Something to ride in, with its fire lit or out. A cannon's fire is its
+    /// fuse, and a bag's is its parachute.
+    Ride { kind: RideKind, yaw: f32, pitch: f32, lit: bool },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +558,7 @@ mod tests {
             ClientMsg::Strike { id: 8 },
             ClientMsg::Tend { id: 9 },
             ClientMsg::GetOut,
+            ClientMsg::Charge(7),
             ClientMsg::Hang { seq: 5, from: IVec3::ONE, to: IVec3::X * 9 },
             ClientMsg::Watch(Some(IVec3::NEG_ONE)),
             ClientMsg::AbortDig,
@@ -570,9 +604,13 @@ mod tests {
             ServerMsg::Inventory { ack: 9, inv: Box::new(inv) },
             ServerMsg::EntitySpawn { id: 7, kind: EntityKind::Item(stack), pos: DVec3::ONE, vel: DVec3::Y },
             ServerMsg::EntityMoves(vec![(7, DVec3::new(1.0, 2.0, 3.0))]),
-            ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, lit: true }, pos: DVec3::ONE, vel: DVec3::ZERO },
-            ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25 })] },
-            ServerMsg::Riding(RideReport { fuel: 40.0, landed: true }),
+            ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, pitch: 0.1, lit: true }, pos: DVec3::ONE, vel: DVec3::ZERO },
+            ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25, pitch: 1.0 })] },
+            ServerMsg::Riding(RideReport::Balloon { fuel: 40.0, landed: true }),
+            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), powder: 9, bag: true }),
+            ServerMsg::Riding(RideReport::Shot { over: true }),
+            ServerMsg::Bang { pos: DVec3::ONE, along: Vec3::Y },
+            ServerMsg::Beacons(vec![Survey { beacon: IVec3::ONE, corner: IVec2::ZERO, tops: vec![(1000, BlockId(3)), (NOTHING, BlockId(0))] }]),
             ServerMsg::Lost(vec![DVec3::ONE]),
             ServerMsg::Spans { hung: vec![(IVec3::ONE, IVec3::X)], cut: vec![(IVec3::ZERO, IVec3::Z)] },
             ServerMsg::Power(Box::new(Reading {

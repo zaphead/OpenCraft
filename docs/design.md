@@ -12,6 +12,7 @@ before any other world grows. Numbers are starting points to playtest.
 2. Build a furnace. Farm, keep animals, cook, build a home.
 3. Find iron. Make bridges, a parachute, a balloon, and reach other islands.
 4. Make steel with a bellows, and go down to the stony world, where the ore is.
+5. Bring it home: by balloon at first, then a cannonful at a time.
 
 ## The islands
 
@@ -46,7 +47,8 @@ before any other world grows. Numbers are starting points to playtest.
 
 About 1,000 blocks below: rugged, dry rock. A fall there kills, but a parachute
 lands. A balloon is the first way back up: slow, at the mercy of the wind, and
-able to carry one person and a small load.
+able to carry one person and a small load. A cannon is the lasting one: it
+fires a chest's worth, or you, in half a minute.
 
 - It is where the minerals are. Home has enough iron to get started, and it is
   plainly easier to go down for more.
@@ -73,7 +75,8 @@ able to carry one person and a small load.
 | Wiring | Laid on faces by hand, or hung between insulators. What looks joined is joined. |
 | Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. Electric lamps never burn out, but need power. Crops need the sun or a good light. |
 | Enemies | None. |
-| Getting about | Rope bridges. A parachute to go down, and rising air to lift it. A balloon to go up. Nothing that flies wherever you like. |
+| Getting about | Rope bridges. A parachute to go down, and rising air to lift it. A balloon to go up, then a cannon. Nothing that flies wherever you like. |
+| Aiming a cannon | By sight and by numbers. A shot has one path, worked out the same way by the sight and by the server, so the sight never lies about the way, only about trees and buildings it has not been told of. A beacon tells it of those. |
 | Falling to the stony world | Kills. A parachute lands you alive. A bag with your things always waits where you died, and the compass shows it. |
 | Vehicles | One system for all of them (`oc-core/src/ride.rs`): the server moves them, whoever sits in one goes along, and a seat is kept for whoever leaves the game in mid-air. |
 | How is steel made? | Iron and coal in a coal fire that is kept hot by hand with a bellows. |
@@ -92,5 +95,5 @@ able to carry one person and a small load.
 
 ## Later
 
-A cannon, a lift, power from sun, wind and emberstone, a hover skiff, and one
+A lift, power from sun, wind and emberstone, a hover skiff, and one
 day outer space.

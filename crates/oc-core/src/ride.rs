@@ -6,8 +6,10 @@ use glam::{DVec3, IVec3};
 use serde::{Deserialize, Serialize};
 
 use crate::blocks::UPDRAFT;
+use crate::cannon;
+use crate::inventory::CHEST;
 use crate::item::ItemId;
-use crate::physics::{Aabb, WINDWARD, any_solid, clip_axis};
+use crate::physics::{Aabb, PARACHUTE_WIND, WINDWARD, any_solid, clip_axis};
 use crate::recipe;
 use crate::world::BlockAccess;
 
@@ -22,6 +24,13 @@ pub struct Seat {
 pub enum RideKind {
     /// Goes up on a coal fire, and where the wind takes it.
     Balloon,
+    /// Stays where it's put, and fires whoever sits at it, or their bags.
+    Cannon,
+    /// Somebody fired out of one, till they land or open their parachute.
+    Shot,
+    /// Things fired out of one. It comes down by a parachute of its own, and
+    /// lies there till it's unpacked.
+    Bag,
 }
 
 /// A part of a ride that bumps into things: half as wide, and from how high
@@ -29,17 +38,33 @@ pub enum RideKind {
 type Hull = (f64, f64, f64);
 
 pub struct RideDef {
-    /// Its name, and that of the item it's put down from.
+    /// Its name, and that of the item it is when nobody uses it.
     pub name: &'static str,
+    pub display: &'static str,
+    /// Whether that item can be put down as one.
+    pub placed: bool,
     /// Where people's feet are, from the middle of its underside, straight
     /// ahead being -Z.
     pub seats: &'static [DVec3],
     pub hull: &'static [Hull],
-    /// Slots for things to go along. The first is for fuel.
+    /// Slots for things to go along, and how many of them, the first ones, are
+    /// only for certain things.
     pub hold: usize,
+    pub special: usize,
 }
 
-static BALLOON: RideDef = RideDef { name: "balloon", seats: &[DVec3::new(0.0, 0.12, 0.0)], hull: &[(0.72, 0.0, 1.1), (1.7, 2.7, 6.4)], hold: 10 };
+static BALLOON: RideDef = RideDef { name: "balloon", display: "Balloon", placed: true, seats: &[DVec3::new(0.0, 0.12, 0.0)], hull: &[(0.72, 0.0, 1.1), (1.7, 2.7, 6.4)], hold: 10, special: 1 };
+static CANNON: RideDef = RideDef {
+    name: "cannon",
+    display: "Cannon",
+    placed: true,
+    seats: &[DVec3::new(0.0, 0.1, 1.3)],
+    hull: &[(0.7, 0.0, 1.35)],
+    hold: cannon::CARGO + CHEST,
+    special: cannon::CARGO,
+};
+static SHOT: RideDef = RideDef { name: "shot", display: "Shot", placed: false, seats: &[DVec3::ZERO], hull: &[(0.3, 0.0, 1.8)], hold: 0, special: 0 };
+static CARGO_BAG: RideDef = RideDef { name: "cargo_bag", display: "Cargo Bag", placed: false, seats: &[], hull: &[(0.45, 0.0, 0.95)], hold: CHEST, special: 0 };
 
 /// The slot of a hold that feeds the fire.
 pub const HOLD_FUEL: usize = 0;
@@ -64,21 +89,34 @@ pub fn burn_secs(item: ItemId) -> Option<f64> {
 }
 
 impl RideKind {
-    pub const ALL: [RideKind; 1] = [RideKind::Balloon];
+    pub const ALL: [RideKind; 4] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag];
 
     pub fn def(self) -> &'static RideDef {
         match self {
             RideKind::Balloon => &BALLOON,
+            RideKind::Cannon => &CANNON,
+            RideKind::Shot => &SHOT,
+            RideKind::Bag => &CARGO_BAG,
         }
     }
 
-    pub fn item(self) -> ItemId {
-        ItemId::by_name(self.def().name).expect("every ride is an item")
+    /// What's left of it once it's taken apart.
+    pub fn item(self) -> Option<ItemId> {
+        ItemId::by_name(self.def().name)
     }
 
     /// What an item puts down.
     pub fn of(item: ItemId) -> Option<RideKind> {
-        Self::ALL.into_iter().find(|k| k.def().name == item.def().name)
+        Self::ALL.into_iter().find(|k| k.def().placed && k.def().name == item.def().name)
+    }
+
+    /// Whether something may go into a slot of its hold.
+    pub fn takes(self, slot: usize, item: ItemId) -> bool {
+        match self {
+            RideKind::Balloon => slot != HOLD_FUEL || recipe::fuel(item).is_some(),
+            RideKind::Cannon => cannon::takes(slot, item),
+            RideKind::Shot | RideKind::Bag => true,
+        }
     }
 
     /// The boxes it bumps into things with.
@@ -118,7 +156,7 @@ impl RideKind {
     /// Where the feet of somebody in it are.
     pub fn seat(self, at: DVec3, yaw: f32, place: u8) -> DVec3 {
         let seats = self.def().seats;
-        let s = seats[(place as usize).min(seats.len() - 1)];
+        let s = seats.get(place as usize).copied().unwrap_or_default();
         let (sin, cos) = (yaw as f64).sin_cos();
         at + DVec3::new(s.x * cos + s.z * sin, s.y, s.z * cos - s.x * sin)
     }
@@ -164,6 +202,17 @@ pub fn step_balloon(b: &mut RideBody, helm: &BalloonHelm, world: &impl BlockAcce
     let slow = if b.on_ground { 12.0 } else { 0.7 };
     b.vel = DVec3::new(ease(b.vel.x, drift.x, slow, dt), ease(b.vel.y, climb, 0.9, dt), ease(b.vel.z, drift.z, slow, dt));
     move_ride(RideKind::Balloon, b, world, dt);
+}
+
+/// Lets a bag down by its parachute, for one step. Left alone it comes down
+/// on `ring`; the wind blows it off that, and `blown` says how far already.
+pub fn step_bag(b: &mut RideBody, ring: DVec3, blown: &mut DVec3, wind: f64, world: &impl BlockAccess, dt: f64) {
+    let gust = WINDWARD * PARACHUTE_WIND * wind;
+    *blown += gust * dt;
+    let left = ((b.pos.y - ring.y) / cannon::BAG_SINK).max(0.5);
+    let go = ((ring + *blown - b.pos) / left).with_y(0.0) + gust;
+    b.vel = DVec3::new(ease(b.vel.x, go.x, 3.0, dt), ease(b.vel.y, -cannon::BAG_SINK, 3.0, dt), ease(b.vel.z, go.z, 3.0, dt));
+    move_ride(RideKind::Bag, b, world, dt);
 }
 
 /// Goes as far as there's room to. Water holds it up like ground.
@@ -242,6 +291,25 @@ mod tests {
     }
 
     #[test]
+    fn a_bag_comes_down_on_its_ring_unless_the_wind_takes_it() {
+        let ring = DVec3::new(40.0, 0.0, -7.0);
+        let drop = |wind| {
+            let mut b = RideBody { pos: DVec3::new(24.0, 45.0, -2.0), vel: DVec3::new(20.0, -50.0, 0.0), ..Default::default() };
+            let mut blown = DVec3::ZERO;
+            let mut ticks = 0;
+            while !b.on_ground {
+                step_bag(&mut b, ring, &mut blown, wind, &Land, DT);
+                ticks += 1;
+            }
+            (b.pos, ticks as f64 * DT)
+        };
+        let (at, secs) = drop(0.0);
+        assert!(at.distance(ring) < 0.3 && (5.0..12.0).contains(&secs), "{at} after {secs}");
+        let (at, _) = drop(1.0);
+        assert!((15.0..45.0).contains(&at.distance(ring)), "a storm took it to {at}");
+    }
+
+    #[test]
     fn it_needs_room_to_stand() {
         assert_eq!(RideKind::Balloon.spot(&Land, IVec3::new(5, -1, 5), IVec3::Y), Some(DVec3::new(5.5, 0.0, 5.5)));
         assert!(!RideKind::Balloon.fits(&Land, DVec3::new(-5.5, 195.0, 0.5)), "its top would be in the roof");
@@ -251,9 +319,15 @@ mod tests {
     #[test]
     fn every_ride_is_an_item_that_burns_or_carries() {
         for k in RideKind::ALL {
-            assert_eq!(RideKind::of(k.item()), Some(k));
-            assert!(!k.def().seats.is_empty() && k.def().hold <= crate::inventory::CHEST);
+            let d = k.def();
+            assert_eq!(k.item().and_then(RideKind::of), d.placed.then_some(k));
+            assert_eq!(k.item().is_none(), k == RideKind::Shot, "nobody comes in a stack");
+            assert!(d.hold <= crate::inventory::HOLD_MOST && d.special <= d.hold && d.seats.len() + d.hold > 0);
         }
+        let takes = |k: RideKind, slot, name| k.takes(slot, ItemId::by_name(name).unwrap());
+        assert!(takes(RideKind::Balloon, HOLD_FUEL, "coal") && !takes(RideKind::Balloon, HOLD_FUEL, "dirt"));
+        assert!(takes(RideKind::Cannon, cannon::POWDER, "powder") && !takes(RideKind::Cannon, cannon::POWDER, "coal"));
+        assert!(takes(RideKind::Cannon, cannon::BAG, "cargo_bag") && takes(RideKind::Cannon, cannon::CARGO, "dirt"));
         assert_eq!(burn_secs(ItemId::by_name("coal").unwrap()), Some(20.0));
     }
 }

@@ -7,9 +7,10 @@
 use std::time::{Duration, Instant};
 
 use glam::IVec3;
+use oc_core::cannon::{BAG, CARGO, POWDER};
 use oc_core::ride::HOLD_FUEL;
 use oc_core::inventory::{Button, CHEST, FURNACE_FUEL, FURNACE_IN, FURNACE_OUT, HOTBAR, SLOTS};
-use oc_core::{GameMode, InvAction, Inventory, ItemId, ItemStack, SlotRef};
+use oc_core::{GameMode, InvAction, Inventory, ItemId, ItemStack, RideKind, SlotRef};
 use oc_protocol::{EntityId, FurnaceState};
 use winit::keyboard::KeyCode;
 
@@ -22,6 +23,8 @@ use crate::settings::{Action, Settings};
 const SLOT: f32 = 18.0;
 const PANEL_W: f32 = 9.0 * SLOT + 14.0;
 const PALETTE_ROWS: usize = 5;
+/// How much taller a cannon's screen is than a chest's.
+const TALLER: f32 = 33.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,8 +37,8 @@ pub enum ScreenKind {
     Chest(IVec3),
     /// A furnace: what goes in, its fuel, and what comes out.
     Furnace(IVec3),
-    /// What goes along in a ride: its fuel, and cargo.
-    Hold(EntityId),
+    /// What goes along in a ride: its fuel or the like, and cargo.
+    Hold(EntityId, RideKind),
     /// The creative item palette.
     Creative,
     /// The field guide, which looks after itself: see `field_guide`.
@@ -155,6 +158,7 @@ impl InvScreen {
         let u = |v: f32| v * s;
         let ph = match self.kind {
             ScreenKind::Creative => 18.0 + PALETTE_ROWS as f32 * SLOT + 8.0 + SLOT + 7.0,
+            ScreenKind::Hold(_, RideKind::Cannon) => 167.0 + TALLER,
             _ => 167.0,
         };
         let panel = Rect::new(((w - u(PANEL_W)) / 2.0).round(), ((h - u(ph)) / 2.0).round(), u(PANEL_W), u(ph));
@@ -221,7 +225,24 @@ impl InvScreen {
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), "Furnace")
             }
-            ScreenKind::Hold(_) => {
+            ScreenKind::Hold(_, kind @ (RideKind::Cannon | RideKind::Bag)) => {
+                let (first, down) = if kind == RideKind::Cannon { (CARGO, TALLER) } else { (0, 0.0) };
+                if kind == RideKind::Cannon {
+                    targets.push((Target::Slot(SlotRef::Chest(POWDER as u8)), slot_rect(7.0, 17.0)));
+                    targets.push((Target::Slot(SlotRef::Chest(BAG as u8)), slot_rect(79.0, 17.0)));
+                    notes.push((px + u(29.0), py + u(22.0), "Powder"));
+                    notes.push((px + u(101.0), py + u(22.0), "Bag"));
+                    notes.push((px + u(8.0), py + u(39.0), "Goes in the bag"));
+                }
+                for i in 0..CHEST {
+                    let (cx, cy) = ((i % 9) as f32, (i / 9) as f32);
+                    targets.push((Target::Slot(SlotRef::Chest((first + i) as u8)), slot_rect(7.0 + cx * SLOT, 17.0 + down + cy * SLOT)));
+                }
+                inv_label = Some((px + u(8.0), py + u(73.0 + down)));
+                inventory_rows(&mut targets, 84.0 + down);
+                (px + u(8.0), py + u(6.0), kind.def().display)
+            }
+            ScreenKind::Hold(_, kind) => {
                 targets.push((Target::Slot(SlotRef::Chest(HOLD_FUEL as u8)), slot_rect(7.0, 17.0)));
                 for i in 0..9 {
                     targets.push((Target::Slot(SlotRef::Chest(i as u8 + 1)), slot_rect(7.0 + i as f32 * SLOT, 50.0)));
@@ -230,7 +251,7 @@ impl InvScreen {
                 notes.push((px + u(8.0), py + u(39.0), "Cargo"));
                 inv_label = Some((px + u(8.0), py + u(73.0)));
                 inventory_rows(&mut targets, 84.0);
-                (px + u(8.0), py + u(6.0), "Balloon")
+                (px + u(8.0), py + u(6.0), kind.def().display)
             }
             ScreenKind::Creative => {
                 let items = palette_items();

@@ -58,6 +58,8 @@ pub struct AppOptions {
     pub hold_attack: bool,
     pub hold_forward: bool,
     pub parachute: bool,
+    pub board: bool,
+    pub hold_look: bool,
     pub ride: bool,
     pub drop: u32,
     pub camera: Option<crate::camera::CameraMode>,
@@ -596,6 +598,9 @@ impl App {
             {
                 self.opts.open_screen = None;
             }
+            if self.opts.board {
+                self.opts.board = !sess.game.board_nearest();
+            }
             if self.opts.ride
                 && let crate::settings::Binding::Key(k) = self.settings.binding(crate::settings::Action::Jump)
             {
@@ -615,8 +620,12 @@ impl App {
                 self.opts.drop -= 1;
                 sess.game.drop_held();
             }
-            if let Some((yaw, pitch)) = self.opts.look.take() {
+            if let Some((yaw, pitch)) = self.opts.look {
                 sess.game.set_look(yaw.to_radians(), pitch.to_radians());
+                // A cannon turns you with it, so there it's held.
+                if !self.opts.hold_look {
+                    self.opts.look = None;
+                }
             }
             if let Some(mode) = self.opts.camera.take() {
                 sess.game.set_camera_mode(mode);

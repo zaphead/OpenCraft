@@ -139,6 +139,11 @@ impl OldLook {
         }
     }
 
+    /// Whether there's anything at a block.
+    pub fn full(&self, p: IVec3) -> bool {
+        self.at(1, p).0 != AIR
+    }
+
     /// Adds what there is of it to a sketch of the same square.
     pub fn draw_over(&self, sketch: Option<Sketch>, at: IVec2, cell: i32) -> Option<Sketch> {
         let o = at * CHUNK_SIZE;

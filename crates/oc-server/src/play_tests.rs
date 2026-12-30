@@ -16,7 +16,7 @@ use crate::{Server, ServerConfig};
 
 pub(crate) struct Game {
     pub(crate) s: Server,
-    c: ClientEndpoint,
+    pub(crate) c: ClientEndpoint,
     seq: u32,
     _dir: Option<tempfile::TempDir>,
 }
@@ -136,7 +136,7 @@ impl Game {
 
     /// Holds these inputs for a while, as a player would. Returns what they
     /// were told meanwhile.
-    fn press(&mut self, ticks: usize, forward: i8, pitch: f32, buttons: u8) -> Vec<ServerMsg> {
+    pub(crate) fn press(&mut self, ticks: usize, forward: i8, pitch: f32, buttons: u8) -> Vec<ServerMsg> {
         let mut news = Vec::new();
         for _ in 0..ticks {
             for _ in 0..3 {
@@ -490,7 +490,7 @@ fn a_parachute_lands_you_alive_in_the_stony_world() {
     assert_eq!(g.count("parachute"), 0);
 }
 
-fn me_at(g: &Game) -> DVec3 {
+pub(crate) fn me_at(g: &Game) -> DVec3 {
     g.s.clients[0].state.pos
 }
 
@@ -956,7 +956,7 @@ fn a_balloon_gets_you_home_from_the_stony_world_with_a_pack_of_stone() {
 
     // Twelve pieces are plenty, put in from the pack.
     g.s.clients[0].inv.slots[0] = Some(ItemStack::new(item("coal"), 12));
-    g.act(InvAction::Open(Window::Hold(id)));
+    g.act(InvAction::Open(Window::Hold(id, oc_core::RideKind::Balloon)));
     g.act(InvAction::Click { slot: SlotRef::Inv(0), button: Button::Left, shift: true });
     g.act(InvAction::Close);
     assert_eq!(g.count("coal"), 0);
@@ -1008,7 +1008,7 @@ fn everyone_sees_who_rides_and_only_an_empty_ride_comes_apart() {
     let gone = (me - g.s.rides[&id].body.pos).with_y(0.0).length();
     assert!((1.0..2.5).contains(&gone) && (me.y - c.y as f64).abs() < 0.01, "stood at {me}");
     g.s.rides.get_mut(&id).unwrap().hold = vec![Some(ItemStack::new(item("coal"), 5)), Some(ItemStack::new(item("cobblestone"), 9))];
-    g.act(InvAction::Open(Window::Hold(id)));
+    g.act(InvAction::Open(Window::Hold(id, oc_core::RideKind::Balloon)));
     assert_eq!(g.s.clients[0].inv.chest.len(), 2);
     g.s.strike_ride(fi, id);
     g.act(InvAction::Click { slot: SlotRef::Chest(1), button: Button::Left, shift: true });
@@ -1156,9 +1156,10 @@ fn resin_is_taken_from_a_trunk_and_gathers_again() {
     assert!(heard(&other).iter().any(|m| matches!(m, ServerMsg::BlockUpdates(u) if u.contains(&(trunk, RESIN_LOG_DRY)))), "a friend sees it's empty");
     tap(&mut g);
     assert_eq!(got(&g), first, "there's no more in it");
-    g.skip(590);
+    // Ten minutes, give or take a third.
+    g.skip(395);
     assert_eq!(g.block(trunk), RESIN_LOG_DRY);
-    g.skip(20);
+    g.skip(410);
     assert_eq!(g.block(trunk), RESIN_LOG);
 }
 

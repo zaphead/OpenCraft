@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use glam::{DVec3, IVec2, IVec3, Vec3};
 use oc_core::block::{Shape, side_from_yaw};
 use oc_core::blocks::*;
+use oc_core::cannon::{Aim, CHARGES, Path};
 use oc_core::entity::Animal;
 use oc_core::light::LightChanges;
 use oc_core::physics::{self, InputCmd, PlayerState, buttons};
@@ -20,7 +21,7 @@ use oc_core::{
 };
 use oc_protocol::commands::SuggestContext;
 use oc_protocol::{
-    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, RidePose, Role, ServerMsg, Weather, WorldTime,
+    ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, RidePose, RideReport, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
 use oc_worldgen::stony::Stony;
@@ -44,6 +45,7 @@ use crate::inv_screen::{InvScreen, ScreenKind, ScreenOut};
 use crate::moving::Moving;
 use crate::others::Others;
 use crate::rides::Rides;
+use crate::sight::Sight;
 use crate::creatures::Creatures;
 use crate::waters::Waters;
 use crate::wires::Wires;
@@ -235,6 +237,13 @@ pub struct Game {
     /// out of it in mid-air.
     aboard: Option<Instant>,
     leaving: Option<Instant>,
+    /// A cannon's sight, once you've been at one, and what it needs to know
+    /// of the world. And which way the cannon you're at pointed last.
+    sight: Option<Sight>,
+    seed: u64,
+    old_columns: Vec<glam::IVec2>,
+    old_looks: Vec<(IVec3, Arc<[u8]>)>,
+    gun_yaw: Option<f32>,
     /// Where your things lie.
     lost: Vec<DVec3>,
     /// The land beyond the loaded chunks.
@@ -347,6 +356,11 @@ impl Game {
             stony: None,
             step_lag: 0.0,
             rides: Rides::default(),
+            sight: None,
+            seed: 0,
+            old_columns: Vec::new(),
+            old_looks: Vec::new(),
+            gun_yaw: None,
             wires: Wires::default(),
             craft: None,
             aboard: None,
@@ -513,7 +527,7 @@ impl Game {
             ScreenKind::Inventory => self.inv_do(InvAction::Open(Window::Inventory)),
             ScreenKind::Table(pos) => self.inv_do(InvAction::Open(Window::CraftingTable(pos))),
             ScreenKind::Chest(pos) => self.inv_do(InvAction::Open(Window::Chest(pos))),
-            ScreenKind::Hold(id) => self.inv_do(InvAction::Open(Window::Hold(id))),
+            ScreenKind::Hold(id, kind) => self.inv_do(InvAction::Open(Window::Hold(id, kind))),
             ScreenKind::Furnace(pos) => {
                 self.furnace = FurnaceState::default();
                 self.inv_do(InvAction::Open(Window::Furnace(pos)));
@@ -542,7 +556,7 @@ impl Game {
             }
             "hold" => {
                 let Some(id) = self.rides.nearest(self.state.pos) else { return false };
-                self.open_screen(ScreenKind::Hold(id));
+                return self.open_hold(id);
             }
             "table" | "chest" | "furnace" => {
                 let Some(kind) = self.target.and_then(|t| screen_of(t.id, t.block)) else { return false };
@@ -688,6 +702,8 @@ impl Game {
         if let Some(at) = self.state.ride.and_then(|s| self.rides.seat(s)) {
             (self.state.pos, self.prev_state.pos) = (at, at);
         }
+        self.work_sight();
+        self.rides.smoke(dt, &mut self.particles, &self.art);
         self.update_target();
         self.wires.update(&self.world, self.state.pos, self.inv.held().map(|s| s.item));
         if self.wires.point(self.target.map(|t| (t.block, t.id))) {
@@ -796,7 +812,7 @@ impl Game {
         }
         if open_inventory {
             if let Some(seat) = self.state.ride {
-                self.open_screen(ScreenKind::Hold(seat.ride));
+                self.open_hold(seat.ride);
                 return;
             }
             match self.state.mode {
@@ -831,13 +847,53 @@ impl Game {
         }
     }
 
+    /// What there is to say about the ride you're in, from the top down.
+    /// `new`: how to work it, too.
+    fn ride_lines(&self, id: EntityId, new: bool) -> Vec<(gui::Color, String)> {
+        let keys = [Action::Jump, Action::Sneak, Action::Inventory, Action::GetOut].map(|a| self.settings.binding(a).label());
+        let endless = self.state.mode == GameMode::Creative;
+        let [jump, _, load, out] = &keys;
+        // Falls don't hurt whoever can fly.
+        let safe = endless || self.state.has_parachute;
+        match self.rides.report {
+            Some(RideReport::Cannon { aim, powder, bag }) => {
+                let lit = self.rides.fire(id).is_some();
+                let mut lines = vec![(gui::ACCENT, crate::sight::settings(aim))];
+                if let (Some((.., path)), Some(sight)) = (self.gun(), &self.sight) {
+                    lines.push(sight.say(path, if bag { "a bag" } else { "you" }));
+                }
+                if !endless && powder < aim.charge {
+                    lines.push((gui::WARN, format!("Needs {} powder, and has {powder}", aim.charge)));
+                }
+                if !bag && !safe {
+                    lines.push((gui::WARN, "You have no parachute".into()));
+                }
+                if new {
+                    let aims = [Action::Forward, Action::Left, Action::Back, Action::Right].map(|a| self.settings.binding(a).label()).join(" ");
+                    let fuse = if lit { "put it out" } else { "fire" };
+                    lines.push((gui::MUTED, format!("{aims}: aim   1-9: charge   {jump}: {fuse}   {load}: load   {out}: get out")));
+                }
+                lines
+            }
+            Some(RideReport::Shot { over }) => match over {
+                true if self.state.has_parachute => vec![(gui::ACCENT, format!("{jump}: open your parachute"))],
+                _ if !safe => vec![(gui::WARN, "You have no parachute".into())],
+                true => vec![(gui::TEXT, "On your way down".into())],
+                false => vec![(gui::TEXT, "On your way up".into())],
+            },
+            _ => self.rides.say(id, endless, &keys).into_iter().flatten().take(1 + new as usize).collect(),
+        }
+    }
+
     /// Gets out of what you're in. In mid-air that takes asking twice.
     fn get_out(&mut self) {
         if self.state.ride.is_none() {
             return;
         }
-        let landed = self.rides.report.is_some_and(|r| r.landed);
-        if !landed && self.leaving.is_none_or(|t| t.elapsed() > TOAST_TIME) {
+        if matches!(self.rides.report, Some(RideReport::Shot { .. })) {
+            return;
+        }
+        if !self.rides.landed() && self.leaving.is_none_or(|t| t.elapsed() > TOAST_TIME) {
             self.leaving = Some(Instant::now());
             let key = self.settings.binding(Action::GetOut).label();
             self.toast(format!("You're in the air! Press {key} again to jump out"));
@@ -849,10 +905,52 @@ impl Game {
 
     /// Says why the fire won't light.
     fn check_fuel(&mut self) {
-        if self.state.ride.is_some() && self.state.mode == GameMode::Survival && self.rides.report.is_some_and(|r| r.fuel <= 0.0) {
+        if self.state.ride.is_some() && self.state.mode == GameMode::Survival && self.rides.spent() {
             let key = self.settings.binding(Action::Inventory).label();
             self.toast(format!("There's nothing to burn: press {key} and put in some coal"));
         }
+    }
+
+    /// Opens what goes along in a ride. False if there's nothing like that.
+    fn open_hold(&mut self, id: EntityId) -> bool {
+        let Some(kind) = self.rides.kind(id).filter(|k| k.def().hold > 0) else { return false };
+        self.open_screen(ScreenKind::Hold(id, kind));
+        true
+    }
+
+    /// The cannon you're at: which, how it's set, and where its shot goes.
+    fn gun(&self) -> Option<(EntityId, Aim, Path)> {
+        let id = self.state.ride?.ride;
+        let Some(RideReport::Cannon { aim, .. }) = self.rides.report else { return None };
+        (self.rides.kind(id)? == RideKind::Cannon).then_some(())?;
+        Some((id, aim, aim.path(self.rides.pose(id)?.pos)))
+    }
+
+    /// Looks where the cannon you're at turns, and through its sight.
+    fn work_sight(&mut self) {
+        let Some((id, _, path)) = self.gun() else {
+            self.gun_yaw = None;
+            return;
+        };
+        let yaw = self.rides.pose(id).map_or(0.0, |p| p.yaw);
+        match self.gun_yaw.replace(yaw) {
+            Some(before) => self.yaw += crate::rides::turn(yaw - before),
+            None => (self.yaw, self.pitch) = (yaw, 0.6),
+        }
+        self.open_sight();
+        if let Some(sight) = &mut self.sight {
+            sight.update(path, &self.world);
+        }
+    }
+
+    fn open_sight(&mut self) -> &mut Sight {
+        self.sight.get_or_insert_with(|| {
+            let mut sight = Sight::new(self.seed, self.old_columns.clone(), &self.art);
+            for (at, data) in &self.old_looks {
+                sight.learn(*at, Arc::clone(data));
+            }
+            sight
+        })
     }
 
     /// Gets into the nearest ride (for captures). True once you're in it.
@@ -945,7 +1043,7 @@ impl Game {
             self.flames.held.push(hand);
         }
         self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
-        self.rides.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
+        self.rides.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32(), &mut self.flames.held);
         self.wires.draw(&mut self.models, &self.art, &self.world, cam.pos, hand);
         self.creatures.cast(&mut self.models, cam.pos);
         let fire = self.state.ride.and_then(|s| self.rides.fire(s.ride));
@@ -1035,6 +1133,8 @@ impl Game {
                 ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, role, old } => {
                     self.role = role;
                     self.stony = Some(Stony::new(seed));
+                    self.seed = seed;
+                    self.old_columns = old.as_ref().map(|o| o.columns.clone()).unwrap_or_default();
                     self.far = Some(FarWatch::new(seed, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
                     self.my_id = player;
                     self.joined = true;
@@ -1052,8 +1152,12 @@ impl Game {
                 ServerMsg::Chunk { pos, data } => self.receive_chunk(pos, data),
                 ServerMsg::OldLook { at, data, left } => {
                     if let Some(far) = &self.far {
-                        far.old_look(at, data, left);
+                        far.old_look(at, Arc::clone(&data), left);
                     }
+                    if let Some(sight) = &mut self.sight {
+                        sight.learn(at, Arc::clone(&data));
+                    }
+                    self.old_looks.push((at, data));
                 }
                 ServerMsg::UnloadChunk { pos } => self.unload_chunk(pos, renderer),
                 ServerMsg::BlockUpdates(updates) => {
@@ -1089,14 +1193,20 @@ impl Game {
                 ServerMsg::EntitySpawn { id, kind: EntityKind::Animal { kind, young, shorn }, pos, .. } => {
                     self.creatures.spawn_animal(id, pos, kind, young, shorn)
                 }
-                ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, lit }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw }, lit),
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, pitch, lit }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw, pitch }, lit),
                 ServerMsg::RideMoves { tick, moves } => self.rides.moved(tick, moves),
                 ServerMsg::Riding(now) => {
                     let had = self.rides.report.replace(now);
-                    if now.fuel <= 0.0 && !now.landed && had.is_some_and(|r| r.fuel > 0.0) && self.state.mode == GameMode::Survival {
+                    if let (Some(RideReport::Balloon { fuel: had, .. }), RideReport::Balloon { fuel, landed: false }) = (had, now)
+                        && had > 0.0
+                        && fuel <= 0.0
+                        && self.state.mode == GameMode::Survival
+                    {
                         self.toast("That was the last of the fuel");
                     }
                 }
+                ServerMsg::Bang { pos, along } => self.particles.bang(pos, along, &self.art),
+                ServerMsg::Beacons(surveys) => self.open_sight().told(surveys),
                 ServerMsg::Lost(places) => self.lost = places,
                 ServerMsg::EntityMoves(moves) => {
                     for (id, pos) in moves {
@@ -1356,6 +1466,10 @@ impl Game {
     fn reconcile(&mut self, ack: u32, server: PlayerState, teleport: bool) {
         if server.ride != self.state.ride {
             (self.aboard, self.leaving) = (server.ride.map(|_| Instant::now()), None);
+            // News of the one you're in may well come before you're in it.
+            if server.ride.is_none() {
+                self.rides.report = None;
+            }
         }
         if teleport {
             if server.mode != self.state.mode && self.joined {
@@ -1472,6 +1586,16 @@ impl Game {
             KeyCode::Digit8,
             KeyCode::Digit9,
         ];
+        // At a cannon they set the charge.
+        if let Some((_, aim, _)) = self.gun() {
+            let key = keys.iter().position(|k| input.pressed(*k)).map(|i| i as u8 + 1);
+            let step = if input.scroll > 0.0 { 1 } else if input.scroll < 0.0 { -1 } else { 0 };
+            let charge = key.unwrap_or_else(|| aim.charge.saturating_add_signed(step).clamp(1, CHARGES));
+            if charge != aim.charge {
+                self.conn.send(ClientMsg::Charge(charge));
+            }
+            return;
+        }
         let mut selected = self.inv.selected as i32;
         for (i, k) in keys.iter().enumerate() {
             if input.pressed(*k) {
@@ -1536,8 +1660,8 @@ impl Game {
             self.stop_digging();
             if attack {
                 self.conn.send(ClientMsg::Strike { id });
-            } else if use_ && sneaking {
-                self.open_screen(ScreenKind::Hold(id));
+            } else if use_ && (sneaking || self.rides.kind(id).is_some_and(|k| k.def().seats.is_empty())) {
+                self.open_hold(id);
             } else if use_ {
                 self.conn.send(ClientMsg::Tend { id });
             }
@@ -1692,7 +1816,7 @@ impl Game {
         if kind.spot(&self.world, hit.block, hit.normal).is_none() {
             let (lo, hi) = kind.around(DVec3::ZERO);
             let (wide, high) = ((hi.x - lo.x).ceil(), hi.y.ceil());
-            self.toast(format!("No room: a {} needs {wide:.0} blocks each way and {high:.0} up", kind.def().name));
+            self.toast(format!("No room: a {} needs {wide:.0} blocks each way and {high:.0} up", kind.def().display.to_lowercase()));
             return;
         }
         let seq = self.next_seq();
@@ -1924,11 +2048,13 @@ impl Game {
             {
                 let key = |a: Action| self.settings.binding(a).label();
                 let use_ = key(Action::Use);
-                let lines = [
-                    format!("{use_}: get into the {}", kind.def().name),
-                    format!("{} + {use_}: cargo", key(Action::Sneak)),
-                    format!("{}: take it apart", key(Action::Attack)),
-                ];
+                let sneak = key(Action::Sneak);
+                let mut lines = match kind {
+                    RideKind::Bag => vec![format!("{use_}: open the bag")],
+                    RideKind::Cannon => vec![format!("{use_}: work the cannon"), format!("{sneak} + {use_}: load it")],
+                    _ => vec![format!("{use_}: get into the {}", kind.def().name), format!("{sneak} + {use_}: cargo")],
+                };
+                lines.push(format!("{}: take it apart", key(Action::Attack)));
                 for (i, text) in lines.iter().enumerate() {
                     let tw = UiBatch::text_width(text, s);
                     ui.label(((w - tw) / 2.0).round(), h / 2.0 + (14.0 + 11.0 * i as f32) * s, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
@@ -1967,15 +2093,19 @@ impl Game {
             }
             // How the ride you're in is doing, and for a while how to work it.
             if let (None, Some(seat)) = (&self.screen, self.state.ride) {
-                let keys = [Action::Jump, Action::Sneak, Action::Inventory, Action::GetOut].map(|a| self.settings.binding(a).label());
-                let new = self.rides.report.is_none_or(|r| r.landed) || self.aboard.is_some_and(|t| t.elapsed() < LEARNING);
-                if let Some(lines) = self.rides.say(seat.ride, self.state.mode == GameMode::Creative, keys) {
-                    for (i, text) in lines.iter().take(1 + new as usize).enumerate() {
-                        let tw = UiBatch::text_width(text, s);
-                        let y = y0 - (36.0 + 12.0 * i as f32) * s;
-                        ui.rect((w - tw) / 2.0 - 4.0 * s, y - 2.0 * s, tw + 8.0 * s, 12.0 * s, [0, 0, 0, 100]);
-                        ui.label((w - tw) / 2.0, y, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
-                    }
+                let new = self.rides.report.is_none() || self.rides.landed() || self.aboard.is_some_and(|t| t.elapsed() < LEARNING);
+                let mut lines = self.ride_lines(seat.ride, new);
+                // From the bottom up, so that they stay where they are.
+                lines.reverse();
+                for (i, (colour, text)) in lines.iter().enumerate() {
+                    let tw = UiBatch::text_width(text, s);
+                    let y = y0 - (36.0 + 12.0 * i as f32) * s;
+                    ui.rect((w - tw) / 2.0 - 4.0 * s, y - 2.0 * s, tw + 8.0 * s, 12.0 * s, [0, 0, 0, 100]);
+                    ui.label((w - tw) / 2.0, y, s, *colour, text);
+                }
+                if let (Some((_, _, path)), Some(sight), Some(shot)) = (self.gun(), &self.sight, &self.shot) {
+                    sight.draw(ui, path, &shot.view.camera, (s, w, h));
+                    sight.draw_map(ui, path, s, w, h);
                 }
             }
             // The held item's name, briefly, after switching.
@@ -2714,7 +2844,7 @@ mod tests {
         h.click(1);
         h.input.key(KeyCode::ControlLeft, false, false);
         h.run_until("its hold", 5.0, |g| g.inv.chest.first().copied().flatten().is_some_and(|s| s.count == 64));
-        assert!(matches!(h.game.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Hold(_))));
+        assert!(matches!(h.game.screen.as_ref().map(|s| s.kind), Some(ScreenKind::Hold(..))));
         h.game.close_screen();
         h.run_for(0.2);
         h.click(1);
@@ -2753,6 +2883,71 @@ mod tests {
         h.run_until("getting out", 3.0, |g| g.state.ride.is_none());
         h.run_until("falling", 3.0, |g| g.state.vel.y < -3.0);
         assert!(h.game.rides.fire(id).is_none(), "nobody's left to keep it burning");
+    }
+
+    #[test]
+    fn a_cannon_puts_you_where_its_sight_says() {
+        let mut h = Harness::new();
+        h.run_until("terrain", 40.0, |g| g.is_idle());
+        // Down on the stony world, east of home.
+        let ground = Stony::new(1234).height(420, 0);
+        let settle = |h: &mut Harness| {
+            h.game.run_command(&format!("tp 420 {} 0", ground + 2));
+            h.run_until("the ground below", 40.0, |g| g.is_idle() && g.state.pos.x > 400.0 && g.state.pos.y < 400.0);
+        };
+        settle(&mut h);
+        h.game.run_command("summon cannon");
+        h.run_until("getting in", 10.0, |g| g.rides.nearest(g.state.pos).is_some_and(|_| g.gun().is_some()) || { g.conn.send(ClientMsg::Tend { id: g.rides.nearest(g.state.pos).unwrap_or_default() }); false });
+        // The number keys set its charge, not what's in hand.
+        h.input.key(KeyCode::Digit8, true, false);
+        h.frame();
+        h.input.key(KeyCode::Digit8, false, false);
+        h.run_until("the charge", 3.0, |g| g.gun().is_some_and(|g| g.1.charge == 8));
+        assert_eq!(h.game.inv.selected, 0);
+        let seen = |g: &Game| g.gun().and_then(|(.., path)| g.sight.as_ref()?.settled(path));
+        // The first way that comes down on an island, and not up against one.
+        let ways = [270, 275, 265, 280, 260].into_iter().flat_map(|turn| [84, 85, 83].map(|tilt| (turn, tilt)));
+        let shown = ways.into_iter().find_map(|(turn, tilt)| {
+            h.game.run_command(&format!("aim {turn} {tilt} 9"));
+            h.run_until("the aim", 3.0, |g| g.gun().is_some_and(|g| g.1.turn_degrees() == turn as f64 && g.1.tilt_degrees() == tilt as f64));
+            h.run_for(0.1);
+            h.run_until("the sight", 20.0, |g| seen(g).is_some());
+            h.run_for(0.1);
+            seen(&h.game).filter(|(_, lands)| *lands)
+        });
+        let (shown, _) = shown.expect("nowhere to land");
+
+        // Up it goes, no frame going back or leaping.
+        let cannon = h.game.state.ride.unwrap().ride;
+        h.input.key(KeyCode::Space, true, false);
+        h.run_for(0.1);
+        h.input.key(KeyCode::Space, false, false);
+        h.run_until("a shot", 20.0, |g| g.state.ride.is_some_and(|s| s.ride != cannon));
+        let shot = h.game.state.ride.unwrap().ride;
+        let mut last = h.game.rides.pose(shot).unwrap().pos;
+        let start = Instant::now();
+        while h.game.state.ride.is_some() {
+            assert!(start.elapsed().as_secs_f32() < 60.0, "still flying at {last}");
+            let frame = Instant::now();
+            h.frame();
+            let dt = frame.elapsed().as_secs_f64();
+            let Some(now) = h.game.rides.pose(shot) else { break };
+            assert!(now.pos.distance(last) < dt * 160.0 * 1.8 + 1.0, "from {last} to {} in {dt} s", now.pos);
+            last = now.pos;
+        }
+        assert!((last - shown).with_y(0.0).length() < 6.0 && (last.y - shown.y).abs() < 14.0, "it ended at {last}, not {shown}");
+        println!("the sight said {shown}, and it ended at {last}");
+
+        // A beacon there, and it sees what somebody has built.
+        let at = last.floor().as_ivec3();
+        h.run_until("the land there", 40.0, |g| g.is_idle());
+        let top = at.y + 24;
+        h.game.run_command(&format!("fill {} {} {} {} {top} {} stone", at.x - 5, top, at.z - 5, at.x + 5, at.z + 5));
+        h.game.run_command(&format!("setblock {} {} {} beacon", at.x + 9, at.y + 8, at.z));
+        h.run_for(3.0);
+        settle(&mut h);
+        h.run_until("getting in again", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id: cannon }); false });
+        h.run_until("the roof in its sight", 20.0, |g| seen(g).is_some_and(|(p, _)| (p.y - top as f64 - 1.0).abs() < 1.0));
     }
 
     #[test]

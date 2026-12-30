@@ -68,6 +68,7 @@ Useful flags (`--help` for all):
 | G | field guide; over an item, its page |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
+| At a cannon | A/D turn it, W/S tilt it, 1–9 or the wheel set the powder, Space lights the fuse and puts it out, E loads it, R gets out |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
 | V | toggle spectator (noclip flight) |
@@ -103,7 +104,8 @@ amberwood|mesa|frostpeaks|toadstool|crystal|cloud>` for the nearest of a kind,
 `goto <plains|terraces|vents|gloom|crater|cracks>` for the parts of the stony
 world,
 `weather <clear|rain|storm>` and
-`summon <cow|sheep|pig|chicken|fox|goat|snail>`.
+`summon <cow|sheep|pig|chicken|fox|goat|snail|balloon|cannon>`. At a cannon,
+`aim <turn> <tilt> <charge>` sets it, in degrees and pieces of powder.
 
 The grammar is one tree in `oc-protocol/src/commands.rs`: the server parses
 it and the client completes from it. A new command is one `CommandDef` in
@@ -267,7 +269,7 @@ What is in the game today:
 - **Bad air** lies at the bottom of the deep cracks. It does you no harm, but
   no flame burns in it, and it flows into whatever you dig beside or below it.
 - **Resin** oozes from the broad trunks in the Amberwood. Use one to take it,
-  and more has gathered ten minutes later.
+  and more has gathered about ten minutes later.
 - **Four ages**: wood, stone, iron and steel, each with a pickaxe, axe, shovel
   and hoe. A furnace smelts iron. Steel is iron and coal in a coal fire kept
   hot by pumping a bellows beside the furnace.
@@ -279,6 +281,16 @@ What is in the game today:
   to a piece, so 11 pieces reach home from the stony world. It drifts with the
   wind and can be nudged. Use it to get in, sneak and use it to load it, hit it
   to take it apart. Leave the game in mid-air and it waits there with you.
+- **The cannon** (steel and hardwood) is the quick way home. It fires you, or a
+  cargo bag (cloth and rope) with a chest's worth in it, on powder made from
+  sulfur and coal. Three cranks set its turn, tilt and powder. The sight draws
+  the whole way of the shot through whatever is in between, red where it hits
+  rock, with a ring where it ends and a map of the land there. The same
+  settings always end in the same ring. A bag opens its own parachute near the
+  ground, where only the wind can shift it, and you have to open yours.
+- **Beacons** (copper, glass and sulfur) show in every cannon's sight, with the
+  ground 32 blocks around them just as it is: trees, houses and all. The rest
+  of the map is rough.
 - **Fire**: what you light burns down. A torch lasts 10 minutes, a pumpkin
   lantern 20 and a lantern 40, but only while somebody is within 64 blocks. It
   dims for its last tenth and then goes out where it is. Flint and steel (flint
@@ -407,7 +419,7 @@ crates/
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
                furnaces, water (water.rs), loose ground (rubble.rs),
-               electricity (power.rs)
+               electricity (power.rs), a cannon's aim and path (cannon.rs)
   oc-net       joining over the network: encryption, keys, invites, pacing
   oc-update    finds, checks and installs new versions; makes release files
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,

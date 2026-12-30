@@ -22,7 +22,7 @@ pub const PLAYER_HEIGHT: f64 = 1.8;
 pub const EYE_HEIGHT: f64 = 1.62;
 pub const SNEAK_EYE_HEIGHT: f64 = 1.32;
 
-const GRAVITY: f64 = 32.0;
+pub(crate) const GRAVITY: f64 = 32.0;
 const TERMINAL_VELOCITY: f64 = 78.0;
 const JUMP_VELOCITY: f64 = 8.95; // ~1.25 block jump
 const WALK_SPEED: f64 = 4.317;
@@ -51,7 +51,7 @@ const PARACHUTE_STEER: f64 = 3.5;
 /// How fast rising air lifts one.
 const UPDRAFT_LIFT: f64 = 10.0;
 /// What a full storm drags it along at.
-const PARACHUTE_WIND: f64 = 4.0;
+pub(crate) const PARACHUTE_WIND: f64 = 4.0;
 /// Which way the wind blows, always: the way the grass leans and the snow
 /// drifts.
 pub const WINDWARD: DVec3 = DVec3::new(0.94, 0.0, 0.34);

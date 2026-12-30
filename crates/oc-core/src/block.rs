@@ -393,6 +393,11 @@ const fn lantern(texture: &'static str) -> BlockDef {
     shaped(texture, &LANTERN_BOXES).mined(0.3, None, false).no_body()
 }
 
+/// A light for finding a place by from far off. It never burns out.
+const fn beacon() -> BlockDef {
+    BlockDef { textures: faces("beacon_top", "beacon_top", "beacon"), ..shaped("beacon", &BEACON_BOXES) }.glows([12, 13, 15]).mined(1.0, PICK, false)
+}
+
 /// Something growing: no collision, gone at a touch.
 const fn plant(texture: &'static str, shape: Shape) -> BlockDef {
     BlockDef { layer: RenderLayer::Cutout, solid: false, opacity: 0, shape, ..cube(all(texture)) }.mined(0.0, None, false)
@@ -867,6 +872,7 @@ registry! {
     LANTERN = "lantern", lantern("lantern").glows([15, 13, 10]);
     LANTERN_LOW = "lantern_low", lantern("lantern_low").glows([9, 7, 5]).variant(1);
     LANTERN_OUT = "lantern_out", lantern("lantern_out").drops(Drops::Item("glass")).variant(2);
+    BEACON = "beacon", beacon();
     /// Things you use.
     CRAFTING_TABLE = "crafting_table", cube(faces("table_top", "planks", "table_side")).mined(2.5, AXE, false);
     CHEST = "chest", cube(faces("chest_top", "planks", "chest_side").front(0, "chest_front")).mined(2.0, AXE, false).variant(0);
@@ -1127,6 +1133,8 @@ static DECK_BOXES: [[SubBox; 6]; 2] = [DECK, turn_all(DECK, 2)];
 static ROPE_BOXES: [SubBox; 1] = [([7, 0, 7], [9, 16, 9])];
 /// A glass box with a cap and a loop, standing or hanging.
 static LANTERN_BOXES: [SubBox; 3] = [([5, 0, 5], [11, 8, 11]), ([6, 8, 6], [10, 10, 10]), ([7, 10, 7], [9, 16, 9])];
+/// A copper foot, and a ball of glass on a stem.
+static BEACON_BOXES: [SubBox; 3] = [([3, 0, 3], [13, 3, 13]), ([6, 3, 6], [10, 6, 10]), ([4, 6, 4], [12, 14, 12])];
 /// A board, a leather bag, a lid with a handle, and a nozzle to its side.
 const fn bellows(top: u8) -> [SubBox; 5] {
     [

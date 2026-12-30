@@ -604,6 +604,63 @@ fn dark(x: u32, y: u32) -> Rgba {
     pal(&[0x1D1A19, 0x282423], patches(x, y, 569))
 }
 
+// --- the cannon --------------------------------------------------------------------
+
+/// Dark steel, brushed along its length.
+fn gunmetal(x: u32, y: u32) -> Rgba {
+    pal(&[0x3B4047, 0x434951, 0x4B525B, 0x555D67], streaks(x, y, 5, 611) * 0.8 + 0.1)
+}
+
+/// Coarse undyed cloth.
+fn canvas(x: u32, y: u32) -> Rgba {
+    let weave = if (x + y) % 2 == 0 { 0.16 } else { 0.0 };
+    pal(&[0xA8916A, 0xB49D75, 0xC0A981, 0xCBB58E], patches(x, y, 613) * 0.8 + weave)
+}
+
+/// Copper round a lit glass.
+fn beacon(x: u32, y: u32) -> Rgba {
+    let edge = (x as i32 - 7).min(8 - x as i32).abs().max(0);
+    match y {
+        0..=1 | 13..=15 => pal(&[0x8A4F32, 0xA8623E, 0xC47B52], streaks(x, y, 4, 617)),
+        _ if x % 5 == 0 => hex(0x9A5838),
+        _ => pal(&[0x4E86A6, 0x6CA6C2, 0x93C6DA], 0.95 - edge as f32 * 0.09 + (rnd(x, y, 619) - 0.5) * 0.2),
+    }
+}
+
+fn beacon_top(x: u32, y: u32) -> Rgba {
+    match (x as f32 - 7.5).hypot(y as f32 - 7.5) {
+        d if d < 2.6 => hex(0x93C6DA),
+        d if d < 3.8 => hex(0x6CA6C2),
+        _ => pal(&[0x8A4F32, 0xA8623E, 0xC47B52], patches(x, y, 621)),
+    }
+}
+
+/// A small heap of black grains with yellow in it.
+fn powder(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "", "", "", "", "       kk", "      kaak", "     kabsak", "    kabaabbk", "   kasbabbabk", "   kabbabsbbk", "  kabbsbabbabk", " kabsbbabbbsbbk", " kkbbbbbsbbbbkk", "   kkkkkkkkkk", "",
+    ];
+    picture(&rows, &[(b'k', 0x131315), (b'a', 0x55565B), (b'b', 0x37383C), (b's', 0xB59E40)], x, y)
+}
+
+/// Its barrel up on its carriage, from the side.
+fn cannon(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "           kkk", "          kbaak", "         kbaabk", "        kbaacbk", "       kbaacckk", "      kbaacck", "     kbaacck", "    kbaacckk", "    kaacckwk", "    kcckwwwk", "    kkwwwwwwk",
+        "    kwvvvvvwk", "   kwwwwwwwwwk", "   kkkkkkkkkkk", "",
+    ];
+    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x7A838E), (b'b', 0x99A2AD), (b'c', 0x4B525B), (b'w', 0x8A5A3A), (b'v', 0x66402A)], x, y)
+}
+
+/// A full sack, tied at the neck.
+fn cargo_bag(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "     kk  kk", "    kaakkbbk", "     kabbbk", "     krrrrk", "    kabbbbck", "   kaabbbbbck", "  kaabbbbbbbck", "  kabbbbbbbbck", "  krrrrrrrrrrk", "  kabbbbbbbbck", "  kabbbbbbbcck", "  kbbbbbbbbcck", "   kbbbbbccck", "    kkkkkkkk",
+        "",
+    ];
+    picture(&rows, &[(b'k', 0x4A3C27), (b'a', 0xD8C49E), (b'b', 0xBFA981), (b'c', 0x9C865F), (b'r', 0x7C5E36)], x, y)
+}
+
 // --- electric ----------------------------------------------------------------------
 
 const CASING: [u32; 4] = [0x565B63, 0x616770, 0x6C727B, 0x787E87];
@@ -982,4 +1039,11 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("pump_top", pump_top),
     ("pipe", pipe),
     ("auto_door", auto_door_icon),
+    ("gunmetal", gunmetal),
+    ("canvas", canvas),
+    ("beacon", beacon),
+    ("beacon_top", beacon_top),
+    ("powder", powder),
+    ("cannon", cannon),
+    ("cargo_bag", cargo_bag),
 ];

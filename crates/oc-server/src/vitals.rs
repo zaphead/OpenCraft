@@ -8,7 +8,7 @@ use oc_protocol::{ChatKind, EntityId, EntityKind, ServerMsg, Vitals};
 use crate::{Server, TICK_RATE};
 
 /// Falls up to this many blocks don't hurt.
-const SAFE_FALL: f64 = 3.0;
+pub(crate) const SAFE_FALL: f64 = 3.0;
 /// Water this deep breaks any fall.
 const SOFT_DEPTH: f64 = 3.0;
 /// Seconds of breath, and for a full stomach to empty.

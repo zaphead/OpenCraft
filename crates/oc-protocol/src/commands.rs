@@ -194,8 +194,17 @@ fn build() -> Vec<CommandDef> {
             root: oc_core::entity::Animal::ALL
                 .into_iter()
                 .map(|a| a.name())
-                .chain(oc_core::RideKind::ALL.into_iter().map(|r| r.def().name))
+                .chain(oc_core::RideKind::ALL.into_iter().filter(|r| r.def().placed).map(|r| r.def().name))
                 .fold(Node::lit("summon"), |n, name| n.then(Node::lit(name).exec())),
+        },
+        CommandDef {
+            name: "aim",
+            aliases: &[],
+            help: "Set the cannon you're at, in degrees and powder",
+            role: Role::Trusted,
+            root: Node::lit("aim").then(Node::arg("turn", Int { min: 0, max: 359 }).then(
+                Node::arg("tilt", Int { min: 10, max: 89 }).then(Node::arg("charge", Int { min: 1, max: oc_core::cannon::CHARGES as i64 }).exec()),
+            )),
         },
         CommandDef {
             name: "goto",

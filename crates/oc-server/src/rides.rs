@@ -2,6 +2,7 @@
 //! their fires, and moving them along with whoever is aboard.
 
 use glam::DVec3;
+use oc_core::cannon::{BAG, POWDER};
 use oc_core::inventory::Slot;
 use oc_core::physics::{Aabb, any_solid, buttons};
 use oc_core::place::foul_air;
@@ -11,6 +12,7 @@ use oc_core::{ChunkPos, GameMode, ItemStack, RideKind, Seat, Window};
 use oc_protocol::{ChatKind, EntityId, EntityKind, RidePose, RideReport, ServerMsg};
 use serde::{Deserialize, Serialize};
 
+use crate::cannon::{self, More};
 use crate::{Server, TICK_RATE};
 
 /// How far off one can be got into, from the eye to the nearest of it.
@@ -28,11 +30,16 @@ pub(crate) struct Ride {
     /// Seconds what's on the fire has left, and whether it's lit.
     pub fire: f64,
     pub lit: bool,
+    /// Ticks a cannon's fuse has left, and for how long each of its cranks
+    /// has been turned which way.
+    pub fuse: u32,
+    pub cranks: [(i32, u32); 2],
+    pub more: More,
     sent: RidePose,
     /// It moved in the last news of it. One more follows once it's stopped.
     going: bool,
     /// What clients see of it, besides where it is, has changed.
-    changed: bool,
+    pub changed: bool,
     told: Option<RideReport>,
 }
 
@@ -50,6 +57,7 @@ pub(crate) struct SavedRide {
 impl Ride {
     pub fn new(kind: RideKind, pos: DVec3, yaw: f32) -> Self {
         let d = kind.def();
+        let more = cannon::starts(kind, yaw);
         Self {
             kind,
             body: RideBody { pos, yaw, ..Default::default() },
@@ -57,7 +65,10 @@ impl Ride {
             hold: vec![None; d.hold],
             fire: 0.0,
             lit: false,
-            sent: RidePose { pos, yaw },
+            fuse: 0,
+            cranks: [(0, 0); 2],
+            sent: RidePose { pos, yaw, pitch: cannon::pitch(&more) },
+            more,
             going: false,
             changed: false,
             told: None,
@@ -69,7 +80,7 @@ impl Ride {
     }
 
     /// `None` for a kind this version doesn't know.
-    pub fn load(s: SavedRide) -> Option<Self> {
+    pub fn load(s: SavedRide, more: More) -> Option<Self> {
         let kind = RideKind::ALL.into_iter().find(|k| k.def().name == s.kind)?;
         let mut r = Self::new(kind, s.pos, s.yaw);
         for (to, from) in r.seats.iter_mut().zip(s.seats) {
@@ -79,11 +90,15 @@ impl Ride {
             *to = from;
         }
         r.fire = s.fire;
+        r.lit = matches!(&more, More::Flight(f) if f.blown.is_some());
+        if more != More::Nothing {
+            r.more = more;
+        }
         Some(r)
     }
 
     fn pose(&self) -> RidePose {
-        RidePose { pos: self.body.pos, yaw: self.body.yaw }
+        RidePose { pos: self.body.pos, yaw: self.body.yaw, pitch: cannon::pitch(&self.more) }
     }
 
     /// Seconds it can burn for on all it has.
@@ -111,7 +126,17 @@ impl Ride {
     }
 
     fn shown(&self) -> EntityKind {
-        EntityKind::Ride { kind: self.kind, yaw: self.body.yaw, lit: self.lit }
+        EntityKind::Ride { kind: self.kind, yaw: self.body.yaw, pitch: cannon::pitch(&self.more), lit: self.lit }
+    }
+
+    fn report(&self) -> RideReport {
+        match (self.kind, &self.more) {
+            (RideKind::Cannon, More::Cannon(aim)) => {
+                RideReport::Cannon { aim: *aim, powder: self.hold[POWDER].map_or(0, |s| s.count), bag: self.hold[BAG].is_some() }
+            }
+            (RideKind::Shot, More::Flight(f)) => RideReport::Shot { over: f.over() },
+            _ => RideReport::Balloon { fuel: self.fuel() as f32, landed: self.body.on_ground },
+        }
     }
 }
 
@@ -167,17 +192,24 @@ impl Server {
         self.show_swing(ci);
         let r = self.rides.remove(&id).unwrap();
         let at = (r.body.pos + DVec3::Y * 0.3).floor().as_ivec3();
-        let whole = (self.clients[ci].state.mode == GameMode::Survival).then(|| ItemStack::new(r.kind.item(), 1));
+        let whole = (self.clients[ci].state.mode == GameMode::Survival).then(|| r.kind.item()).flatten().map(|i| ItemStack::new(i, 1));
         for s in r.hold.into_iter().flatten().chain(whole) {
             self.drop_block_item(at, s);
         }
         for c in &mut self.clients {
             // Whoever had its hold open can't take out of it what now lies
             // on the ground.
-            if c.inv.window == Window::Hold(id) {
+            if c.inv.window == Window::Hold(id, r.kind) {
                 c.inv.chest.iter_mut().for_each(|s| *s = None);
                 c.inv_dirty = true;
             }
+        }
+        self.forget_ride(id);
+    }
+
+    /// Tells everyone that a ride is gone.
+    fn forget_ride(&mut self, id: EntityId) {
+        for c in &mut self.clients {
             if c.known_entities.remove(&id) {
                 c.send(ServerMsg::EntityRemove { id, collector: None });
             }
@@ -186,7 +218,7 @@ impl Server {
 
     /// Gets somebody into the first free place.
     pub(crate) fn board(&mut self, ci: usize, id: EntityId) {
-        if self.clients[ci].state.ride.is_some() || !self.beside_ride(ci, id) {
+        if self.clients[ci].state.ride.is_some() || !self.beside_ride(ci, id) || self.rides[&id].seats.is_empty() {
             return;
         }
         let r = self.rides.get_mut(&id).unwrap();
@@ -225,6 +257,11 @@ impl Server {
     /// Gets somebody out: beside it if there's ground there, or else out
     /// into the air, going as it went.
     pub(crate) fn get_out(&mut self, ci: usize) {
+        // There's no getting out of being fired.
+        let flying = |s: Seat| self.rides.get(&s.ride).is_some_and(|r| r.kind == RideKind::Shot);
+        if self.clients[ci].state.ride.is_some_and(flying) {
+            return;
+        }
         let Some(id) = self.unseat(ci) else { return };
         let (from, vel, landed) = match self.rides.get(&id) {
             Some(r) => (self.clients[ci].state.pos, r.body.vel, r.body.on_ground),
@@ -260,53 +297,34 @@ impl Server {
 
     pub(crate) fn tick_rides(&mut self) {
         let dt = 1.0 / TICK_RATE as f64;
-        let wind = self.sim.sky.now.wind as f64;
-        for (id, r) in &mut self.rides {
-            // Not into land that isn't there yet, nor burning meanwhile.
-            let (lo, hi) = r.kind.around(r.body.pos);
-            let there = |p: DVec3| self.world.block(p.floor().as_ivec3()).is_some();
-            if ![lo - 1.0, hi + 1.0, lo.with_y(hi.y + 1.0), hi.with_y(lo.y - 1.0)].into_iter().all(there) {
-                r.body.vel = DVec3::ZERO;
+        for id in self.rides.keys().copied().collect::<Vec<_>>() {
+            let mut r = self.rides.remove(&id).unwrap();
+            let goes_on = match r.kind {
+                RideKind::Balloon => {
+                    self.fly_balloon(&mut r, dt);
+                    true
+                }
+                RideKind::Cannon => {
+                    self.work_cannon(id, &mut r, dt);
+                    true
+                }
+                RideKind::Bag => {
+                    self.fly_bag(&mut r, dt);
+                    true
+                }
+                RideKind::Shot => self.fly_shot(&mut r),
+            };
+            if !goes_on {
+                self.forget_ride(id);
                 continue;
             }
-            let pilot = r.seats[0].as_ref().map(|name| self.clients.iter_mut().find(|c| c.name == *name && !c.disconnected));
-            // Its rider has gone for now, in mid-air: it waits there.
-            if let Some(None) = pilot {
-                r.body.vel = DVec3::ZERO;
-                if std::mem::take(&mut r.lit) {
-                    r.changed = true;
-                }
-                continue;
-            }
-            let was_lit = r.lit;
-            let mut helm = BalloonHelm { wind, ..Default::default() };
-            match pilot.flatten() {
-                Some(c) => {
-                    let cmd = c.last_cmd;
-                    if std::mem::take(&mut c.taps) & buttons::JUMP != 0 {
-                        r.lit = !r.lit;
-                    }
-                    helm.venting = cmd.has(buttons::SNEAK);
-                    helm.wish = cmd.wish();
-                    // What's lit burns, and nothing else does.
-                    let spent = if was_lit { dt } else { 0.0 };
-                    let foul = foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3());
-                    if foul && r.lit {
-                        c.send(ServerMsg::Chat { kind: ChatKind::Info, text: "No fire burns in this bad air".into() });
-                    }
-                    r.lit = r.lit && !foul && !helm.venting && (c.state.mode == GameMode::Creative || r.burn(spent));
-                }
-                None => r.lit = false,
-            }
-            helm.burning = r.lit;
-            r.changed |= r.lit != was_lit;
-            step_balloon(&mut r.body, &helm, &self.world, dt);
             for c in &mut self.clients {
-                if c.inv.window == Window::Hold(*id) && c.inv.chest != r.hold {
+                if c.inv.window == Window::Hold(id, r.kind) && c.inv.chest != r.hold {
                     c.inv.chest = r.hold.clone();
                     c.inv_dirty = true;
                 }
             }
+            self.rides.insert(id, r);
         }
         for c in &mut self.clients {
             let Some(seat) = c.state.ride else { continue };
@@ -323,13 +341,63 @@ impl Server {
         self.sync_rides();
     }
 
+    fn fly_balloon(&mut self, r: &mut Ride, dt: f64) {
+        // Not into land that isn't there yet, nor burning meanwhile.
+        let (lo, hi) = r.kind.around(r.body.pos);
+        let there = |p: DVec3| self.world.block(p.floor().as_ivec3()).is_some();
+        if ![lo - 1.0, hi + 1.0, lo.with_y(hi.y + 1.0), hi.with_y(lo.y - 1.0)].into_iter().all(there) {
+            r.body.vel = DVec3::ZERO;
+            return;
+        }
+        let pilot = r.seats[0].as_ref().map(|name| self.clients.iter_mut().find(|c| c.name == *name && !c.disconnected));
+        // Its rider has gone for now, in mid-air: it waits there.
+        if let Some(None) = pilot {
+            r.body.vel = DVec3::ZERO;
+            if std::mem::take(&mut r.lit) {
+                r.changed = true;
+            }
+            return;
+        }
+        let was_lit = r.lit;
+        let mut helm = BalloonHelm { wind: self.sim.sky.now.wind as f64, ..Default::default() };
+        match pilot.flatten() {
+            Some(c) => {
+                let cmd = c.last_cmd;
+                if std::mem::take(&mut c.taps) & buttons::JUMP != 0 {
+                    r.lit = !r.lit;
+                }
+                helm.venting = cmd.has(buttons::SNEAK);
+                helm.wish = cmd.wish();
+                // What's lit burns, and nothing else does.
+                let spent = if was_lit { dt } else { 0.0 };
+                let foul = foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3());
+                if foul && r.lit {
+                    c.send(ServerMsg::Chat { kind: ChatKind::Info, text: "No fire burns in this bad air".into() });
+                }
+                r.lit = r.lit && !foul && !helm.venting && (c.state.mode == GameMode::Creative || r.burn(spent));
+            }
+            None => r.lit = false,
+        }
+        helm.burning = r.lit;
+        r.changed |= r.lit != was_lit;
+        step_balloon(&mut r.body, &helm, &self.world, dt);
+    }
+
     /// Tells whoever is aboard how it's doing, once a second or when it
     /// matters.
     fn report_rides(&mut self) {
         for r in self.rides.values_mut() {
-            let now = RideReport { fuel: r.fuel() as f32, landed: r.body.on_ground };
-            let old = r.told.unwrap_or(RideReport { fuel: -10.0, landed: !now.landed });
-            if old.landed == now.landed && (old.fuel - now.fuel).abs() < 1.0 && (old.fuel == 0.0) == (now.fuel == 0.0) {
+            if r.seats.iter().all(Option::is_none) {
+                continue;
+            }
+            let now = r.report();
+            let same = match (r.told, now) {
+                (Some(RideReport::Balloon { fuel: old, landed: was }), RideReport::Balloon { fuel, landed }) => {
+                    was == landed && (old - fuel).abs() < 1.0 && (old == 0.0) == (fuel == 0.0)
+                }
+                (old, _) => old == Some(now),
+            };
+            if same {
                 continue;
             }
             r.told = Some(now);
