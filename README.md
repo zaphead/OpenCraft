@@ -437,13 +437,15 @@ sounds beyond the menus.
   sorts itself: always in the order of the creative screen, with stacks as full
   as they go. It keeps the hotbar's stacks full too, and puts in the next tool
   of the same kind when one breaks. Something new you pick up takes a free
-  hotbar slot. 1–9 over anything, in any screen, sends it to that hotbar slot;
-  what was there goes into the inventory, or out into the world if that's full.
-  Click and right-click move or split stacks, shift-click moves them across,
-  double-click collects matching items, and dragging spreads them. The creative
-  palette is searched by typing as soon as it opens. While the box has the
-  keyboard, letter keys only type; Enter or a click elsewhere lets go of it,
-  and then E closes the screen as usual. It starts empty each time.
+  hotbar slot. Chests and cargo sort themselves the same way, apart from slots
+  with a use of their own, such as fuel. 1–9 over anything, in any screen,
+  sends it to that hotbar slot; what was there goes into the inventory, or out
+  into the world if that's full. Click and right-click move or split stacks,
+  shift-click moves them across, double-click collects matching items, and
+  dragging spreads them. The creative palette is searched by typing as soon as
+  it opens. While the box has the keyboard, letter keys only type; Enter or a
+  click elsewhere lets go of it, and then E closes the screen as usual. It
+  starts empty each time.
 
 ## Body and cameras
 

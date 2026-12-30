@@ -316,6 +316,15 @@ fn it_comes_when_called_and_goes_back_into_a_pack() {
     g.act(InvAction::Open(Window::Hold(id, RideKind::Lift)));
     assert_eq!(g.s.clients[0].inv.chest.len(), 27);
     g.act(InvAction::Close);
+    // Cargo is put in order as it's opened, for the lift as much as for you.
+    let hold = &mut g.s.rides.get_mut(&id).unwrap().hold;
+    (hold[7], hold[20]) = (Some(ItemStack::new(item("coal"), 70)), Some(ItemStack::new(item("coal"), 40)));
+    g.act(InvAction::Open(Window::Hold(id, RideKind::Lift)));
+    assert_eq!(g.s.rides[&id].hold[..3].iter().map(|s| s.map_or(0, |s| s.count)).collect::<Vec<_>>(), [100, 10, 0]);
+    let news = g.press(3, 0, 0.0, 0);
+    assert!(news.iter().filter(|m| matches!(m, ServerMsg::Inventory { .. })).count() <= 1 && g.s.clients[0].inv.chest == g.s.rides[&id].hold);
+    g.s.rides.get_mut(&id).unwrap().hold.fill(None);
+    g.act(InvAction::Close);
     g.s.rides.get_mut(&id).unwrap().hold[4] = Some(ItemStack::new(item("raw_copper"), 40));
     // Called from the landing, far below, where nobody is near its grid.
     g.go(landing.as_dvec3() + DVec3::new(3.5, 1.0, 0.5));

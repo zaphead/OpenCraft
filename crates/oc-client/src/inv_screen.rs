@@ -426,7 +426,7 @@ impl InvScreen {
         if let Some(drag) = &mut self.drag {
             if let Some(Target::Slot(r)) = hover
                 && !over_output
-                && !Inventory::sorts_itself(r)
+                && !inv.sorts_itself(r)
                 && !drag.slots.contains(&r)
             {
                 drag.slots.push(r);
@@ -478,7 +478,7 @@ impl InvScreen {
                         self.last_click = None;
                     } else if shift {
                         out.push(click(slot, button, true));
-                    } else if inv.cursor.is_some() && !self.is_output(slot) && !Inventory::sorts_itself(slot) {
+                    } else if inv.cursor.is_some() && !self.is_output(slot) && !inv.sorts_itself(slot) {
                         self.drag = Some(Drag { button, start: slot, slots: vec![slot] });
                         self.last_click = Some((slot, now));
                     } else {
@@ -580,11 +580,14 @@ impl InvScreen {
             } else if let Some(i) = layout.ghosts.iter().find(|g| *target == Target::Slot(g.0)).and_then(|g| ItemId::by_name(g.1)) {
                 art.icon(ui, r.x + s, r.y + s, r.w - 2.0 * s, i, 60);
             }
-            // What's let go of over the part that sorts itself goes wherever it
+            // What's let go of over a part that sorts itself goes wherever it
             // belongs there, so all of it lights up.
-            let anywhere = inv.cursor.is_some() && matches!(hover, Some(Target::Slot(r)) if Inventory::sorts_itself(r));
+            let part = match hover {
+                Some(Target::Slot(r)) if inv.cursor.is_some() && inv.sorts_itself(r) => Some(std::mem::discriminant(&r)),
+                _ => None,
+            };
             let highlighted = match target {
-                Target::Slot(r) if anywhere => Inventory::sorts_itself(*r),
+                Target::Slot(r) if part.is_some() => inv.sorts_itself(*r) && part == Some(std::mem::discriminant(r)),
                 Target::Slot(r) if dragging.contains(r) => true,
                 _ => Some(*target) == hover,
             };

@@ -98,8 +98,9 @@ fn a_bag_fired_from_below_arrives_with_everything_in_it() {
         g.s.unseat(0);
         g.go(at + DVec3::new(1.5, 1.0, 0.0));
         g.act(InvAction::Open(Window::Hold(b, RideKind::Bag)));
-        let there: Vec<_> = g.s.clients[0].inv.chest.iter().flatten().map(|s| s.count).collect();
-        assert_eq!(there, (0..27).map(|i| 64 - i).collect::<Vec<u8>>());
+        // All of it, in full stacks now.
+        let there: u32 = g.s.clients[0].inv.chest.iter().flatten().map(|s| s.count as u32).sum();
+        assert_eq!(there, (38..=64).sum::<u32>());
         g.act(InvAction::Close);
         g.s.strike_ride(0, b);
         assert!(bag(&g).is_none());

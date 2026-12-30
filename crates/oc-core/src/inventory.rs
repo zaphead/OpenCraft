@@ -147,9 +147,28 @@ pub enum InvAction {
     Eat,
 }
 
+/// Puts slots in the order of the item table, with stacks as full as they go
+/// and no gaps.
+fn settle(slots: &mut [Slot]) {
+    let mut all: Vec<ItemStack> = slots.iter_mut().filter_map(Option::take).collect();
+    all.sort_by_key(|s| (s.item, s.damage, std::cmp::Reverse(s.count)));
+    let mut end = 0;
+    for mut s in all {
+        if let Some(last) = slots[..end].last_mut().and_then(Option::as_mut).filter(|l| l.stacks_with(&s)) {
+            let n = last.room().min(s.count);
+            last.count += n;
+            s.count -= n;
+        }
+        if s.count > 0 {
+            slots[end] = Some(s);
+            end += 1;
+        }
+    }
+}
+
 /// The hotbar is yours to arrange. The main part sorts itself: it's always in
 /// the order of the item table with stacks as full as they go, and it keeps
-/// the stacks of the hotbar full. See [`Inventory::tidy`].
+/// the stacks of the hotbar full. Chests and holds sort themselves too. See [`Inventory::tidy`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
     /// 0..9 hotbar, 9..36 main.
@@ -193,44 +212,52 @@ impl Inventory {
     }
 
     /// Puts the main part in order, once the hotbar's stacks have been filled
-    /// up from it.
+    /// up from it. An open chest or hold is put in order by itself, but for
+    /// slots with a use of their own.
     pub fn tidy(&mut self) {
         let (hotbar, main) = self.slots.split_at_mut(HOTBAR);
-        let mut all: Vec<ItemStack> = main.iter_mut().filter_map(Option::take).collect();
-        all.sort_by_key(|s| (s.item, s.damage, std::cmp::Reverse(s.count)));
-        for s in &mut all {
+        settle(main);
+        for cell in main.iter_mut() {
+            let Some(s) = cell else { continue };
             for h in hotbar.iter_mut().flatten() {
-                if !h.stacks_with(s) {
-                    continue;
+                if h.stacks_with(s) {
+                    let n = h.room().min(s.count);
+                    h.count += n;
+                    s.count -= n;
                 }
-                let n = h.room().min(s.count);
-                h.count += n;
-                s.count -= n;
+            }
+            if s.count == 0 {
+                *cell = None;
             }
         }
-        let mut end = 0;
-        for mut s in all {
-            if let Some(last) = main[..end].last_mut().and_then(Option::as_mut).filter(|l| l.stacks_with(&s)) {
-                let n = last.room().min(s.count);
-                last.count += n;
-                s.count -= n;
-            }
-            if s.count > 0 {
-                main[end] = Some(s);
-                end += 1;
-            }
+        settle(main);
+        let from = self.first_loose();
+        settle(&mut self.chest[from..]);
+    }
+
+    /// Where the slots of what's open begin that have no use of their own.
+    fn first_loose(&self) -> usize {
+        match self.window {
+            Window::Chest(_) => 0,
+            Window::Hold(_, kind) => kind.def().special.min(self.chest.len()),
+            _ => self.chest.len(),
         }
     }
 
-    /// Whether a slot is in the part that sorts itself.
-    pub fn sorts_itself(r: SlotRef) -> bool {
-        matches!(r, SlotRef::Inv(i) if i as usize >= HOTBAR)
+    /// Whether a slot is in a part that sorts itself.
+    pub fn sorts_itself(&self, r: SlotRef) -> bool {
+        match r {
+            SlotRef::Inv(i) => i as usize >= HOTBAR,
+            SlotRef::Chest(i) => (self.first_loose()..self.chest.len()).contains(&(i as usize)),
+            _ => false,
+        }
     }
 
-    /// What's in the slot that an action is for, if that sorts itself.
+    /// What's in the slot that an action is for, if that's in the main part:
+    /// things come in there at any time.
     pub fn aimed_at(&self, action: &InvAction) -> Option<ItemId> {
         match *action {
-            InvAction::Click { slot, .. } | InvAction::Swap { slot, .. } | InvAction::DropSlot { slot, .. } if Self::sorts_itself(slot) => self.slot(slot).map(|s| s.item),
+            InvAction::Click { slot, .. } | InvAction::Swap { slot, .. } | InvAction::DropSlot { slot, .. } if matches!(slot, SlotRef::Inv(i) if i as usize >= HOTBAR) => self.slot(slot).map(|s| s.item),
             _ => None,
         }
     }
@@ -380,8 +407,7 @@ impl Inventory {
 
     /// Puts `stack` into the main part. Returns the remainder.
     fn put_away(&mut self, stack: ItemStack) -> Slot {
-        let order: Vec<usize> = (HOTBAR..SLOTS).collect();
-        self.insert_into(stack, &order)
+        Self::insert_slots(&mut self.slots[HOTBAR..], stack)
     }
 
     /// Puts `stack` into a hotbar slot. Returns what's left of it, and what
@@ -685,12 +711,14 @@ impl Inventory {
             return;
         }
         if let Some(c) = cursor
-            && Self::sorts_itself(slot)
+            && self.sorts_itself(slot)
         {
             // It finds its own place, wherever it's let go of. Only if there's
             // none left does it change places with what's there.
             let n = if button == Button::Left { c.count } else { 1 };
-            let left = self.put_away(c.with_count(n)).map_or(0, |r| r.count);
+            let from = self.first_loose();
+            let part = if let SlotRef::Chest(_) = slot { &mut self.chest[from..] } else { &mut self.slots[HOTBAR..] };
+            let left = Self::insert_slots(part, c.with_count(n)).map_or(0, |r| r.count);
             if left < n || self.slot(slot).is_some_and(|s| s.stacks_with(&c)) {
                 self.cursor = Some(c.with_count(c.count - n + left)).filter(|c| c.count > 0);
                 return;
@@ -760,7 +788,7 @@ impl Inventory {
                     }
                 } else if !self.chest.is_empty() {
                     // What has a slot of its own goes there first.
-                    let special = if let Window::Hold(_, kind) = self.window { kind.def().special.min(self.chest.len()) } else { 0 };
+                    let special = self.first_loose();
                     let own = (0..special).find(|c| self.accepts(SlotRef::Chest(*c as u8), &s));
                     let left = match own {
                         Some(c) => Self::insert_slots(&mut self.chest[c..=c], s),
@@ -812,7 +840,7 @@ impl Inventory {
         let Some(c) = self.cursor else { return };
         let mut targets: Vec<SlotRef> = Vec::new();
         for &r in slots {
-            if !self.accepts(r, &c) || !self.valid(r) || Self::sorts_itself(r) || targets.contains(&r) {
+            if !self.accepts(r, &c) || !self.valid(r) || self.sorts_itself(r) || targets.contains(&r) {
                 continue;
             }
             match self.slot(r) {
@@ -1039,6 +1067,40 @@ mod tests {
         inv.cursor = Some(stack("gravel", 2));
         click(&mut inv, SlotRef::Inv(30), Button::Left);
         assert_eq!((inv.cursor, inv.slots[HOTBAR]), (Some(stack("stone", STACK)), Some(stack("gravel", 2))));
+    }
+
+    #[test]
+    fn chests_and_cargo_sort_themselves_too() {
+        let survival = GameMode::Survival;
+        let mut inv = Inventory { window: Window::Chest(IVec3::ZERO), chest: vec![None; CHEST], ..Default::default() };
+        inv.chest[20] = Some(stack("bread", 3));
+        inv.chest[4] = Some(stack("dirt", 60));
+        inv.chest[9] = Some(stack("dirt", 70));
+        inv.slots[0] = Some(stack("dirt", 5));
+        inv.cursor = Some(stack("coal", 8));
+        click(&mut inv, SlotRef::Chest(26), Button::Left);
+        assert_eq!((names(&inv.chest), inv.cursor), (vec![("dirt", 100), ("dirt", 30), ("coal", 8), ("bread", 3)], None));
+        assert!(inv.chest[..4].iter().all(Option::is_some));
+        assert_eq!(inv.slots[0], Some(stack("dirt", 5)), "a chest doesn't fill up the hotbar");
+        // Full of other things, it changes places with what's in hand.
+        inv.chest.fill(Some(stack("stone", STACK)));
+        inv.cursor = Some(stack("coal", 8));
+        click(&mut inv, SlotRef::Chest(5), Button::Left);
+        assert_eq!((inv.cursor, inv.chest[CHEST - 1]), (Some(stack("stone", STACK)), Some(stack("coal", 8))));
+
+        // What burns, or is shot, stays where it's needed.
+        let mut inv = Inventory { window: Window::Hold(1, RideKind::Balloon), chest: vec![None; 5], ..Default::default() };
+        inv.chest[0] = Some(stack("coal", 2));
+        inv.chest[3] = Some(stack("coal", 9));
+        inv.chest[4] = Some(stack("dirt", 1));
+        inv.tidy();
+        assert_eq!(names(&inv.chest), [("coal", 2), ("dirt", 1), ("coal", 9)]);
+        assert!(!inv.sorts_itself(SlotRef::Chest(0)) && inv.sorts_itself(SlotRef::Chest(1)) && !inv.sorts_itself(SlotRef::Chest(5)));
+        // A furnace isn't for keeping things in.
+        let mut inv = Inventory { window: Window::Furnace(IVec3::ZERO), chest: vec![None, Some(stack("coal", 2)), Some(stack("copper", 1))], ..Default::default() };
+        let was = inv.chest.clone();
+        inv.apply(&InvAction::Select(3), survival);
+        assert_eq!(inv.chest, was);
     }
 
     #[test]

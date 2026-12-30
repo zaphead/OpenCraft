@@ -419,6 +419,8 @@ impl Server {
             for c in &mut self.clients {
                 if c.inv.window == Window::Hold(id, r.kind) && c.inv.chest != r.hold {
                     c.inv.chest = r.hold.clone();
+                    c.inv.tidy();
+                    r.hold.clone_from(&c.inv.chest);
                     c.inv_dirty = true;
                 }
             }

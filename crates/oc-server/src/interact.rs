@@ -307,19 +307,22 @@ impl Server {
                 self.fill_loot(pos);
                 let slots = self.chests.entry(pos).or_insert_with(|| vec![None; CHEST]);
                 slots.resize(CHEST, None);
-                self.clients[ci].inv.chest = slots.clone();
+                let inv = &mut self.clients[ci].inv;
+                inv.chest = slots.clone();
+                inv.tidy();
+                slots.clone_from(&inv.chest);
             }
             Window::Chest(pos) => {
                 self.chests.insert(pos, self.clients[ci].inv.chest.clone());
             }
             Window::Hold(id, _) => {
                 if let Some(r) = self.rides.get_mut(&id) {
-                    let chest = &mut self.clients[ci].inv.chest;
+                    let inv = &mut self.clients[ci].inv;
                     if opened {
-                        *chest = r.hold.clone();
-                    } else {
-                        r.hold = chest.clone();
+                        inv.chest = r.hold.clone();
+                        inv.tidy();
                     }
+                    r.hold.clone_from(&inv.chest);
                 }
             }
             Window::Furnace(pos) | Window::ElectricFurnace(pos) => {
