@@ -1,6 +1,6 @@
-# Every push to main is tested and becomes a release: a DMG for the
-# Mac, a program for Windows, and what the game's own updater needs. See
-# docs/releasing.md.
+# Every push to main becomes a release: a DMG for the Mac, a program for
+# Windows, and what the game's own updater needs. Nothing is tested here: run
+# scripts/test.sh before pushing. See docs/releasing.md.
 name: Release
 
 on:
@@ -21,10 +21,6 @@ env:
   VERSION: 0.2.${{ github.run_number }}
 
 jobs:
-  test:
-    if: github.repository == 'zaphead/OpenCraft'
-    uses: ./.github/workflows/test.yml
-
   package:
     if: github.repository == 'zaphead/OpenCraft'
     runs-on: macos-15
@@ -115,7 +111,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [test, package, package-windows]
+    needs: [package, package-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

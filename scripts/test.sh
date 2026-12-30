@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs all the tests, the way GitHub does before a release.
+# Runs all the tests. Do it before pushing to main: a release runs none.
 #
 # Those in `tests::` and `game::tests::` play in real time, and can go wrong
 # when the machine stalls. One of them that fails is tried again by itself, up

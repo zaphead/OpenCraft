@@ -1,9 +1,15 @@
 # Releases and updates
 
-Every push to `main` runs `.github/workflows/release.yml`: it runs all the
-tests, builds the game, and publishes `v0.2.<run number>` on GitHub. If a test
-fails, nothing is published. If several pushes come in while one is being
-built, only the latest of them is built next.
+Every push to `main` runs `.github/workflows/release.yml`: it builds the game
+and publishes `v0.2.<run number>` on GitHub. It runs no tests, so run them
+yourself before pushing, and only push if they pass:
+
+```bash
+scripts/test.sh
+```
+
+If several pushes come in while one is being built, only the latest of them is
+built next.
 
 To go on to 0.3, change `version` in `Cargo.toml` and `VERSION` in
 `release.yml`.
@@ -38,11 +44,11 @@ On Windows, `scripts/package-windows.sh` does the same from Git Bash.
 ## Tests on both systems
 
 `.github/workflows/test.yml` runs for every push to `staging`, every pull
-request and before every release: all the tests on a Mac and on Windows
-(`scripts/test.sh`). A test that plays in real time and fails is tried again by
-itself, up to twice, as GitHub's machines stall now and then; the run's page
-then has a warning that names it. On
-Windows it also draws the title screen, a world and a server's window, and lets a real game update
+request, and when started by hand on GitHub's Actions page: all the tests on a
+Mac and on Windows (`scripts/test.sh`). A release doesn't wait for it. A test
+that plays in real time and fails is tried again by itself, up to twice, as
+GitHub's machines stall now and then; the run's page then has a warning that
+names it. On Windows it also draws the title screen, a world and a server's window, and lets a real game update
 itself, once to a version that works and once to one that doesn't start, and a
 hosted world do the same. The game it built and its pictures are kept for two weeks under "Artifacts" on the
 run's page, to try on a PC before anything is released.

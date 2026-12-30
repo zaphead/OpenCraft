@@ -1,12 +1,11 @@
-# Tests on both systems: for every push to staging, every pull request, and
-# before every release. Also leaves a Windows game to try.
+# Tests on both systems: for every push to staging and every pull request, or
+# started by hand. Also leaves a Windows game to try.
 name: Test
 
 on:
   push:
     branches: [staging]
   pull_request:
-  workflow_call:
   workflow_dispatch:
 
 permissions:
