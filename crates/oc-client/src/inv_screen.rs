@@ -16,7 +16,7 @@ use winit::keyboard::KeyCode;
 
 use crate::card::{Card, text};
 use crate::fx::ItemArt;
-use crate::gui::{self, Rect};
+use crate::gui::{self, Clipboard, FieldLook, Rect, TextEdit, draw_field};
 use crate::input::Input;
 use crate::render::ui::{UiBatch, icon};
 use crate::sound::{self, Sfx};
@@ -112,6 +112,9 @@ pub enum ScreenOut {
 enum Target {
     Slot(SlotRef),
     Palette(ItemId),
+    /// The box to search in, and what empties it.
+    Search,
+    Clear,
     Tab(Tab),
 }
 
@@ -144,15 +147,76 @@ pub struct InvScreen {
     scroll: usize,
     /// What the mouse was over.
     over: Option<Target>,
+    search: Search,
 }
 
-fn palette_items() -> Vec<ItemId> {
-    ItemId::all().collect()
+/// The creative palette's search. It takes what's typed from the start, till
+/// something else is clicked.
+struct Search {
+    edit: TextEdit,
+    focused: bool,
+    /// Not until the key that opened the screen is let go of, or it would
+    /// type itself while it's held.
+    ready: bool,
+    since: Instant,
+}
+
+/// The items whose names have all the words in them, or parts of words. The
+/// closest come first, and otherwise they keep their order.
+fn matching(search: &str) -> Vec<ItemId> {
+    let search = search.to_lowercase();
+    let words: Vec<&str> = search.split_whitespace().collect();
+    let rank = |i: &ItemId| {
+        let name = i.def().display.to_lowercase();
+        if !words.iter().all(|w| name.contains(w)) {
+            return None;
+        }
+        let begins = words.iter().all(|w| name.split(' ').any(|n| n.starts_with(w)));
+        Some(if name.starts_with(search.trim()) { 0 } else if begins { 1 } else { 2 })
+    };
+    let mut found: Vec<(u8, ItemId)> = ItemId::all().filter_map(|i| Some((rank(&i)?, i))).collect();
+    found.sort_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
 }
 
 impl InvScreen {
     pub fn new(kind: ScreenKind) -> Self {
-        Self { kind, drag: None, last_click: None, scroll: 0, over: None }
+        let search = Search { edit: TextEdit::new("", 32), focused: kind == ScreenKind::Creative, ready: false, since: Instant::now() };
+        Self { kind, drag: None, last_click: None, scroll: 0, over: None, search }
+    }
+
+    /// Searches the palette for something.
+    pub fn search(&mut self, text: &str) {
+        self.search.edit.set(text);
+        self.search.since = Instant::now();
+        self.scroll = 0;
+    }
+
+    /// Types into the search box. The number keys send things to the hotbar
+    /// even so: no item has a number in its name.
+    pub fn type_search(&mut self, input: &Input, clipboard: &mut Clipboard) {
+        self.search.ready |= !input.pressed_keys().is_empty();
+        if !self.search.focused || !self.search.ready || input.text.contains(|c: char| c.is_ascii_digit()) {
+            return;
+        }
+        if input.pressed(KeyCode::Enter) || input.pressed(KeyCode::NumpadEnter) {
+            self.search.focused = false;
+            return;
+        }
+        let was = self.search.edit.caret();
+        if self.search.edit.handle(input, clipboard) {
+            self.scroll = 0;
+            self.search.since = Instant::now();
+            sound::play(Sfx::Type);
+        } else if was != self.search.edit.caret() {
+            self.search.since = Instant::now();
+        }
+    }
+
+    /// Whether what was just typed is for the search box, and works nothing
+    /// else.
+    pub fn takes_typing(&self, input: &Input) -> bool {
+        self.search.focused && !input.text.is_empty()
     }
 
     fn layout(&self, s: f32, w: f32, h: f32, mode: GameMode) -> Layout {
@@ -255,7 +319,12 @@ impl InvScreen {
                 (px + u(8.0), py + u(6.0), kind.def().display)
             }
             ScreenKind::Creative => {
-                let items = palette_items();
+                let field = Rect::new(px + u(62.0), py + u(3.0), u(PANEL_W - 7.0 - 62.0), u(13.0));
+                if !self.search.edit.text.is_empty() {
+                    targets.push((Target::Clear, Rect::new(field.x + field.w - u(13.0), field.y, u(13.0), field.h)));
+                }
+                targets.push((Target::Search, field));
+                let items = matching(&self.search.edit.text);
                 palette_rows = items.len().div_ceil(9);
                 for (k, item) in items.iter().enumerate().skip(self.scroll * 9).take(PALETTE_ROWS * 9) {
                     let k = k - self.scroll * 9;
@@ -305,11 +374,12 @@ impl InvScreen {
         }
         let click = |slot, button, shift| ScreenOut::Inv(InvAction::Click { slot, button, shift });
 
-        if input.action_pressed(st, Action::Inventory) && self.drag.is_none() {
+        let typing = self.takes_typing(input);
+        if input.action_pressed(st, Action::Inventory) && !typing && self.drag.is_none() {
             out.push(ScreenOut::Close);
             return out;
         }
-        if input.action_pressed(st, Action::Guide) && self.drag.is_none() {
+        if input.action_pressed(st, Action::Guide) && !typing && self.drag.is_none() {
             out.push(ScreenOut::LookUp(hover_stack(inv, hover).map(|s| s.item)));
             return out;
         }
@@ -340,7 +410,7 @@ impl InvScreen {
                     out.push(ScreenOut::Inv(InvAction::Swap { slot, hotbar: i as u8 }));
                 }
             }
-            if input.action_pressed(st, Action::Drop) {
+            if input.action_pressed(st, Action::Drop) && !typing {
                 out.push(ScreenOut::Inv(InvAction::DropSlot { slot, all: input.modifiers.ctrl || input.modifiers.logo }));
             }
         }
@@ -371,7 +441,17 @@ impl InvScreen {
                 continue;
             }
             let shift = input.modifiers.shift;
+            let search = matches!(hover, Some(Target::Search | Target::Clear));
+            if search != self.search.focused && self.kind == ScreenKind::Creative {
+                self.search.focused = search;
+                self.search.since = Instant::now();
+            }
             match hover {
+                Some(Target::Search) => {}
+                Some(Target::Clear) => {
+                    self.search("");
+                    sound::play(Sfx::Type);
+                }
                 Some(Target::Tab(tab)) => {
                     if tab.kind != self.kind {
                         out.push(ScreenOut::Switch(tab.kind));
@@ -455,10 +535,30 @@ impl InvScreen {
             }
         }
         let hover = Self::hovered(&layout, cursor);
+        if self.kind == ScreenKind::Creative {
+            // The places stay when there's nothing to fill them.
+            let found = layout.targets.iter().filter(|(t, _)| matches!(t, Target::Palette(_))).count();
+            for i in found..PALETTE_ROWS * 9 {
+                let (col, row) = ((i % 9) as f32, (i / 9) as f32);
+                slot_frame(ui, &Rect::new(layout.panel.x + (7.0 + col * SLOT) * s, layout.panel.y + (18.0 + row * SLOT) * s, SLOT * s, SLOT * s), s);
+            }
+        }
         let dragging: &[SlotRef] = self.drag.as_ref().map_or(&[], |d| &d.slots);
         for (target, r) in &layout.targets {
             match target {
                 Target::Tab(_) => continue,
+                Target::Search => {
+                    let hovered = matches!(hover, Some(Target::Search | Target::Clear));
+                    let look = FieldLook { focused: self.search.focused, hovered, since: self.search.since, pad: (13.0, 13.0), placeholder: "Search" };
+                    draw_field(ui, *r, s, &self.search.edit, look);
+                    ui.text(r.x + 4.0 * s, r.y + 3.0 * s, s, gui::MUTED, &String::from(icon::SEARCH));
+                    if !self.search.edit.text.is_empty() {
+                        let c = if hover == Some(Target::Clear) { gui::TEXT } else { gui::MUTED };
+                        ui.text(r.x + r.w - 10.0 * s, r.y + 3.0 * s, s, c, &String::from(icon::CROSS));
+                    }
+                    continue;
+                }
+                Target::Clear => continue,
                 // What comes out has a little more room.
                 Target::Slot(slot) if self.is_output(*slot) => gui::well(ui, Rect::new(r.x - 3.0 * s, r.y - 3.0 * s, r.w + 5.0 * s, r.h + 5.0 * s), s),
                 _ => slot_frame(ui, r, s),
@@ -466,7 +566,7 @@ impl InvScreen {
             let stack = match target {
                 Target::Slot(slot) => slot_stack(inv, *slot),
                 Target::Palette(item) => Some(ItemStack::new(*item, 1)),
-                Target::Tab(_) => None,
+                _ => None,
             };
             if let Some(st) = stack {
                 art.stack(ui, r.x + s, r.y + s, r.w - 2.0 * s, s, &st);
@@ -616,9 +716,65 @@ mod tests {
         let Target::Palette(item) = target else { unreachable!() };
         assert_eq!(out, vec![ScreenOut::Inv(InvAction::CreativeTake { item, full: true })]);
         assert!(l.targets.iter().any(|(t, _)| matches!(t, Target::Tab(t) if t.kind == ScreenKind::Inventory)));
-        // The guide's key looks up whatever's under the mouse.
+        // The guide's key looks up whatever's under the mouse, now that the
+        // search box has been left.
         input.end_frame();
         input.key(KeyCode::KeyG, true, false);
         assert_eq!(screen.handle(&input, &st, &inv, GameMode::Creative, 2.0, 1280.0, 720.0), [ScreenOut::LookUp(Some(item))]);
+    }
+
+    #[test]
+    fn the_palette_is_searched_by_typing_at_once() {
+        let (st, inv, mode) = (Settings::default(), Inventory::default(), GameMode::Creative);
+        let mut screen = InvScreen::new(ScreenKind::Creative);
+        let mut clipboard = Clipboard::default();
+        let mut frame = |screen: &mut InvScreen, input: &mut Input| {
+            screen.type_search(input, &mut clipboard);
+            let out = screen.handle(input, &st, &inv, mode, 2.0, 1280.0, 720.0);
+            input.end_frame();
+            out
+        };
+        let shown = |screen: &InvScreen| -> Vec<&str> {
+            let l = screen.layout(2.0, 1280.0, 720.0, mode);
+            l.targets.iter().filter_map(|(t, _)| if let Target::Palette(i) = t { Some(i.def().name) } else { None }).collect()
+        };
+        let mut input = Input::default();
+        // The key that opened it is still down.
+        input.key(KeyCode::KeyE, true, true);
+        input.typed("e");
+        assert!(frame(&mut screen, &mut input).is_empty() && screen.search.edit.text.is_empty());
+        input.key(KeyCode::KeyE, false, false);
+        screen.scroll = 3;
+        // Keys that do something else only type, and case doesn't matter.
+        for (key, c) in [(KeyCode::KeyE, "E"), (KeyCode::KeyL, "l"), (KeyCode::KeyE, "e"), (KeyCode::Space, " "), (KeyCode::KeyL, "l"), (KeyCode::KeyA, "a")] {
+            input.key(key, true, false);
+            input.typed(c);
+            assert!(frame(&mut screen, &mut input).is_empty(), "{c}");
+        }
+        assert_eq!((shown(&screen), screen.scroll), (vec!["electric_lamp"], 0));
+        // Emptied, it shows everything, and still listens.
+        let l = screen.layout(2.0, 1280.0, 720.0, mode);
+        let r = l.targets.iter().find(|t| t.0 == Target::Clear).unwrap().1;
+        press(&mut input, 0, (r.x + 2.0, r.y + 2.0));
+        frame(&mut screen, &mut input);
+        input.mouse(0, false);
+        assert!(shown(&screen).len() == PALETTE_ROWS * 9 && screen.search.focused);
+        // Left with a click elsewhere, the keys do what they always did.
+        press(&mut input, 0, (l.panel.x + 2.0, l.panel.y + 2.0));
+        frame(&mut screen, &mut input);
+        input.key(KeyCode::KeyE, true, false);
+        input.typed("e");
+        assert_eq!(frame(&mut screen, &mut input), [ScreenOut::Close]);
+    }
+
+    #[test]
+    fn what_begins_like_it_is_found_first() {
+        let names = |s: &str| matching(s).into_iter().map(|i| i.def().name).collect::<Vec<_>>();
+        assert_eq!(names("").len(), ItemId::all().count());
+        let iron = names("iron");
+        assert!(iron.iter().position(|n| *n == "iron").unwrap() < iron.iter().position(|n| *n == "raw_iron").unwrap());
+        assert_eq!(names("pick wood"), ["wooden_pickaxe"]);
+        assert!(names("zzz").is_empty());
+        assert!(ItemId::all().all(|i| !i.def().display.contains(|c: char| c.is_ascii_digit())), "number keys don't type");
     }
 }

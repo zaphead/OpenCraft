@@ -602,7 +602,8 @@ impl Game {
         self.screen = Some(InvScreen::new(kind));
     }
 
-    /// Opens a screen by name (for captures): inventory, creative, guide (or
+    /// Opens a screen by name (for captures): inventory, creative (or
+    /// creative:words to search for them), guide (or
     /// guide:item for its page), hold (of the nearest ride), or table, chest
     /// or furnace (the one in view). False while it can't open yet.
     pub fn open_named_screen(&mut self, name: &str) -> bool {
@@ -610,6 +611,12 @@ impl Game {
             "inventory" => self.open_screen(ScreenKind::Inventory),
             "creative" => self.open_screen(ScreenKind::Creative),
             "help" => self.show_help = true,
+            name if name.starts_with("creative:") => {
+                self.open_screen(ScreenKind::Creative);
+                if let Some(screen) = &mut self.screen {
+                    screen.search(&name["creative:".len()..]);
+                }
+            }
             name if name == "guide" || name.starts_with("guide:") => {
                 if let Some(i) = name.strip_prefix("guide:").and_then(ItemId::by_name) {
                     self.book.open(i);
@@ -739,11 +746,14 @@ impl Game {
                 None => {}
             }
         }
+        let mut typing = false;
         if screen_input
             && !console_was_open
             && let Some(screen) = &mut self.screen
         {
             let (st, mode) = (&self.settings, self.state.mode);
+            screen.type_search(input, clipboard);
+            typing = screen.takes_typing(input);
             let outs = if screen.kind == ScreenKind::Guide {
                 self.book.handle(input, st, mode, self.started.elapsed().as_secs_f32(), ui.0, ui.1, ui.2)
             } else {
@@ -774,7 +784,7 @@ impl Game {
                 }
             }
         }
-        if (controls || screen_input && self.screen.is_some()) && !console_was_open && input.action_pressed(&self.settings, Action::Help) {
+        if (controls || screen_input && self.screen.is_some()) && !console_was_open && !typing && input.action_pressed(&self.settings, Action::Help) {
             self.show_help = !self.show_help;
             sound::play(Sfx::Page);
             // They know now.

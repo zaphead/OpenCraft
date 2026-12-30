@@ -323,6 +323,37 @@ impl TextEdit {
     }
 }
 
+/// How a box to type in is shown just now.
+pub struct FieldLook<'a> {
+    pub focused: bool,
+    pub hovered: bool,
+    /// When it last changed, for the caret to blink from.
+    pub since: Instant,
+    /// Room left free on either side of the text, at scale 1.
+    pub pad: (f32, f32),
+    pub placeholder: &'a str,
+}
+
+pub fn draw_field(ui: &mut UiBatch, r: Rect, s: f32, edit: &TextEdit, look: FieldLook) {
+    soft(ui, r, s, if look.focused { ACCENT } else if look.hovered { MUTED } else { INK });
+    let inner = r.inset(s);
+    ui.rect(inner.x, inner.y, inner.w, inner.h, [32, 28, 35, 255]);
+    ui.rect(inner.x, inner.y, inner.w, s, [0, 0, 0, 90]);
+    let tx = r.x + look.pad.0 * s;
+    let ty = r.y + ((r.h - 7.0 * s) / 2.0).round();
+    // Scrolled so that the caret stays in sight.
+    let (first, shown) = edit.window(r.w / s - look.pad.0 - look.pad.1);
+    if edit.text.is_empty() && !look.focused {
+        ui.text(tx, ty, s, FAINT, look.placeholder);
+    } else {
+        ui.text(tx, ty, s, TEXT, shown);
+    }
+    if look.focused && (look.since.elapsed().as_millis() / 530).is_multiple_of(2) {
+        let cx = tx + edit.width(first, edit.caret()) * s;
+        ui.rect(cx, ty - 2.0 * s, s.max(1.0), 11.0 * s, WHITE);
+    }
+}
+
 /// System clipboard, opened lazily (it may be unavailable).
 #[derive(Default)]
 pub struct Clipboard {
@@ -648,24 +679,8 @@ impl<'a> Gui<'a> {
             }
             resp.submitted = self.input.pressed(KeyCode::Enter) || self.input.pressed(KeyCode::NumpadEnter);
         }
-        soft(self.batch, r, s, if focused { ACCENT } else if self.hovered(r) { MUTED } else { INK });
-        let inner = r.inset(s);
-        self.batch.rect(inner.x, inner.y, inner.w, inner.h, [32, 28, 35, 255]);
-        self.batch.rect(inner.x, inner.y, inner.w, s, [0, 0, 0, 90]);
-        let tx = r.x + 5.0 * s;
-        let ty = r.y + ((r.h - 7.0 * s) / 2.0).round();
-        // Scroll so the caret stays visible.
-        let (first, shown) = edit.window((r.w - 10.0 * s) / s);
-        if edit.text.is_empty() && !focused {
-            self.batch.text(tx, ty, s, FAINT, placeholder);
-        } else {
-            self.batch.text(tx, ty, s, TEXT, shown);
-        }
-        let blink = (self.state.focus_changed.elapsed().as_millis() / 530).is_multiple_of(2);
-        if focused && blink {
-            let cx = tx + edit.width(first, edit.caret()) * s;
-            self.batch.rect(cx, ty - 2.0 * s, s.max(1.0), 11.0 * s, WHITE);
-        }
+        let look = FieldLook { focused, hovered: self.hovered(r), since: self.state.focus_changed, pad: (5.0, 5.0), placeholder };
+        draw_field(self.batch, r, s, edit, look);
         resp
     }
 

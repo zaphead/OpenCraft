@@ -64,7 +64,7 @@ Useful flags (`--help` for all):
 | WASD, Space | move (one-block ledges are stepped up; Settings → Step Up Ledges), jump, climb ropes and ladders, tap again in the air to open a parachute (creative: double-tap Space or press F to fly) |
 | Left Shift / Left Ctrl | sprint / sneak (fly down) |
 | Left / right / middle click | break (hold in survival) / place or use / pick block |
-| E | inventory and 2×2 crafting (creative: item palette) |
+| E | inventory and 2×2 crafting (creative: every item, with a search box ready to type in; Esc closes it) |
 | C | hold to look closer, anywhere |
 | G | field guide; over an item, its page |
 | H | shows the controls for what you're doing, and hides them again |
@@ -434,7 +434,10 @@ sounds beyond the menus.
   asks for one.
 - **Inventory screen**: click and right-click to move or split stacks;
   shift-click for quick transfer; double-click to collect matching items;
-  drag to spread; 1–9 over a slot to swap with the hotbar.
+  drag to spread; 1–9 over a slot to swap with the hotbar. The creative
+  palette is searched by typing as soon as it opens. While the box has the
+  keyboard, letter keys only type; Enter or a click elsewhere lets go of it,
+  and then E closes the screen as usual. It starts empty each time.
 
 ## Body and cameras
 

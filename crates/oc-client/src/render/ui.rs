@@ -187,6 +187,7 @@ pub mod icon {
     /// Of an angle.
     pub const DEG: char = at(40);
     pub const GUIDE: char = at(41);
+    pub const SEARCH: char = at(42);
 }
 
 struct Font {
@@ -282,7 +283,7 @@ mod tests {
             assert!(font().cells[cell(c)].0 != [0; 8], "{c}");
         }
         let blank = |c: usize| font().cells[c].0 == [0; 8];
-        assert!(!blank(cell(icon::GUIDE)) && blank(128 + 42), "as many as have names");
+        assert!(!blank(cell(icon::SEARCH)) && blank(128 + 43), "as many as have names");
         assert_eq!(UiBatch::text_width("ill", 2.0), 14.0);
     }
 
