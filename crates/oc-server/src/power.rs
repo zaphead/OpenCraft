@@ -56,13 +56,16 @@ pub(crate) struct Part {
     /// forgets who was there.
     turned: f32,
     waits: u8,
-    /// A door on the move, or a pump with water to move.
+    /// A door on the move, a pump with water to move, and so on: it draws
+    /// power now.
     busy: bool,
 }
 
 impl Part {
+    /// One that's put there by command may have something in it already.
     fn new(block: BlockId) -> Self {
-        Self { block, charge: 0.0, strength: 0.0, driven: false, turned: 0.0, waits: 0, busy: false }
+        let charge = block.rating().map_or(0.0, |r| r.capacity) * block.gauge();
+        Self { block, charge, strength: 0.0, driven: false, turned: 0.0, waits: 0, busy: false }
     }
 }
 
@@ -73,9 +76,11 @@ struct Grid {
     sources: Vec<IVec3>,
     batteries: Vec<IVec3>,
     lamps: Vec<IVec3>,
+    /// Everything that draws only while it's at work.
+    workers: Vec<IVec3>,
     doors: Vec<IVec3>,
     pumps: Vec<IVec3>,
-    /// Somebody is near.
+    /// Somebody is near, or on their way with its lift.
     runs: bool,
     now: GridReading,
 }
@@ -97,6 +102,8 @@ pub(crate) struct Power {
     next: u32,
     /// Cells whose wiring has to be looked at again.
     changed: FxHashSet<IVec3>,
+    /// Which grids run has to be looked at again.
+    stirred: bool,
     /// Timers and sensors.
     minders: FxHashSet<IVec3>,
     routes: FxHashMap<IVec3, Route>,
@@ -263,6 +270,9 @@ impl Power {
             let (p, f) = n;
             g.nodes.push(n);
             let b = self.block(p);
+            if matches!(b.family(), PUMP | AUTO_DOOR | ELECTRIC_FURNACE | LIFT_WINCH) && !b.is_door_top() {
+                g.workers.push(p);
+            }
             match b.family() {
                 GENERATOR => g.sources.push(p),
                 SMALL_BATTERY => g.batteries.push(p),
@@ -291,6 +301,19 @@ impl Power {
         (0..=BODY).find_map(|f| self.of.get(&(p, f))).and_then(|i| self.grids.get(i))
     }
 
+    /// Something starts drawing power, or stops.
+    pub fn work(&mut self, p: IVec3, busy: bool) {
+        if let Some(part) = self.parts.get_mut(&p) {
+            self.stirred |= busy && !part.busy;
+            part.busy = busy;
+        }
+    }
+
+    /// How well something runs that's wired up at `p`, 0..=1.
+    pub fn level_at(&self, p: IVec3) -> f32 {
+        self.grid_at(p).filter(|g| g.runs).map_or(0.0, |g| g.now.level)
+    }
+
     /// Adds up one grid, and moves what goes into and out of its batteries.
     fn run(&mut self, id: u32) {
         let Some(g) = self.grids.get_mut(&id) else { return };
@@ -298,8 +321,7 @@ impl Power {
         let parts = &mut self.parts;
         let mut s = Sums { supply: g.sources.iter().fold(0.0, |s, p| s + parts[p].strength * watts("water_wheel")), ..Default::default() };
         s.demand = g.lamps.len() as f32 * watts("electric_lamp");
-        s.demand += g.doors.iter().filter(|p| parts[*p].busy).count() as f32 * watts("auto_door");
-        s.demand += g.pumps.iter().filter(|p| parts[*p].busy).count() as f32 * watts("pump");
+        s.demand += g.workers.iter().map(|p| &parts[p]).filter(|p| p.busy).filter_map(|p| p.block.rating()).map(|r| r.watts).sum::<f32>();
         // What a battery could give, or take, over this one tick.
         let limits = |b: &Part| {
             let r = b.block.rating().filter(|r| r.role == Role::Battery);
@@ -384,7 +406,7 @@ impl Server {
             return self.tell_readings();
         }
         let people = self.people();
-        if new || self.tick.is_multiple_of(SECOND) {
+        if new | std::mem::take(&mut self.sim.power.stirred) || self.tick.is_multiple_of(SECOND) {
             self.look_at_grids(&people);
         }
         if self.tick.is_multiple_of(SECOND) {
@@ -412,10 +434,13 @@ impl Server {
         self.tell_readings();
     }
 
-    /// Which grids run, for having somebody near.
+    /// Which grids run, for having somebody near, or a lift that somebody
+    /// has sent off.
     fn look_at_grids(&mut self, people: &[DVec3]) {
-        for g in self.sim.power.grids.values_mut() {
-            g.runs = g.nodes.iter().any(|(p, _)| people.iter().any(|m| m.distance_squared(p.as_dvec3() + 0.5) < NEAR * NEAR));
+        let power = &mut self.sim.power;
+        for g in power.grids.values_mut() {
+            let lifts = g.workers.iter().any(|p| power.parts[p].busy && power.parts[p].block == LIFT_WINCH);
+            g.runs = lifts || g.nodes.iter().any(|(p, _)| people.iter().any(|m| m.distance_squared(p.as_dvec3() + 0.5) < NEAR * NEAR));
         }
     }
 
@@ -682,7 +707,11 @@ impl Server {
                 let foot = if part.block.is_door_top() { p - IVec3::Y } else { p };
                 PartReading::Device(draws(power.parts.get(&foot).is_some_and(|d| d.busy)))
             }
-            (PUMP, _) => PartReading::Device(draws(part.busy)),
+            (LIFT_WINCH, _) => {
+                let hung = self.rides.values().filter_map(|r| r.lift()).find(|l| l.winch == p);
+                PartReading::Winch { draws: draws(part.busy), cable: hung.map(|l| l.cable as u32 * oc_core::lift::PER_CABLE as u32) }
+            }
+            (PUMP | ELECTRIC_FURNACE, _) => PartReading::Device(draws(part.busy)),
             (TIMER, Some(on)) => PartReading::Timer(on, part.block.hours()?),
             (SENSOR, Some(on)) => PartReading::Sensor(on),
             (_, Some(on)) => PartReading::Switch(on),

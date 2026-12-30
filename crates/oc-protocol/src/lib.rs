@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -68,7 +68,8 @@ pub enum ClientMsg {
     /// and a ride is set down.
     PlaceBlock { seq: u32, hit: IVec3, normal: IVec3, look: u8 },
     Inventory { seq: u32, action: InvAction },
-    /// Works a door, gate, switch or bellows, or tills the ground with a hoe.
+    /// Works a door, gate, switch, bellows or lift, or tills the ground with a
+    /// hoe.
     Use { seq: u32, pos: IVec3 },
     /// Hangs wire from one insulator to another, or takes down what hangs
     /// there.
@@ -77,7 +78,8 @@ pub enum ClientMsg {
     Watch(Option<IVec3>),
     /// Hits an animal with whatever is held, or takes a ride apart.
     Strike { id: EntityId },
-    /// Offers an animal what's held: food, or the shears. Climbs into a ride.
+    /// Offers an animal what's held: food, or the shears. Climbs into a ride,
+    /// or sends a lift off.
     Tend { id: EntityId },
     /// Gets out of the ride you're in.
     GetOut,
@@ -161,6 +163,11 @@ pub enum ServerMsg {
     /// Where rides are now, at a tick of the server's. Everyone in them goes
     /// along.
     RideMoves { tick: u64, moves: Vec<(EntityId, RidePose)> },
+    /// What a lift has on it besides people, and where from its middle. None
+    /// of that moves by itself till the lift is there.
+    Loads { ride: EntityId, loads: Vec<(EntityId, DVec3)> },
+    /// What keeps the lift you wanted from running.
+    InTheWay(IVec3),
     /// How the ride you're in is doing.
     Riding(RideReport),
     /// A cannon went off: where its barrel ends, and which way it points.
@@ -241,6 +248,20 @@ pub enum RideReport {
     },
     /// Flying through the air, and whether it's time for a parachute.
     Shot { over: bool },
+    Lift {
+        /// How high it's going.
+        to: i32,
+        /// How much of the power it needs its grid gives it, 0 to 1.
+        level: f32,
+        held: Option<LiftHeld>,
+    },
+}
+
+/// Why a lift hangs where it is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiftHeld {
+    NoPower,
+    Blocked,
 }
 
 /// The ground around a beacon: the highest block of each column, row by row
@@ -379,8 +400,9 @@ pub enum EntityKind {
     Bag { chest: bool },
     Animal { kind: Animal, young: bool, shorn: bool },
     /// Something to ride in, with its fire lit or out. A cannon's fire is its
-    /// fuse, and a bag's is its parachute.
-    Ride { kind: RideKind, yaw: f32, pitch: f32, lit: bool },
+    /// fuse, a bag's is its parachute, and a lift's is that it's on its way.
+    /// A lift hangs from its winch, at a height.
+    Ride { kind: RideKind, yaw: f32, pitch: f32, lit: bool, winch: Option<i32> },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,11 +626,14 @@ mod tests {
             ServerMsg::Inventory { ack: 9, inv: Box::new(inv) },
             ServerMsg::EntitySpawn { id: 7, kind: EntityKind::Item(stack), pos: DVec3::ONE, vel: DVec3::Y },
             ServerMsg::EntityMoves(vec![(7, DVec3::new(1.0, 2.0, 3.0))]),
-            ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, pitch: 0.1, lit: true }, pos: DVec3::ONE, vel: DVec3::ZERO },
+            ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, pitch: 0.1, lit: true, winch: Some(-7) }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25, pitch: 1.0 })] },
             ServerMsg::Riding(RideReport::Balloon { fuel: 40.0, landed: true }),
             ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), powder: 9, bag: true }),
             ServerMsg::Riding(RideReport::Shot { over: true }),
+            ServerMsg::Riding(RideReport::Lift { to: -40, level: 0.5, held: Some(LiftHeld::NoPower) }),
+            ServerMsg::Loads { ride: 5, loads: vec![(9, DVec3::Y)] },
+            ServerMsg::InTheWay(IVec3::NEG_ONE),
             ServerMsg::Bang { pos: DVec3::ONE, along: Vec3::Y },
             ServerMsg::Beacons(vec![Survey { beacon: IVec3::ONE, corner: IVec2::ZERO, tops: vec![(1000, BlockId(3)), (NOTHING, BlockId(0))] }]),
             ServerMsg::Lost(vec![DVec3::ONE]),

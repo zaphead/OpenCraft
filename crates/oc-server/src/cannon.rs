@@ -18,6 +18,7 @@ use oc_protocol::{ChatKind, EntityId, NOTHING, SURVEY, ServerMsg, Survey};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
+use crate::lift::Lift;
 use crate::rides::Ride;
 use crate::vitals::SAFE_FALL;
 use crate::{Server, TICK_RATE};
@@ -38,6 +39,7 @@ pub(crate) enum More {
     Nothing,
     Cannon(Aim),
     Flight(Flight),
+    Lift(Lift),
 }
 
 /// Something on its way out of a cannon.
@@ -79,7 +81,7 @@ fn stops(b: BlockId) -> bool {
 }
 
 impl Server {
-    fn tell(&mut self, ci: usize, text: impl Into<String>) {
+    pub(crate) fn tell(&mut self, ci: usize, text: impl Into<String>) {
         self.clients[ci].send(ServerMsg::Chat { kind: ChatKind::Info, text: text.into() });
     }
 
@@ -359,6 +361,7 @@ impl Server {
                 _ => {}
             }
         }
+        out.extend(self.shafts());
         for b in self.near_gunners() {
             near.push(ChunkPos::from_block(b));
         }
@@ -456,6 +459,10 @@ pub(crate) fn pitch(more: &More) -> f32 {
 }
 
 /// What there is to remember of a ride just made.
-pub(crate) fn starts(kind: RideKind, yaw: f32) -> More {
-    if kind == RideKind::Cannon { More::Cannon(Aim::facing(yaw)) } else { More::Nothing }
+pub(crate) fn starts(kind: RideKind, pos: DVec3, yaw: f32) -> More {
+    match kind {
+        RideKind::Cannon => More::Cannon(Aim::facing(yaw)),
+        RideKind::Lift => More::Lift(Lift::new(pos.floor().as_ivec3() + IVec3::Y * oc_core::lift::HANGS)),
+        _ => More::Nothing,
+    }
 }

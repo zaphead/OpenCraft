@@ -127,7 +127,7 @@ fn page(item: ItemId, way: usize) -> Page {
             Way::Smelt { from, hot } => {
                 p.cells.push(Cell { at: (0.0, y), items: vec![*from], count: 1 });
                 p.fire = Some((4.0, y + SLOT + 1.0, *hot));
-                (2, 1, if *hot { "Furnace, blown by a bellows" } else { "Furnace" })
+                (2, 1, if *hot { "Electric furnace, or a bellows" } else { "Furnace" })
             }
         };
         let tall = rows as f32 * SLOT;

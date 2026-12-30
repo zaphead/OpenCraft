@@ -194,7 +194,7 @@ fn build() -> Vec<CommandDef> {
             root: oc_core::entity::Animal::ALL
                 .into_iter()
                 .map(|a| a.name())
-                .chain(oc_core::RideKind::ALL.into_iter().filter(|r| r.def().placed).map(|r| r.def().name))
+                .chain(oc_core::RideKind::ALL.into_iter().filter(|r| r.stands_alone()).map(|r| r.def().name))
                 .fold(Node::lit("summon"), |n, name| n.then(Node::lit(name).exec())),
         },
         CommandDef {

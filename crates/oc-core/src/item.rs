@@ -227,6 +227,9 @@ static ITEMS: &[ItemDef] = &[
     ItemDef { texture: "auto_door", ..block("auto_door", "Automatic Door") },
     block("pump", "Pump"),
     block("pipe", "Pipe"),
+    block("electric_furnace", "Electric Furnace"),
+    block("lift_winch", "Lift Winch"),
+    block("lift_landing", "Lift Landing"),
     block("beacon", "Beacon"),
     block("tilled_soil", "Tilled Soil"),
     // Materials.
@@ -242,6 +245,7 @@ static ITEMS: &[ItemDef] = &[
     material("sulfur", "Sulfur"),
     material("powder", "Powder"),
     material("resin", "Resin"),
+    material("cable", "Cable"),
     material("leather", "Leather"),
     material("cloth", "Cloth"),
     material("brick", "Brick"),
@@ -286,6 +290,7 @@ static ITEMS: &[ItemDef] = &[
     ItemDef { max_stack: 1, ..material("balloon", "Balloon") },
     ItemDef { max_stack: 1, ..material("cannon", "Cannon") },
     ItemDef { max_stack: 16, ..material("cargo_bag", "Cargo Bag") },
+    ItemDef { max_stack: 1, ..material("lift_platform", "Lift Platform") },
     bucket("bucket", "Bucket", false),
     bucket("water_bucket", "Water Bucket", true),
 ];

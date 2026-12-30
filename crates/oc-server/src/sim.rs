@@ -30,7 +30,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 6;
+const SIM_VERSION: u8 = 7;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -116,7 +116,7 @@ struct Later {
     /// Version 5: everything electric.
     power: SavedPower,
     /// Version 6: what else there is to know of each ride, in the same order,
-    /// and where beacons are.
+    /// and where beacons are. Version 7 has lifts among them.
     more: Vec<More>,
     beacons: Vec<IVec3>,
 }

@@ -126,6 +126,11 @@ impl Server {
             return;
         }
         let block = current.unwrap();
+        if block == blocks::LIFT_WINCH && self.winch_in_use(pos) {
+            self.tell(ci, "Not while somebody hangs from it");
+            self.reject_edit(ci, seq, pos);
+            return;
+        }
         self.clients[ci].dig = None;
         let kept = if block.is_chest() { self.take_chest(pos) } else { Vec::new() };
         let half = place::broken_with(&self.world, pos);
@@ -268,7 +273,7 @@ impl Server {
                     && self.world.block(pos) == Some(blocks::CRAFTING_TABLE)
                     && self.in_reach(ci, pos, REACH)
             }
-            InvAction::Open(w @ (Window::Chest(pos) | Window::Furnace(pos))) => {
+            InvAction::Open(w @ (Window::Chest(pos) | Window::Furnace(pos) | Window::ElectricFurnace(pos))) => {
                 mode != GameMode::Spectator
                     && self.holds_window(w)
                     && self.in_reach(ci, pos, REACH)
@@ -314,7 +319,7 @@ impl Server {
                     }
                 }
             }
-            Window::Furnace(pos) => {
+            Window::Furnace(pos) | Window::ElectricFurnace(pos) => {
                 let f = self.sim.furnaces.entry(pos).or_default();
                 let chest = &mut self.clients[ci].inv.chest;
                 if opened {
@@ -332,6 +337,7 @@ impl Server {
         match w {
             Window::Chest(p) => self.world.block(p).is_some_and(|b| b.is_chest()),
             Window::Furnace(p) => self.world.block(p).is_some_and(|b| b.is_furnace()),
+            Window::ElectricFurnace(p) => self.world.block(p).is_some_and(|b| b.is_electric_furnace()),
             _ => false,
         }
     }
@@ -371,7 +377,7 @@ impl Server {
         }
     }
 
-    /// Doors, gates, switches, bellows, trunks with resin, the hoe, and flint
+    /// Doors, gates, switches, bellows, lifts, trunks with resin, the hoe, and flint
     /// and steel.
     pub(crate) fn handle_use(&mut self, ci: usize, seq: u32, pos: IVec3) {
         self.note_seq(ci, seq);
@@ -382,7 +388,9 @@ impl Server {
         };
         let held = self.clients[ci].inv.held_tool().map(|t| t.kind);
         let hoe = held == Some(ToolKind::Hoe);
-        if b.is_bellows() {
+        if self.is_lift_part(pos) {
+            self.use_lift(ci, pos);
+        } else if b.is_bellows() {
             self.pump(ci, pos, b);
         } else if held == Some(ToolKind::Lighter) && self.relight(ci, pos) {
             self.clients[ci].inv.damage_held(mode);
@@ -417,7 +425,7 @@ impl Server {
                 Window::CraftingTable(pos) => {
                     self.world.block(pos) != Some(blocks::CRAFTING_TABLE) || !self.in_reach(ci, pos, TABLE_REACH)
                 }
-                w @ (Window::Chest(pos) | Window::Furnace(pos)) => !self.holds_window(w) || !self.in_reach(ci, pos, TABLE_REACH),
+                w @ (Window::Chest(pos) | Window::Furnace(pos) | Window::ElectricFurnace(pos)) => !self.holds_window(w) || !self.in_reach(ci, pos, TABLE_REACH),
                 Window::Hold(id, _) => !self.beside_ride(ci, id),
                 Window::Inventory => c.state.mode == GameMode::Spectator,
                 Window::None => false,

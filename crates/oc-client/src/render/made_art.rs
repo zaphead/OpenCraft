@@ -10,6 +10,7 @@ type Painter = fn(u32, u32) -> Rgba;
 const CLEAR: Rgba = [0.0; 4];
 const OUTLINE: Rgba = [0.10, 0.07, 0.06, 1.0];
 const IRON: [f32; 3] = [0.60, 0.61, 0.64];
+const HARDWOOD: [f32; 3] = [0.49, 0.335, 0.235];
 const DARK: [f32; 3] = [0.17, 0.18, 0.21];
 const FRAME: [f32; 3] = [0.34, 0.22, 0.13];
 
@@ -926,6 +927,96 @@ fn pump_top(x: u32, y: u32) -> Rgba {
     }
 }
 
+/// A cheek of the winch: a casing with the drum's end in the middle, and
+/// cable wound round it.
+fn lift_winch(x: u32, y: u32) -> Rgba {
+    match from_middle(x, y) {
+        d if d < 1.6 => hex(0xB8764F),
+        d if d < 2.6 => hex(0x2A2C31),
+        d if d < 5.2 => if y.is_multiple_of(2) { hex(0x3A3E45) } else { hex(0x565B63) },
+        d if d < 6.2 => hex(0x8C95A0),
+        _ => casing(x, y),
+    }
+}
+
+fn lift_winch_top(x: u32, y: u32) -> Rgba {
+    if (6..10).contains(&x) && !matches!(y, 0 | 15) { pal(&[0x7FA6B8, 0x8FB6C6, 0xA3C6D2], patches(x, y, 841)) } else { casing(x, y) }
+}
+
+/// A hardwood floor with a steel ring to come down on.
+fn lift_landing(x: u32, y: u32) -> Rgba {
+    match (from_middle(x, y), x.min(y).min(15 - x).min(15 - y)) {
+        (_, 0) => hex(0x474B52),
+        (d, _) if (4.2..5.8).contains(&d) => pal(&[0x848D98, 0x949DA8], patches(x, y, 843)),
+        (d, _) if d < 1.5 => hex(0xD08A45),
+        _ => shade(HARDWOOD, 0.9 + rnd(x / 4, y, 845) * 0.2),
+    }
+}
+
+fn lift_landing_side(x: u32, y: u32) -> Rgba {
+    match y {
+        0 | 3 => hex(0x474B52),
+        1 | 2 => hex(0x848D98),
+        _ => shade(HARDWOOD, if y % 4 == 3 { 0.68 } else { 0.86 + rnd(x / 5, y, 847) * 0.18 }),
+    }
+}
+
+/// A case with a window, and coils behind it that glow at work.
+fn electric_furnace_at(x: u32, y: u32, lit: bool) -> Rgba {
+    if !(3..13).contains(&x) || !(4..12).contains(&y) {
+        return if y == 13 && (3..6).contains(&x) { hex(if lit { 0x86C06B } else { 0x4A4E55 }) } else { casing(x, y) };
+    }
+    if matches!(x, 3 | 12) || matches!(y, 4 | 11) {
+        return hex(0x33363C);
+    }
+    match (y == 6 || y == 9, lit) {
+        (true, true) => pal(&[0xF79A35, 0xFFC163, 0xFFE3A0], 1.0 - (x as f32 - 7.5).abs() / 4.5),
+        (true, false) => hex(0x7A5140),
+        (false, true) => hex(0x7A2E16),
+        (false, false) => hex(0x1E1F24),
+    }
+}
+
+fn electric_furnace(x: u32, y: u32) -> Rgba {
+    electric_furnace_at(x, y, false)
+}
+
+fn electric_furnace_lit(x: u32, y: u32) -> Rgba {
+    electric_furnace_at(x, y, true)
+}
+
+fn electric_furnace_side(x: u32, y: u32) -> Rgba {
+    if (4..12).contains(&x) && matches!(y, 5 | 7 | 9) { hex(0x3A3E45) } else { casing(x, y) }
+}
+
+fn electric_furnace_top(x: u32, y: u32) -> Rgba {
+    match x.min(y).min(15 - x).min(15 - y) {
+        3 => hex(0xB8764F),
+        _ => casing(x, y),
+    }
+}
+
+/// Steel strands, wound up.
+fn cable(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "", "     kkkkkk", "   kkabaabkk", "  kabkkkkabak", "  kbk    kkbk", " kabk     kabk", " kbck     kabk", " kabk     kbck", " kbck    kkabk", "  kabkkkkabck", "  kkcabcabckk", "    kkkkkkkbak", "           kabk", "            kk", "",
+    ];
+    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0xA9B2BD), (b'b', 0x7A838E), (b'c', 0x565E68)], x, y)
+}
+
+/// The platform, with its cords, from the side.
+fn lift_platform(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "       kk", "       kk", "      krrk", "      rkkr", "     rk  kr", "     r    r", "    r      r", "    r      r", "   r        r", "  kr        rk", " kkkkkkkkkkkkkk", " kawwwwwwwwwwak", " kavvwvvwvvwvak", " kkkkkkkkkkkkkk", "", "",
+    ];
+    picture(&rows, &[(b'k', 0x1D1F24), (b'a', 0x99A2AD), (b'w', 0x8A5A3A), (b'v', 0x66402A), (b'r', 0xB79B6B)], x, y)
+}
+
+/// Marks what's in the way.
+fn warning(_: u32, _: u32) -> Rgba {
+    hex(0xE8503A)
+}
+
 /// Copper that has seen some weather.
 fn pipe(x: u32, y: u32) -> Rgba {
     if value_noise(x, y, 4, 831) > 0.72 {
@@ -1045,5 +1136,16 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("beacon_top", beacon_top),
     ("powder", powder),
     ("cannon", cannon),
+    ("lift_winch", lift_winch),
+    ("lift_winch_top", lift_winch_top),
+    ("lift_landing", lift_landing),
+    ("lift_landing_side", lift_landing_side),
+    ("electric_furnace", electric_furnace),
+    ("electric_furnace_lit", electric_furnace_lit),
+    ("electric_furnace_side", electric_furnace_side),
+    ("electric_furnace_top", electric_furnace_top),
+    ("cable", cable),
+    ("lift_platform", lift_platform),
+    ("warning", warning),
     ("cargo_bag", cargo_bag),
 ];

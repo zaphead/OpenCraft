@@ -86,6 +86,15 @@ impl Creatures {
         }
     }
 
+    /// Puts one right where it's shown, for riding along on a lift.
+    pub fn put(&mut self, id: EntityId, pos: DVec3) {
+        if let Some(b) = self.bags.get_mut(&id) {
+            (b.pos, b.target) = (pos, pos);
+        } else if let Some(b) = self.beasts.get_mut(&id) {
+            (b.pos, b.target) = (pos, pos);
+        }
+    }
+
     pub fn remove(&mut self, id: EntityId) {
         self.bags.remove(&id);
         // The dead are left to fall over first.

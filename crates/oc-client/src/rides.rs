@@ -7,9 +7,10 @@ use std::f32::consts::FRAC_PI_4;
 use glam::{Affine3A, DVec3, Quat, Vec3};
 use oc_core::cannon::PIVOT;
 use oc_core::ride::BALLOON_CLIMB;
+use oc_core::lift;
 use oc_core::world::VoxelWorld;
 use oc_core::{RideKind, Seat, blocks};
-use oc_protocol::{EntityId, RidePose, RideReport};
+use oc_protocol::{EntityId, LiftHeld, RidePose, RideReport};
 use rustc_hash::FxHashMap;
 
 use crate::creatures::enters;
@@ -44,6 +45,8 @@ struct Ride {
     climb: f64,
     /// How far open its parachute is, for a bag.
     chute: f32,
+    /// How high up its winch is, for a lift.
+    winch: Option<i32>,
 }
 
 /// Which tick is being shown: it runs on evenly, however unevenly news comes.
@@ -72,6 +75,8 @@ impl Clock {
 pub struct Rides {
     all: FxHashMap<EntityId, Ride>,
     clock: Clock,
+    /// What lifts on their way have on them, and where.
+    loads: FxHashMap<EntityId, Vec<(EntityId, DVec3)>>,
     /// How the one you're in is doing.
     pub report: Option<RideReport>,
 }
@@ -85,7 +90,7 @@ impl Ride {
                 let turn = Quat::from_rotation_y(self.now.yaw) * Quat::from_rotation_x(self.now.pitch);
                 Some(self.now.pos + DVec3::Y * PIVOT + (turn * VENT).as_dvec3())
             }
-            RideKind::Shot | RideKind::Bag => None,
+            RideKind::Shot | RideKind::Bag | RideKind::Lift => None,
         }
     }
 }
@@ -129,9 +134,9 @@ impl Ride {
 
 impl Rides {
     /// Also tells of one that has changed: its fire lit, or gone out.
-    pub fn spawn(&mut self, id: EntityId, kind: RideKind, pose: RidePose, lit: bool) {
-        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, chute: 0.0 });
-        (r.kind, r.lit) = (kind, lit);
+    pub fn spawn(&mut self, id: EntityId, kind: RideKind, pose: RidePose, lit: bool, winch: Option<i32>) {
+        let r = self.all.entry(id).or_insert_with(|| Ride { kind, lit, track: VecDeque::from([(0.0, pose)]), now: pose, climb: 0.0, chute: 0.0, winch });
+        (r.kind, r.lit, r.winch) = (kind, lit, winch);
     }
 
     pub fn moved(&mut self, tick: u64, moves: Vec<(EntityId, RidePose)>) {
@@ -145,6 +150,17 @@ impl Rides {
 
     pub fn remove(&mut self, id: EntityId) {
         self.all.remove(&id);
+        self.loads.remove(&id);
+    }
+
+    pub fn load(&mut self, id: EntityId, loads: Vec<(EntityId, DVec3)>) {
+        self.loads.insert(id, loads);
+    }
+
+    /// Where whatever stands on a lift that's on its way is, as shown.
+    pub fn carried(&self) -> impl Iterator<Item = (EntityId, DVec3)> {
+        let on = |(id, loads): (&EntityId, &'_ Vec<(EntityId, DVec3)>)| Some((self.all.get(id)?.now.pos, loads.clone()));
+        self.loads.iter().filter_map(on).flat_map(|(at, loads)| loads.into_iter().map(move |(id, off)| (id, at + off)))
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -155,6 +171,11 @@ impl Rides {
             let climb = (r.now.pos.y - before) / (dt as f64).max(1e-4);
             r.climb += (climb.clamp(-60.0, 60.0) - r.climb) * (1.0 - (-dt as f64 * 6.0).exp());
             r.chute += ((r.lit as u8 as f32) - r.chute) * (1.0 - (-dt * if r.lit { 2.5 } else { 6.0 }).exp());
+        }
+        for (id, at) in self.carried().collect::<Vec<_>>() {
+            if let Some(r) = self.all.get_mut(&id) {
+                r.now.pos = at;
+            }
         }
     }
 
@@ -199,6 +220,11 @@ impl Rides {
         self.all.iter().min_by(|a, b| a.1.now.pos.distance(to).total_cmp(&b.1.now.pos.distance(to))).map(|(id, _)| *id)
     }
 
+    /// Which way a lift would go if it were sent off now: up, or not.
+    pub fn sends_up(&self, id: EntityId) -> bool {
+        self.all.get(&id).is_some_and(|r| r.winch.is_some_and(|w| r.now.pos.y < (w - lift::HANGS) as f64 - 0.01))
+    }
+
     /// The nearest along a ray, but for the one you're in, and how far off
     /// it is.
     pub fn aimed_at(&self, from: DVec3, dir: DVec3, reach: f64, mine: Option<EntityId>) -> Option<(EntityId, f64)> {
@@ -239,6 +265,26 @@ impl Rides {
         Some([(gui::TEXT, now), (gui::MUTED, format!("{light}   {vent}: sink   {hold}: cargo   {out}: get out"))])
     }
 
+    /// What to say to whoever is on a lift that's on its way: how it's
+    /// doing, and with `keys` as above, how to work it.
+    pub fn say_lift(&self, id: EntityId, keys: &[String; 4]) -> Option<Vec<(Color, String)>> {
+        let r = self.all.get(&id)?;
+        let Some(RideReport::Lift { to, level, held }) = self.report else { return None };
+        let left = to as f64 - r.now.pos.y;
+        let way = format!("{:.0} blocks to go", left.abs().ceil());
+        let mut lines = vec![match held {
+            Some(LiftHeld::NoPower) => (gui::WARN, format!("No power: it holds here, {way}")),
+            Some(LiftHeld::Blocked) => (gui::WARN, format!("Something is in its shaft: it holds here, {way}")),
+            None => (gui::TEXT, format!("Going {}, {way}, {:.0} blocks a second", if left > 0.0 { "up" } else { "down" }, r.climb.abs())),
+        }];
+        if held.is_none() && level < 0.995 {
+            lines.push((gui::WARN, format!("At {:.0}% power", (level * 100.0).floor())));
+        }
+        let [up, down, hold, out] = keys;
+        lines.push((gui::MUTED, format!("{up}: go up   {down}: go down   {hold}: cargo   {out}: get off")));
+        Some(lines)
+    }
+
     /// Where fires burn is added to `flames`.
     pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3, time: f32, flames: &mut Vec<DVec3>) {
         let mut near: Vec<(f64, &Ride)> = self.all.values().map(|r| (r.now.pos.distance_squared(eye), r)).collect();
@@ -261,6 +307,12 @@ impl Rides {
                     let hung = (r.now.pos - eye).as_vec3() - Vec3::Y * 0.5;
                     push_parachute(out, art, r.now.yaw, hung, false, light, r.chute, time);
                     &[(0.4, Vec3::new(0.4, 0.4, 0.4))]
+                }
+                RideKind::Lift => {
+                    push_platform(out, art, frame, light);
+                    let up = r.winch.map_or(0.0, |w| (w as f64 - r.now.pos.y) as f32);
+                    push_line(out, frame, Vec3::Y * YOKE, Vec3::Y * up.max(YOKE), 0.07, art.extra("gunmetal") as u32, light);
+                    &[(0.125, Vec3::new(1.5, 0.125, 1.5))]
                 }
                 RideKind::Shot => &[],
             };
@@ -412,6 +464,47 @@ fn push_bag(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
     part([0.0, 0.79, 0.0], [0.19, 0.03, 0.19], line);
 }
 
+/// Where a lift's four cords come together.
+const YOKE: f32 = 2.95;
+
+fn push_platform(out: &mut ModelBatch, art: &ItemArt, frame: Affine3A, light: u32) {
+    let (wood, line) = (art.faces(blocks::HARDWOOD_PLANKS)[2] as u32, art.faces(blocks::ROPE)[2] as u32);
+    let steel = art.extra("gunmetal") as u32;
+    let mut part = |center: [f32; 3], half: [f32; 3], layer: u32| {
+        let corner = std::array::from_fn(|i| ((center[i] - half[i]) * 16.0 + 64.0).round() as u32 % 16);
+        push_part(out, frame, center.into(), half.into(), layer, corner, light);
+    };
+    part([0.0, 0.125, 0.0], [1.4375, 0.125, 1.4375], wood);
+    // A steel rim, and the eyes that its cords are tied to.
+    for side in [-1.0, 1.0] {
+        part([side * 1.46875, 0.125, 0.0], [0.03125, 0.125, 1.5], steel);
+        part([0.0, 0.125, side * 1.46875], [1.4375, 0.125, 0.03125], steel);
+        for end in [-1.0, 1.0] {
+            part([side * 1.4, 0.28, end * 1.4], [0.06, 0.03, 0.06], steel);
+        }
+    }
+    part([0.0, YOKE, 0.0], [0.09, 0.07, 0.09], steel);
+    for (x, z) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+        push_line(out, frame, Vec3::new(x * 1.4, 0.3, z * 1.4), Vec3::new(x * 0.05, YOKE, z * 0.05), 0.05, line, light);
+    }
+}
+
+/// Marks a block that's in the way of something, by its edges.
+pub fn push_mark(out: &mut ModelBatch, art: &ItemArt, at: Vec3) {
+    let layer = art.extra("warning") as u32;
+    let frame = Affine3A::from_translation(at + Vec3::splat(0.5));
+    let r = 0.52;
+    for i in 0..12 {
+        let (a, b) = (if i & 1 == 0 { -r } else { r }, if i & 2 == 0 { -r } else { r });
+        let (from, to) = match i / 4 {
+            0 => (Vec3::new(-r, a, b), Vec3::new(r, a, b)),
+            1 => (Vec3::new(a, -r, b), Vec3::new(a, r, b)),
+            _ => (Vec3::new(a, b, -r), Vec3::new(a, b, r)),
+        };
+        push_line(out, frame, from, to, 0.05, layer, u32::MAX);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +515,7 @@ mod tests {
 
     fn one() -> Rides {
         let mut r = Rides::default();
-        r.spawn(1, RideKind::Balloon, pose(0.0), false);
+        r.spawn(1, RideKind::Balloon, pose(0.0), false, None);
         r
     }
 
@@ -466,6 +559,27 @@ mod tests {
     }
 
     #[test]
+    fn what_stands_on_a_lift_goes_along_with_it_as_shown() {
+        let mut r = one();
+        r.spawn(7, RideKind::Lift, pose(100.0), true, Some(104));
+        assert!(!r.sends_up(7));
+        r.load(7, vec![(1, DVec3::new(0.5, 0.25, 0.0)), (30, DVec3::X)]);
+        for tick in 1..=60 {
+            r.moved(tick, vec![(7, pose(100.0 - tick as f64 * 1.75))]);
+            r.update(0.05);
+            let at = r.all[&7].now.pos;
+            assert_eq!(r.all[&1].now.pos, at + DVec3::new(0.5, 0.25, 0.0), "even another ride");
+            assert_eq!(r.carried().find(|(id, _)| *id == 30).unwrap().1, at + DVec3::X);
+        }
+        assert!(r.all[&7].now.pos.y < 20.0 && r.sends_up(7));
+        r.report = Some(RideReport::Lift { to: -40, level: 0.5, held: None });
+        let words: Vec<String> = r.say_lift(7, &["A", "B", "C", "D"].map(String::from)).unwrap().into_iter().map(|l| l.1).collect();
+        assert!(words[0].starts_with("Going down, ") && words[0].ends_with(" blocks a second") && words[1] == "At 50% power", "{words:?}");
+        r.load(7, Vec::new());
+        assert_eq!(r.carried().count(), 0);
+    }
+
+    #[test]
     fn rides_are_drawn_inside_the_boxes_they_bump_with() {
         let art = ItemArt::default();
         let mut drawn: Vec<(RideKind, ModelBatch)> = [RideKind::Balloon, RideKind::Cannon, RideKind::Bag].map(|k| (k, ModelBatch::default())).into();
@@ -496,7 +610,7 @@ mod tests {
         assert!((turn(6.2) + 0.083).abs() < 0.01 && (turn(-6.2) - 0.083).abs() < 0.01 && (turn(1.0) - 1.0).abs() < 0.001);
         let mut r = Rides::default();
         let at = |yaw| RidePose { yaw, ..Default::default() };
-        r.spawn(1, RideKind::Cannon, at(0.0), false);
+        r.spawn(1, RideKind::Cannon, at(0.0), false, None);
         r.moved(100, vec![(1, at(0.0))]);
         r.moved(101, vec![(1, at(-6.28))]);
         assert!(r.all.get_mut(&1).unwrap().at(100.5).yaw.abs() < 0.01);
@@ -505,7 +619,7 @@ mod tests {
     #[test]
     fn you_aim_at_any_but_your_own() {
         let mut r = one();
-        r.spawn(2, RideKind::Balloon, RidePose { pos: DVec3::X * 3.0, ..Default::default() }, false);
+        r.spawn(2, RideKind::Balloon, RidePose { pos: DVec3::X * 3.0, ..Default::default() }, false, None);
         let aim = |mine| r.aimed_at(DVec3::Y * 0.8, DVec3::X, 4.0, mine).map(|(id, _)| id);
         assert_eq!((aim(None), aim(Some(1)), aim(Some(2))), (Some(1), Some(2), Some(1)));
         // Looking through between the basket and the cloth finds it too, but

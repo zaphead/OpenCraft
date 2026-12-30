@@ -5,7 +5,7 @@ use glam::{DVec3, IVec3};
 use oc_core::entity::{ITEM_HALF, ItemBody, step_item};
 use oc_core::physics::Aabb;
 use oc_core::world::BlockAccess;
-use oc_core::{ChunkPos, GameMode, ItemStack};
+use oc_core::{GameMode, ItemStack};
 use oc_protocol::{EntityId, EntityKind, PlayerId, ServerMsg};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -137,6 +137,9 @@ impl Server {
             e.pickup_delay = e.pickup_delay.saturating_sub(1);
             if e.age >= DESPAWN_TICKS {
                 expired.push(id);
+                continue;
+            }
+            if self.aloft.contains_key(&id) {
                 continue;
             }
             // Freeze in unloaded space rather than fall through it.
@@ -274,7 +277,7 @@ impl Server {
             let mut moves = Vec::new();
             let mut spawns = Vec::new();
             for (&id, e) in &self.items.map {
-                let visible = c.sent.contains(&ChunkPos::from_block(e.body.pos.floor().as_ivec3()));
+                let visible = c.sees(&self.aloft, id, e.body.pos);
                 let known = c.known_entities.contains(&id);
                 match (visible, known) {
                     (true, false) => spawns.push(id),

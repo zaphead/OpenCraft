@@ -515,7 +515,7 @@ const GAUGES: [&str; 5] = ["battery_0", "battery_1", "battery_2", "battery_3", "
 
 /// Electric parts have too many forms to list one by one. Each is a run of
 /// ids after those of the heaps: its name, how many, and which is which.
-const RUNS: [(&str, usize); 8] = [
+const RUNS: [(&str, usize); 9] = [
     // By the faces it's on.
     ("wire", 63),
     // By face, and then by brightness, whether they're on, and hours.
@@ -528,6 +528,8 @@ const RUNS: [(&str, usize); 8] = [
     ("auto_door", 2 * 4 * 2),
     // By side, and how full.
     ("small_battery", 4 * 5),
+    // By side, and whether it's at work.
+    ("electric_furnace", 4 * 2),
 ];
 
 const fn run_form(run: usize, v: u8) -> BlockDef {
@@ -544,7 +546,11 @@ const fn run_form(run: usize, v: u8) -> BlockDef {
         4 => fitting(TIMER_LOOKS[v as usize / 12][on as usize], face, &TIMER_BOXES),
         5 => fitting(if on == 1 { "sensor_on" } else { "sensor" }, face, &SENSOR_BOXES),
         6 => shaped(if v < 8 { "auto_door_lower" } else { "auto_door_upper" }, &LEAF_BOXES[v as usize % 2][v as usize / 2 % 4]).mined(2.0, PICK, false),
-        _ => cube(faces("battery_top", "battery_top", "battery_side").front(v % 4, GAUGES[v as usize / 4])).mined(2.0, PICK, false),
+        7 => cube(faces("battery_top", "battery_top", "battery_side").front(v % 4, GAUGES[v as usize / 4])).mined(2.0, PICK, false),
+        _ => {
+            let b = cube(faces("electric_furnace_top", "electric_furnace_top", "electric_furnace_side").front(v % 4, if v < 4 { "electric_furnace" } else { "electric_furnace_lit" }));
+            b.mined(2.0, PICK, false).glows(if v < 4 { [0; 3] } else { [10, 7, 4] })
+        }
     }
 }
 
@@ -561,8 +567,8 @@ const fn run_start(run: usize) -> usize {
 const RUN_FORMS: usize = run_start(RUNS.len());
 
 /// "wire" for the first of a run, then "wire_01" and so on.
-static RUN_NAMES: [([u8; 16], usize); RUN_FORMS] = {
-    let mut out = [([0; 16], 0); RUN_FORMS];
+static RUN_NAMES: [([u8; 20], usize); RUN_FORMS] = {
+    let mut out = [([0; 20], 0); RUN_FORMS];
     let (mut run, mut i) = (0, 0);
     while run < RUNS.len() {
         let name = RUNS[run].0.as_bytes();
@@ -620,6 +626,7 @@ mod runs {
     pub const SENSOR: BlockId = run_id(5);
     pub const AUTO_DOOR: BlockId = run_id(6);
     pub const SMALL_BATTERY: BlockId = run_id(7);
+    pub const ELECTRIC_FURNACE: BlockId = run_id(8);
 }
 
 /// Defines the table and a constant per block, numbered in order.
@@ -901,6 +908,13 @@ registry! {
     GENERATOR = "generator", cube(faces("generator_top", "generator_top", "generator")).mined(2.0, PICK, false);
     PUMP = "pump", cube(faces("pump_top", "pump_top", "pump")).mined(2.0, PICK, false);
     PIPE = "pipe", shaped("pipe", &PIPE_BOXES).joined(Shape::Pipe).mined(0.6, PICK, false);
+    /// Lets a platform down on a cable and draws it up again. With floatstone
+    /// in it, it can hang as far out as you like.
+    LIFT_WINCH = "lift_winch", BlockDef { textures: faces("lift_winch_top", "lift_winch_top", "lift_winch"), ..shaped("lift_winch", &WINCH_BOXES) }.mined(3.0, PICK, true);
+    LIFT_LANDING = "lift_landing", cube(faces("lift_landing", "hardwood_planks", "lift_landing_side")).mined(2.0, PICK, false);
+    /// What a platform is to stand on while it stands still. What's seen of
+    /// it is the platform itself.
+    LIFT_FLOOR = "lift_floor", BlockDef { layer: RenderLayer::Invisible, selectable: false, drops: Drops::Nothing, ..shaped("hardwood_planks", &[([0, 0, 0], [16, 4, 16])]) }.mined(-1.0, None, false);
     /// Wet, cracked rock that water wells up from. Broken, it's gone for good.
     SPRING = "spring", cube(all("spring")).mined(3.0, PICK, false).drops(Drops::Nothing);
     /// Rising air. Nothing to touch or to build around, but it lifts a parachute.
@@ -1135,6 +1149,15 @@ static ROPE_BOXES: [SubBox; 1] = [([7, 0, 7], [9, 16, 9])];
 static LANTERN_BOXES: [SubBox; 3] = [([5, 0, 5], [11, 8, 11]), ([6, 8, 6], [10, 10, 10]), ([7, 10, 7], [9, 16, 9])];
 /// A copper foot, and a ball of glass on a stem.
 static BEACON_BOXES: [SubBox; 3] = [([3, 0, 3], [13, 3, 13]), ([6, 3, 6], [10, 6, 10]), ([4, 6, 4], [12, 14, 12])];
+/// Two cheeks on a beam, and the drum between them.
+static WINCH_BOXES: [SubBox; 6] = [
+    ([0, 0, 1], [3, 16, 15]),
+    ([13, 0, 1], [16, 16, 15]),
+    ([3, 13, 4], [13, 16, 12]),
+    ([3, 3, 4], [13, 11, 12]),
+    ([3, 0, 1], [13, 2, 3]),
+    ([3, 0, 13], [13, 2, 15]),
+];
 /// A board, a leather bag, a lid with a handle, and a nozzle to its side.
 const fn bellows(top: u8) -> [SubBox; 5] {
     [
@@ -1249,6 +1272,11 @@ impl BlockId {
         self.family() == blocks::FURNACE
     }
 
+    /// One that a wire heats.
+    pub fn is_electric_furnace(self) -> bool {
+        self.family() == blocks::ELECTRIC_FURNACE
+    }
+
     pub fn is_bellows(self) -> bool {
         self.family() == blocks::BELLOWS
     }
@@ -1309,6 +1337,11 @@ impl BlockId {
     pub fn with_charge(self, full: f32) -> BlockId {
         let step = if full <= 0.01 { 0 } else { (full * 4.0).ceil() as u8 };
         self.with_variant(self.def().variant % 4 + step.min(4) * 4)
+    }
+
+    /// How much a battery's gauge shows, 0..=1.
+    pub fn gauge(self) -> f32 {
+        if self.family() == blocks::SMALL_BATTERY { (self.def().variant / 4) as f32 / 4.0 } else { 0.0 }
     }
 
     // --- lights that burn down -----------------------------------------------
@@ -1407,7 +1440,7 @@ impl BlockId {
 
     /// Does something when used.
     pub fn usable(self) -> bool {
-        self.is_door() || matches!(self.family(), blocks::GATE | blocks::SWITCH | blocks::TIMER) || self.is_bellows() || self.tapped().is_some()
+        self.is_door() || matches!(self.family(), blocks::GATE | blocks::SWITCH | blocks::TIMER | blocks::LIFT_WINCH | blocks::LIFT_LANDING) || self.is_bellows() || self.tapped().is_some()
     }
 
     /// What's left once somebody has taken the resin out of it.
@@ -1533,7 +1566,7 @@ impl BlockId {
             blocks::CHEST | blocks::FURNACE | blocks::DOOR | blocks::JACK_LANTERN => Some(self.with_variant(opposite(look))),
             blocks::BELLOWS => Some(self.with_variant(look)),
             blocks::GATE | blocks::ROPE_BRIDGE | blocks::AUTO_DOOR => Some(self.with_variant(look / 2)),
-            blocks::SMALL_BATTERY => Some(self.with_variant(opposite(look))),
+            blocks::SMALL_BATTERY | blocks::ELECTRIC_FURNACE => Some(self.with_variant(opposite(look))),
             blocks::WIRE => Some(BlockId::wire(1 << face_of(-normal)?)),
             _ if self.fixed_to().is_some() => Some(self.with_variant(face_of(-normal)?)),
             _ if self.is_stairs() => Some(self.with_variant(look)),

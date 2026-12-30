@@ -85,6 +85,12 @@ static RECIPES: &[RecipeDef] = &[
     shapeless(&["door", "iron", "iron", "wire", "wire"], "auto_door", 1),
     shaped(&["III"], &[('I', "copper")], "pipe", 6),
     shaped(&["IPI", "WCW", "IPI"], &[('I', "iron"), ('P', "pipe"), ('W', "wire"), ('C', "copper")], "pump", 1),
+    shaped(&["SCS", "WFW", "SCS"], &[('S', "steel"), ('C', "copper"), ('W', "wire"), ('F', "furnace")], "electric_furnace", 1),
+    // The lift.
+    shaped(&["HFH", "SGS", "HCH"], &[('H', "hardwood_log"), ('F', "floatstone"), ('S', "steel"), ('G', "generator"), ('C', "copper")], "lift_winch", 1),
+    shaped(&["S S", "HHH", "HHH"], &[('S', "steel"), ('H', "hardwood_planks")], "lift_platform", 1),
+    shaped(&["WCW", "HHH"], &[('W', "wire"), ('C', "copper"), ('H', "hardwood_planks")], "lift_landing", 1),
+    shaped(&["IRI"], &[('I', "iron"), ('R', "resin")], "cable", 8),
     // Building.
     shaped(&["SS", "SS"], &[('S', "stone")], "stone_bricks", 4),
     shaped(&["SS", "SS"], &[('S', "red_rock")], "red_bricks", 4),
@@ -374,7 +380,7 @@ mod tests {
             let easy = !b.def().needs_tool;
             have.extend(crate::item::drop_for(b, None).filter(|_| easy && !matches!(b.def().name, "wool" | "tilled_soil")));
         }
-        for n in ["cobblestone", "raw_iron", "raw_copper", "sulfur", "leather", "wool", "wheat", "flint"] {
+        for n in ["cobblestone", "raw_iron", "raw_copper", "sulfur", "leather", "wool", "wheat", "flint", "floatstone", "resin"] {
             have.push(ItemId::by_name(n).unwrap());
         }
         for i in have.clone() {
@@ -390,7 +396,7 @@ mod tests {
                 }
             }
         }
-        for want in ["steel_pickaxe", "parachute", "balloon", "cannon", "powder", "cargo_bag", "beacon", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
+        for want in ["steel_pickaxe", "parachute", "balloon", "cannon", "powder", "cargo_bag", "beacon", "lift_platform", "lift_landing", "cable", "bucket", "bellows", "rope_bridge", "door", "gate", "lantern", "flint_and_steel", "brick_stairs", "bread"] {
             assert!(have.contains(&ItemId::by_name(want).unwrap()), "no way to make {want}");
         }
         for r in crate::power::RATINGS {

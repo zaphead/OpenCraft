@@ -120,7 +120,7 @@ impl BlockTable {
             let d = id.def();
             t.layer.push(d.layer);
             t.kind.push(match d.layer {
-                _ if d.shape != Shape::Cube => KIND_MODEL,
+                _ if d.shape != Shape::Cube && d.layer != RenderLayer::Invisible => KIND_MODEL,
                 RenderLayer::Invisible | RenderLayer::Translucent => KIND_INVISIBLE,
                 RenderLayer::Opaque => KIND_OPAQUE,
                 RenderLayer::Cutout => 2,
@@ -693,6 +693,12 @@ mod tests {
         let mut e: Vec<_> = m.emitters.iter().map(|&e| unpack_emitter(e)).collect();
         e.sort_by_key(|(p, _)| p.x);
         assert_eq!(e, [(glam::IVec3::new(4, 5, 5), WALL_TORCH_PX), (glam::IVec3::new(5, 6, 5), TORCH)]);
+    }
+
+    #[test]
+    fn a_lifts_floor_isnt_seen() {
+        let m = mesh_chunk(&input_with(|b| b.set(local_index(5, 6, 5), LIFT_FLOOR)), &table());
+        assert!(m.groups.iter().all(|g| g.is_empty()));
     }
 
     #[test]

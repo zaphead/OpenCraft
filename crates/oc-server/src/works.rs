@@ -129,7 +129,7 @@ impl Server {
             // Past the edge of what's loaded, or of a huge building, trust it.
             match self.world.block(p) {
                 None => true,
-                Some(b) => b.def().solid && (!built.contains(&p) || !whole && !cells.contains_key(&p)),
+                Some(b) => b.def().solid && b != blocks::LIFT_FLOOR && (!built.contains(&p) || !whole && !cells.contains_key(&p)),
             }
         })
     }

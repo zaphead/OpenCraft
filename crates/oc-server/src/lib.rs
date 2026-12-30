@@ -16,6 +16,9 @@ mod growth;
 mod interact;
 mod jobs;
 mod land;
+mod lift;
+#[cfg(test)]
+mod lift_tests;
 mod old_look;
 mod power;
 #[cfg(test)]
@@ -158,7 +161,7 @@ fn makes_sense(msg: &ClientMsg) -> bool {
     match msg {
         ClientMsg::StartDig { pos } | ClientMsg::BreakBlock { pos, .. } | ClientMsg::Use { pos, .. } => near(pos),
         ClientMsg::PlaceBlock { hit, normal, .. } => near(hit) && near(normal) && normal.abs().element_sum() == 1,
-        ClientMsg::Inventory { action: InvAction::Open(Window::CraftingTable(p) | Window::Chest(p) | Window::Furnace(p)), .. } => near(p),
+        ClientMsg::Inventory { action: InvAction::Open(Window::CraftingTable(p) | Window::Chest(p) | Window::Furnace(p) | Window::ElectricFurnace(p)), .. } => near(p),
         ClientMsg::Hang { from, to, .. } => near(from) && near(to),
         ClientMsg::Watch(Some(p)) => near(p),
         _ => true,
@@ -226,6 +229,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
         chests: FxHashMap::default(),
         bags: FxHashMap::default(),
         rides: FxHashMap::default(),
+        aloft: FxHashMap::default(),
         old_look,
     };
     server.load_sim()?;
@@ -326,6 +330,15 @@ impl Client {
         }
     }
 
+    /// Whether something at a place is in sight. What stands on a lift is if
+    /// the lift is.
+    fn sees(&self, aloft: &FxHashMap<EntityId, EntityId>, id: EntityId, at: DVec3) -> bool {
+        match aloft.get(&id) {
+            Some(lift) => self.known_entities.contains(lift),
+            None => self.sent.contains(&ChunkPos::from_block(at.floor().as_ivec3())),
+        }
+    }
+
     fn chunk_center(&self) -> ChunkPos {
         ChunkPos::from_block(self.state.pos.floor().as_ivec3())
     }
@@ -376,6 +389,8 @@ struct Server {
     chests: FxHashMap<IVec3, Vec<oc_core::Slot>>,
     bags: FxHashMap<EntityId, vitals::Bag>,
     rides: FxHashMap<EntityId, rides::Ride>,
+    /// What stands on a lift that's on its way, and on which.
+    aloft: FxHashMap<EntityId, EntityId>,
     old_look: Option<old_look::OldLooks>,
 }
 
@@ -709,6 +724,7 @@ impl Server {
             ClientMsg::Watch(p) => self.watch(ci, p),
             ClientMsg::Strike { id } if self.rides.contains_key(&id) => self.strike_ride(ci, id),
             ClientMsg::Strike { id } => self.strike_animal(ci, id),
+            ClientMsg::Tend { id } if self.rides.get(&id).is_some_and(|r| r.lift().is_some()) => self.send_lift(ci, id),
             ClientMsg::Tend { id } if self.rides.contains_key(&id) => self.board(ci, id),
             ClientMsg::Tend { id } => self.tend_animal(ci, id),
             ClientMsg::GetOut => self.get_out(ci),

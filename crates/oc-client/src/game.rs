@@ -100,6 +100,8 @@ const MAX_PREDICTION_HISTORY: usize = 240;
 const BASE_SENSITIVITY: f32 = 0.0025;
 /// How long you're reminded how to work what you've got into.
 const LEARNING: Duration = Duration::from_secs(20);
+/// How long what stops a lift is marked.
+const IN_THE_WAY: Duration = Duration::from_secs(30);
 const TOAST_TIME: Duration = Duration::from_millis(2200);
 
 /// An inventory change predicted locally until the server confirms it.
@@ -230,6 +232,8 @@ pub struct Game {
     /// glides up instead of jumping.
     step_lag: f64,
     rides: Rides,
+    /// What keeps a lift from running, and since when that's been shown.
+    in_the_way: Option<(IVec3, Instant)>,
     wires: Wires,
     /// The ride under the crosshair.
     craft: Option<EntityId>,
@@ -356,6 +360,7 @@ impl Game {
             stony: None,
             step_lag: 0.0,
             rides: Rides::default(),
+            in_the_way: None,
             sight: None,
             seed: 0,
             old_columns: Vec::new(),
@@ -531,6 +536,10 @@ impl Game {
             ScreenKind::Furnace(pos) => {
                 self.furnace = FurnaceState::default();
                 self.inv_do(InvAction::Open(Window::Furnace(pos)));
+            }
+            ScreenKind::ElectricFurnace(pos) => {
+                self.furnace = FurnaceState::default();
+                self.inv_do(InvAction::Open(Window::ElectricFurnace(pos)));
             }
             ScreenKind::Creative | ScreenKind::Guide => {
                 if self.inv.window != Window::None {
@@ -717,6 +726,10 @@ impl Game {
         }
         self.items.update(dt);
         self.creatures.update(dt);
+        for (id, at) in self.rides.carried() {
+            self.items.put(id, at);
+            self.creatures.put(id, at);
+        }
         let ease = 1.0 - (-dt * 0.5).exp();
         self.weather.rain += (self.weather_told.rain - self.weather.rain) * ease;
         self.weather.wind += (self.weather_told.wind - self.weather.wind) * ease;
@@ -881,6 +894,7 @@ impl Game {
                 true => vec![(gui::TEXT, "On your way down".into())],
                 false => vec![(gui::TEXT, "On your way up".into())],
             },
+            Some(RideReport::Lift { .. }) => self.rides.say_lift(id, &keys).unwrap_or_default(),
             _ => self.rides.say(id, endless, &keys).into_iter().flatten().take(1 + new as usize).collect(),
         }
     }
@@ -1044,6 +1058,9 @@ impl Game {
         }
         self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
         self.rides.draw(&mut self.models, &self.art, &self.world, cam.pos, self.started.elapsed().as_secs_f32(), &mut self.flames.held);
+        if let Some((p, _)) = self.in_the_way.filter(|(_, since)| since.elapsed() < IN_THE_WAY) {
+            crate::rides::push_mark(&mut self.models, &self.art, (p.as_dvec3() - cam.pos).as_vec3());
+        }
         self.wires.draw(&mut self.models, &self.art, &self.world, cam.pos, hand);
         self.creatures.cast(&mut self.models, cam.pos);
         let fire = self.state.ride.and_then(|s| self.rides.fire(s.ride));
@@ -1193,7 +1210,9 @@ impl Game {
                 ServerMsg::EntitySpawn { id, kind: EntityKind::Animal { kind, young, shorn }, pos, .. } => {
                     self.creatures.spawn_animal(id, pos, kind, young, shorn)
                 }
-                ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, pitch, lit }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw, pitch }, lit),
+                ServerMsg::EntitySpawn { id, kind: EntityKind::Ride { kind, yaw, pitch, lit, winch }, pos, .. } => self.rides.spawn(id, kind, RidePose { pos, yaw, pitch }, lit, winch),
+                ServerMsg::Loads { ride, loads } => self.rides.load(ride, loads),
+                ServerMsg::InTheWay(p) => self.in_the_way = Some((p, Instant::now())),
                 ServerMsg::RideMoves { tick, moves } => self.rides.moved(tick, moves),
                 ServerMsg::Riding(now) => {
                     let had = self.rides.report.replace(now);
@@ -1814,6 +1833,13 @@ impl Game {
     fn put_down(&mut self, kind: RideKind) {
         let Some(hit) = self.target else { return };
         if kind.spot(&self.world, hit.block, hit.normal).is_none() {
+            if kind == RideKind::Lift {
+                self.toast(match hit.id {
+                    LIFT_WINCH => "No room: it needs 3 by 3 blocks under the winch, and 4 down",
+                    _ => "It hangs from a lift winch: use it on one",
+                });
+                return;
+            }
             let (lo, hi) = kind.around(DVec3::ZERO);
             let (wide, high) = ((hi.x - lo.x).ceil(), hi.y.ceil());
             self.toast(format!("No room: a {} needs {wide:.0} blocks each way and {high:.0} up", kind.def().display.to_lowercase()));
@@ -2052,6 +2078,10 @@ impl Game {
                 let mut lines = match kind {
                     RideKind::Bag => vec![format!("{use_}: open the bag")],
                     RideKind::Cannon => vec![format!("{use_}: work the cannon"), format!("{sneak} + {use_}: load it")],
+                    RideKind::Lift => {
+                        let way = if self.craft.is_some_and(|id| self.rides.sends_up(id)) { "up" } else { "down" };
+                        vec![format!("{use_}: send it {way}"), format!("{sneak} + {use_}: cargo")]
+                    }
                     _ => vec![format!("{use_}: get into the {}", kind.def().name), format!("{sneak} + {use_}: cargo")],
                 };
                 lines.push(format!("{}: take it apart", key(Action::Attack)));
@@ -2343,6 +2373,7 @@ fn screen_of(b: BlockId, pos: IVec3) -> Option<ScreenKind> {
         CRAFTING_TABLE => Some(ScreenKind::Table(pos)),
         b if b.is_chest() => Some(ScreenKind::Chest(pos)),
         b if b.is_furnace() => Some(ScreenKind::Furnace(pos)),
+        b if b.is_electric_furnace() => Some(ScreenKind::ElectricFurnace(pos)),
         _ => None,
     }
 }
@@ -2883,6 +2914,69 @@ mod tests {
         h.run_until("getting out", 3.0, |g| g.state.ride.is_none());
         h.run_until("falling", 3.0, |g| g.state.vel.y < -3.0);
         assert!(h.game.rides.fire(id).is_none(), "nobody's left to keep it burning");
+    }
+
+    #[test]
+    fn a_lift_takes_you_down_smoothly_and_sets_you_on_your_feet() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Creative);
+        // A winch 60 blocks up, out over the edge, with a floor round its
+        // platform, a landing below, and four full batteries on top.
+        let c = p + IVec3::new(0, -1, -8);
+        let w = c + IVec3::Y * 60;
+        let run = |h: &mut Harness, line: String| h.game.run_command(&line);
+        let put = |h: &mut Harness, at: IVec3, b: &str| run(h, format!("setblock {} {} {} {b}", at.x, at.y, at.z));
+        let fill = |h: &mut Harness, at: IVec3, r: i32, b: &str| {
+            run(h, format!("fill {} {} {} {} {} {} {b}", at.x - r, at.y, at.z - r, at.x + r, at.y, at.z + r));
+        };
+        put(&mut h, c, "lift_landing");
+        fill(&mut h, w - IVec3::Y * 5, 4, "stone");
+        fill(&mut h, w - IVec3::Y * 5, 1, "air");
+        put(&mut h, w, "lift_winch");
+        put(&mut h, w + IVec3::Y, "wire_07");
+        for d in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+            put(&mut h, w + IVec3::Y + d, "small_battery_18");
+        }
+        run(&mut h, format!("tp {} {} {}", w.x as f64 + 3.5, w.y - 4, w.z as f64 + 0.5));
+        h.run_until("the top", 10.0, |g| g.state.on_ground && g.state.pos.y as i32 == w.y - 4 && g.world.block(w) == Some(LIFT_WINCH));
+        for (i, name) in ["lift_platform", "cable"].iter().enumerate() {
+            run(&mut h, format!("give {name}"));
+            h.run_until("it in hand", 5.0, |g| g.inv.slots[i].is_some_and(|s| s.item.def().name == *name));
+            h.game.inv_do(InvAction::Select(i as u8));
+            let seq = h.game.next_seq();
+            h.game.conn.send(match i {
+                0 => ClientMsg::PlaceBlock { seq, hit: w, normal: IVec3::X, look: 0 },
+                _ => ClientMsg::Use { seq, pos: w },
+            });
+            h.run_until("the platform", 5.0, |g| g.rides.nearest(g.state.pos).is_some());
+        }
+        run(&mut h, format!("tp {} {} {}", w.x as f64 + 0.9, w.y as f64 - 3.75, w.z as f64 + 1.1));
+        h.run_until("standing on it", 5.0, |g| g.state.on_ground && g.state.pos.x < w.x as f64 + 1.0);
+        h.run_for(0.3);
+        let from = h.game.state.pos;
+        assert!((from.y - (w.y as f64 - 3.75)).abs() < 1e-6, "on a quarter of a block: {from}");
+        h.game.pitch = -1.2;
+        h.run_until("aiming at it", 3.0, |g| g.craft.is_some());
+        h.game.corrections = 0;
+        h.click(1);
+        let (mut last, mut fastest, mut still) = (from, 0.0f64, 0);
+        let start = Instant::now();
+        while still < 40 {
+            assert!(start.elapsed().as_secs_f32() < 20.0, "it's at {last}");
+            let t = Instant::now();
+            h.frame();
+            let (now, dt) = (h.game.state.pos, t.elapsed().as_secs_f64());
+            let fell = last.y - now.y;
+            // No frame goes back up, or leaps.
+            assert!((-0.01..dt * 28.0 * 1.6 + 0.12).contains(&fell), "from {last} to {now} in {dt} s");
+            assert!((now - last).with_y(0.0).length() < 0.15, "nobody is shoved about");
+            fastest = fastest.max(fell / dt);
+            still = if now.y < from.y - 1.0 && fell.abs() < 1e-9 { still + 1 } else { 0 };
+            last = now;
+        }
+        assert!(fastest > 14.0, "{fastest}");
+        let g = &h.game;
+        assert!(g.state.ride.is_none() && g.state.on_ground && (last.y - (c.y as f64 + 1.25)).abs() < 1e-6, "{last} {:?}", g.state.ride);
+        assert!((last - from).with_y(0.0).length() < 0.15 && g.corrections < 3, "{} corrections", g.corrections);
     }
 
     #[test]

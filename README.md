@@ -69,6 +69,7 @@ Useful flags (`--help` for all):
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
 | At a cannon | A/D turn it, W/S tilt it, 1–9 or the wheel set the powder, Space lights the fuse and puts it out, E loads it, R gets out |
+| On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
 | T, / | chat, command bar |
 | V | toggle spectator (noclip flight) |
@@ -272,7 +273,7 @@ What is in the game today:
   and more has gathered about ten minutes later.
 - **Four ages**: wood, stone, iron and steel, each with a pickaxe, axe, shovel
   and hoe. A furnace smelts iron. Steel is iron and coal in a coal fire kept
-  hot by pumping a bellows beside the furnace.
+  hot by pumping a bellows beside the furnace, or in an electric furnace.
 - **Getting about**: rope bridges lay themselves on from the end of the last
   piece, and ladders and ropes climb. A parachute (cloth and rope) opens at any
   height and lets you down at about 4 blocks a second, steering only a little.
@@ -291,6 +292,16 @@ What is in the game today:
 - **Beacons** (copper, glass and sulfur) show in every cannon's sight, with the
   ground 32 blocks around them just as it is: trees, houses and all. The rest
   of the map is rough.
+- **The lift** is the way to stay. A winch (steel, copper, hardwood,
+  floatstone and a generator) holds up a platform on cable (iron and resin,
+  16 blocks to a piece, up to 80 pieces). Use the platform on the winch, then
+  the cable. It needs a clear shaft of 3 by 3 blocks, and a landing at the
+  bottom if it's to stop before the ground. It carries whoever and whatever
+  stands on it: people, animals, bags, even a cannon. Use the platform, the
+  winch or the landing to send it off or call it. At full power it does 35
+  blocks a second, 1,000 blocks in 34 seconds; at half power that takes a
+  minute. With no power it hangs where it is, and never drops. If something is
+  in its shaft it won't leave, and marks it in red.
 - **Fire**: what you light burns down. A torch lasts 10 minutes, a pumpkin
   lantern 20 and a lantern 40, but only while somebody is within 64 blocks. It
   dims for its last tenth and then goes out where it is. Flint and steel (flint
@@ -313,10 +324,12 @@ What is in the game today:
   over what it needs. At 60% lamps are dimmer, and pumps and doors slower, all
   by the same amount. Point at any part of it to read how it's doing. A small
   battery (600 Wh, 200 W) takes what's left over and gives it back. A grid
-  stands still, batteries and all, while nobody is within 64 blocks of it.
-- **What runs on it**: lamps (10 W), automatic doors (10 W while they move)
-  and pumps (50 W), which send water down pipes, uphill too, but never make
-  any. Switches, timers (night, day or evening) and sensors go anywhere along
+  stands still, batteries and all, while nobody is within 64 blocks of it and
+  no lift on it is under way.
+- **What runs on it**: lamps (10 W), automatic doors (10 W while they move),
+  pumps (50 W), which send water down pipes, uphill too, but never make any,
+  the electric furnace (150 W while it smelts), which at full power is as good
+  as a fire kept hot, and the lift (1,000 W while it moves). Switches, timers (night, day or evening) and sensors go anywhere along
   a wire. All the figures are in one table, `oc-core/src/power.rs`.
 - **Animals**: cows, sheep, pigs and chickens live in herds, foxes in the
   woods, goats on the heights and giant snails among the toadstools. Feed two of a kind
@@ -419,7 +432,7 @@ crates/
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
                furnaces, water (water.rs), loose ground (rubble.rs),
-               electricity (power.rs), a cannon's aim and path (cannon.rs)
+               electricity (power.rs), cannons (cannon.rs), lifts (lift.rs)
   oc-net       joining over the network: encryption, keys, invites, pacing
   oc-update    finds, checks and installs new versions; makes release files
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,

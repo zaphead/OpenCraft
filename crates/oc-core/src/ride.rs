@@ -5,8 +5,8 @@
 use glam::{DVec3, IVec3};
 use serde::{Deserialize, Serialize};
 
-use crate::blocks::UPDRAFT;
-use crate::cannon;
+use crate::blocks::{LIFT_WINCH, UPDRAFT};
+use crate::{cannon, lift};
 use crate::inventory::CHEST;
 use crate::item::ItemId;
 use crate::physics::{Aabb, PARACHUTE_WIND, WINDWARD, any_solid, clip_axis};
@@ -31,6 +31,9 @@ pub enum RideKind {
     /// Things fired out of one. It comes down by a parachute of its own, and
     /// lies there till it's unpacked.
     Bag,
+    /// The platform of a lift, on a cable under its winch (see
+    /// [`crate::lift`]).
+    Lift,
 }
 
 /// A part of a ride that bumps into things: half as wide, and from how high
@@ -65,6 +68,7 @@ static CANNON: RideDef = RideDef {
 };
 static SHOT: RideDef = RideDef { name: "shot", display: "Shot", placed: false, seats: &[DVec3::ZERO], hull: &[(0.3, 0.0, 1.8)], hold: 0, special: 0 };
 static CARGO_BAG: RideDef = RideDef { name: "cargo_bag", display: "Cargo Bag", placed: false, seats: &[], hull: &[(0.45, 0.0, 0.95)], hold: CHEST, special: 0 };
+static LIFT: RideDef = RideDef { name: "lift_platform", display: "Lift Platform", placed: true, seats: &lift::SEATS, hull: &[(1.5, 0.0, lift::FLOOR)], hold: CHEST, special: 0 };
 
 /// The slot of a hold that feeds the fire.
 pub const HOLD_FUEL: usize = 0;
@@ -89,7 +93,7 @@ pub fn burn_secs(item: ItemId) -> Option<f64> {
 }
 
 impl RideKind {
-    pub const ALL: [RideKind; 4] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag];
+    pub const ALL: [RideKind; 5] = [RideKind::Balloon, RideKind::Cannon, RideKind::Shot, RideKind::Bag, RideKind::Lift];
 
     pub fn def(self) -> &'static RideDef {
         match self {
@@ -97,12 +101,18 @@ impl RideKind {
             RideKind::Cannon => &CANNON,
             RideKind::Shot => &SHOT,
             RideKind::Bag => &CARGO_BAG,
+            RideKind::Lift => &LIFT,
         }
     }
 
     /// What's left of it once it's taken apart.
     pub fn item(self) -> Option<ItemId> {
         ItemId::by_name(self.def().name)
+    }
+
+    /// Whether it can be brought by command, standing by itself.
+    pub fn stands_alone(self) -> bool {
+        self.def().placed && self != RideKind::Lift
     }
 
     /// What an item puts down.
@@ -115,7 +125,7 @@ impl RideKind {
         match self {
             RideKind::Balloon => slot != HOLD_FUEL || recipe::fuel(item).is_some(),
             RideKind::Cannon => cannon::takes(slot, item),
-            RideKind::Shot | RideKind::Bag => true,
+            RideKind::Shot | RideKind::Bag | RideKind::Lift => true,
         }
     }
 
@@ -147,6 +157,11 @@ impl RideKind {
 
     /// Where it would stand, put down against a side of a block.
     pub fn spot(self, world: &impl BlockAccess, hit: IVec3, normal: IVec3) -> Option<DVec3> {
+        if self == RideKind::Lift {
+            // Only ever under a winch.
+            let y = lift::top(hit) as f64;
+            return (world.block(hit) == Some(LIFT_WINCH) && !any_solid(world, &lift::room(hit, y))).then(|| lift::place(hit, y));
+        }
         let through = world.block(hit).is_some_and(|b| !b.def().solid);
         let cell = if through { hit } else { hit + normal };
         let at = cell.as_dvec3() + DVec3::new(0.5, 0.0, 0.5);

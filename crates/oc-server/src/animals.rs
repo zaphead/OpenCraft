@@ -6,7 +6,7 @@ use oc_core::blocks::{MARBLE, RED_ROCK, RED_SAND, SNOW, WOOL};
 use oc_core::entity::{Animal, AnimalBody, step_animal};
 use oc_core::item::strike;
 use oc_core::world::BlockAccess;
-use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, ItemId, ItemStack, ToolKind, UPPER_LAYER_Y, column_index};
+use oc_core::{BlockId, ColumnPos, GameMode, ItemId, ItemStack, ToolKind, UPPER_LAYER_Y, column_index};
 use oc_protocol::{EntityId, EntityKind, ServerMsg};
 use oc_worldgen::biome::Kind;
 use oc_worldgen::noise::{hash2, splitmix64, unit};
@@ -83,6 +83,12 @@ impl Beast {
 
     fn size(&self) -> (f64, f64) {
         self.kind.size(self.young > 0)
+    }
+
+    /// Stands where a lift has it.
+    pub fn ride_along(&mut self, pos: DVec3) {
+        (self.body.pos, self.body.vel, self.wish) = (pos, DVec3::ZERO, DVec3::ZERO);
+        self.fall_from = pos.y;
     }
 
     fn middle(&self) -> DVec3 {
@@ -201,8 +207,8 @@ impl Server {
         let mut eggs = Vec::new();
         for (&id, b) in &mut self.animals {
             let cell = b.body.pos.floor().as_ivec3();
-            // Those out of sight stand still.
-            if self.world.block(cell).is_none() || self.world.block(cell - IVec3::Y * 2).is_none() {
+            // Those out of sight stand still, and those on a lift.
+            if self.aloft.contains_key(&id) || self.world.block(cell).is_none() || self.world.block(cell - IVec3::Y * 2).is_none() {
                 continue;
             }
             let was = b.shown();
@@ -266,6 +272,11 @@ impl Server {
             let size = b.size();
             let flutters = b.kind.flutters();
             step_animal(&mut b.body, b.kind, size, wish * b.kind.pace(), &self.world, dt);
+            // Off the edge of the islands: there's no coming back from that.
+            if b.fall_from >= UPPER_LAYER_Y as f64 && b.body.pos.y < UPPER_LAYER_Y as f64 {
+                dead.push(id);
+                continue;
+            }
             if b.body.on_ground || flutters || b.body.vel.y >= 0.0 {
                 let fell = b.fall_from - b.body.pos.y;
                 b.fall_from = b.body.pos.y;
@@ -273,7 +284,7 @@ impl Server {
                     b.health -= (fell - 3.0) as f32;
                 }
             }
-            if b.health <= 0.0 || b.body.pos.y < UPPER_LAYER_Y as f64 {
+            if b.health <= 0.0 {
                 dead.push(id);
             }
             if flutters && b.young == 0 && roll() < dt / 420.0 {
@@ -314,7 +325,8 @@ impl Server {
     fn animal_dies(&mut self, id: EntityId) {
         let Some(b) = self.animals.remove(&id) else { return };
         let at = b.middle().floor().as_ivec3();
-        if b.young == 0 && b.body.pos.y > UPPER_LAYER_Y as f64 {
+        let lost = b.fall_from >= UPPER_LAYER_Y as f64 && b.body.pos.y < UPPER_LAYER_Y as f64;
+        if b.young == 0 && !lost {
             let extra = splitmix64(id ^ self.tick) % 3;
             let mut drop = |name: &str, n: f64| {
                 if n >= 1.0 {
@@ -422,7 +434,7 @@ impl Server {
         for c in &mut self.clients {
             let mut moves = Vec::new();
             for (&id, b) in &self.animals {
-                let visible = c.sent.contains(&ChunkPos::from_block(b.body.pos.floor().as_ivec3()));
+                let visible = c.sees(&self.aloft, id, b.body.pos);
                 let known = c.known_entities.contains(&id);
                 if visible && (!known || b.changed) {
                     c.known_entities.insert(id);

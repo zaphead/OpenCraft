@@ -72,6 +72,8 @@ pub enum Window {
     Chest(IVec3),
     /// A furnace at a position, lent the same way.
     Furnace(IVec3),
+    /// The same without a place for fuel.
+    ElectricFurnace(IVec3),
     /// What goes along in a ride, by its number.
     Hold(u64, RideKind),
 }
@@ -79,7 +81,7 @@ pub enum Window {
 impl Window {
     pub fn grid_width(&self) -> usize {
         match self {
-            Window::None | Window::Chest(_) | Window::Furnace(_) | Window::Hold(..) => 0,
+            Window::None | Window::Chest(_) | Window::Furnace(_) | Window::ElectricFurnace(_) | Window::Hold(..) => 0,
             Window::Inventory => 2,
             Window::CraftingTable(_) => 3,
         }
@@ -235,9 +237,9 @@ impl Inventory {
     fn accepts(&self, r: SlotRef, stack: &ItemStack) -> bool {
         match (self.window, r) {
             (_, SlotRef::Output) => false,
-            (Window::Furnace(_), SlotRef::Chest(i)) => match i as usize {
+            (Window::Furnace(_) | Window::ElectricFurnace(_), SlotRef::Chest(i)) => match i as usize {
                 FURNACE_IN => recipe::smelt(stack.item).is_some(),
-                FURNACE_FUEL => recipe::fuel(stack.item).is_some(),
+                FURNACE_FUEL if matches!(self.window, Window::Furnace(_)) => recipe::fuel(stack.item).is_some(),
                 _ => false,
             },
             (Window::Hold(_, kind), SlotRef::Chest(i)) => kind.takes(i as usize, stack.item),
@@ -620,7 +622,7 @@ impl Inventory {
             SlotRef::Inv(i) => {
                 let i = i as usize;
                 let Some(s) = self.slots[i].take() else { return };
-                if let Window::Furnace(_) = self.window {
+                if let Window::Furnace(_) | Window::ElectricFurnace(_) = self.window {
                     // To be smelted if it can be, or else to burn.
                     let to = [FURNACE_IN, FURNACE_FUEL].into_iter().find(|c| self.accepts(SlotRef::Chest(*c as u8), &s));
                     if let Some(c) = to.filter(|c| *c < self.chest.len()) {

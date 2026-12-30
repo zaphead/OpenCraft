@@ -375,7 +375,7 @@ impl Server {
                 let c = &self.clients[ci];
                 let (s, z) = (c.yaw as f64).sin_cos();
                 let at = c.state.pos + DVec3::new(-s * 3.0, 0.5, -z * 3.0);
-                if let Some(kind) = RideKind::ALL.into_iter().find(|r| p.literals.first() == Some(&r.def().name)) {
+                if let Some(kind) = RideKind::ALL.into_iter().filter(|r| r.stands_alone()).find(|r| p.literals.first() == Some(&r.def().name)) {
                     if !kind.fits(&self.world, at) {
                         return Err(format!("there's no room for a {} there", kind.def().name));
                     }

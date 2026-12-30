@@ -202,9 +202,9 @@ fn anchors(rgba: &[u8]) -> (Vec3, Vec3) {
 }
 
 /// Hides and cloth, for animals, sails and parachutes; and fire, and what it gives off.
-const EXTRA_NAMES: [&str; 25] = [
+const EXTRA_NAMES: [&str; 26] = [
     "flame_0", "smoke", "spark", "spray", "sail", "cow_hide", "cow_face", "pig_hide", "snout", "sheep_skin", "feathers", "beak", "comb", "dark", "wool", "fox_hide",
-    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold", "gunmetal", "canvas",
+    "goat_hide", "horn", "snail_skin", "snail_shell", "shell_dark", "wing_blue", "wing_gold", "gunmetal", "canvas", "warning",
 ];
 
 /// Texture layers for drawing blocks and items outside the terrain mesh.
@@ -442,6 +442,13 @@ impl DroppedItems {
     pub fn moved(&mut self, id: EntityId, pos: DVec3) {
         if let Some(e) = self.items.get_mut(&id) {
             e.target = pos;
+        }
+    }
+
+    /// Puts one right where it's shown, for riding along on a lift.
+    pub fn put(&mut self, id: EntityId, pos: DVec3) {
+        if let Some(e) = self.items.get_mut(&id) {
+            (e.pos, e.target) = (pos, pos);
         }
     }
 

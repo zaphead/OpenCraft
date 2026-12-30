@@ -37,6 +37,7 @@ pub enum ScreenKind {
     Chest(IVec3),
     /// A furnace: what goes in, its fuel, and what comes out.
     Furnace(IVec3),
+    ElectricFurnace(IVec3),
     /// What goes along in a ride: its fuel or the like, and cargo.
     Hold(EntityId, RideKind),
     /// The creative item palette.
@@ -215,15 +216,19 @@ impl InvScreen {
                 inventory_rows(&mut targets, 84.0);
                 (px + u(8.0), py + u(6.0), "Chest")
             }
-            ScreenKind::Furnace(_) => {
+            ScreenKind::Furnace(_) | ScreenKind::ElectricFurnace(_) => {
+                let electric = matches!(self.kind, ScreenKind::ElectricFurnace(_));
                 for (i, x, y) in [(FURNACE_IN, 57.0, 15.0), (FURNACE_FUEL, 57.0, 51.0), (FURNACE_OUT, 117.0, 33.0)] {
+                    if electric && i == FURNACE_FUEL {
+                        continue;
+                    }
                     targets.push((Target::Slot(SlotRef::Chest(i as u8)), slot_rect(x, y)));
                 }
                 arrow = Some((px + u(87.0), py + u(38.0)));
                 flame = Some((px + u(61.0), py + u(34.0)));
                 inv_label = Some((px + u(8.0), py + u(73.0)));
                 inventory_rows(&mut targets, 84.0);
-                (px + u(8.0), py + u(6.0), "Furnace")
+                (px + u(8.0), py + u(6.0), if electric { "Electric Furnace" } else { "Furnace" })
             }
             ScreenKind::Hold(_, kind @ (RideKind::Cannon | RideKind::Bag)) => {
                 let (first, down) = if kind == RideKind::Cannon { (CARGO, TALLER) } else { (0, 0.0) };
@@ -284,7 +289,7 @@ impl InvScreen {
 
     /// Slots things only come out of.
     fn is_output(&self, slot: SlotRef) -> bool {
-        slot == SlotRef::Output || matches!(self.kind, ScreenKind::Furnace(_)) && slot == SlotRef::Chest(FURNACE_OUT as u8)
+        slot == SlotRef::Output || matches!(self.kind, ScreenKind::Furnace(_) | ScreenKind::ElectricFurnace(_)) && slot == SlotRef::Chest(FURNACE_OUT as u8)
     }
 
     fn hovered(layout: &Layout, cursor: (f32, f32)) -> Option<Target> {
@@ -422,20 +427,30 @@ impl InvScreen {
             // How far along it is, under the arrow.
             ui.rect(ax, ay + 14.0 * s, 16.0 * s, 2.0 * s, [20, 22, 30, 255]);
             ui.rect(ax, ay + 14.0 * s, (16.0 * furnace.done.clamp(0.0, 1.0) * s).round(), 2.0 * s, gui::ACCENT);
-            // The fire burns down, and goes from orange to white when blown hot.
-            let rows = [1u8, 3, 3, 5, 7, 7, 9, 9, 9, 7];
-            let left = (furnace.fire.clamp(0.0, 1.0) * rows.len() as f32).ceil() as usize;
-            for (i, w) in rows.iter().enumerate() {
-                let lit = rows.len() - i <= left;
-                let c = match (lit, furnace.hot) {
-                    (false, _) => [34, 37, 48, 255],
-                    (true, true) => [255, 244, 214, 255],
-                    (true, false) => [248, (206 - i * 9) as u8, 74, 255],
-                };
-                ui.rect(x + (5.0 - *w as f32 / 2.0) * s, y + (4.0 + i as f32) * s, *w as f32 * s, s, c);
-            }
-            if furnace.wants_heat && !furnace.hot {
-                ui.label(x + 32.0 * s, y + 24.0 * s, s * 0.75, gui::WARN, "Hotter: pump a bellows beside it");
+            if matches!(self.kind, ScreenKind::ElectricFurnace(_)) {
+                // How much of its power it gets, in a bar and in words.
+                let level = furnace.fire.clamp(0.0, 1.0);
+                let c = if level >= 0.995 { gui::ACCENT } else { gui::WARN };
+                ui.rect(x - 4.0 * s, y + 4.0 * s, 18.0 * s, 3.0 * s, [20, 22, 30, 255]);
+                ui.rect(x - 4.0 * s, y + 4.0 * s, (18.0 * level * s).round(), 3.0 * s, c);
+                let words = if level < 0.005 { "No power".into() } else { format!("{:.0}% power", (level * 100.0).floor()) };
+                ui.label(x - 4.0 * s, y + 22.0 * s, s * 0.75, if level >= 0.995 { gui::MUTED } else { gui::WARN }, &words);
+            } else {
+                // The fire burns down, and goes from orange to white when blown hot.
+                let rows = [1u8, 3, 3, 5, 7, 7, 9, 9, 9, 7];
+                let left = (furnace.fire.clamp(0.0, 1.0) * rows.len() as f32).ceil() as usize;
+                for (i, w) in rows.iter().enumerate() {
+                    let lit = rows.len() - i <= left;
+                    let c = match (lit, furnace.hot) {
+                        (false, _) => [34, 37, 48, 255],
+                        (true, true) => [255, 244, 214, 255],
+                        (true, false) => [248, (206 - i * 9) as u8, 74, 255],
+                    };
+                    ui.rect(x + (5.0 - *w as f32 / 2.0) * s, y + (4.0 + i as f32) * s, *w as f32 * s, s, c);
+                }
+                if furnace.wants_heat && !furnace.hot {
+                    ui.label(x + 32.0 * s, y + 24.0 * s, s * 0.75, gui::WARN, "Hotter: pump a bellows beside it");
+                }
             }
         }
         let hover = Self::hovered(&layout, cursor);

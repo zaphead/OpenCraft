@@ -11,6 +11,7 @@ pub mod coords;
 pub mod entity;
 pub mod inventory;
 pub mod item;
+pub mod lift;
 pub mod light;
 pub mod lore;
 pub mod material;

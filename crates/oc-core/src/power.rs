@@ -60,6 +60,8 @@ pub const RATINGS: &[Rating] = &[
     device("electric_lamp", 10.0, "brightness", "it's on"),
     device("auto_door", 10.0, "speed", "it moves"),
     device("pump", 50.0, "flow", "it has water to move"),
+    device("electric_furnace", 150.0, "how fast it smelts", "it smelts"),
+    device("lift_winch", 1000.0, "top speed", "it moves"),
     battery("small_battery", 600.0, 200.0),
 ];
 
@@ -72,7 +74,7 @@ impl BlockId {
     /// decides.
     pub fn rating(self) -> Option<&'static Rating> {
         let f = self.family();
-        matches!(f, WATER_WHEEL | ELECTRIC_LAMP | AUTO_DOOR | PUMP | SMALL_BATTERY).then(|| rating(f.def().name)).flatten()
+        matches!(f, WATER_WHEEL | ELECTRIC_LAMP | AUTO_DOOR | PUMP | ELECTRIC_FURNACE | LIFT_WINCH | SMALL_BATTERY).then(|| rating(f.def().name)).flatten()
     }
 }
 
@@ -171,6 +173,9 @@ pub enum PartReading {
     Source(Option<(f32, f32)>),
     /// Watts drawn now.
     Device(f32),
+    /// Watts drawn now, and the blocks of cable on it, if there's a platform
+    /// to hang from it.
+    Winch { draws: f32, cable: Option<u32> },
     /// Watt-hours in it.
     Battery(f32),
     Switch(bool),

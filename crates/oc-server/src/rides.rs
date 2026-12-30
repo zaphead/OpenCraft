@@ -13,6 +13,7 @@ use oc_protocol::{ChatKind, EntityId, EntityKind, RidePose, RideReport, ServerMs
 use serde::{Deserialize, Serialize};
 
 use crate::cannon::{self, More};
+use crate::lift::Trip;
 use crate::{Server, TICK_RATE};
 
 /// How far off one can be got into, from the eye to the nearest of it.
@@ -35,6 +36,7 @@ pub(crate) struct Ride {
     pub fuse: u32,
     pub cranks: [(i32, u32); 2],
     pub more: More,
+    pub trip: Trip,
     sent: RidePose,
     /// It moved in the last news of it. One more follows once it's stopped.
     going: bool,
@@ -57,7 +59,7 @@ pub(crate) struct SavedRide {
 impl Ride {
     pub fn new(kind: RideKind, pos: DVec3, yaw: f32) -> Self {
         let d = kind.def();
-        let more = cannon::starts(kind, yaw);
+        let more = cannon::starts(kind, pos, yaw);
         Self {
             kind,
             body: RideBody { pos, yaw, ..Default::default() },
@@ -69,6 +71,7 @@ impl Ride {
             cranks: [(0, 0); 2],
             sent: RidePose { pos, yaw, pitch: cannon::pitch(&more) },
             more,
+            trip: Trip::default(),
             going: false,
             changed: false,
             told: None,
@@ -126,10 +129,15 @@ impl Ride {
     }
 
     fn shown(&self) -> EntityKind {
-        EntityKind::Ride { kind: self.kind, yaw: self.body.yaw, pitch: cannon::pitch(&self.more), lit: self.lit }
+        let lift = self.lift();
+        let lit = self.lit || lift.is_some_and(|l| l.to.is_some());
+        EntityKind::Ride { kind: self.kind, yaw: self.body.yaw, pitch: cannon::pitch(&self.more), lit, winch: lift.map(|l| l.winch.y) }
     }
 
     fn report(&self) -> RideReport {
+        if let Some(r) = self.lift_report() {
+            return r;
+        }
         match (self.kind, &self.more) {
             (RideKind::Cannon, More::Cannon(aim)) => {
                 RideReport::Cannon { aim: *aim, powder: self.hold[POWDER].map_or(0, |s| s.count), bag: self.hold[BAG].is_some() }
@@ -174,7 +182,7 @@ impl Server {
         let spot = if able { kind.spot(&self.world, hit, normal) } else { None };
         self.note_seq(ci, seq);
         if let Some(at) = spot {
-            let yaw = self.clients[ci].yaw;
+            let yaw = if kind == RideKind::Lift { 0.0 } else { self.clients[ci].yaw };
             self.add_ride(Ride::new(kind, at, yaw));
             self.clients[ci].inv.consume_held(mode);
             self.show_swing(ci);
@@ -186,14 +194,20 @@ impl Server {
     /// Takes a ride nobody is in apart: it can be put down again, and what
     /// was in it lies there.
     pub(crate) fn strike_ride(&mut self, ci: usize, id: EntityId) {
-        if !self.beside_ride(ci, id) || self.rides[&id].seats.iter().any(Option::is_some) {
+        if !self.beside_ride(ci, id) || self.aloft.contains_key(&id) || self.rides[&id].seats.iter().any(Option::is_some) {
+            return;
+        }
+        if self.rides[&id].kind == RideKind::Lift && self.lift_in_use(&self.rides[&id]) {
+            self.tell(ci, "Not with somebody on it");
             return;
         }
         self.show_swing(ci);
-        let r = self.rides.remove(&id).unwrap();
+        let mut r = self.rides.remove(&id).unwrap();
+        self.take_down(&mut r);
         let at = (r.body.pos + DVec3::Y * 0.3).floor().as_ivec3();
         let whole = (self.clients[ci].state.mode == GameMode::Survival).then(|| r.kind.item()).flatten().map(|i| ItemStack::new(i, 1));
-        for s in r.hold.into_iter().flatten().chain(whole) {
+        let parts = if whole.is_some() { self.lift_parts(&r) } else { Vec::new() };
+        for s in r.hold.into_iter().flatten().chain(whole).chain(parts) {
             self.drop_block_item(at, s);
         }
         for c in &mut self.clients {
@@ -298,6 +312,10 @@ impl Server {
     pub(crate) fn tick_rides(&mut self) {
         let dt = 1.0 / TICK_RATE as f64;
         for id in self.rides.keys().copied().collect::<Vec<_>>() {
+            // What stands on a lift goes where that goes.
+            if self.aloft.contains_key(&id) {
+                continue;
+            }
             let mut r = self.rides.remove(&id).unwrap();
             let goes_on = match r.kind {
                 RideKind::Balloon => {
@@ -313,6 +331,7 @@ impl Server {
                     true
                 }
                 RideKind::Shot => self.fly_shot(&mut r),
+                RideKind::Lift => self.work_lift(id, &mut r, dt),
             };
             if !goes_on {
                 self.forget_ride(id);
@@ -414,12 +433,17 @@ impl Server {
         for c in &mut self.clients {
             let mut moves = Vec::new();
             for (&id, r) in &self.rides {
-                let aboard = c.state.ride.is_some_and(|s| s.ride == id);
-                let visible = aboard || c.sent.contains(&ChunkPos::from_block(r.body.pos.floor().as_ivec3()));
+                let on = self.aloft.get(&id).copied().unwrap_or(id);
+                let at = self.rides.get(&on).map_or(r.body.pos, |o| o.body.pos);
+                let aboard = c.state.ride.is_some_and(|s| s.ride == id || s.ride == on);
+                let visible = aboard || c.sent.contains(&ChunkPos::from_block(at.floor().as_ivec3()));
                 let known = c.known_entities.contains(&id);
                 if visible && (!known || r.changed) {
                     c.known_entities.insert(id);
                     c.send(ServerMsg::EntitySpawn { id, kind: r.shown(), pos: r.body.pos, vel: r.body.vel });
+                    if r.kind == RideKind::Lift {
+                        c.send(ServerMsg::Loads { ride: id, loads: r.trip.loads.clone().unwrap_or_default() });
+                    }
                 }
                 if visible && (r.going || r.pose() != r.sent) {
                     moves.push((id, r.pose()));

@@ -61,7 +61,7 @@ impl BlockId {
                 m(2.5, 2, 10, 150.0)
             }
             DEEPSTONE | DRY_ROCK => m(3.0, 2, 10, 220.0),
-            FLOATSTONE => m(0.9, 255, 255, 1e9),
+            FLOATSTONE | LIFT_WINCH => m(0.9, 255, 255, 1e9),
             _ => PART,
         }
     }

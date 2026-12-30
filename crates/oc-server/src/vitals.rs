@@ -1,8 +1,9 @@
 //! Health, hunger and breath; dying, and what's left behind.
 
 use glam::{DVec3, IVec3};
+use oc_core::physics::{self, Aabb};
 use oc_core::world::BlockAccess;
-use oc_core::{ChunkPos, GameMode, Inventory, ItemStack, UPPER_LAYER_Y};
+use oc_core::{GameMode, Inventory, ItemStack, UPPER_LAYER_Y};
 use oc_protocol::{ChatKind, EntityId, EntityKind, ServerMsg, Vitals};
 
 use crate::{Server, TICK_RATE};
@@ -220,21 +221,30 @@ impl Server {
     /// Bags fall, float, and are picked up by whoever reaches them.
     pub(crate) fn tick_bags(&mut self) {
         let dt = 1.0 / TICK_RATE as f64;
-        for b in self.bags.values_mut() {
+        for (id, b) in &mut self.bags {
+            if self.aloft.contains_key(id) {
+                b.vel = 0.0;
+                continue;
+            }
             let cell = b.pos.floor().as_ivec3();
-            let (Some(here), Some(below)) = (self.world.block(cell), self.world.block(cell - IVec3::Y)) else { continue };
+            if self.world.block(cell).is_none() || self.world.block(cell - IVec3::Y).is_none() {
+                continue;
+            }
+            // Only its middle counts, so that no wall beside it holds it up.
+            let body = Aabb { min: b.pos - DVec3::new(0.01, 0.0, 0.01), max: b.pos + DVec3::new(0.01, 0.4, 0.01) };
             let top = self.world.water_top(cell).max(self.world.water_top(cell + IVec3::Y));
-            if here.def().solid {
+            if physics::any_solid(&self.world, &body) {
                 b.pos.y += 3.0 * dt;
             } else if top > b.pos.y - 0.05 {
                 b.vel = 0.0;
                 b.pos.y += (top - 0.35 - b.pos.y).clamp(-2.0 * dt, 2.0 * dt);
             } else {
                 b.vel = (b.vel - 20.0 * dt).max(-30.0);
-                let floor = if below.def().solid { cell.y as f64 } else { f64::NEG_INFINITY };
                 // Never past the next cell unseen.
-                b.pos.y = (b.pos.y + b.vel * dt).max(floor).max(cell.y as f64 - 0.99);
-                if b.pos.y <= floor {
+                let fall = (b.vel * dt).max(cell.y as f64 - 0.99 - b.pos.y);
+                let r = physics::move_aabb(&self.world, body, DVec3::Y * fall);
+                b.pos.y += r.delta.y;
+                if r.hit[1] {
                     b.vel = 0.0;
                 }
             }
@@ -278,7 +288,7 @@ impl Server {
         for c in &mut self.clients {
             let mut moves = Vec::new();
             for (id, b) in &self.bags {
-                let visible = c.sent.contains(&ChunkPos::from_block(b.pos.floor().as_ivec3()));
+                let visible = c.sees(&self.aloft, *id, b.pos);
                 let known = c.known_entities.contains(id);
                 if visible && !known {
                     c.known_entities.insert(*id);
