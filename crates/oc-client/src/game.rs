@@ -3174,7 +3174,7 @@ mod tests {
         let top = at.y + 24;
         h.game.run_command(&format!("fill {} {} {} {} {top} {} stone", at.x - 5, top, at.z - 5, at.x + 5, at.z + 5));
         h.game.run_command(&format!("setblock {} {} {} beacon", at.x + 9, at.y + 8, at.z));
-        h.run_for(3.0);
+        h.run_until("the roof", 10.0, |g| g.world.block(at.with_y(top)) == Some(STONE) && g.world.block(at + IVec3::new(9, 8, 0)) == Some(BEACON));
         settle(&mut h);
         h.run_until("getting in again", 10.0, |g| g.gun().is_some() || { g.conn.send(ClientMsg::Tend { id: cannon }); false });
         h.run_until("the roof in its sight", 20.0, |g| seen(g).is_some_and(|(p, _)| (p.y - top as f64 - 1.0).abs() < 1.0));

@@ -308,3 +308,33 @@ fn a_beacon_shows_the_ground_around_it_to_whoever_aims() {
     }
     assert!(told.unwrap().is_empty() && g.s.sim.beacons.is_empty());
 }
+
+#[test]
+fn the_ground_under_a_beacon_stays_loaded_while_somebody_aims() {
+    let mut g = Game::new();
+    let c = g.floor();
+    // On a tall tower, with the ground far below its own chunk.
+    let b = c + IVec3::Y * 100;
+    g.s.teleport(0, b.as_dvec3() + DVec3::new(0.5, 1.0, 0.5));
+    until(&mut g, "the sky up there", 600, |g| g.s.world.block(b).is_some());
+    g.s.set_blocks(&[(b - IVec3::Y, STONE), (b, BEACON)]);
+    g.tick(2);
+    assert!(g.s.sim.beacons.contains(&b));
+    below(&mut g);
+    let told = |news: &[ServerMsg]| news.iter().any(|m| matches!(m, ServerMsg::Beacons(l) if l.iter().any(|s| s.beacon == b)));
+    let mut ready = false;
+    for _ in 0..2000 {
+        ready |= told(&g.tick(1));
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(ready, "never told of it");
+    // Or it would load again and again, and on a slow computer never all at once.
+    let gone = (0..100).filter(|_| {
+        g.tick(1);
+        g.s.world.block(c - IVec3::Y).is_none()
+    });
+    assert_eq!(gone.count(), 0, "ticks without the ground");
+}

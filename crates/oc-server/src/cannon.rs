@@ -395,6 +395,9 @@ impl Server {
         out.extend(self.shafts());
         for b in self.near_gunners() {
             near.push(ChunkPos::from_block(b));
+            // And whatever it sees, however far up or down that is.
+            let tops = around(b).filter_map(|p| Some(p.with_y(self.world.column_top(p)?)));
+            out.extend(tops.map(ChunkPos::from_block));
         }
         out.extend(near.into_iter().flat_map(|p| (0..27).map(move |i| p.offset(IVec3::new(i % 3, i / 3 % 3, i / 9) - 1))));
         out
@@ -448,15 +451,14 @@ impl Server {
     }
 
     fn survey(&mut self, beacon: IVec3) -> Option<Survey> {
-        let corner = beacon.with_y(0) - IVec3::new(SURVEY / 2, 0, SURVEY / 2);
+        let corner = around(beacon).next()?;
         let mut ready = self.world.request(ChunkPos::from_block(beacon)) && self.world.block(beacon).is_some();
         if ready && self.world.block(beacon) != Some(BEACON) {
             self.sim.beacons.remove(&beacon);
             return None;
         }
         let mut tops = Vec::with_capacity((SURVEY * SURVEY) as usize);
-        for i in 0..SURVEY * SURVEY {
-            let (x, z) = (corner.x + i % SURVEY, corner.z + i / SURVEY);
+        for IVec3 { x, z, .. } in around(beacon) {
             let col = ColumnPos::from_block(x, beacon.y, z);
             let Some(column) = self.world.column_mut(col) else {
                 self.world.request(ChunkPos::from_block(IVec3::new(x, beacon.y, z)));
@@ -479,6 +481,11 @@ impl Server {
         }
         ready.then_some(Survey { beacon, corner: glam::IVec2::new(corner.x, corner.z), tops })
     }
+}
+
+/// The columns a beacon sees, row by row, at its own height.
+fn around(beacon: IVec3) -> impl Iterator<Item = IVec3> {
+    (0..SURVEY * SURVEY).map(move |i| beacon + IVec3::new(i % SURVEY - SURVEY / 2, 0, i / SURVEY - SURVEY / 2))
 }
 
 /// How far up a ride points.

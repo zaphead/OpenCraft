@@ -492,6 +492,14 @@ impl ServerWorld {
         self.chunks.get_mut(&pos).and_then(|s| s.ready_mut())
     }
 
+    /// The highest block of the column `at` is in. `None` if there's nothing
+    /// there, or that isn't known yet.
+    pub fn column_top(&self, at: IVec3) -> Option<i32> {
+        let Some(Slot::Ready(c)) = self.columns.get(&ColumnPos::from_block(at.x, at.y, at.z)) else { return None };
+        let (top, bottom) = c.heights.span(column_index(at.x & CHUNK_MASK, at.z & CHUNK_MASK));
+        (bottom != i32::MAX).then_some(top)
+    }
+
     pub fn column_mut(&mut self, pos: ColumnPos) -> Option<&mut ServerColumn> {
         self.columns.get_mut(&pos).and_then(|s| s.ready_mut())
     }

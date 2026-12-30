@@ -132,7 +132,10 @@ impl Ride {
         match (self.track.front(), self.track.get(1)) {
             (Some((t0, a)), Some((t1, b))) if tick > *t0 => {
                 let t = (tick.min(t1 + LATE) - t0) / (t1 - t0).max(1e-6);
-                RidePose { pos: a.pos.lerp(b.pos, t), yaw: a.yaw + turn(b.yaw - a.yaw) * t as f32, pitch: a.pitch + (b.pitch - a.pitch) * t as f32 }
+                // What only turns stays exactly where it is, or a cannon's
+                // sight would start over each frame.
+                let pos = a.pos + (b.pos - a.pos) * t;
+                RidePose { pos, yaw: a.yaw + turn(b.yaw - a.yaw) * t as f32, pitch: a.pitch + (b.pitch - a.pitch) * t as f32 }
             }
             (Some((_, a)), _) => *a,
             _ => self.now,
@@ -671,6 +674,20 @@ mod tests {
         let mut r = Rides::default();
         r.spawn(1, RideKind::Balloon, pose(0.0), false, None);
         r
+    }
+
+    #[test]
+    fn what_turns_on_the_spot_stays_on_it() {
+        let at = |yaw: f32| RidePose { pos: DVec3::new(420.51, 3.1, 1.13), yaw, pitch: 0.0 };
+        let mut r = Rides::default();
+        r.spawn(1, RideKind::Cannon, at(0.0), false, None);
+        for i in 0..200u64 {
+            if i % 6 == 0 {
+                r.moved(100 + i / 6, vec![(1, at(i.min(90) as f32 * 0.01))]);
+            }
+            r.update(0.0083);
+            assert_eq!(r.all[&1].now.pos, at(0.0).pos, "frame {i}");
+        }
     }
 
     #[test]
