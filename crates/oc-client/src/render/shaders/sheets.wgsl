@@ -152,7 +152,7 @@ fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
     // White where it hurries downhill and where a fall comes in.
     let churn = clamp(in.foam * 0.95 + smoothstep(1.6, 4.5, speed) * 0.35 + smoothstep(0.25, 0.7, length(up.xz)) * 0.45 * smoothstep(0.3, 1.5, speed), 0.0, 1.0);
     let n = normalize(flowing_ripple(floor(plane_pos(in.rel) * 16.0) / 16.0, dist, in.run) + vec3<f32>(up.x, 0.0, up.z) * 0.8);
-    return shade_water(in.clip.xyz, in.rel, n, l, g.fog.xy, in.upright == 1u, in.run, churn, in.deep);
+    return shade_water(in.clip.xyz, in.rel, n, l, in.upright == 1u, in.run, churn, in.deep);
 }
 
 struct CurtainOut {

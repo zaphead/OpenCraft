@@ -62,7 +62,7 @@ fn flowing_ripple(p: vec2<f32>, dist: f32, flow: vec2<f32>) -> vec3<f32> {
 
 // `flow`: which way and how fast it runs; `churn`: 0 calm to 1 white water;
 // `deep`: how deep it is.
-fn shade_water(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<f32>, upright: bool, flow: vec2<f32>, churn: f32, deep_here: f32) -> vec4<f32> {
+fn shade_water(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, upright: bool, flow: vec2<f32>, churn: f32, deep_here: f32) -> vec4<f32> {
     let dist = max(length(rel), 1e-3);
     let v = rel / dist;
     let below = !upright && dot(v, vec3<f32>(0.0, 1.0, 0.0)) > 0.0;
@@ -87,7 +87,7 @@ fn shade_water(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
     if below {
         // The underside: bright ripples of the sky above.
         let c = vec3<f32>(0.16, 0.42, 0.52) * l.body * (0.7 + 6.0 * max(n.x + n.z, 0.0)) * speck;
-        return vec4<f32>(apply_fog(c, rel), mix(0.45, 1.0, smoothstep(fog.x, fog.y, dist)));
+        return vec4<f32>(apply_fog(c, rel), mix(0.45, 1.0, haze_share(rel)));
     }
     let thick = water_behind(frag, dist);
     let murk = 1.0 - exp(-thick * 0.13);
@@ -130,9 +130,9 @@ fn shade_water(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, fog: vec2<
         a *= smoothstep(0.0, 0.10, depth_down + 0.004);
     }
     if g.fog.w > 0.5 {
-        return vec4<f32>(apply_fog(c, rel), max(a, smoothstep(fog.x, fog.y, dist)));
+        return vec4<f32>(apply_fog(c, rel), max(a, haze_share(rel)));
     }
-    let far = smoothstep(fog.x, fog.y, dist);
+    let far = haze_share(rel);
     return vec4<f32>(mix(c, haze(rel), far), mix(a, 1.0, far));
 }
 
@@ -170,7 +170,7 @@ fn shade_fall(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, st: vec2<f3
     let foam = max(foot * 0.85, flecks);
     c = mix(c, vec3<f32>(0.85, 0.92, 0.95) * l.body * 0.8, foam);
     a = max(a, foam);
-    let far = smoothstep(g.fog.x, g.fog.y, dist);
+    let far = haze_share(rel);
     if g.fog.w > 0.5 {
         return vec4<f32>(apply_fog(c, rel), max(a, far));
     }

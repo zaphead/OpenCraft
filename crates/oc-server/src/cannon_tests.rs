@@ -37,8 +37,8 @@ fn set_down(g: &mut Game, c: IVec3) -> u64 {
     id
 }
 
-pub(crate) fn aim(g: &mut Game, id: u64, turn: u16, tilt: u16, charge: u8) {
-    g.s.rides.get_mut(&id).unwrap().more = More::Cannon(Aim { turn: turn * NOTCHES, tilt: tilt * NOTCHES, charge });
+pub(crate) fn aim(g: &mut Game, id: u64, turn: u16, tilt: u16, power: u8) {
+    g.s.rides.get_mut(&id).unwrap().more = More::Cannon(Aim { turn: turn * NOTCHES, tilt: tilt * NOTCHES, power });
 }
 
 pub(crate) fn load(g: &mut Game, id: u64, slot: usize, name: &str, n: u8) {
@@ -70,8 +70,8 @@ fn a_bag_fired_from_below_arrives_with_everything_in_it() {
     // Home is to the west. Aim over its edge, at the open ground inland.
     let mut rings = Vec::new();
     for round in 0..2 {
-        aim(&mut g, id, 275, 82, 8);
-        load(&mut g, id, POWDER, "powder", 8);
+        aim(&mut g, id, 275, 82, 89);
+        load(&mut g, id, POWDER, "powder", 9);
         load(&mut g, id, BAG, "cargo_bag", 1);
         for i in 0..27 {
             load(&mut g, id, CARGO + i, "cobblestone", 64 - i as u8);
@@ -119,13 +119,13 @@ fn you_fly_home_and_land_as_well_as_your_parachute_lets_you() {
         let mut g = Game::new();
         g.s.sim.sky.clear(0);
         let id = below(&mut g);
-        aim(&mut g, id, 275, 82, 8);
+        aim(&mut g, id, 275, 82, 89);
         g.s.clients[0].inv.slots.fill(None);
         // Not enough yet.
-        load(&mut g, id, POWDER, "powder", 7);
+        load(&mut g, id, POWDER, "powder", 8);
         g.press(1, 0, 0.0, buttons::JUMP);
         assert!(!g.s.rides[&id].lit);
-        load(&mut g, id, POWDER, "powder", 10);
+        load(&mut g, id, POWDER, "powder", 11);
         if parachute {
             g.hold("parachute", 1);
         }
@@ -134,7 +134,8 @@ fn you_fly_home_and_land_as_well_as_your_parachute_lets_you() {
         let shot = |g: &Game| g.s.clients[0].state.ride.and_then(|s| g.s.rides.get(&s.ride)).is_some_and(|r| r.kind == RideKind::Shot);
         until(&mut g, "being fired", 400, shot);
         assert_eq!(g.s.rides[&id].hold[POWDER].map(|s| s.count), Some(2));
-        // On the way up there's no getting out, by parachute or otherwise.
+        // Right after the shot there's no getting out, by parachute or
+        // otherwise.
         g.press(1, 0, 0.0, buttons::JUMP);
         g.c.send(ClientMsg::GetOut);
         g.press(3, 0, 0.0, 0);
@@ -160,14 +161,36 @@ fn you_fly_home_and_land_as_well_as_your_parachute_lets_you() {
 }
 
 #[test]
+fn a_parachute_opens_on_the_way_up_too() {
+    let mut g = Game::new();
+    g.s.sim.sky.clear(0);
+    let id = below(&mut g);
+    aim(&mut g, id, 275, 82, 89);
+    load(&mut g, id, POWDER, "powder", 9);
+    g.hold("parachute", 1);
+    g.press(2, 0, 0.0, 0);
+    g.press(1, 0, 0.0, buttons::JUMP);
+    until(&mut g, "going up", 400, |g| me_at(g).y > 300.0);
+    g.press(1, 0, 0.0, buttons::JUMP);
+    let from = me_at(&g);
+    let me = &g.s.clients[0].state;
+    assert!(me.parachuting && me.ride.is_none() && me.vel.y > 50.0, "{:?}", me.vel);
+    // It slows down gently, and then sinks.
+    g.press(20 * 6, 0, 0.0, 0);
+    let me = &g.s.clients[0].state;
+    assert!(me.parachuting && (-4.5..-3.5).contains(&me.vel.y), "{:?}", me.vel);
+    assert!((20.0..90.0).contains(&(me.pos.y - from.y)), "from {from} to {}", me.pos);
+}
+
+#[test]
 fn a_short_shot_hurts_as_a_fall_does_and_water_softens_it() {
     let mut g = Game::new();
     let id = below(&mut g);
     // Straight up on one piece comes down as fast as it left: 45 blocks a
     // second, as from a fall of 32. A little cannon can't miss itself, so it
     // is aimed a bit to the side.
-    aim(&mut g, id, 0, 88, 1);
-    load(&mut g, id, POWDER, "powder", 1);
+    aim(&mut g, id, 0, 88, 11);
+    load(&mut g, id, POWDER, "powder", 2);
     let c = g.s.rides[&id].body.pos.floor().as_ivec3();
     let pool = |b: BlockId| (-9..=9).flat_map(move |z| (-9..=9).flat_map(move |x| (-6..12).map(move |y| (c + IVec3::new(x, y, z - 14), if y < -5 || x.abs() == 9 && y < 0 || (z == 9 || z == -9) && y < 0 { STONE } else if y < 0 { b } else { AIR })))).collect::<Vec<_>>();
     g.s.set_blocks(&pool(WATER));
@@ -181,7 +204,7 @@ fn a_short_shot_hurts_as_a_fall_does_and_water_softens_it() {
 }
 
 #[test]
-fn cranks_answer_whoever_sits_there_and_everyone_sees_it_fire() {
+fn a_cannon_answers_whoever_sits_there_and_everyone_sees_it_fire() {
     let mut g = Game::new();
     let c = g.floor();
     let f = friend(&mut g, "f");
@@ -190,17 +213,22 @@ fn cranks_answer_whoever_sits_there_and_everyone_sees_it_fire() {
         More::Cannon(aim) => aim,
         _ => panic!(),
     };
-    let was = set(&g);
-    // A tap is one notch.
-    g.press(1, 1, 0.0, 0);
-    g.press(3, 0, 0.0, 0);
-    assert_eq!(set(&g), was.cranked(0, 1));
-    g.press(40, 1, 0.0, 0);
-    assert!(set(&g).tilt > was.tilt + 80);
-    g.c.send(ClientMsg::Charge(99));
+    g.c.send(ClientMsg::Aim(Aim { turn: 9000, tilt: 5, power: 199 }));
     let news = g.tick(2);
-    assert_eq!(set(&g).charge, 9);
-    assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Cannon { aim, load: Load::Powder(0), bag: false }) if *aim == set(&g))));
+    assert_eq!(set(&g), Aim { turn: 9000, tilt: 10 * NOTCHES, power: 100 });
+    assert!((g.s.rides[&id].body.yaw + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Cannon { aim, load: Load::Powder(0), bag: false, locked: false }) if *aim == set(&g))));
+    // Locked, it stays as it is till it's unlocked.
+    let was = set(&g);
+    g.c.send(ClientMsg::LockAim(true));
+    g.c.send(ClientMsg::Aim(Aim::default()));
+    let news = g.tick(2);
+    assert_eq!(set(&g), was);
+    assert!(news.iter().any(|m| matches!(m, ServerMsg::Riding(RideReport::Cannon { locked: true, .. }))));
+    g.c.send(ClientMsg::LockAim(false));
+    g.c.send(ClientMsg::Aim(Aim::default()));
+    g.tick(2);
+    assert_eq!(set(&g), Aim::default());
     // Somebody else can load it, but not sit there or take it.
     let fi = g.s.clients.iter().position(|c| c.name == "f").unwrap();
     g.s.clients[fi].state.pos = c.as_dvec3() + DVec3::new(6.5, 0.0, 0.5);
@@ -209,7 +237,7 @@ fn cranks_answer_whoever_sits_there_and_everyone_sees_it_fire() {
     assert!(g.s.clients[fi].state.ride.is_none() && g.s.rides.contains_key(&id));
     g.mode(GameMode::Creative);
     // A wall right in front stops it from being lit.
-    aim(&mut g, id, 0, 65, 9);
+    aim(&mut g, id, 0, 65, 100);
     let wall = |b| (-3..=1).map(|z| (c + IVec3::new(4, 4, z), b)).collect::<Vec<_>>();
     g.s.set_blocks(&wall(STONE));
     g.press(1, 0, 0.0, buttons::JUMP);
@@ -221,6 +249,11 @@ fn cranks_answer_whoever_sits_there_and_everyone_sees_it_fire() {
         g.press(1, 0, 0.0, buttons::JUMP);
         assert_eq!(g.s.rides[&id].lit, lit);
     }
+    // Too late to aim now.
+    let was = set(&g);
+    g.c.send(ClientMsg::Aim(Aim { turn: 0, ..Aim::default() }));
+    g.tick(1);
+    assert_eq!(set(&g), was);
     heard(&f);
     until(&mut g, "a shot", 600, |g| g.s.clients[0].state.ride.is_some_and(|s| s.ride != id));
     g.tick(2);
@@ -238,7 +271,7 @@ fn what_is_in_the_air_when_the_world_is_saved_still_lands() {
     let dir = tempfile::tempdir().unwrap();
     let mut g = Game::join(server(dir.path()), None);
     let id = below(&mut g);
-    aim(&mut g, id, 275, 82, 8);
+    aim(&mut g, id, 275, 82, 89);
     load(&mut g, id, POWDER, "powder", 64);
     load(&mut g, id, BAG, "cargo_bag", 1);
     load(&mut g, id, CARGO, "coal", 5);
@@ -250,13 +283,15 @@ fn what_is_in_the_air_when_the_world_is_saved_still_lands() {
     until(&mut g, "another", 400, |g| g.s.clients[0].state.ride.is_some_and(|s| s.ride != id) && me_at(g).y > 200.0);
     let me = me_at(&g);
     let settings = g.s.rides[&id].more.clone();
+    g.s.rides.get_mut(&id).unwrap().locked = true;
     g.s.shutdown();
     drop(g);
 
     let mut g = Game::join(server(dir.path()), None);
     assert!(me_at(&g).distance(me) < 40.0, "{} after {me}", me_at(&g));
     let cannon = g.s.rides.values().find(|r| r.kind == RideKind::Cannon).unwrap();
-    assert_eq!((&cannon.more, cannon.hold[POWDER].map(|s| s.count)), (&settings, Some(48)));
+    assert_eq!((&cannon.more, cannon.hold[POWDER].map(|s| s.count)), (&settings, Some(46)));
+    assert!(cannon.locked && g.s.rides.values().filter(|r| r.locked).count() == 1);
     assert!(g.s.sim.beacons.contains(&at));
     until(&mut g, "a landing", 20 * 120, |g| bag(g).unwrap().2);
     let (b, at, _) = bag(&g).unwrap();
@@ -337,4 +372,14 @@ fn the_ground_under_a_beacon_stays_loaded_while_somebody_aims() {
         g.s.world.block(c - IVec3::Y).is_none()
     });
     assert_eq!(gone.count(), 0, "ticks without the ground");
+}
+
+#[test]
+fn a_cannon_set_in_coarse_notches_still_points_the_same_way() {
+    // West, 85 degrees up, as versions before the ninth saved it.
+    let mut m = More::Cannon(Aim { turn: 5400, tilt: 1700, power: 9 });
+    m.finer();
+    m.in_percent();
+    let More::Cannon(aim) = m else { panic!() };
+    assert_eq!((aim.turn_degrees(), aim.tilt_degrees(), aim.power), (270.0, 85.0, 100));
 }

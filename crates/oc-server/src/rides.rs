@@ -32,10 +32,10 @@ pub(crate) struct Ride {
     /// cannon or a skiff, and whether it's lit.
     pub fire: f64,
     pub lit: bool,
-    /// Ticks a cannon's fuse has left, and for how long each of its cranks
-    /// has been turned which way.
+    /// Ticks a cannon's fuse has left.
     pub fuse: u32,
-    pub cranks: [(i32, u32); 2],
+    /// Whether a cannon stays the way it's set.
+    pub locked: bool,
     /// How well the grid runs that it's wired to, and whether it draws from
     /// that.
     pub wired: Option<f64>,
@@ -76,7 +76,7 @@ impl Ride {
             fire: 0.0,
             lit: false,
             fuse: 0,
-            cranks: [(0, 0); 2],
+            locked: false,
             wired: None,
             fills: false,
             draws: 0.0,
@@ -161,7 +161,7 @@ impl Ride {
                     RideKind::ElectricCannon => Load::Charge { has: self.fire as f32, level: self.wired.map(|l| l as f32) },
                     _ => Load::Powder(self.hold[POWDER].map_or(0, |s| s.count)),
                 };
-                RideReport::Cannon { aim: *aim, load, bag: self.hold[BAG].is_some() }
+                RideReport::Cannon { aim: *aim, load, bag: self.hold[BAG].is_some(), locked: self.locked }
             }
             (RideKind::Skiff, _) => {
                 RideReport::Skiff { has: self.fire as f32, draws: self.draws, down: self.body.on_ground, over: self.over, dock: self.dock(), level: self.wired.map(|l| l as f32) }
@@ -447,9 +447,9 @@ impl Server {
                 (Some(RideReport::Balloon { fuel: old, landed: was }), RideReport::Balloon { fuel, landed }) => {
                     was == landed && (old - fuel).abs() < 1.0 && (old == 0.0) == (fuel == 0.0)
                 }
-                (Some(RideReport::Cannon { aim: old, load: Load::Charge { has: had, level: at }, bag: was }), RideReport::Cannon { aim, load: Load::Charge { has, level }, bag }) => {
+                (Some(RideReport::Cannon { aim: old, load: Load::Charge { has: had, level: at }, bag: was, locked: held }), RideReport::Cannon { aim, load: Load::Charge { has, level }, bag, locked }) => {
                     let about = |a: f32, b: f32, by: f32| (a - b).abs() < by && (a == b || b < oc_core::cannon::holds());
-                    old == aim && was == bag && about(had, has, 2.0) && at.is_some() == level.is_some() && (at.unwrap_or(0.0) - level.unwrap_or(0.0)).abs() < 0.01
+                    old == aim && (was, held) == (bag, locked) && about(had, has, 2.0) && at.is_some() == level.is_some() && (at.unwrap_or(0.0) - level.unwrap_or(0.0)).abs() < 0.01
                 }
                 (Some(RideReport::Skiff { has: had, draws: drew, down: was, over: near, dock: from, level: at }), RideReport::Skiff { has, draws, down, over, dock, level }) => {
                     let full = has >= oc_core::skiff::holds();

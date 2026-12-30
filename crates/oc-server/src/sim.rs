@@ -30,7 +30,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 8;
+const SIM_VERSION: u8 = 11;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -117,11 +117,15 @@ struct Later {
     /// they made.
     power: SavedPower,
     /// Version 6: what else there is to know of each ride, in the same order,
-    /// and where beacons are. Version 7 has lifts among them.
+    /// and where beacons are. Version 7 has lifts among them, and from
+    /// version 9 cannons are set in finer notches, and from version 10 their
+    /// power is in percent.
     more: Vec<More>,
     beacons: Vec<IVec3>,
     /// Version 8: fuel in generators, and tools in chargers.
     holds: Vec<(IVec3, ItemStack)>,
+    /// Version 11: whether each ride is locked, in the same order.
+    locked: Vec<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,9 +166,16 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         more: next(&mut rest, version >= 6)?,
         beacons: next(&mut rest, version >= 6)?,
         holds: next(&mut rest, version >= 8)?,
+        locked: next(&mut rest, version >= 11)?,
     };
     if version < 8 {
         later.power.in_watts();
+    }
+    if version < 9 {
+        later.more.iter_mut().for_each(More::finer);
+    }
+    if version < 10 {
+        later.more.iter_mut().for_each(More::in_percent);
     }
     if !rest.is_empty() {
         bail!("there's more in it than there should be");
@@ -208,11 +219,14 @@ impl Server {
         for ((pos, chest, items), owner) in s.bags.into_iter().zip(owners) {
             self.add_bag(pos, items.into_iter().filter_map(|s| renamed(&map, s)).collect(), chest, owner);
         }
-        for (r, more) in later.rides.into_iter().zip(later.more.into_iter().chain(std::iter::repeat(More::Nothing))) {
+        let locked = later.locked.into_iter().chain(std::iter::repeat(false));
+        let more = later.more.into_iter().chain(std::iter::repeat(More::Nothing));
+        for ((r, more), locked) in later.rides.into_iter().zip(more).zip(locked) {
             let what = r.kind.clone();
-            let Some(ride) = Ride::load(SavedRide { hold: r.hold.into_iter().map(slot).collect(), ..r }, more) else {
+            let Some(mut ride) = Ride::load(SavedRide { hold: r.hold.into_iter().map(slot).collect(), ..r }, more) else {
                 bail!("this world has things this version of the game doesn't know ({what})");
             };
+            ride.locked = locked;
             self.add_ride(ride);
         }
         for a in s.animals {
@@ -245,6 +259,7 @@ impl Server {
             more: self.rides.values().map(|r| r.more.clone()).collect(),
             beacons: sim.beacons.iter().copied().collect(),
             holds: sim.power.holds(),
+            locked: self.rides.values().map(|r| r.locked).collect(),
         };
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
         // A struct is its fields one after another, so this can be read back

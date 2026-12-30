@@ -129,6 +129,8 @@ fn a_thousand_blocks_take_34_seconds_with_everybody_aboard() {
     stand(&mut g, 0, id, 0.6, 0.9);
     stand(&mut g, 1, id, -1.3, -0.2);
     let cow = g.s.add_animal(Animal::Cow, top + DVec3::new(-0.5, FLOOR, -1.0), false);
+    // It might walk off before they leave.
+    g.s.animals.get_mut(&cow).unwrap().stay(100);
     g.s.drop_block_item((top + DVec3::new(0.0, 0.3, -0.6)).floor().as_ivec3(), ItemStack::new(item("egg"), 3));
     g.s.add_bag(top + DVec3::new(1.0, 1.0, -1.0), vec![ItemStack::new(item("dirt"), 1)], false, None);
     let mut cargo = Ride::new(RideKind::Bag, top + DVec3::new(-0.9, FLOOR, 1.0), 0.0);

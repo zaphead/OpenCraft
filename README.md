@@ -68,7 +68,7 @@ Useful flags (`--help` for all):
 | G | field guide; over an item, its page |
 | Q | drop one of the held item (Ctrl+Q: the whole stack) |
 | In a balloon | Space lights the fire and puts it out, sneak sinks faster, WASD nudges it along, E opens its cargo, R gets out |
-| At a cannon | A/D turn it, W/S tilt it, 1–9 or the wheel set the charge, Space fires it and stops it again, E loads it, R gets out |
+| At a cannon | the mouse aims it, the wheel sets its power by the percent (spin it to go faster), 1–9 set 10 to 90% and 0 sets 100%, WASD moves the ring a block at a time (hold to go faster), hold right click to zoom in, hold sneak to look round without turning it, M zooms the map, L locks it so that nothing moves it, Space fires it and stops it again, E loads it, R gets out |
 | On a lift | use the platform to send it off, sneak and use it for its cargo; on the way Space goes up, sneak goes down, E opens its cargo, R gets off |
 | On a skiff | WASD flies it, Space goes up, sneak goes down and lands, R gets off |
 | 1–9, wheel | hotbar (wheel sets speed in spectator) |
@@ -107,8 +107,8 @@ amberwood|mesa|frostpeaks|toadstool|crystal|cloud>` for the nearest of a kind,
 world,
 `weather <clear|rain|storm>` and
 `summon <cow|sheep|pig|chicken|fox|goat|snail|balloon|cannon|
-electric_cannon|hover_skiff>`. At a cannon, `aim <turn> <tilt> <charge>` sets it, in
-degrees and a charge of 1 to 9.
+electric_cannon|hover_skiff>`. At a cannon, `aim <turn> <tilt> <power>` sets it, in
+degrees and percent.
 
 The grammar is one tree in `oc-protocol/src/commands.rs`: the server parses
 it and the client completes from it. A new command is one `CommandDef` in
@@ -286,19 +286,26 @@ What is in the game today:
   to take it apart. Leave the game in mid-air and it waits there with you.
 - **The cannon** (steel and hardwood) is the quick way home. It fires you, or a
   cargo bag (cloth and rope) with a chest's worth in it, on powder made from
-  sulfur and coal. Three cranks set its turn, tilt and powder. The sight draws
-  the whole way of the shot through whatever is in between, red where it hits
-  rock, with a ring where it ends and a map of the land there. The same
-  settings always end in the same ring. A bag opens its own parachute near the
-  ground, where only the wind can shift it, and you have to open yours.
+  sulfur and coal. It points where you look, and its power goes from 0 to
+  100%, a piece of powder for every ten. The sight draws the whole way of the
+  shot through whatever is in between, with a ring where it ends and a map of
+  the land there. Red means it hits an island from below or on its side. The same settings always end in the same ring. A bag
+  opens its own parachute near the ground, where only the wind can shift it, and
+  you have to open yours, on the way up or down. Lock it with L and it stays set just so, for everybody,
+  until it's unlocked. It still fires.
 - **The electric cannon** (a cannon, copper, wire and a battery) needs no
   powder and no fuse, and fires in bad air too. Run a wire up to its foot and
-  it fills itself at 500 W. It holds 200 Wh, one shot at the highest charge or
-  a few at lower ones, and fills in 20 seconds if the grid can keep up, or 50
+  it fills itself at 500 W. It holds 200 Wh, one shot at full power or
+  a few at less, and fills in 20 seconds if the grid can keep up, or 50
   on one small battery.
 - **Beacons** (copper, glass and sulfur) show in every cannon's sight, with the
   ground 32 blocks around them just as it is: trees, houses and all. The rest
-  of the map is rough.
+  of the map is worked out from the world's seed. Look near a beacon and the
+  cannon snaps to it, with the least power that gets there, as long as nothing
+  is in the way. Brackets around it show that there's a clear shot. Pull the
+  mouse away, use WASD or change the power to aim by hand again. Beacons within
+  100 blocks of the cannon are left out, so one for the way back can stand
+  beside it.
 - **The lift** is the way to stay. A winch (steel, copper, hardwood,
   floatstone and a generator) holds up a platform on cable (iron and resin,
   16 blocks to a piece, up to 80 pieces). Use the platform on the winch, then

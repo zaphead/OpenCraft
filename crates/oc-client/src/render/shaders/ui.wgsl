@@ -1,12 +1,14 @@
 @group(1) @binding(0) var font_tex: texture_2d<f32>;
 @group(1) @binding(1) var ui_sampler: sampler;
 @group(1) @binding(2) var block_tex: texture_2d_array<f32>;
+@group(1) @binding(3) var chart_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // 0: solid colour, 1: font glyph, 2+: block texture layer (mode - 2)
+    // 0: solid colour, 1: font glyph, 2+: block texture layer (mode - 2),
+    // and the highest there is: a cannon's map
     @location(3) mode: u32,
 };
 
@@ -29,8 +31,30 @@ fn vs_main(v: VsIn) -> VsOut {
     return out;
 }
 
+// The map glides by less than a pixel at a time: crisp cells, with soft edges
+// as wide as a pixel.
+fn chart(uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(chart_tex));
+    let at = uv * size - 0.5;
+    let base = floor(at);
+    let wide = clamp(pixel * size, vec2<f32>(0.001), vec2<f32>(1.0));
+    let t = clamp((at - base - 0.5) / wide + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    let last = vec2<i32>(size) - 1;
+    let p = vec2<i32>(base);
+    let a = textureLoad(chart_tex, clamp(p, vec2<i32>(0), last), 0);
+    let b = textureLoad(chart_tex, clamp(p + vec2<i32>(1, 0), vec2<i32>(0), last), 0);
+    let c = textureLoad(chart_tex, clamp(p + vec2<i32>(0, 1), vec2<i32>(0), last), 0);
+    let d = textureLoad(chart_tex, clamp(p + vec2<i32>(1, 1), vec2<i32>(0), last), 0);
+    let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    return select(vec4<f32>(0.0), mix(mix(a, b, t.x), mix(c, d, t.x), t.y), inside);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let pixel = fwidth(in.uv);
+    if in.mode == 0xffffffffu {
+        return chart(in.uv, pixel);
+    }
     if in.mode == 0u {
         return in.color;
     }

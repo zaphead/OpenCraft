@@ -1,4 +1,4 @@
-//! The cannon at work: cranking it round, lighting it, flying what it fires
+//! The cannon at work: turning it, lighting it, flying what it fires
 //! and setting that down, and beacons, which show those who aim one what the
 //! ground is like.
 //!
@@ -7,7 +7,7 @@
 
 use glam::{DVec3, IVec3};
 use oc_core::blocks::{AIR, BEACON};
-use oc_core::cannon::{Aim, BAG, CARGO, FLOOR, LAST, OPENS, POWDER, Path, STEPS, as_a_fall, cranks, holds, takes_charge};
+use oc_core::cannon::{Aim, BAG, CARGO, FLOOR, LAST, NOTCHES, OPENS, POWDER, Path, STEPS, as_a_fall, holds, takes_charge, takes_powder};
 use oc_core::coords::{CHUNK_MASK, column_index};
 use oc_core::physics::{Aabb, any_solid, buttons};
 use oc_core::place::foul_air;
@@ -28,6 +28,9 @@ use crate::{Server, TICK_RATE};
 const FUSE: u32 = TICK_RATE;
 /// Nothing may stand this close to the end of the barrel.
 const MUZZLE: f64 = 2.5;
+/// Steps before a parachute opens. The key that lights the fuse opens it too,
+/// and tapping that twice would waste the shot.
+const SOONEST: u32 = STEPS / 2;
 /// Steps of a path to a tick.
 const STRIDE: u32 = STEPS / TICK_RATE;
 /// From how far off a cannon knows of beacons, and of how many.
@@ -43,6 +46,22 @@ pub(crate) enum More {
     Lift(Lift),
     /// A skiff that has been on a dock, and which that was.
     Skiff { dock: IVec3 },
+}
+
+impl More {
+    /// Cannons once had 20 notches to a degree.
+    pub(crate) fn finer(&mut self) {
+        if let More::Cannon(a) = self {
+            (a.turn, a.tilt) = (a.turn * (NOTCHES / 20), a.tilt * (NOTCHES / 20));
+        }
+    }
+
+    /// And nine charges, not percent.
+    pub(crate) fn in_percent(&mut self) {
+        if let More::Cannon(a) = self {
+            a.power = (a.power as f32 * 100.0 / 9.0).round() as u8;
+        }
+    }
 }
 
 /// Something on its way out of a cannon.
@@ -120,22 +139,28 @@ impl Server {
         }
     }
 
-    pub(crate) fn set_charge(&mut self, ci: usize, charge: u8) {
-        self.set_aim(ci, |aim| Aim { charge, ..aim });
-    }
-
     /// Changes how the cannon somebody is at is set. False if there's none,
-    /// or it's too late.
-    pub(crate) fn set_aim(&mut self, ci: usize, change: impl Fn(Aim) -> Aim) -> bool {
+    /// it's locked, or it's too late.
+    pub(crate) fn set_aim(&mut self, ci: usize, to: Aim) -> bool {
         if let Some(Seat { ride, .. }) = self.clients[ci].state.ride
             && let Some(r) = self.rides.get_mut(&ride)
-            && !r.lit
+            && !(r.lit || r.locked)
             && let More::Cannon(aim) = &mut r.more
         {
-            *aim = change(*aim).sound();
+            *aim = to.sound();
             return true;
         }
         false
+    }
+
+    /// Locks the cannon somebody is at the way it's set, or unlocks it.
+    pub(crate) fn lock_aim(&mut self, ci: usize, locked: bool) {
+        if let Some(Seat { ride, .. }) = self.clients[ci].state.ride
+            && let Some(r) = self.rides.get_mut(&ride)
+            && r.kind.is_cannon()
+        {
+            r.locked = locked;
+        }
     }
 
     /// Fills an electric cannon from whatever wire runs up to it.
@@ -155,8 +180,8 @@ impl Server {
         power.plugs.push((p, watts));
     }
 
-    /// A tick at a cannon: whoever sits there turns its cranks and lights
-    /// it, and when the fuse has burnt down it fires.
+    /// A tick at a cannon: it turns the way it's set, whoever sits there
+    /// lights it, and when the fuse has burnt down it fires.
     pub(crate) fn work_cannon(&mut self, id: EntityId, r: &mut Ride, dt: f64) {
         self.drop_ride(r, dt);
         if r.kind == RideKind::ElectricCannon {
@@ -173,16 +198,8 @@ impl Server {
             r.changed |= std::mem::take(&mut r.lit);
             return;
         };
-        let cmd = self.clients[ci].last_cmd;
         let struck = std::mem::take(&mut self.clients[ci].taps) & buttons::JUMP != 0;
         if !r.lit {
-            let [right, up] = [cmd.strafe, cmd.forward].map(|d| d.signum() as i32);
-            for (crank, way) in r.cranks.iter_mut().zip([right, up]) {
-                *crank = if way == 0 || crank.0 != way { (way, way.unsigned_abs()) } else { (way, crank.1.saturating_add(1)) };
-            }
-            let turned = r.cranks.map(|(way, held)| way * cranks(held));
-            let aim = aim.cranked(turned[0], turned[1]);
-            r.more = More::Cannon(aim);
             r.body.yaw = aim.yaw() as f32;
             if struck && self.can_fire(ci, r, aim) {
                 (r.lit, r.changed, r.fuse) = (true, true, FUSE);
@@ -212,10 +229,11 @@ impl Server {
         let free = self.clients[ci].state.mode == GameMode::Creative;
         let blocked = path.follow(0, STEPS, |c| self.world.block(c).is_some_and(stops).then_some(())).is_some_and(|(s, _)| path.at(s).distance(path.from) < MUZZLE);
         let electric = r.kind == RideKind::ElectricCannon;
-        let why = if !free && electric && r.fire < takes_charge(aim.charge) as f64 {
-            format!("That takes {:.0} Wh, and there's {:.0} in it", takes_charge(aim.charge), r.fire.floor())
-        } else if !free && !electric && powder < aim.charge {
-            format!("That takes {} powder, and there's {powder} in it", aim.charge)
+        let pieces = takes_powder(aim.power);
+        let why = if !free && electric && r.fire < takes_charge(aim.power) as f64 {
+            format!("That takes {:.0} Wh, and there's {:.0} in it", takes_charge(aim.power), r.fire.floor())
+        } else if !free && !electric && powder < pieces {
+            format!("That takes {pieces} powder, and there's {powder} in it")
         } else if blocked {
             "Something's right in front of the barrel".into()
         } else if !electric && foul_air(&self.world, (r.body.pos + DVec3::Y).floor().as_ivec3()) {
@@ -230,15 +248,16 @@ impl Server {
     fn fire(&mut self, ci: usize, id: EntityId, r: &mut Ride, aim: Aim, flight: Flight) {
         let electric = r.kind == RideKind::ElectricCannon;
         if self.clients[ci].state.mode != GameMode::Creative && electric {
-            r.fire = (r.fire - takes_charge(aim.charge) as f64).max(0.0);
+            r.fire = (r.fire - takes_charge(aim.power) as f64).max(0.0);
         } else if self.clients[ci].state.mode != GameMode::Creative {
-            let left = r.hold[POWDER].filter(|s| s.count >= aim.charge);
+            let pieces = takes_powder(aim.power);
+            let left = r.hold[POWDER].filter(|s| s.count >= pieces);
             // Somebody took it out while the fuse burned.
             let Some(s) = left else {
                 self.tell(ci, "It fizzles: there isn't enough powder left");
                 return;
             };
-            r.hold[POWDER] = Some(oc_core::ItemStack { count: s.count - aim.charge, ..s }).filter(|s| s.count > 0);
+            r.hold[POWDER] = Some(oc_core::ItemStack { count: s.count - pieces, ..s }).filter(|s| s.count > 0);
         }
         let from = ChunkPos::from_block(flight.path.from.floor().as_ivec3());
         let along = aim.along();
@@ -305,7 +324,7 @@ impl Server {
         let vel = f.path.vel_at(f.step);
         let c = &mut self.clients[ci];
         let struck = std::mem::take(&mut c.taps) & buttons::JUMP != 0;
-        let opened = met.is_none() && struck && f.over() && c.state.has_parachute;
+        let opened = met.is_none() && struck && f.step >= SOONEST && c.state.has_parachute;
         (r.body.pos, r.body.vel) = (f.path.at(f.step) - middle(r.kind), vel);
         if met.is_none() && !opened {
             return true;

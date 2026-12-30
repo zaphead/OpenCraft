@@ -41,6 +41,7 @@ use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::chart::{self, Picture};
 use crate::far::{self, FarChunk, FarLand};
 use crate::waters::Waters;
 use crate::mesher::{GROUP_COUNT, GROUP_CUTOUT, GROUP_PLANTS, MeshData};
@@ -265,6 +266,9 @@ pub struct SkyParams {
     pub horizon: Vec3,
     pub fog_start: f32,
     pub fog_end: f32,
+    /// How much of the haze is only low down, so that you see out of it
+    /// looking up, 0..1.
+    pub fog_low: f32,
     pub time: f32,
     pub underwater: bool,
     /// Player brightness setting, 0 (moody) to 1 (bright).
@@ -295,6 +299,8 @@ pub struct FrameInput<'a> {
     pub selection: Option<Selection>,
     pub models: &'a ModelBatch,
     pub ui: &'a UiBatch,
+    /// The map in a cannon's sight.
+    pub chart: Option<&'a Picture>,
     /// The world, for the voxel copy used by ray-traced lighting.
     pub world: Option<&'a VoxelWorld>,
     pub water: Option<&'a Waters>,
@@ -531,6 +537,9 @@ pub struct Renderer {
     block_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     ui_bg: wgpu::BindGroup,
+    /// A cannon's map, and which one that is.
+    chart_tex: wgpu::Texture,
+    chart_version: u64,
     quad_indices: wgpu::Buffer,
     offsets: GrowBuffer,
     indirect: GrowBuffer,
@@ -723,6 +732,18 @@ impl Renderer {
         let indirect = GrowBuffer::new(&device, "indirect draws", wgpu::BufferUsages::INDIRECT, 256 * 1024);
         let point_buf = GrowBuffer::new(&device, "point lights", wgpu::BufferUsages::STORAGE, 64 * std::mem::size_of::<PointLight>() as u64);
         let voxels = VoxelGrid::new(&device);
+        let chart_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("a cannon's map"),
+            size: wgpu::Extent3d { width: chart::SIDE as u32, height: chart::SIDE as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let chart_view = chart_tex.create_view(&Default::default());
         let ui_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui"),
             layout: &layouts.ui,
@@ -730,6 +751,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&font_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&ui_sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&block_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&chart_view) },
             ],
         });
 
@@ -772,6 +794,8 @@ impl Renderer {
             block_sampler,
             linear_sampler,
             ui_bg,
+            chart_tex,
+            chart_version: 0,
             quad_indices,
             offsets,
             indirect,
@@ -1076,7 +1100,7 @@ impl Renderer {
                 1.0 / self.config.width as f32,
                 1.0 / self.config.height as f32,
             ],
-            params: [brightness, point_reach, 0.0, 0.0],
+            params: [brightness, point_reach, sky.fog_low, 0.0],
             cam_right: right.extend(0.0).to_array(),
             cam_up: up.extend(0.0).to_array(),
             light_dir: env.dir.extend(0.0).to_array(),
@@ -1133,7 +1157,7 @@ impl Renderer {
             let (nearest, furthest) = far::distances(lo, hi);
             let (from, to) = far::shown_between(chunk.cell);
             // Nothing is left of it in the haze.
-            let to = if sky.underwater { to } else { to.min(sky.fog_end) };
+            let to = if sky.underwater || sky.fog_low > 0.0 { to } else { to.min(sky.fog_end) };
             let beyond = loaded_share(lo, hi, frame.loaded);
             if nearest > to || furthest < from || beyond == Share::All || !aabb_visible(&planes, lo, hi) {
                 continue;
@@ -1217,6 +1241,17 @@ impl Renderer {
         if ui_count > 0 {
             self.ui_vertices.write(&self.device, &self.queue, bytemuck::cast_slice::<UiVertex, u8>(&frame.ui.verts));
             self.ui_indices.write(&self.device, &self.queue, bytemuck::cast_slice(&frame.ui.indices));
+        }
+
+        if let Some(chart) = frame.chart.filter(|c| c.version != self.chart_version && !c.rgba.is_empty()) {
+            self.chart_version = chart.version;
+            let side = chart::SIDE as u32;
+            self.queue.write_texture(
+                self.chart_tex.as_image_copy(),
+                &chart.rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
         }
 
         // --- encode --------------------------------------------------------------

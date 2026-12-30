@@ -238,6 +238,13 @@ impl Rides {
         matches!(self.report, Some(RideReport::Balloon { fuel, .. }) if fuel <= 0.0)
     }
 
+    /// Points a cannon some way before the server says so.
+    pub fn point(&mut self, id: EntityId, (yaw, pitch): (f32, f32)) {
+        if let Some(r) = self.all.get_mut(&id) {
+            (r.now.yaw, r.now.pitch) = (yaw, pitch);
+        }
+    }
+
     /// Where the feet of whoever sits there are, as shown.
     pub fn seat(&self, s: Seat) -> Option<DVec3> {
         self.all.get(&s.ride).map(|r| r.kind.seat(r.now.pos, r.now.yaw, s.place))
@@ -265,6 +272,11 @@ impl Rides {
             .filter_map(|(id, r)| Some((*id, r.kind.target(r.now.pos).filter_map(|b| enters(from, dir, b.min, b.max)).min_by(f64::total_cmp)?)))
             .filter(|(_, d)| *d <= reach)
             .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Whether its fire or fuse is lit, or its coils are.
+    pub fn lit(&self, id: EntityId) -> bool {
+        self.all.get(&id).is_some_and(|r| r.lit)
     }
 
     /// Where the fire of a ride burns, if it does.

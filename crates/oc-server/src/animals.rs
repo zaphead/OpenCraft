@@ -53,6 +53,12 @@ pub(crate) struct Beast {
 }
 
 impl Beast {
+    /// Has it stand where it is for some ticks.
+    #[cfg(test)]
+    pub(crate) fn stay(&mut self, ticks: u32) {
+        (self.wish, self.keep) = (DVec3::ZERO, ticks);
+    }
+
     pub fn new(kind: Animal, pos: DVec3, young: bool) -> Self {
         Self {
             kind,

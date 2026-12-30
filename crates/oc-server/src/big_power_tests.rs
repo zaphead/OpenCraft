@@ -264,7 +264,7 @@ fn an_electric_cannon_fills_up_by_wire_and_needs_no_air() {
     let told = |m: &ServerMsg| matches!(m, ServerMsg::Riding(RideReport::Cannon { load: Load::Charge { has, level: Some(l) }, .. }) if *has > 15.0 && (l - 0.4).abs() < 0.01);
     assert!(news.iter().any(told), "{news:?}");
     // It can't be fired on more than there's in it.
-    aim(&mut g, id, 0, 75, 9);
+    aim(&mut g, id, 0, 75, 100);
     g.press(1, 0, 0.0, buttons::JUMP);
     assert!(!g.s.rides[&id].lit);
     g.press(1100, 0, 0.0, 0);
@@ -274,13 +274,13 @@ fn an_electric_cannon_fills_up_by_wire_and_needs_no_air() {
     let at_ = g.s.rides[&id].body.pos.floor().as_ivec3();
     g.s.set_blocks(&[(at_ + IVec3::Y * 2, BAD_AIR)]);
     load(&mut g, id, BAG, "cargo_bag", 1);
-    aim(&mut g, id, 0, 75, 5);
+    aim(&mut g, id, 0, 75, 55);
     let f = friend(&mut g, "f");
     heard(&f);
     g.press(1, 0, 0.0, buttons::JUMP);
     assert!(g.s.rides[&id].lit);
     let (_, news) = until(&mut g, "a shot", 200, |g| g.s.rides.values().any(|r| r.kind == RideKind::Bag));
-    assert!((g.s.rides[&id].fire - (holds() - takes_charge(5)) as f64).abs() < 3.0, "{}", g.s.rides[&id].fire);
+    assert!((g.s.rides[&id].fire - (holds() - takes_charge(55)) as f64).abs() < 3.0, "{}", g.s.rides[&id].fire);
     assert!(news.iter().chain(&heard(&f)).any(|m| matches!(m, ServerMsg::Bang { electric: true, .. })));
 }
 

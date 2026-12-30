@@ -78,10 +78,12 @@ pub enum Action {
     CycleCamera,
     SwapShoulder,
     Guide,
+    ZoomMap,
+    LockCannon,
 }
 
 impl Action {
-    pub const ALL: [Action; 25] = [
+    pub const ALL: [Action; 27] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -107,6 +109,8 @@ impl Action {
         Action::Fullscreen,
         Action::CycleCamera,
         Action::SwapShoulder,
+        Action::ZoomMap,
+        Action::LockCannon,
     ];
 
     pub fn label(self) -> &'static str {
@@ -136,6 +140,8 @@ impl Action {
             Action::Fullscreen => "Fullscreen",
             Action::CycleCamera => "Change camera",
             Action::SwapShoulder => "Swap shoulder",
+            Action::ZoomMap => "Zoom a cannon's map",
+            Action::LockCannon => "Lock a cannon",
         }
     }
 
@@ -167,6 +173,8 @@ impl Action {
             Action::Fullscreen => F11,
             Action::CycleCamera => F5,
             Action::SwapShoulder => KeyX,
+            Action::ZoomMap => KeyM,
+            Action::LockCannon => KeyL,
         })
     }
 }

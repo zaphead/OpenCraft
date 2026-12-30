@@ -110,7 +110,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("tool_charger", "", "Use a drill or a saw on it to put it in, and use it again to take it out."),
     ("lift_winch", "", "Hang a platform under it and put cable in. Needs a clear shaft 3 by 3, and up to 1 kW."),
     ("lift_landing", "", "Set it in the ground right below the winch. The lift stops on it, and comes when it's used."),
-    ("beacon", "", "Set one where you mean to land. A cannon's sight shows the ground around it clearly."),
+    ("beacon", "", "Set one where you mean to land. Look its way from a cannon, and the cannon aims at it by itself."),
     ("tilled_soil", "Use a hoe on dirt or grass.", "Seeds go in it. Near water it stays damp, and things grow faster."),
     // Materials.
     ("stick", "Often falls from trees with the leaves.", "Handles, ladders and torches."),
@@ -123,7 +123,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("raw_copper", "From copper ore, dug with a stone pickaxe or better.", "Smelt it into copper."),
     ("copper", "", "Soft and red. Wire, and everything electric."),
     ("sulfur", "Dig the yellow crust round steam vents.", "Burns fiercely. Half of what goes into powder."),
-    ("powder", "", "Each piece in a cannon's charge makes the shot go faster."),
+    ("powder", "", "A cannon takes a piece for every ten percent of its power."),
     ("resin", "Use the oozing trunks of the Amberwood's broad trees. It gathers again in time.", "Sticky, and it keeps the wet out. Cable for a lift, and big batteries."),
     ("cable", "", "Use it on a lift's winch. Each piece lets the platform 16 blocks further down."),
     ("leather", "Cows, goats and foxes.", "Bellows."),

@@ -726,6 +726,7 @@ impl App {
                     selection: None,
                     models: &ModelBatch::default(),
                     ui: &self.ui,
+                    chart: None,
                     world: None,
                     water: None,
                     held_light: None,
@@ -928,10 +929,17 @@ impl ApplicationHandler for App {
                 self.input.mouse(idx, state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                self.input.scroll += match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
-                };
+                match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        self.input.scroll += y;
+                        // One, however fast it's turned.
+                        self.input.clicks += if y == 0.0 { 0.0 } else { y.signum() };
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        self.input.scroll += (p.y / 40.0) as f32;
+                        self.input.swipe += p.y as f32;
+                    }
+                }
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.frame() {

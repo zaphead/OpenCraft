@@ -127,6 +127,7 @@ impl Layouts {
                     entry(0, fs, float_tex(true)),
                     entry(1, fs, sampler()),
                     entry(2, fs, tex(wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2Array)),
+                    entry(3, fs, float_tex(true)),
                 ],
             ),
             light_pass: layout(

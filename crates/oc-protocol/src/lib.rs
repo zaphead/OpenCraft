@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -83,8 +83,10 @@ pub enum ClientMsg {
     Tend { id: EntityId },
     /// Gets out of the ride you're in.
     GetOut,
-    /// Sets how much powder the cannon you're at uses.
-    Charge(u8),
+    /// Sets the cannon you're at.
+    Aim(Aim),
+    /// Lock it that way, or let it be aimed again.
+    LockAim(bool),
     SetViewDistance(ViewDistance),
     /// A chat line, broadcast to everyone.
     Chat(String),
@@ -244,6 +246,8 @@ pub enum RideReport {
         load: Load,
         /// It has a bag to fire, rather than you.
         bag: bool,
+        /// Nobody can aim it till it's unlocked.
+        locked: bool,
     },
     /// Flying through the air, and whether it's time for a parachute.
     Shot { over: bool },
@@ -601,7 +605,8 @@ mod tests {
             ClientMsg::Strike { id: 8 },
             ClientMsg::Tend { id: 9 },
             ClientMsg::GetOut,
-            ClientMsg::Charge(7),
+            ClientMsg::Aim(Aim { turn: 35999, tilt: 8412, power: 77 }),
+            ClientMsg::LockAim(true),
             ClientMsg::Hang { seq: 5, from: IVec3::ONE, to: IVec3::X * 9 },
             ClientMsg::Watch(Some(IVec3::NEG_ONE)),
             ClientMsg::AbortDig,
@@ -650,8 +655,8 @@ mod tests {
             ServerMsg::EntitySpawn { id: 5, kind: EntityKind::Ride { kind: RideKind::Balloon, yaw: 0.5, pitch: 0.1, lit: true, winch: Some(-7) }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25, pitch: 1.0 })] },
             ServerMsg::Riding(RideReport::Balloon { fuel: 40.0, landed: true }),
-            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Powder(9), bag: true }),
-            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Charge { has: 90.5, level: Some(0.4) }, bag: false }),
+            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Powder(9), bag: true, locked: true }),
+            ServerMsg::Riding(RideReport::Cannon { aim: Aim::default(), load: Load::Charge { has: 90.5, level: Some(0.4) }, bag: false, locked: false }),
             ServerMsg::Riding(RideReport::Shot { over: true }),
             ServerMsg::Riding(RideReport::Skiff { has: 640.5, draws: 400.0, down: false, over: true, dock: Some(IVec3::new(4, 1001, -9)), level: None }),
             ServerMsg::Riding(RideReport::Lift { to: -40, level: 0.5, held: Some(LiftHeld::NoPower) }),

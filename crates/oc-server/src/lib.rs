@@ -733,7 +733,8 @@ impl Server {
             ClientMsg::Tend { id } if self.rides.contains_key(&id) => self.board(ci, id),
             ClientMsg::Tend { id } => self.tend_animal(ci, id),
             ClientMsg::GetOut => self.get_out(ci),
-            ClientMsg::Charge(n) => self.set_charge(ci, n),
+            ClientMsg::Aim(aim) => drop(self.set_aim(ci, aim)),
+            ClientMsg::LockAim(locked) => self.lock_aim(ci, locked),
             ClientMsg::SetViewDistance(v) => {
                 let v = self.view_for(self.clients[ci].flow.is_some(), v);
                 let c = &mut self.clients[ci];

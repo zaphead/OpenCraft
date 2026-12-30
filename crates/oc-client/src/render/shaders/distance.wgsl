@@ -128,7 +128,7 @@ fn fs_draft(in: DraftOut) -> @location(0) vec4<f32> {
     if g.fog.w > 0.5 {
         discard;
     }
-    let far = 1.0 - smoothstep(g.fog.x, g.fog.y, length(in.rel)) * 0.85;
+    let far = 1.0 - haze_share(in.rel) * 0.85;
     if in.steam > 0.5 {
         let round = max(1.0 - dot(in.st, in.st), 0.0);
         let white = g.ambient.rgb * 1.7 + g.light_color.rgb * 0.45;

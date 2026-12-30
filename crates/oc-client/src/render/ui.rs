@@ -20,6 +20,7 @@ pub struct UiVertex {
 pub const MODE_SOLID: u32 = 0;
 pub const MODE_FONT: u32 = 1;
 pub const MODE_BLOCK: u32 = 2;
+pub const MODE_CHART: u32 = u32::MAX;
 
 #[derive(Default)]
 pub struct UiBatch {
@@ -81,6 +82,11 @@ impl UiBatch {
 
     pub fn icon(&mut self, x: f32, y: f32, size: f32, layer: u16, tint: [u8; 4]) {
         self.quad(x, y, size, size, [0.0, 0.0], [1.0, 1.0], tint, MODE_BLOCK + layer as u32);
+    }
+
+    /// The part of a cannon's map from `uv0` to `uv1`.
+    pub fn chart(&mut self, x: f32, y: f32, w: f32, h: f32, uv0: [f32; 2], uv1: [f32; 2]) {
+        self.quad(x, y, w, h, uv0, uv1, [255; 4], MODE_CHART);
     }
 
     pub fn text_width(s: &str, scale: f32) -> f32 {

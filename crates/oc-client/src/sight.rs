@@ -5,52 +5,61 @@
 //! seed, on a thread of its own. That knows no trees one by one, nor what
 //! anybody has built, except around beacons: the server sends what those see.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::{DVec2, DVec3, IVec2, IVec3, Vec3};
-use oc_core::cannon::{Aim, FLOOR, Path, STEPS};
+use oc_core::cannon::{Aim, FLOOR, PIVOT, Path, STEPS, aims_at};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{BlockId, CHUNK_SIZE, UPPER_LAYER_Y, blocks, codec};
-use oc_protocol::{NOTHING, SURVEY, Survey};
-use oc_worldgen::islands::{ISLAND_Y, Islands};
+use oc_protocol::Survey;
+use oc_worldgen::islands::Islands;
 use oc_worldgen::islands::old::OldLook;
 use oc_worldgen::islands::sketch::Layer;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::chart::{BEACON, Chart, Picture, Square, Tops, top_of};
 use crate::fx::ItemArt;
 use crate::gui::{self, Color};
+use crate::gunner::{DRAWN, Lock};
 use crate::render::Camera;
 use crate::render::ui::UiBatch;
 
-/// The map: rough cells of this many blocks, so many of them across, and
-/// each drawn as so many dots a side.
-const CELL: i32 = 8;
-const ACROSS: i32 = 36;
-const DOTS: i32 = 3;
-const SIDE: i32 = ACROSS * DOTS;
 /// Above this there may be islands, and the map shows them.
 const AMONG_ISLANDS: f64 = 850.0;
-/// Sketches kept at hand.
-const SKETCHES: usize = 64;
-const VOID: Color = [16, 20, 30, 170];
+/// How far from a beacon's top a shot at it may end, and how many ways there
+/// are kept.
+const CLOSE: f64 = 2.5;
+/// Beacons nearer than this are for coming back to the cannon, not for
+/// shooting at.
+const OWN: f64 = 100.0;
+const WAYS: usize = 4;
 const TRAIL: Color = [240, 236, 222, 220];
-const BEACON: Color = [150, 215, 255, 255];
 
 struct Ask {
     path: Path,
+    /// The step to look from: before it, what's loaded has nothing in the way.
+    from: u32,
     surveys: Arc<Vec<Survey>>,
 }
 
 enum Word {
     Follow(Ask),
+    /// How to shoot at each beacon from here.
+    Reach(DVec3, Arc<Vec<Survey>>),
+    /// The squares a map is short of. It counts how often the land has been
+    /// learnt more of.
+    Squares(u32, Vec<Square>),
     /// A part of the land that the seed says nothing of.
     Old(IVec3, Arc<[u8]>),
 }
 
 enum News {
     Ends(Path, Far),
-    Map(Arc<Map>),
+    /// The clear ways from a cannon's foot to a beacon, the best first.
+    Ways(DVec3, IVec3, Vec<Aim>),
+    Square(u32, Square, Tops),
 }
 
 /// Where a shot ends, as far as the world's seed can tell.
@@ -59,36 +68,63 @@ struct Far {
     step: u32,
     /// The kind of island there, if any.
     isle: Option<&'static str>,
-}
-
-/// The land from above.
-struct Map {
-    /// The north-western corner.
-    corner: IVec2,
-    /// Runs of dots of one colour: where each starts, and how long it is.
-    runs: Vec<(u8, u8, u8, Color)>,
-    /// Points along the edges of its islands.
-    shores: Vec<DVec3>,
-    beacons: Vec<IVec3>,
+    /// Whether that's its side, with nothing under it to land on.
+    side: bool,
 }
 
 pub struct Sight {
     tell: Sender<Word>,
     news: Receiver<News>,
-    asked: Option<Path>,
+    asked: Option<(Path, u32)>,
     surveys: Arc<Vec<Survey>>,
+    learnt: u32,
+    /// Where the cannon stands that the ways are for, and since when they
+    /// haven't been held against what's loaded.
+    foot: Option<DVec3>,
+    ways: FxHashMap<IVec3, Vec<Aim>>,
+    unsure: f32,
+    locks: Vec<Lock>,
     far: Option<(Path, Far)>,
-    map: Option<Arc<Map>>,
-    /// Where it ends, all told, and what for.
-    ends: Option<(u32, Ends)>,
+    chart: Chart,
+    /// Where it ends, all told, how high up, and what for.
+    ends: Option<(u32, f64, Ends)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ends {
     /// Going up, against rock.
     Rock,
+    /// Coming down, against the side of an island, and off it again.
+    Side(&'static str),
     Isle(&'static str),
     Stony,
+}
+
+/// Where a shot at a beacon is to end.
+fn top_center(beacon: IVec3) -> DVec3 {
+    beacon.as_dvec3() + DVec3::new(0.5, 1.0, 0.5)
+}
+
+/// Whether a beacon is far enough from a cannon to be shot at.
+fn away(foot: DVec3, beacon: IVec3) -> bool {
+    top_center(beacon).distance(foot) >= OWN
+}
+
+/// If what's loaded has nothing where the seed ends a shot: the step at which
+/// it next gets to where nothing is loaded.
+fn goes_on(path: Path, far: Far, world: &VoxelWorld) -> Option<u32> {
+    let next = far.step + 1;
+    if world.block(path.at(next).floor().as_ivec3()).is_none_or(stops) {
+        return None;
+    }
+    path.follow(next, path.down_to(FLOOR), |c| world.block(c).is_none().then_some(())).map(|(s, _)| s + 1)
+}
+
+/// The land a shot ends on, and where: that's what the map is to show,
+/// whatever the shot flies past on its way.
+fn shows(path: Path, step: u32) -> (Layer, DVec2) {
+    let end = path.at(step);
+    (if end.y > UPPER_LAYER_Y as f64 { Layer::Islands } else { Layer::Stony }, DVec2::new(end.x, end.z))
 }
 
 /// What stops a shot.
@@ -101,73 +137,175 @@ impl Sight {
     pub fn new(seed: u64, taken: Vec<IVec2>, art: &ItemArt) -> Self {
         let (tell, words) = unbounded::<Word>();
         let (say, news) = unbounded();
-        let colours = art.colours.clone();
         std::thread::Builder::new()
             .name("sight".into())
             .spawn(move || {
-                let mut surveyor = Surveyor::new(seed, taken, colours);
-                while let Ok(first) = words.recv() {
-                    // Only the latest shot matters.
-                    let mut latest = None;
-                    for word in std::iter::once(first).chain(words.try_iter()) {
+                let mut surveyor = Surveyor::new(seed, taken);
+                let (mut follow, mut squares) = (None, (0, VecDeque::new()));
+                let mut reach: Option<(DVec3, Arc<Vec<Survey>>, usize)> = None;
+                loop {
+                    let idle = follow.is_none() && squares.1.is_empty() && reach.is_none();
+                    let first = if idle { words.recv().ok() } else { None };
+                    if idle && first.is_none() {
+                        break;
+                    }
+                    // Only the latest of each matters.
+                    for word in first.into_iter().chain(words.try_iter()) {
                         match word {
-                            Word::Follow(ask) => latest = Some(ask),
+                            Word::Follow(ask) => follow = Some(ask),
+                            Word::Reach(foot, surveys) => reach = Some((foot, surveys, 0)),
+                            Word::Squares(learnt, list) => squares = (learnt, list.into()),
                             Word::Old(at, data) => surveyor.learn(at, &data),
                         }
                     }
-                    let Some(ask) = latest else { continue };
-                    let far = surveyor.follow(&ask);
-                    if say.send(News::Ends(ask.path, far)).is_err() {
+                    let news = if let Some(ask) = follow.take() {
+                        News::Ends(ask.path, surveyor.follow(&ask))
+                    } else if let Some(square) = squares.1.pop_front() {
+                        News::Square(squares.0, square, surveyor.tops(square))
+                    } else if let Some((foot, surveys, i)) = &mut reach {
+                        let Some(beacon) = surveys.get(*i).map(|s| s.beacon) else {
+                            reach = None;
+                            continue;
+                        };
+                        *i += 1;
+                        News::Ways(*foot, beacon, surveyor.ways(*foot, beacon, surveys))
+                    } else {
+                        continue;
+                    };
+                    if say.send(news).is_err() {
                         break;
-                    }
-                    if words.is_empty() {
-                        let _ = say.send(News::Map(surveyor.map(&ask, far)));
                     }
                 }
             })
             .expect("sight thread");
-        Self { tell, news, asked: None, surveys: Arc::default(), far: None, map: None, ends: None }
+        Self { tell, news, asked: None, surveys: Arc::default(), learnt: 0, foot: None, ways: FxHashMap::default(), unsure: 0.0, locks: Vec::new(), far: None, chart: Chart::new(art.colours.clone()), ends: None }
     }
 
     /// What the server tells of the land that the seed doesn't know.
     pub fn learn(&mut self, at: IVec3, data: Arc<[u8]>) {
         let _ = self.tell.send(Word::Old(at, data));
-        self.asked = None;
+        self.learnt += 1;
+        self.chart.forget();
+        (self.asked, self.foot) = (None, None);
     }
 
     pub fn told(&mut self, surveys: Vec<Survey>) {
+        self.ways.retain(|b, _| surveys.iter().any(|s| s.beacon == *b));
         self.surveys = Arc::new(surveys);
-        self.asked = None;
+        self.chart.again();
+        (self.asked, self.foot) = (None, None);
     }
 
-    /// Follows the shot this path is for.
-    pub fn update(&mut self, path: Path, world: &VoxelWorld) {
-        if self.asked != Some(path) {
-            self.asked = Some(path);
-            let _ = self.tell.send(Word::Follow(Ask { path, surveys: Arc::clone(&self.surveys) }));
+    /// Follows the shot this path is for, from a cannon at `foot`.
+    pub fn update(&mut self, dt: f32, foot: DVec3, path: Path, world: &VoxelWorld) {
+        if self.foot != Some(foot) {
+            self.foot = Some(foot);
+            let _ = self.tell.send(Word::Reach(foot, Arc::clone(&self.surveys)));
+        }
+        self.unsure += dt;
+        if self.asked.is_none_or(|(p, _)| p != path) {
+            self.ask(path, 0);
         }
         for n in self.news.try_iter() {
             match n {
                 News::Ends(p, far) => self.far = Some((p, far)),
-                News::Map(m) => self.map = Some(m),
+                News::Ways(from, beacon, ways) if from == foot && self.surveys.iter().any(|s| s.beacon == beacon) => {
+                    self.ways.insert(beacon, ways);
+                    self.unsure = 1.0;
+                }
+                News::Ways(..) => {}
+                News::Square(learnt, square, tops) if learnt == self.learnt => self.chart.got(square, tops),
+                News::Square(..) => {}
             }
         }
+        // Now and then, for somebody may have built something in the way.
+        if self.unsure > 0.5 {
+            self.unsure = 0.0;
+            let clear = |aim: &Aim, beacon: IVec3| {
+                let p = aim.path(foot);
+                let hit = p.follow(0, p.down_to(beacon.y as f64), |c| world.block(c).is_some_and(stops).then_some(()));
+                hit.is_none_or(|(step, _)| p.at(step).distance(top_center(beacon)) < CLOSE)
+            };
+            let lock = |s: &Survey| {
+                let aim = *self.ways.get(&s.beacon)?.iter().find(|a| clear(a, s.beacon))?;
+                Some(Lock { beacon: s.beacon, aim, dir: (top_center(s.beacon) - foot - DVec3::Y * PIVOT).normalize_or(DVec3::Y) })
+            };
+            self.locks = self.surveys.iter().filter(|s| away(foot, s.beacon)).filter_map(lock).collect();
+        }
         // What's loaded here counts for more than what the seed says.
+        if let Some((p, far)) = self.far
+            && p == path
+            && let Some(from) = goes_on(path, far, world)
+            && self.asked.is_some_and(|(_, f)| f < from)
+        {
+            self.ask(path, from);
+        }
         let near = path.follow(0, path.down_to(FLOOR), |c| world.block(c).is_some_and(stops).then_some(()));
         let far = self.far.filter(|(p, f)| *p == path && world.block(path.at(f.step + 1).floor().as_ivec3()).is_none()).map(|(_, f)| f);
         let isle = self.far.and_then(|(_, f)| f.isle);
-        let step = match (near.map(|(s, _)| s), far.map(|f| f.step)) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let side = far.is_some_and(|f| f.side);
+        let (step, side) = match (near.map(|(s, _)| s), far.map(|f| f.step)) {
+            (Some(a), b) if b.is_none_or(|b| a <= b) => {
+                // Whether there's something to stand on right under that.
+                let c = path.at(a).floor().as_ivec3();
+                let under = (UPPER_LAYER_Y..=c.y).rev().find_map(|y| world.block(c.with_y(y)).is_none_or(stops).then_some(()));
+                (Some(a), under.is_none())
+            }
+            (_, b) => (b, side),
         };
-        // Until it's worked out, what was there before will do.
-        let Some(step) = step else { return };
-        let what = match path.at(step).y {
-            _ if path.vel_at(step).y > 0.0 => Ends::Rock,
-            y if y < UPPER_LAYER_Y as f64 => Ends::Stony,
-            _ => Ends::Isle(isle.unwrap_or("islands")),
+        self.ends = match (step, self.ends) {
+            (Some(step), _) => {
+                let y = path.at(step).y;
+                let what = match y {
+                    _ if path.vel_at(step).y > 0.0 => Ends::Rock,
+                    y if y < UPPER_LAYER_Y as f64 => Ends::Stony,
+                    _ if side => Ends::Side(isle.unwrap_or("islands")),
+                    _ => Ends::Isle(isle.unwrap_or("islands")),
+                };
+                Some((step, y, what))
+            }
+            // Until it's worked out, it ends as high up as the last one did.
+            (None, Some((step, y, Ends::Rock))) => Some((step, y, Ends::Rock)),
+            (None, Some((_, y, what))) => Some((path.down_to(y), y, what)),
+            (None, None) => None,
         };
-        self.ends = Some((step, what));
+        let Some((step, ..)) = self.ends else { return };
+        let (land, to) = shows(path, step);
+        if let Some(list) = self.chart.update(dt, land, to, &self.surveys) {
+            let _ = self.tell.send(Word::Squares(self.learnt, list));
+        }
+    }
+
+    fn ask(&mut self, path: Path, from: u32) {
+        self.asked = Some((path, from));
+        let _ = self.tell.send(Word::Follow(Ask { path, from, surveys: Arc::clone(&self.surveys) }));
+    }
+
+    /// The beacons with a clear way there.
+    pub fn locks(&self) -> &[Lock] {
+        &self.locks
+    }
+
+    /// Whether there's a beacon that way, but no clear way there.
+    pub fn shut(&self, dir: Vec3) -> bool {
+        let Some(foot) = self.foot else { return false };
+        let near = |s: &&Survey| away(foot, s.beacon) && (top_center(s.beacon) - foot - DVec3::Y * PIVOT).angle_between(dir.as_dvec3()) < DRAWN;
+        let open = |s: &Survey| self.locks.iter().any(|l| l.beacon == s.beacon);
+        self.surveys.iter().filter(near).any(|s| self.ways.contains_key(&s.beacon) && !open(s))
+    }
+
+    /// Shows more of the land on the map, or less.
+    pub fn zoom(&mut self) {
+        self.chart.zoom();
+    }
+
+    pub fn picture(&self) -> &Picture {
+        self.chart.picture()
+    }
+
+    /// How high up the shot ends, as far as that's known.
+    pub fn ends_at(&self) -> Option<f64> {
+        self.ends.map(|e| e.1)
     }
 
     /// Where a shot ends, once that's worked out, and whether that's on
@@ -175,45 +313,63 @@ impl Sight {
     #[cfg(test)]
     pub fn settled(&self, path: Path) -> Option<(DVec3, bool)> {
         self.far.filter(|(p, _)| *p == path)?;
-        self.ends.map(|(step, ends)| (path.at(step), matches!(ends, Ends::Isle(_))))
+        self.ends.map(|(step, _, ends)| (path.at(step), matches!(ends, Ends::Isle(_))))
     }
 
     /// What becomes of the shot, in words. `what` is fired: "you" or "a bag".
     pub fn say(&self, path: Path, what: &str) -> (Color, String) {
-        let Some((step, ends)) = self.ends else { return (gui::MUTED, "Working out where it goes...".into()) };
+        let Some((step, _, ends)) = self.ends else { return (gui::MUTED, "Working out where it goes...".into()) };
         let at = path.at(step);
         let secs = (step as f64 / STEPS as f64).round();
         let along = (at - path.from).with_y(0.0).length();
         match ends {
             Ends::Rock => (gui::ERROR, format!("Hits rock on the way up, {:.0} blocks above", at.y - path.from.y)),
+            Ends::Side(name) => (gui::ERROR, format!("Hits the side of the {name} and falls: {along:.0} blocks off")),
             Ends::Isle(name) => (gui::TEXT, format!("Fires {what} up to the {name}: {along:.0} blocks off, in {secs:.0} s")),
+            Ends::Stony if path.at(path.top().min(step)).y > AMONG_ISLANDS => {
+                (gui::WARN, format!("Goes past the islands and down to stony ground, {along:.0} blocks off, in {secs:.0} s"))
+            }
             Ends::Stony => (gui::TEXT, format!("Fires {what} to stony ground, {along:.0} blocks off, in {secs:.0} s")),
         }
     }
 
-    /// Draws the shot's way over the view, seen from `cam`.
-    pub fn draw(&self, ui: &mut UiBatch, path: Path, cam: &Camera, (s, w, h): (f32, f32, f32)) {
+    /// Draws the shot's way over the view, seen from `cam`. `locked` is the
+    /// beacon it's aimed at.
+    pub fn draw(&self, ui: &mut UiBatch, path: Path, locked: Option<IVec3>, cam: &Camera, (s, w, h): (f32, f32, f32)) {
         let see = project(cam, w, h);
-        let mut dot = |p: DVec3, size: f32, c: Color| {
+        let dot = |ui: &mut UiBatch, p: DVec3, size: f32, c: Color| {
             if let Some((x, y)) = see(p) {
                 let size = (size * s).round().max(1.0);
                 ui.rect((x - size / 2.0).round(), (y - size / 2.0).round(), size, size, c);
             }
         };
-        if let Some(map) = &self.map {
-            for p in &map.shores {
-                dot(*p, 1.0, [212, 220, 232, 150]);
-            }
-            for b in &map.beacons {
-                dot(b.as_dvec3() + 0.5, 3.0, BEACON);
-            }
+        for p in self.chart.shores() {
+            dot(ui, p, 1.0, [212, 220, 232, 150]);
         }
-        let Some((step, ends)) = self.ends else { return };
-        let bad = ends == Ends::Rock;
+        for s in self.surveys.iter() {
+            dot(ui, s.beacon.as_dvec3() + 0.5, 3.0, BEACON);
+        }
+        // The ones within reach have corners around them, and say how far off
+        // they are.
+        for l in &self.locks {
+            let at = l.beacon.as_dvec3() + 0.5;
+            let Some((x, y)) = see(at) else { continue };
+            let (r, long, t) = (7.0 * s, 3.0 * s, s.round().max(1.0));
+            let c = if locked == Some(l.beacon) { gui::WHITE } else { BEACON };
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let (cx, cy) = ((x + sx * r).round(), (y + sy * r).round());
+                ui.rect(if sx < 0.0 { cx } else { cx - long + t }, cy, long, t, c);
+                ui.rect(cx, if sy < 0.0 { cy } else { cy - long + t }, t, long, c);
+            }
+            let off = format!("{:.0}", at.distance(cam.pos));
+            ui.label((x - UiBatch::text_width(&off, s * 0.75) / 2.0).round(), (y - r - 9.0 * s).round(), s * 0.75, c, &off);
+        }
+        let Some((step, _, ends)) = self.ends else { return };
+        let bad = matches!(ends, Ends::Rock | Ends::Side(_));
         for i in (STEPS / 8..step).step_by(STEPS as usize / 8) {
             let close = bad && step - i < STEPS;
             let far = path.at(i).distance(cam.pos) as f32;
-            dot(path.at(i), (60.0 / far.max(1.0)).clamp(1.0, 2.0), if close { gui::ERROR } else { TRAIL });
+            dot(ui, path.at(i), (60.0 / far.max(1.0)).clamp(1.0, 2.0), if close { gui::ERROR } else { TRAIL });
         }
         // The ring it lands in, never too small to see.
         let end = path.at(step);
@@ -223,57 +379,23 @@ impl Sight {
         for i in 0..28 {
             let (sin, cos) = (i as f32 / 28.0 * std::f32::consts::TAU).sin_cos();
             let t = (1.5 * s).round();
-            ui.rect((x + cos * r - t / 2.0).round(), (y + sin * r * 0.7 - t / 2.0).round(), t, t, if bad { gui::ERROR } else { gui::WARN });
+            ui.rect((x + cos * r - t / 2.0).round(), (y + sin * r * 0.7 - t / 2.0).round(), t, t, ring(ends, locked));
         }
     }
 
-    /// Draws the map in a corner of the screen.
-    pub fn draw_map(&self, ui: &mut UiBatch, path: Path, s: f32, w: f32, h: f32) {
-        let (Some(map), Some((step, ends))) = (&self.map, self.ends) else { return };
-        let dot = s.round().max(1.0);
-        let side = SIDE as f32 * dot;
-        let (x0, y0) = ((w - side - 10.0 * s).round(), ((h - side) / 2.0).round());
-        ui.rect(x0 - 2.0 * s, y0 - 2.0 * s, side + 4.0 * s, side + 4.0 * s, [0, 0, 0, 150]);
-        for &(x, y, n, c) in &map.runs {
-            ui.rect(x0 + x as f32 * dot, y0 + y as f32 * dot, n as f32 * dot, dot, c);
-        }
-        let spot = |p: DVec3| {
-            let q = (DVec2::new(p.x, p.z) - map.corner.as_dvec2()) * DOTS as f64 / CELL as f64;
-            let q = q.floor().as_ivec2();
-            (q.cmpge(IVec2::ZERO).all() && q.cmplt(IVec2::splat(SIDE)).all()).then_some(q)
-        };
-        let mut put = |q: IVec2, size: IVec2, c: Color| {
-            let lo = q.max(IVec2::ZERO);
-            let hi = (q + size).min(IVec2::splat(SIDE));
-            if lo.cmplt(hi).all() {
-                let (a, b) = (lo.as_vec2() * dot, (hi - lo).as_vec2() * dot);
-                ui.rect(x0 + a.x, y0 + a.y, b.x, b.y, c);
-            }
-        };
-        let mut last = None;
-        for i in (0..step).step_by(20) {
-            let q = spot(path.at(i)).map(|q| q / 3);
-            if let Some(q) = q.filter(|q| last != Some(*q) && (q.x + q.y) % 2 == 0) {
-                put(q * 3 + 1, IVec2::ONE, TRAIL);
-            }
-            last = q.or(last);
-        }
-        for b in &map.beacons {
-            if let Some(q) = spot(b.as_dvec3()) {
-                put(q - 1, IVec2::splat(3), BEACON);
-                put(q, IVec2::ONE, gui::WHITE);
-            }
-        }
-        if let Some(q) = spot(path.at(step)) {
-            let c = if ends == Ends::Rock { gui::ERROR } else { gui::WARN };
-            for (dx, dy, wide, high) in [(-2, -4, 5, 1), (-2, 4, 5, 1), (-4, -2, 1, 5), (4, -2, 1, 5), (-3, -3, 1, 1), (3, -3, 1, 1), (-3, 3, 1, 1), (3, 3, 1, 1)] {
-                put(q + IVec2::new(dx, dy), IVec2::new(wide, high), c);
-            }
-            put(q, IVec2::ONE, c);
-        }
-        ui.label(x0 + (side - 8.0 * s) / 2.0, y0 + 2.0 * s, s, gui::MUTED, "N");
-        let across = format!("{} blocks across", ACROSS * CELL);
-        ui.label(x0 + side - UiBatch::text_width(&across, s * 0.75), y0 + side + 5.0 * s, s * 0.75, gui::MUTED, &across);
+    /// Draws the map at the side of the screen. `key` zooms it.
+    pub fn draw_map(&self, ui: &mut UiBatch, path: Path, locked: Option<IVec3>, key: &str, size: (f32, f32, f32)) {
+        let Some((step, _, ends)) = self.ends else { return };
+        self.chart.show(ui, (path, step), ring(ends, locked), &self.surveys, key, size);
+    }
+}
+
+/// The colour of the ring a shot ends in.
+fn ring(ends: Ends, locked: Option<IVec3>) -> Color {
+    match ends {
+        Ends::Rock | Ends::Side(_) => gui::ERROR,
+        _ if locked.is_some() => BEACON,
+        _ => gui::WARN,
     }
 }
 
@@ -292,38 +414,55 @@ fn project(cam: &Camera, w: f32, h: f32) -> impl Fn(DVec3) -> Option<(f32, f32)>
     }
 }
 
-/// Water, from far above: its own picture is a plain strong blue.
-const WATER: [u8; 3] = [78, 112, 142];
-
-/// The highest cells of a square of land, as a sketch has them.
-type Tops = Arc<Vec<Option<(i32, BlockId)>>>;
-
 struct Surveyor {
     islands: Islands,
     look: OldLook,
-    colours: Vec<[u8; 3]>,
-    tops: FxHashMap<(Layer, IVec2), Tops>,
     /// Bottom and top of the islands over a place, and what kind they are.
     columns: FxHashMap<IVec2, Vec<(i32, i32, &'static str)>>,
 }
 
 impl Surveyor {
-    fn new(seed: u64, taken: Vec<IVec2>, colours: Vec<[u8; 3]>) -> Self {
+    fn new(seed: u64, taken: Vec<IVec2>) -> Self {
         let islands = Islands::around(seed, taken.into_iter().collect::<FxHashSet<_>>());
-        Self { islands, look: OldLook::default(), colours, tops: FxHashMap::default(), columns: FxHashMap::default() }
+        Self { islands, look: OldLook::default(), columns: FxHashMap::default() }
     }
 
     fn learn(&mut self, at: IVec3, data: &[u8]) {
         if let Ok(b) = codec::decode_blocks(data, None) {
             self.look.add(at, b);
-            self.tops.clear();
         }
     }
 
     fn follow(&mut self, ask: &Ask) -> Far {
         let last = ask.path.down_to(FLOOR);
-        let hit = ask.path.follow(0, last, |c| self.meets(c, &ask.surveys));
-        hit.map_or(Far { step: last, isle: None }, |(step, isle)| Far { step, isle })
+        let hit = ask.path.follow(ask.from, last, |c| self.meets(c, &ask.surveys));
+        let Some((step, isle)) = hit else { return Far { step: last, isle: None, side: false } };
+        let c = ask.path.at(step).floor().as_ivec3();
+        let side = c.y >= UPPER_LAYER_Y && !(UPPER_LAYER_Y..=c.y).rev().any(|y| self.meets(c.with_y(y), &ask.surveys).is_some());
+        Far { step, isle, side }
+    }
+
+    /// The first few ways from a cannon's foot to a beacon with nothing in
+    /// between.
+    fn ways(&mut self, foot: DVec3, beacon: IVec3, surveys: &[Survey]) -> Vec<Aim> {
+        let to = top_center(beacon);
+        if !away(foot, beacon) {
+            return Vec::new();
+        }
+        let mut out = aims_at(foot, to);
+        out.retain({
+            let mut found = 0;
+            move |aim| {
+                let path = aim.path(foot);
+                let clear = found < WAYS && {
+                    let hit = path.follow(0, path.down_to(to.y), |c| self.meets(c, surveys));
+                    hit.is_none_or(|(step, _)| path.at(step).distance(to) < CLOSE)
+                };
+                found += clear as usize;
+                clear
+            }
+        });
+        out
     }
 
     /// Whether there's something there, and if so on what kind of island.
@@ -337,9 +476,6 @@ impl Surveyor {
                 None => low && p.y <= self.islands.stony().height(p.x, p.z),
             }
             .then_some(None);
-        }
-        if (p.y as f64) < AMONG_ISLANDS - 100.0 {
-            return None;
         }
         let known = surveys.iter().filter(|s| s.beacon.y >= UPPER_LAYER_Y).find_map(|s| top_of(s, at));
         let islands = &self.islands;
@@ -360,109 +496,33 @@ impl Surveyor {
         here.map(Some).or_else(|| self.look.full(p).then_some(None))
     }
 
-    fn tops(&mut self, land: Layer, at: IVec2) -> Tops {
-        if let Some(t) = self.tops.get(&(land, at)) {
-            return Arc::clone(t);
-        }
-        let sketch = self.islands.sketch(land, at, CELL);
-        let sketch = if land == Layer::Islands { self.look.draw_over(sketch, at, CELL) } else { sketch };
+    /// The land in a square, from above.
+    fn tops(&self, (land, cell, at): Square) -> Tops {
+        let sketch = self.islands.sketch(land, at, cell);
+        let sketch = if land == Layer::Islands { self.look.draw_over(sketch, at, cell) } else { sketch };
         let tops = (0..CHUNK_SIZE * CHUNK_SIZE).map(|i| {
             let s = sketch.as_ref()?;
-            let cell = |y: i32| s.at(i % CHUNK_SIZE, y, i / CHUNK_SIZE);
-            let y = (s.low..s.low + s.layers()).rev().find(|y| cell(*y) != blocks::AIR)?;
-            Some(((y + 1) * CELL - 1, cell(y)))
+            let is = |y: i32| s.at(i % CHUNK_SIZE, y, i / CHUNK_SIZE);
+            let y = (s.low..s.low + s.layers()).rev().find(|y| is(*y) != blocks::AIR)?;
+            Some(((y + 1) * cell - 1, is(y)))
         });
-        let tops: Tops = Arc::new(tops.collect());
-        if self.tops.len() >= SKETCHES {
-            self.tops.clear();
-        }
-        self.tops.insert((land, at), Arc::clone(&tops));
-        tops
-    }
-
-    fn map(&mut self, ask: &Ask, far: Far) -> Arc<Map> {
-        let path = &ask.path;
-        let high = path.at(path.top().min(far.step)).y > AMONG_ISLANDS;
-        let land = if high { Layer::Islands } else { Layer::Stony };
-        // If it misses, the map shows what it missed.
-        let end = path.at(far.step);
-        let focus = if high && end.y < UPPER_LAYER_Y as f64 { path.at(path.down_to(ISLAND_Y as f64)) } else { end };
-        let middle = IVec2::new(focus.x.floor() as i32, focus.z.floor() as i32).div_euclid(IVec2::splat(CELL));
-        let first = middle - ACROSS / 2;
-        let corner = first * CELL;
-        let cells: Vec<Option<(i32, BlockId)>> = (-1..ACROSS)
-            .flat_map(|z| (-1..ACROSS).map(move |x| first + IVec2::new(x, z)))
-            .map(|c| {
-                let chunk = c.div_euclid(IVec2::splat(CHUNK_SIZE));
-                let q = c - chunk * CHUNK_SIZE;
-                self.tops(land, chunk)[(q.y * CHUNK_SIZE + q.x) as usize]
-            })
-            .collect();
-        let rough = |c: IVec2| cells[((c.y + 1) * (ACROSS + 1) + c.x + 1) as usize];
-        let surveys: Vec<&Survey> = ask.surveys.iter().filter(|s| (s.beacon.y >= UPPER_LAYER_Y) == high).collect();
-        let sharp = |d: IVec2| surveys.iter().find_map(|s| top_of(s, corner + (d * CELL).div_euclid(IVec2::splat(DOTS))));
-        let mut runs: Vec<(u8, u8, u8, Color)> = Vec::new();
-        for y in 0..SIDE {
-            for x in 0..SIDE {
-                let d = IVec2::new(x, y);
-                let c = d / DOTS;
-                // Lit from the north-west, so that slopes show.
-                let (cell, before, most) = match sharp(d) {
-                    Some((NOTHING, _)) => (None, None, 0.0),
-                    Some((top, b)) => (Some((top as i32, b)), sharp(d - 1).map(|t| t.0 as i32), 0.2),
-                    None => (rough(c), rough(c - 1).map(|t| t.0), 0.14),
-                };
-                let colour = cell.map_or(VOID, |(top, b)| {
-                    let slope = before.map_or(0, |t| top - t) as f32;
-                    let clear = if most > 0.15 { 1.08 } else { 0.84 };
-                    let k = clear * (1.0 + (slope * 0.06).clamp(-most, most));
-                    let own = if b.is_water() { WATER } else { self.colours.get(b.0 as usize).copied().unwrap_or_default() };
-                    let [r, g, b] = own.map(|v| (v as f32 * k).min(255.0) as u8);
-                    [r, g, b, 255]
-                });
-                match runs.last_mut() {
-                    Some((_, ry, n, rc)) if *ry == y as u8 && *rc == colour => *n += 1,
-                    _ => runs.push((x as u8, y as u8, 1, colour)),
-                }
-            }
-        }
-        let mut shores = Vec::new();
-        for c in (0..ACROSS).flat_map(|z| (0..ACROSS).map(move |x| IVec2::new(x, z))).filter(|_| high) {
-            let Some((top, _)) = rough(c) else { continue };
-            for d in [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
-                let n = c + d;
-                if n.cmplt(IVec2::splat(ACROSS)).all() && rough(n).is_none() {
-                    let edge = (first + c).as_dvec2() + 0.5 + d.as_dvec2() * 0.5;
-                    for along in [-0.25, 0.25] {
-                        let p = (edge + d.perp().as_dvec2() * along) * CELL as f64;
-                        shores.push(DVec3::new(p.x, top as f64 + 1.0, p.y));
-                    }
-                }
-            }
-        }
-        let beacons = ask.surveys.iter().map(|s| s.beacon).collect();
-        Arc::new(Map { corner, runs, shores, beacons })
+        Arc::new(tops.collect())
     }
 }
 
-/// The top of a column a beacon sees.
-fn top_of(s: &Survey, at: IVec2) -> Option<(i16, BlockId)> {
-    let q = at - s.corner;
-    let inside = q.cmpge(IVec2::ZERO).all() && q.cmplt(IVec2::splat(SURVEY)).all();
-    inside.then(|| s.tops.get((q.y * SURVEY + q.x) as usize).copied()).flatten()
-}
-
-/// The aim's three settings, in words.
+/// Which way it's aimed, in words.
 pub fn settings(aim: Aim) -> String {
-    format!("Turn {:.2}   Tilt {:.2}   Charge {}", aim.turn_degrees(), aim.tilt_degrees(), aim.charge)
+    format!("Turn {:.2}   Tilt {:.2}", aim.turn_degrees(), aim.tilt_degrees())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oc_core::cannon::NOTCHES;
+    use oc_protocol::{NOTHING, SURVEY};
 
     fn surveyor() -> Surveyor {
-        Surveyor::new(1234, Vec::new(), vec![[100; 3]; BlockId::all().count()])
+        Surveyor::new(1234, Vec::new())
     }
 
     #[test]
@@ -470,25 +530,84 @@ mod tests {
         let mut s = surveyor();
         let ground = s.islands.stony().height(420, 0);
         let from = DVec3::new(420.5, ground as f64 + 1.0, 0.5);
-        let ask = |turn: f64, tilt: f64, charge| Ask {
-            path: Aim { turn: (turn * 20.0) as u16, tilt: (tilt * 20.0) as u16, charge }.path(from),
+        let ask = |turn: f64, tilt: f64, power| Ask {
+            path: Aim { turn: (turn * NOTCHES as f64) as u16, tilt: (tilt * NOTCHES as f64) as u16, power }.path(from),
+            from: 0,
             surveys: Arc::default(),
         };
         // West and steeply, it comes down on home.
-        let home = ask(270.0, 85.0, 9);
+        let home = ask(270.0, 85.0, 100);
         let far = s.follow(&home);
         assert_eq!(far.isle, Some("Meadow"));
         assert!(home.path.vel_at(far.step).y < 0.0 && home.path.at(far.step).y > 950.0);
-        let map = s.map(&home, far);
-        assert!(map.runs.iter().map(|r| r.2 as i32).sum::<i32>() == SIDE * SIDE && !map.shores.is_empty());
-        // Too little powder, and it falls back to where it came from.
-        let short = ask(270.0, 80.0, 3);
+        // The map there agrees, however fine it's drawn.
+        let end = home.path.at(far.step);
+        for cell in [1, 2, 4, 8] {
+            let c = IVec2::new(end.x as i32, end.z as i32).div_euclid(IVec2::splat(cell));
+            let square = c.div_euclid(IVec2::splat(CHUNK_SIZE));
+            let q = c - square * CHUNK_SIZE;
+            let top = s.tops((Layer::Islands, cell, square))[(q.y * CHUNK_SIZE + q.x) as usize];
+            assert!(top.is_some_and(|(y, _)| (y as f64 - end.y).abs() < 12.0), "{top:?} at {cell}, and it ends at {end}");
+        }
+        // Too little power, and it falls back to where it came from.
+        let short = ask(270.0, 80.0, 33);
         let far = s.follow(&short);
         let end = short.path.at(far.step);
         assert!(far.isle.is_none() && end.y < 300.0);
-        let map = s.map(&short, far);
-        assert!(map.shores.is_empty() && map.runs.iter().all(|r| r.3 != VOID), "there's ground everywhere below");
-        assert!((map.corner + ACROSS * CELL / 2 - IVec2::new(end.x as i32, end.z as i32)).abs().max_element() <= CELL);
+        assert!(s.tops((Layer::Stony, 4, IVec2::ZERO)).iter().all(Option::is_some), "there's ground everywhere below");
+    }
+
+    #[test]
+    fn the_side_of_an_island_is_no_landing() {
+        let mut s = surveyor();
+        // Level with the middle of home's edge, coming in from the west.
+        let (x, top, bottom) = (-900..0)
+            .find_map(|x| {
+                let q = DVec2::new(x as f64 + 0.5, 0.5);
+                let (top, bottom, ..) = s.islands.isles_in(q, q).iter().find_map(|i| s.islands.outline(i, q.x, q.y))?;
+                (top - bottom > 8).then_some((x, top, bottom))
+            })
+            .expect("an edge");
+        let mut at = |y: f64, vel: DVec3| {
+            let path = Path { from: DVec3::new(x as f64 - 30.0, y, 0.5), vel };
+            (path, s.follow(&Ask { path, from: 0, surveys: Arc::default() }))
+        };
+        let (path, far) = at((top + bottom) as f64 / 2.0 + 1.0, DVec3::new(150.0, 0.0, 0.0));
+        assert!(far.isle.is_some() && far.side, "{far:?} at {}", path.at(far.step));
+        let (path, far) = at(top as f64 + 60.0, DVec3::new(12.0, 0.0, 0.0));
+        assert!(far.isle.is_some() && !far.side, "{far:?} at {}", path.at(far.step));
+    }
+
+    #[test]
+    fn the_map_shows_where_a_shot_ends_and_not_what_it_flies_past() {
+        let from = DVec3::new(420.5, 60.0, 0.5);
+        // From one place on the ground to another, by way of the sky.
+        let lob = Aim { turn: 9000, tilt: 6500, power: 100 }.path(from);
+        assert!(lob.at(lob.top()).y > 1000.0);
+        let step = lob.down_to(60.0);
+        let (land, to) = shows(lob, step);
+        assert_eq!(land, Layer::Stony);
+        assert!((to.x - lob.at(step).x).abs() < 1e-9 && to.x - lob.at(lob.down_to(1000.0)).x > 500.0);
+        assert_eq!(shows(lob, lob.down_to(1000.0)).0, Layer::Islands);
+    }
+
+    #[test]
+    fn it_goes_on_where_the_land_is_not_as_the_seed_has_it() {
+        use oc_core::{BlockStorage, ChunkPos, LightStorage};
+        let mut s = surveyor();
+        let ground = s.islands.stony().height(420, 0);
+        let path = Aim { turn: 27000, tilt: 8500, power: 100 }.path(DVec3::new(420.5, ground as f64 + 1.0, 0.5));
+        let far = s.follow(&Ask { path, from: 0, surveys: Arc::default() });
+        let mut world = VoxelWorld::new();
+        assert_eq!(goes_on(path, far, &world), None, "nothing's known of it");
+        // Somebody has dug it all away.
+        let hit = ChunkPos::from_block(path.at(far.step + 1).floor().as_ivec3());
+        let changes = &mut oc_core::light::LightChanges::new();
+        world.insert_chunk(hit, Arc::new(BlockStorage::default()), Arc::new(LightStorage::default()), changes);
+        let from = goes_on(path, far, &world).expect("it goes on from there");
+        assert!(from > far.step && world.block(path.at(from).floor().as_ivec3()).is_none());
+        let next = s.follow(&Ask { path, from, surveys: Arc::default() });
+        assert!(next.step > far.step && goes_on(path, next, &world).is_none(), "{next:?}");
     }
 
     #[test]
@@ -498,12 +617,118 @@ mod tests {
         let corner = IVec2::splat(-SURVEY / 2);
         let survey = Survey { beacon, corner, tops: vec![(1099, blocks::STONE); (SURVEY * SURVEY) as usize] };
         let path = Path { from: DVec3::new(0.5, 1300.0, 0.5), vel: DVec3::ZERO };
-        let far = s.follow(&Ask { path, surveys: Arc::new(vec![survey.clone()]) });
+        let far = s.follow(&Ask { path, from: 0, surveys: Arc::new(vec![survey.clone()]) });
         assert!((path.at(far.step).y - 1100.0).abs() < 0.5);
         // And of a hole somebody has dug right through.
         let hole = Survey { tops: vec![(NOTHING, blocks::AIR); survey.tops.len()], ..survey };
-        let far = s.follow(&Ask { path, surveys: Arc::new(vec![hole]) });
+        let far = s.follow(&Ask { path, from: 0, surveys: Arc::new(vec![hole]) });
         assert!(path.at(far.step).y < 300.0, "it stops at {}", path.at(far.step).y);
+    }
+
+    #[test]
+    fn it_finds_the_clear_ways_to_a_beacon() {
+        let mut s = surveyor();
+        let ground = s.islands.stony().height(420, 0);
+        let foot = DVec3::new(420.5, ground as f64 + 1.0, 0.5);
+        // On top of home, as its surroundings are.
+        let square = s.tops((Layer::Islands, 1, IVec2::new(-1, -1)));
+        let tops: Vec<_> = (0..SURVEY * SURVEY).map(|_| (1040, blocks::STONE)).collect();
+        assert!(square.iter().flatten().all(|(y, _)| *y < 1040));
+        let beacon = IVec3::new(-16, 1040, -16);
+        let survey = Survey { beacon, corner: IVec2::new(beacon.x, beacon.z) - SURVEY / 2, tops };
+        let ways = s.ways(foot, beacon, std::slice::from_ref(&survey));
+        assert!(!ways.is_empty() && ways.len() <= WAYS);
+        for w in &ways {
+            let ask = Ask { path: w.path(foot), from: 0, surveys: Arc::new(vec![survey.clone()]) };
+            let far = s.follow(&ask);
+            assert!(ask.path.at(far.step).distance(top_center(beacon)) < CLOSE);
+        }
+        // One right beside the cannon is for coming back.
+        for (off, some) in [(60, false), (140, true)] {
+            let beacon = foot.as_ivec3() + IVec3::new(off, 40, 0);
+            let survey = Survey { beacon, corner: IVec2::new(beacon.x, beacon.z) - SURVEY / 2, tops: vec![(beacon.y as i16, blocks::STONE); survey.tops.len()] };
+            assert_eq!(!s.ways(foot, beacon, &[survey]).is_empty(), some, "{off} blocks off");
+        }
+        // A roof over it, and there's no way.
+        let roof = Survey { tops: survey.tops.iter().map(|(y, b)| (y + 12, *b)).collect(), ..survey };
+        assert!(s.ways(foot, beacon, &[roof]).is_empty());
+    }
+
+    /// Holds the sight against the land as it's really made.
+    /// `cargo test --release -p oc-client sight_truth -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sight_truth() {
+        let mut s = surveyor();
+        let local = |c: IVec3| {
+            let q = c.rem_euclid(IVec3::splat(CHUNK_SIZE));
+            oc_core::local_index(q.x, q.y, q.z)
+        };
+        let made = oc_worldgen::Generator::new(1234);
+        let mut chunks: FxHashMap<oc_core::ChunkPos, oc_core::BlockStorage> = FxHashMap::default();
+        let (mut all, mut lost, mut gained, mut near, mut sides, mut wrong) = (0, 0, 0, 0, 0u32, 0);
+        for (x, z) in [(420, 0), (300, 250), (-350, 200), (100, -420), (700, 600)] {
+            let from = DVec3::new(x as f64 + 0.5, s.islands.stony().height(x, z) as f64 + 1.0, z as f64 + 0.5);
+            for i in 0..600u32 {
+                let aim = Aim { turn: (i * 1511 % 36000) as u16, tilt: if i % 3 == 0 { 4500 + (i * 379 % 3100) as u16 } else { 7600 + (i * 379 % 1200) as u16 }, power: [100, 95, 90, 85][i as usize % 4] };
+                let path = aim.path(from);
+                let far = s.follow(&Ask { path, from: 0, surveys: Arc::default() });
+                let real = path.follow(0, path.down_to(FLOOR), |c| {
+                    let at = oc_core::ChunkPos::from_block(c);
+                    let chunk = chunks.entry(at).or_insert_with(|| made.generate(at));
+                    stops(chunk.get(local(c))).then_some(c)
+                });
+                let Some((step, cell)) = real else { println!("nothing under {}", path.at(far.step)); continue };
+                all += 1;
+                let (said, is) = (path.at(far.step), path.at(step));
+                let high = |p: DVec3| p.y > UPPER_LAYER_Y as f64;
+                let up = |step| path.vel_at(step).y > 0.0;
+                if high(is) && !up(step) {
+                    let c = is.floor().as_ivec3();
+                    let mut solid = |y| {
+                        let at = oc_core::ChunkPos::from_block(c.with_y(y));
+                        stops(chunks.entry(at).or_insert_with(|| made.generate(at)).get(local(c.with_y(y))))
+                    };
+                    let side = !(UPPER_LAYER_Y..=c.y).rev().any(&mut solid);
+                    sides += side as u32;
+                    if side != far.side && high(said) {
+                        wrong += 1;
+                        println!("  {} the side: said {said:.0}, is {is:.0}", if side { "missed" } else { "made up" });
+                    }
+                }
+                if (high(said), up(far.step)) != (high(is), up(step)) {
+                    if high(said) { lost += 1 } else { gained += 1 }
+                    println!("{aim:?} from {x} {z}: said {said:.0} {:?} up {}, is {is:.0} {} up {}", far.isle, up(far.step), chunks[&oc_core::ChunkPos::from_block(cell)].get(local(cell)).def().name, up(step));
+                } else if said.distance(is) > 12.0 {
+                    near += 1;
+                    println!("  {:.0} blocks off: said {said:.0}, is {is:.0}", said.distance(is));
+                }
+            }
+        }
+        println!("{all} shots: {lost} short of an island they should reach, {gained} met one unforeseen, {near} more than 12 blocks off, {sides} against a side, {wrong} of those told wrong");
+        // From one place on the ground to another.
+        let (mut shots, mut worst) = (0, 0.0f64);
+        for i in 0..60 {
+            let place = |x: i32, z: i32| DVec3::new(x as f64 + 0.5, s.islands.stony().height(x, z) as f64 + 1.0, z as f64 + 0.5);
+            let foot = place(i * 397 % 1500 - 700, i * 631 % 1500 - 700);
+            let to = place(i * 211 % 1700 - 800, i * 877 % 1700 - 800);
+            let clear = aims_at(foot, to).into_iter().map(|a| a.path(foot)).find(|path| {
+                let far = s.follow(&Ask { path: *path, from: 0, surveys: Arc::default() });
+                path.at(far.step).distance(to) < CLOSE
+            });
+            let Some(path) = clear else { continue };
+            let real = path.follow(0, path.down_to(FLOOR), |c| {
+                let at = oc_core::ChunkPos::from_block(c);
+                stops(chunks.entry(at).or_insert_with(|| made.generate(at)).get(local(c))).then_some(())
+            });
+            let off = path.at(real.expect("ground").0).distance(to);
+            shots += 1;
+            worst = worst.max(off);
+            if off > 6.0 {
+                println!("  from {foot:.0} to {to:.0} ends {off:.0} blocks off");
+            }
+        }
+        println!("{shots} shots from ground to ground: the worst ends {worst:.1} blocks off");
     }
 
     /// `cargo test --release -p oc-client sight_throughput -- --ignored --nocapture`
@@ -512,21 +737,27 @@ mod tests {
     fn sight_throughput() {
         let mut s = surveyor();
         let from = DVec3::new(420.5, 100.0, 0.5);
-        let (mut follows, mut maps) = (Vec::new(), Vec::new());
+        let mut times = vec![("following", Vec::new())];
         for i in 0..200 {
-            let aim = Aim { turn: 5400 + i, tilt: 1680, charge: 9 };
-            let ask = Ask { path: aim.path(from), surveys: Arc::default() };
+            let aim = Aim { turn: 27000 + i * 5, tilt: 8400, power: 100 };
+            let ask = Ask { path: aim.path(from), from: 0, surveys: Arc::default() };
             let t = std::time::Instant::now();
-            let far = s.follow(&ask);
-            follows.push(t.elapsed().as_secs_f64() * 1e3);
-            let t = std::time::Instant::now();
-            s.map(&ask, far);
-            maps.push(t.elapsed().as_secs_f64() * 1e3);
+            s.follow(&ask);
+            times[0].1.push(t.elapsed().as_secs_f64() * 1e3);
         }
-        for (what, mut v) in [("following", follows), ("the map", maps)] {
-            let first = v[0];
+        // What a whole map takes, over home and on the ground.
+        for (what, land, cell) in [("high, 1", Layer::Islands, 1), ("high, 2", Layer::Islands, 2), ("high, 4", Layer::Islands, 4), ("high, 8", Layer::Islands, 8), ("low, 1", Layer::Stony, 1), ("low, 4", Layer::Stony, 4), ("low, 8", Layer::Stony, 8)] {
+            let squares = (0..36).map(|i| {
+                let t = std::time::Instant::now();
+                s.tops((land, cell, IVec2::new(i % 6 - 3, i / 6 - 3)));
+                t.elapsed().as_secs_f64() * 1e3
+            });
+            times.push((what, squares.collect()));
+        }
+        for (what, mut v) in times {
+            let (first, all) = (v[0], v.iter().sum::<f64>());
             v.sort_by(f64::total_cmp);
-            println!("{what}: first {first:.1} ms, half within {:.2} ms, all within {:.1} ms", v[v.len() / 2], v[v.len() - 1]);
+            println!("{what}: {all:.0} ms in all, first {first:.1} ms, half within {:.2} ms, all within {:.1} ms", v[v.len() / 2], v[v.len() - 1]);
         }
     }
 }

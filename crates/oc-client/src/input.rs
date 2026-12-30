@@ -44,6 +44,9 @@ pub struct Input {
     pub cursor: (f32, f32),
     pub mouse_delta: (f64, f64),
     pub scroll: f32,
+    /// Clicks of a wheel, or how far (in pixels) somebody swiped instead.
+    pub clicks: f32,
+    pub swipe: f32,
     last_tap: Option<(KeyCode, Instant)>,
     double_tapped: Vec<KeyCode>,
 }
@@ -153,5 +156,7 @@ impl Input {
         self.mouse_released = [false; MOUSE_BUTTONS];
         self.mouse_delta = (0.0, 0.0);
         self.scroll = 0.0;
+        self.clicks = 0.0;
+        self.swipe = 0.0;
     }
 }

@@ -23,7 +23,8 @@ struct Globals {
     // x: width, y: height, z: 1/width, w: 1/height
     screen: vec4<f32>,
     // x: brightness setting 0..1, y: distance from the eye where traced
-    // lights have faded into flood light
+    // lights have faded into flood light, z: how much of the haze is only low
+    // down, so that it thins out looking up, 0..1
     params: vec4<f32>,
     // Camera basis for billboards.
     cam_right: vec4<f32>,
@@ -191,12 +192,21 @@ fn haze(rel: vec3<f32>) -> vec3<f32> {
     return sky_base(normalize(rel));
 }
 
+// How much of what's over there is lost in the haze, 0..1.
+fn haze_share(rel: vec3<f32>) -> f32 {
+    let d = length(rel);
+    let up = smoothstep(0.12, 0.62, rel.y / max(d, 1e-3)) * g.params.z;
+    // Where there's little of it, it still has to hide where the land ends.
+    let edge = smoothstep(FAR_RANGE * 0.8, FAR_RANGE * 0.98, d) * min(up * 4.0, 1.0);
+    return max(smoothstep(g.fog.x, g.fog.y, d * (1.0 - 0.8 * up)), edge);
+}
+
 fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let d = length(rel);
     if d <= g.fog.x && g.fog.w < 0.5 {
         return c;
     }
-    let f = smoothstep(g.fog.x, g.fog.y, d);
+    let f = haze_share(rel);
     if g.fog.w > 0.5 {
         // Seen through water: clear up close, then a gentle blue-green tint
         // builds before the fog closes in far out.
@@ -681,6 +691,8 @@ fn ign(p: vec2<f32>) -> f32 {
 // How far off cells of 1, 2 and 4 blocks give way to the next size, and over
 // what share of that distance (`SIZES` and `BLUR` in far.rs).
 const SIZES = vec3<f32>(220.0, 480.0, 960.0);
+// How far off land is made, as in far.rs.
+const FAR_RANGE = 1560.0;
 const BLUR: f32 = 0.07;
 // Over how many blocks, across and up, the loaded chunks give way.
 const EDGE = vec2<f32>(56.0, 28.0);

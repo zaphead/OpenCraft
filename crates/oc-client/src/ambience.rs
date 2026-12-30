@@ -29,16 +29,30 @@ struct Butterfly {
 /// Below this you're in the air of the stony world.
 const STONY_AIR: f64 = 240.0;
 
-/// The same for a part of the stony world, and how dull the sun is there.
-fn low_air(area: Area) -> (Vec3, f32, f32) {
+/// What the air is like where you are.
+#[derive(Clone, Copy)]
+pub struct Air {
+    /// What to multiply the haze's colour and reach by.
+    pub tint: Vec3,
+    pub clear: f32,
+    /// How much cloud or fog dulls the sun, 0..1.
+    pub dull: f32,
+    /// How well you see up out of the haze when it lies low, 0..1.
+    pub open: f32,
+}
+
+/// The air in a part of the stony world.
+fn low_air(area: Area) -> Air {
+    let air = |tint: [f32; 3], clear, dull, open| Air { tint: tint.into(), clear, dull, open };
     match area {
         // Far and clear.
-        Area::Plains => (Vec3::new(1.04, 1.0, 0.94), 1.35, 0.0),
-        Area::Terraces => (Vec3::new(1.05, 1.0, 0.92), 1.05, 0.0),
-        Area::Vents => (Vec3::new(1.05, 1.02, 0.80), 0.55, 0.1),
-        Area::Gloom => (Vec3::new(0.32, 0.36, 0.40), 0.17, 0.85),
-        Area::Crater => (Vec3::new(1.0, 1.0, 0.96), 1.0, 0.0),
-        Area::Cracks => (Vec3::new(1.10, 0.96, 0.84), 0.85, 0.1),
+        Area::Plains => air([1.04, 1.0, 0.94], 1.35, 0.0, 1.0),
+        Area::Terraces => air([1.05, 1.0, 0.92], 1.05, 0.0, 1.0),
+        Area::Vents => air([1.05, 1.02, 0.80], 0.55, 0.1, 0.9),
+        // Its fog closes in overhead as well.
+        Area::Gloom => air([0.32, 0.36, 0.40], 0.17, 0.85, 0.0),
+        Area::Crater => air([1.0, 1.0, 0.96], 1.0, 0.0, 1.0),
+        Area::Cracks => air([1.10, 0.96, 0.84], 0.85, 0.1, 1.0),
     }
 }
 
@@ -67,10 +81,7 @@ pub fn kind_around(land: &FarLand, pos: DVec3) -> Option<Kind> {
 }
 
 pub struct Ambience {
-    tint: Vec3,
-    clear: f32,
-    /// How much cloud or fog dulls the sun, 0..1.
-    dull: f32,
+    air: Air,
     butterflies: Vec<Butterfly>,
     /// Fractions of a thing still owed, for each of what drifts about.
     owed: f32,
@@ -78,38 +89,38 @@ pub struct Ambience {
 
 impl Default for Ambience {
     fn default() -> Self {
-        Self { tint: Vec3::ONE, clear: 1.0, dull: 0.0, butterflies: Vec::new(), owed: 0.0 }
+        Self { air: Air { tint: Vec3::ONE, clear: 1.0, dull: 0.0, open: 1.0 }, butterflies: Vec::new(), owed: 0.0 }
     }
 }
 
 impl Ambience {
-    /// What to multiply the haze's colour and reach by, and how dull it
-    /// makes the sun.
-    pub fn air(&self) -> (Vec3, f32, f32) {
-        (self.tint, self.clear, self.dull)
+    pub fn air(&self) -> Air {
+        self.air
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn update(&mut self, dt: f32, eye: DVec3, land: Option<&FarLand>, below: Option<&Stony>, night: f32, rain: f32, world: &VoxelWorld, particles: &mut Particles, art: &ItemArt) {
         let kind = land.and_then(|l| kind_around(l, eye));
-        let (mut tint, mut clear) = air(kind);
-        let mut dull = 0.0;
+        let (tint, clear) = air(kind);
+        let mut to = Air { tint, clear, dull: 0.0, open: 1.0 };
         let low = below.filter(|_| eye.y < STONY_AIR).map(|s| s.shares(DVec2::new(eye.x, eye.z)));
         if let Some(shares) = &low {
             // It changes as the ground does, and the fog lies low.
             let deep = ((STONY_AIR - eye.y) / 130.0).min(1.0) as f32;
-            (tint, clear) = (Vec3::ZERO, 0.0);
+            to = Air { tint: Vec3::ONE, clear: 1.0, dull: 0.0, open: 1.0 };
             for (area, share) in Area::ALL.into_iter().zip(shares) {
-                let (t, c, d) = low_air(area);
-                let share = *share as f32;
-                (tint, clear, dull) = (tint + t * share, clear + c * share, dull + d * share * deep);
+                let (a, share) = (low_air(area), *share as f32 * deep);
+                to.tint += (a.tint - 1.0) * share;
+                to.clear += (a.clear - 1.0) * share;
+                to.dull += a.dull * share;
+                to.open += (a.open - 1.0) * share;
             }
-            (tint, clear) = (Vec3::ONE.lerp(tint, deep), 1.0 + (clear - 1.0) * deep);
         }
         let ease = 1.0 - (-dt * 0.4).exp();
-        self.tint += (tint - self.tint) * ease;
-        self.clear += (clear - self.clear) * ease;
-        self.dull += (dull - self.dull) * ease;
+        self.air.tint += (to.tint - self.air.tint) * ease;
+        self.air.clear += (to.clear - self.air.clear) * ease;
+        self.air.dull += (to.dull - self.air.dull) * ease;
+        self.air.open += (to.open - self.air.open) * ease;
         self.butterflies(dt, eye, kind, night < 0.3 && rain < 0.1, world, particles);
 
         // Leaves let go of the trees near you.
