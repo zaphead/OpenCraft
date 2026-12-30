@@ -46,6 +46,7 @@ use crate::others::Others;
 use crate::rides::Rides;
 use crate::creatures::Creatures;
 use crate::waters::Waters;
+use crate::wires::Wires;
 use crate::vitals_hud::Condition;
 
 /// Where finished chunk meshes go (the GPU renderer, or nothing in tests).
@@ -227,6 +228,7 @@ pub struct Game {
     /// glides up instead of jumping.
     step_lag: f64,
     rides: Rides,
+    wires: Wires,
     /// The ride under the crosshair.
     craft: Option<EntityId>,
     /// When you got into the ride you're in, and when you last asked to get
@@ -345,6 +347,7 @@ impl Game {
             stony: None,
             step_lag: 0.0,
             rides: Rides::default(),
+            wires: Wires::default(),
             craft: None,
             aboard: None,
             leaving: None,
@@ -686,6 +689,10 @@ impl Game {
             (self.state.pos, self.prev_state.pos) = (at, at);
         }
         self.update_target();
+        self.wires.update(&self.world, self.state.pos, self.inv.held().map(|s| s.item));
+        if self.wires.point(self.target.map(|t| (t.block, t.id))) {
+            self.conn.send(ClientMsg::Watch(self.wires.watched()));
+        }
         self.break_cooldown = (self.break_cooldown - dt).max(0.0);
         if controls && !self.state.is_spectator() {
             self.handle_edits(dt, input, &mut changes);
@@ -939,6 +946,7 @@ impl Game {
         }
         self.others.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
         self.rides.draw(&mut self.models, &self.art, &self.world, cam.pos, &mut self.flames.held);
+        self.wires.draw(&mut self.models, &self.art, &self.world, cam.pos, hand);
         self.creatures.cast(&mut self.models, cam.pos);
         let fire = self.state.ride.and_then(|s| self.rides.fire(s.ride));
         let held_light = held_stack
@@ -1065,7 +1073,12 @@ impl Game {
                         self.world.set_column_span(pos, pos.0.x * 32 + x, pos.0.y * 32 + z, (top, bottom), changes);
                     }
                 }
-                ServerMsg::EditAck { seq, ok } => self.edit_ack(seq, ok, changes),
+                ServerMsg::EditAck { seq, ok } => {
+                    self.wires.answered(seq, ok);
+                    self.edit_ack(seq, ok, changes);
+                }
+                ServerMsg::Spans { hung, cut } => self.wires.changed(hung, &cut),
+                ServerMsg::Power(reading) => self.wires.told(*reading),
                 ServerMsg::PlayerState { ack, state, teleport } => self.reconcile(ack, state, teleport),
                 ServerMsg::Time(t) => self.set_time(t),
                 ServerMsg::Chat { kind, text } => self.console.push(kind, text),
@@ -1530,6 +1543,10 @@ impl Game {
             }
             return;
         }
+        if use_ && !sneaking && self.hang_wire() {
+            self.last_place = Some(now);
+            return;
+        }
         if use_ && !sneaking && self.use_target(changes) {
             self.last_place = Some(now);
             return;
@@ -1622,6 +1639,23 @@ impl Game {
         }
     }
 
+    /// Ties the wire you hold to the insulator in view. The server hangs it
+    /// once it has both ends.
+    fn hang_wire(&mut self) -> bool {
+        let Some(hit) = self.target.filter(|h| h.id.family() == INSULATOR) else { return false };
+        if self.inv.held().map(|s| s.item) != ItemId::by_name("wire") {
+            return false;
+        }
+        let seq = self.next_seq();
+        match self.wires.use_on(hit.block, seq) {
+            Some((from, to)) => drop(self.conn.send(ClientMsg::Hang { seq, from, to })),
+            None if self.wires.hanging.is_some() => self.toast("Now use it on another insulator"),
+            None => {}
+        }
+        self.anim.swing();
+        true
+    }
+
     /// The blocks that using what's held on the target would set down.
     fn placement(&self) -> Option<Vec<(IVec3, BlockId)>> {
         let hit = self.target?;
@@ -1703,7 +1737,7 @@ impl Game {
             self.predict_edit(seq, hit.block, turned, changes);
             // Both halves of a door go together.
             if let Some((off, other)) = turned.other_half()
-                && self.world.block(hit.block + off).is_some_and(|b| b.is_door())
+                && self.world.block(hit.block + off).is_some_and(|b| b.is_half_of(hit.id))
             {
                 self.predict_edit(seq, hit.block + off, other, changes);
             }
@@ -1899,6 +1933,14 @@ impl Game {
                     let tw = UiBatch::text_width(text, s);
                     ui.label(((w - tw) / 2.0).round(), h / 2.0 + (14.0 + 11.0 * i as f32) * s, s, if i == 0 { gui::TEXT } else { gui::MUTED }, text);
                 }
+            }
+
+            // And how anything electric in view is doing.
+            if self.screen.is_none()
+                && self.rig.mode != CameraMode::Front
+                && let Some(lines) = self.target.and_then(|t| self.wires.say(t.id))
+            {
+                crate::wires::panel(ui, &lines, self.wires.level(), s, w, h);
             }
 
             // Hotbar.
@@ -2550,6 +2592,35 @@ mod tests {
         h.run_until("the bucket full", 3.0, |g| bucket(g) == Some(true));
         h.run_until("no water", 3.0, |g| g.world.block(at) == Some(AIR));
         assert!(h.game.pending_bucket.is_none());
+    }
+
+    #[test]
+    fn wire_is_hung_by_hand_and_the_readout_follows() {
+        let (mut h, p) = Harness::on_a_platform(GameMode::Creative);
+        let [a, b, battery] = [IVec3::new(-2, 0, -2), IVec3::new(2, 0, -2), IVec3::new(-3, 0, -2)].map(|d| p + d);
+        for (q, name) in [(a, "insulator_03"), (b, "insulator_03"), (battery, "small_battery"), (b + IVec3::X, "electric_lamp_03")] {
+            h.game.run_command(&format!("setblock {} {} {} {name}", q.x, q.y, q.z));
+        }
+        h.run_until("the lamp", 5.0, |g| g.world.block(b + IVec3::X).is_some_and(|b| b.lamp_step() == Some(0)));
+        let look = |h: &mut Harness, at: IVec3| {
+            let to = at.as_dvec3() + DVec3::new(0.5, 0.2, 0.5) - h.game.state.eye();
+            (h.game.yaw, h.game.pitch) = ((-to.x).atan2(-to.z) as f32, (to.y / to.with_y(0.0).length()).atan() as f32);
+            h.frame();
+            assert_eq!(h.game.target.map(|t| t.block), Some(at));
+        };
+        h.game.inv_do(InvAction::CreativePick { item: ItemId::by_name("wire").unwrap() });
+        look(&mut h, a);
+        h.click(1);
+        assert_eq!(h.game.wires.hanging, Some(a));
+        h.run_for(0.3);
+        look(&mut h, b);
+        h.click(1);
+        assert_eq!(h.game.wires.hanging, Some(b), "it goes on from there");
+        h.settle();
+        h.run_until("what the lamp's on", 3.0, |g| g.wires.say(INSULATOR).is_some_and(|l| l.iter().any(|l| l.1.starts_with("Batteries: 0 of 600"))));
+        // With something else in hand you let go of it.
+        h.game.inv_do(InvAction::CreativePick { item: ItemId::by_name("stone").unwrap() });
+        h.run_until("letting go", 1.0, |g| g.wires.hanging.is_none());
     }
 
     #[test]

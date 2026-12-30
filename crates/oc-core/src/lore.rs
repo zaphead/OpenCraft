@@ -5,6 +5,7 @@
 use crate::ItemId;
 use crate::block::ToolKind;
 use crate::item::ItemKind;
+use crate::power::Role;
 use crate::recipe::{self, Recipe};
 
 /// (item, where it's found, what it's for). Either may be empty: then it's
@@ -88,7 +89,18 @@ const LORE: &[(&str, &str, &str)] = &[
     ("furnace", "", "Smelts ore, sand and clay, and cooks. A bellows beside it makes it hot enough for steel."),
     ("bellows", "", "Put it right beside a furnace that burns coal, and pump it: hot enough, iron turns to steel."),
     ("chest", "", "Keeps things safe at home. Holds 27 stacks."),
-    ("water_wheel", "The old mill at home.", "Turns in running water. It drives nothing any more."),
+    ("water_wheel", "The old mill at home still has one.", "Turns in running water, and turns a generator through a line of logs. Set wheels 4 apart."),
+    ("wire", "", "Carries electricity. Lay it on any face of a block, or hang it between insulators."),
+    ("insulator", "", "Holds up hung wire. Use wire on one, then on another within 32 blocks. Goes on fences too."),
+    ("generator", "", "Put it at the end of a water wheel's axle, or right against the wheel, and wire it up."),
+    ("small_battery", "", "Takes up power that's left over, and gives it back when there's too little."),
+    ("electric_lamp", "", "A steady, clear light. Crops grow by it."),
+    ("switch", "", "Goes in a line of wire. Off, it cuts everything beyond it."),
+    ("timer", "", "A switch that keeps hours. Use it to choose night, day or evening."),
+    ("sensor", "", "A switch that's on while somebody is within 5 blocks."),
+    ("auto_door", "", "Opens for whoever comes near, if it's wired up. By hand otherwise."),
+    ("pump", "", "Takes in the water that touches it and sends it down its pipes, uphill if need be."),
+    ("pipe", "", "Leads water from a pump. It pours out wherever a pipe ends."),
     ("tilled_soil", "Use a hoe on dirt or grass.", "Seeds go in it. Near water it stays damp, and things grow faster."),
     // Materials.
     ("stick", "Often falls from trees with the leaves.", "Handles, ladders and torches."),
@@ -99,7 +111,7 @@ const LORE: &[(&str, &str, &str)] = &[
     ("iron", "", "Tools, buckets, bellows, and steel."),
     ("steel", "Leave iron in a furnace that burns coal, and keep pumping a bellows beside it.", "The best tools there are."),
     ("raw_copper", "From copper ore, dug with a stone pickaxe or better.", "Smelt it into copper."),
-    ("copper", "", "Soft and red. Electricity runs through it."),
+    ("copper", "", "Soft and red. Wire, and everything electric."),
     ("sulfur", "Dig the yellow crust round steam vents.", "Burns fiercely. Half of what goes into powder."),
     ("resin", "Use the oozing trunks of the Amberwood's broad trees. It gathers again in time.", "Sticky, and it keeps the wet out."),
     ("leather", "Cows, goats and foxes.", "Bellows."),
@@ -188,6 +200,16 @@ pub fn burns(item: ItemId) -> Option<u32> {
     Some(item.block()?.burn_secs()? / 60)
 }
 
+/// What something electric makes, draws or holds.
+pub fn electric(item: ItemId) -> Option<String> {
+    let r = item.block().filter(|_| item.def().kind == ItemKind::Block)?.rating()?;
+    Some(match r.role {
+        Role::Source => format!("Makes up to {} W from {}", r.watts, r.runs_on),
+        Role::Device => format!("Draws {} W while {}", r.watts, r.draws_when),
+        Role::Battery => format!("Holds {} Wh, {} W in or out", r.capacity, r.most),
+    })
+}
+
 /// One way to come by something.
 #[derive(Clone, Copy, Debug)]
 pub enum Way {
@@ -248,7 +270,7 @@ mod tests {
             assert_eq!(LORE.iter().filter(|l| l.0 == name).count() <= 1, true, "{name} is there twice");
             assert!(!about(i).is_empty(), "what is {name} for?");
             assert!(found(i).is_some() || !ways(i).is_empty() || is_creative(i), "where is {name} from?");
-            for text in [about(i), found(i).unwrap_or_default().to_string()] {
+            for text in [about(i), found(i).unwrap_or_default().to_string(), electric(i).unwrap_or_default()] {
                 assert!(text.is_ascii() && text.len() < 120, "{name}: the font has only ASCII, and room for little: {text}");
             }
         }

@@ -15,6 +15,7 @@ pub mod lore;
 pub mod material;
 pub mod physics;
 pub mod place;
+pub mod power;
 pub mod raycast;
 pub mod ride;
 pub mod rubble;
@@ -22,6 +23,8 @@ pub mod recipe;
 pub mod storage;
 pub mod view;
 pub mod water;
+pub mod wheel;
+pub mod wire;
 pub mod world;
 
 pub use block::{BlockId, Burn, RenderLayer, ToolKind, blocks};

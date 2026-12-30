@@ -49,9 +49,9 @@ pub fn raycast(
                 return Some(RayHit { block: cell, id, normal, distance: t });
             }
             // Thin shapes: only their box counts.
-            let (lo, hi) = shape.bounds();
             let base = cell.as_dvec3();
-            if let Some((tb, n)) = ray_box(origin, dir, base + lo.as_dvec3(), base + hi.as_dvec3())
+            let boxes = shape.targets().filter_map(|(lo, hi)| ray_box(origin, dir, base + lo.as_dvec3(), base + hi.as_dvec3()));
+            if let Some((tb, n)) = boxes.min_by(|a, b| a.0.total_cmp(&b.0))
                 && tb <= max_distance
             {
                 return Some(RayHit { block: cell, id, normal: n, distance: tb });

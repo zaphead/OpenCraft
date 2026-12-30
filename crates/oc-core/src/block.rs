@@ -14,6 +14,7 @@ use glam::{IVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::FACE_DIRS;
+use crate::power::Hours;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -147,6 +148,14 @@ pub enum Shape {
     Fence,
     /// Slats on ropes along x (0) or z (1), with a handrail on open sides.
     Bridge(u8),
+    /// Wire along some faces of its cell, as bits by `FACE_DIRS`, running on
+    /// to whatever it meets (see [`crate::wire`]).
+    Wire(u8),
+    /// Small boxes fixed to the block in direction `FACE_DIRS[d]`, with wire
+    /// to whatever that meets.
+    Fitting(u8, &'static [SubBox]),
+    /// Runs on into pipes and pumps on any side.
+    Pipe,
 }
 
 /// How far a wall torch leans out from its wall for each step up from its
@@ -190,7 +199,7 @@ impl Boxes {
         b
     }
 
-    fn push(&mut self, b: SubBox) {
+    pub(crate) fn push(&mut self, b: SubBox) {
         self.boxes[self.len as usize] = b;
         self.len += 1;
     }
@@ -224,6 +233,9 @@ impl Shape {
             Shape::Pad => &[([1, 0, 1], [15, 1, 15])],
             Shape::Fence => &POST_BOXES,
             Shape::Bridge(a) => &DECK_BOXES[a as usize],
+            Shape::Wire(mask) => std::slice::from_ref(&WIRE_BOXES[mask.trailing_zeros() as usize % 6]),
+            Shape::Fitting(_, b) => b,
+            Shape::Pipe => &PIPE_BOXES,
         }
     }
 
@@ -234,7 +246,14 @@ impl Shape {
 
     /// Drawn as solid pieces of its texture.
     pub fn is_model(self) -> bool {
-        matches!(self, Shape::Model(_) | Shape::Fence | Shape::Bridge(_))
+        matches!(self, Shape::Model(_) | Shape::Fence | Shape::Bridge(_) | Shape::Wire(_) | Shape::Fitting(..) | Shape::Pipe)
+    }
+
+    /// The parts of it that can be pointed at, one by one.
+    pub fn targets(self) -> impl Iterator<Item = (Vec3, Vec3)> {
+        let mask = if let Shape::Wire(m) = self { m } else { 0 };
+        let whole = (mask == 0).then(|| self.bounds());
+        whole.into_iter().chain((0..6).filter(move |f| mask & 1 << f != 0).map(|f| bounds_of(std::slice::from_ref(&WIRE_BOXES[f]))))
     }
 
     /// Box used for targeting and the selection outline, in block units.
@@ -245,6 +264,9 @@ impl Shape {
             let middle = Vec3::new(0.5, 7.0 / 16.0, 0.5) - out * 5.0 / 16.0;
             let half = out.abs() * 3.0 / 16.0 + (Vec3::ONE - out.abs()) * Vec3::new(2.0, 5.0, 2.0) / 16.0;
             return (middle - half, middle + half);
+        }
+        if let Shape::Wire(_) = self {
+            return self.targets().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or_default();
         }
         bounds_of(self.boxes())
     }
@@ -466,6 +488,135 @@ impl BlockDef {
     }
 }
 
+const LAMP_LOOKS: [&str; 3] = ["electric_lamp_out", "electric_lamp_dim", "electric_lamp"];
+
+/// The clearest light there is, in nine steps from nothing.
+const fn electric_lamp(face: u8, step: u8) -> BlockDef {
+    const fn at(full: u8, step: u8) -> u8 {
+        (full * step + 4) / 8
+    }
+    fitting(LAMP_LOOKS[(step as usize + 3) / 4], face, &LAMP_BOXES).glows([at(15, step), at(14, step), at(12, step)])
+}
+
+/// Something small fixed to a face.
+const fn fitting(texture: &'static str, face: u8, boxes: &'static [[SubBox; 3]; 6]) -> BlockDef {
+    let mut b = shaped(texture, &boxes[face as usize]).no_body().mined(0.2, None, false);
+    b.shape = Shape::Fitting(face, &boxes[face as usize]);
+    b
+}
+
+const TIMER_LOOKS: [[&str; 2]; 3] = [["timer_night", "timer_night_on"], ["timer_day", "timer_day_on"], ["timer_evening", "timer_evening_on"]];
+const GAUGES: [&str; 5] = ["battery_0", "battery_1", "battery_2", "battery_3", "battery_4"];
+
+/// Electric parts have too many forms to list one by one. Each is a run of
+/// ids after those of the heaps: its name, how many, and which is which.
+const RUNS: [(&str, usize); 8] = [
+    // By the faces it's on.
+    ("wire", 63),
+    // By face, and then by brightness, whether they're on, and hours.
+    ("insulator", 6),
+    ("electric_lamp", 6 * 9),
+    ("switch", 6 * 2),
+    ("timer", 6 * 2 * 3),
+    ("sensor", 6 * 2),
+    // By the way through, how far open, and which half.
+    ("auto_door", 2 * 4 * 2),
+    // By side, and how full.
+    ("small_battery", 4 * 5),
+];
+
+const fn run_form(run: usize, v: u8) -> BlockDef {
+    let (face, on) = (v % 6, v / 6 % 2);
+    match run {
+        0 => {
+            let mut b = shaped("wire", &WIRE_BOXES).no_body().mined(0.0, None, false);
+            b.shape = Shape::Wire(v + 1);
+            b
+        }
+        1 => fitting("insulator", face, &INSULATOR_BOXES),
+        2 => electric_lamp(face, v / 6),
+        3 => fitting(if on == 1 { "switch_on" } else { "switch" }, face, if on == 1 { &SWITCH_ON_BOXES } else { &SWITCH_BOXES }),
+        4 => fitting(TIMER_LOOKS[v as usize / 12][on as usize], face, &TIMER_BOXES),
+        5 => fitting(if on == 1 { "sensor_on" } else { "sensor" }, face, &SENSOR_BOXES),
+        6 => shaped(if v < 8 { "auto_door_lower" } else { "auto_door_upper" }, &LEAF_BOXES[v as usize % 2][v as usize / 2 % 4]).mined(2.0, PICK, false),
+        _ => cube(faces("battery_top", "battery_top", "battery_side").front(v % 4, GAUGES[v as usize / 4])).mined(2.0, PICK, false),
+    }
+}
+
+/// Where a run starts, counted from the first of them.
+const fn run_start(run: usize) -> usize {
+    let (mut i, mut at) = (0, 0);
+    while i < run {
+        at += RUNS[i].1;
+        i += 1;
+    }
+    at
+}
+
+const RUN_FORMS: usize = run_start(RUNS.len());
+
+/// "wire" for the first of a run, then "wire_01" and so on.
+static RUN_NAMES: [([u8; 16], usize); RUN_FORMS] = {
+    let mut out = [([0; 16], 0); RUN_FORMS];
+    let (mut run, mut i) = (0, 0);
+    while run < RUNS.len() {
+        let name = RUNS[run].0.as_bytes();
+        let mut v = 0;
+        while v < RUNS[run].1 {
+            let mut k = 0;
+            while k < name.len() {
+                out[i].0[k] = name[k];
+                k += 1;
+            }
+            if v > 0 {
+                out[i].0[k] = b'_';
+                out[i].0[k + 1] = b'0' + (v / 10) as u8;
+                out[i].0[k + 2] = b'0' + (v % 10) as u8;
+                k += 3;
+            }
+            out[i].1 = k;
+            v += 1;
+            i += 1;
+        }
+        run += 1;
+    }
+    out
+};
+
+const fn run_def(i: usize) -> BlockDef {
+    let mut run = 0;
+    while run_start(run + 1) <= i {
+        run += 1;
+    }
+    let v = (i - run_start(run)) as u8;
+    let (name, n) = &RUN_NAMES[i];
+    BlockDef {
+        name: match std::str::from_utf8(name.split_at(*n).0) {
+            Ok(name) => name,
+            Err(_) => unreachable!(),
+        },
+        variant: v,
+        ..run_form(run, v)
+    }
+}
+
+const fn run_id(run: usize) -> BlockId {
+    BlockId((LISTED.len() + HEAPS + run_start(run)) as u16)
+}
+
+/// The first of each run.
+mod runs {
+    use super::{BlockId, run_id};
+    pub const WIRE: BlockId = run_id(0);
+    pub const INSULATOR: BlockId = run_id(1);
+    pub const ELECTRIC_LAMP: BlockId = run_id(2);
+    pub const SWITCH: BlockId = run_id(3);
+    pub const TIMER: BlockId = run_id(4);
+    pub const SENSOR: BlockId = run_id(5);
+    pub const AUTO_DOOR: BlockId = run_id(6);
+    pub const SMALL_BATTERY: BlockId = run_id(7);
+}
+
 /// Defines the table and a constant per block, numbered in order.
 macro_rules! registry {
     ($($(#[$doc:meta])* $id:ident = $name:literal, $def:expr;)*) => {
@@ -474,6 +625,7 @@ macro_rules! registry {
 
         pub mod blocks {
             use super::{BlockId, Index};
+            pub use super::runs::*;
             $($(#[$doc])* pub const $id: BlockId = BlockId(Index::$id as u16);)*
         }
 
@@ -738,6 +890,11 @@ registry! {
     BELLOWS_DOWN_S = "bellows_down_s", bellows_of("bellows_down", &BELLOWS_BOXES[6]).mined(1.5, AXE, false).variant(6);
     BELLOWS_DOWN_N = "bellows_down_n", bellows_of("bellows_down", &BELLOWS_BOXES[7]).mined(1.5, AXE, false).variant(7);
     WATER_WHEEL = "water_wheel", shaped("water_wheel", &WHEEL_BOXES).no_body().mined(1.0, AXE, false);
+    /// Turned by the axle that runs into it. The other electric parts are in
+    /// [`RUNS`].
+    GENERATOR = "generator", cube(faces("generator_top", "generator_top", "generator")).mined(2.0, PICK, false);
+    PUMP = "pump", cube(faces("pump_top", "pump_top", "pump")).mined(2.0, PICK, false);
+    PIPE = "pipe", shaped("pipe", &PIPE_BOXES).joined(Shape::Pipe).mined(0.6, PICK, false);
     /// Wet, cracked rock that water wells up from. Broken, it's gone for good.
     SPRING = "spring", cube(all("spring")).mined(3.0, PICK, false).drops(Drops::Nothing);
     /// Rising air. Nothing to touch or to build around, but it lifts a parachute.
@@ -834,11 +991,15 @@ const fn heap_def(i: usize) -> BlockDef {
     }
 }
 
-static BLOCKS: [BlockDef; LISTED.len() + HEAPS] = {
-    let mut out = [LISTED[0]; LISTED.len() + HEAPS];
+static BLOCKS: [BlockDef; LISTED.len() + HEAPS + RUN_FORMS] = {
+    let mut out = [LISTED[0]; LISTED.len() + HEAPS + RUN_FORMS];
     let mut i = 0;
     while i < out.len() {
-        out[i] = if i < LISTED.len() { LISTED[i] } else { heap_def(i - LISTED.len()) };
+        out[i] = match i {
+            _ if i < LISTED.len() => LISTED[i],
+            _ if i < LISTED.len() + HEAPS => heap_def(i - LISTED.len()),
+            _ => run_def(i - LISTED.len() - HEAPS),
+        };
         i += 1;
     }
     out
@@ -871,6 +1032,53 @@ const fn turn_all<const N: usize>(b: [SubBox; N], side: u8) -> [SubBox; N] {
 const fn four<const N: usize>(b: [SubBox; N]) -> [[SubBox; N]; 4] {
     [b, turn_all(b, 1), turn_all(b, 2), turn_all(b, 3)]
 }
+
+/// Lays a box made for the floor against another face (see [`FACE_DIRS`]).
+/// On a wall, what lay towards +z hangs down.
+const fn mounted(b: SubBox, face: usize) -> SubBox {
+    let ([x0, y0, z0], [x1, y1, z1]) = b;
+    match face {
+        0 => ([16 - y1, 16 - z1, x0], [16 - y0, 16 - z0, x1]),
+        1 => ([y0, 16 - z1, x0], [y1, 16 - z0, x1]),
+        2 => ([x0, 16 - y1, z0], [x1, 16 - y0, z1]),
+        3 => b,
+        4 => ([x0, 16 - z1, 16 - y1], [x1, 16 - z0, 16 - y0]),
+        _ => ([x0, 16 - z1, y0], [x1, 16 - z0, y1]),
+    }
+}
+
+const fn on_faces(b: [SubBox; 3]) -> [[SubBox; 3]; 6] {
+    let mut out = [b; 6];
+    let mut f = 0;
+    while f < 6 {
+        out[f] = [mounted(b[0], f), mounted(b[1], f), mounted(b[2], f)];
+        f += 1;
+    }
+    out
+}
+
+static WIRE_BOXES: [SubBox; 6] = {
+    let b: SubBox = ([6, 0, 6], [10, 1, 10]);
+    [mounted(b, 0), mounted(b, 1), mounted(b, 2), b, mounted(b, 4), mounted(b, 5)]
+};
+/// A stack of glazed rings.
+static INSULATOR_BOXES: [[SubBox; 3]; 6] = on_faces([([6, 0, 6], [10, 3, 10]), ([7, 3, 7], [9, 5, 9]), ([6, 5, 6], [10, 8, 10])]);
+/// A plate, and a round glass on it.
+static LAMP_BOXES: [[SubBox; 3]; 6] = on_faces([([4, 0, 4], [12, 1, 12]), ([5, 1, 5], [11, 3, 11]), ([6, 3, 6], [10, 4, 10])]);
+static SWITCH_BOXES: [[SubBox; 3]; 6] = on_faces([([4, 0, 4], [12, 2, 12]), ([6, 2, 6], [10, 3, 10]), ([7, 2, 9], [9, 6, 11])]);
+static SWITCH_ON_BOXES: [[SubBox; 3]; 6] = on_faces([([4, 0, 4], [12, 2, 12]), ([6, 2, 6], [10, 3, 10]), ([7, 2, 5], [9, 6, 7])]);
+static TIMER_BOXES: [[SubBox; 3]; 6] = on_faces([([4, 0, 4], [12, 3, 12]), ([5, 3, 5], [11, 4, 11]), ([7, 1, 12], [9, 2, 13])]);
+static SENSOR_BOXES: [[SubBox; 3]; 6] = on_faces([([4, 0, 4], [12, 1, 12]), ([5, 1, 5], [11, 3, 11]), ([6, 3, 6], [10, 5, 10])]);
+/// Two leaves that part in the middle: shut, two steps between, and open.
+/// For walking through along x, and along z.
+static LEAF_BOXES: [[[SubBox; 2]; 4]; 2] = {
+    const fn leaves(w: u8) -> [SubBox; 2] {
+        [([6, 0, 0], [10, 16, w]), ([6, 0, 16 - w], [10, 16, 16])]
+    }
+    let x = [leaves(8), leaves(5), leaves(3), leaves(1)];
+    [x, [turn_all(x[0], 2), turn_all(x[1], 2), turn_all(x[2], 2), turn_all(x[3], 2)]]
+};
+static PIPE_BOXES: [SubBox; 1] = [([5, 5, 5], [11, 11, 11])];
 
 static SLAB_BOXES: [SubBox; 1] = [([0, 0, 0], [16, 8, 16])];
 /// Rising towards their side.
@@ -981,10 +1189,20 @@ impl BlockId {
     /// The block whose item places this one (wall torches come from torches).
     #[inline(always)]
     pub fn family(self) -> BlockId {
-        if self.0 as usize >= LISTED.len() && self.is_valid() {
-            return HEAP_BASES[(self.0 as usize - LISTED.len()) / HEAP_KINDS];
+        if let Some(i) = self.heap_index() {
+            return HEAP_BASES[i / HEAP_KINDS];
         }
         BlockId(self.0 - self.def().variant as u16)
+    }
+
+    /// Which of the heaps this is, if it's part of a cell of loose ground.
+    #[inline(always)]
+    pub(crate) fn heap_index(self) -> Option<usize> {
+        (self.0 as usize).checked_sub(LISTED.len()).filter(|i| *i < HEAPS)
+    }
+
+    pub(crate) fn heap(index: usize) -> BlockId {
+        BlockId((LISTED.len() + index) as u16)
     }
 
     /// Another of this block's family.
@@ -1000,8 +1218,19 @@ impl BlockId {
         (blocks::PLANK_SLAB.0..=blocks::MARBLE_BRICK_SLAB.0).contains(&self.0)
     }
 
+    /// Any door, two cells high.
     pub fn is_door(self) -> bool {
-        self.family() == blocks::DOOR
+        matches!(self.family(), blocks::DOOR | blocks::AUTO_DOOR)
+    }
+
+    /// The upper half of one.
+    pub fn is_door_top(self) -> bool {
+        self.is_door() && self.def().variant & 8 != 0
+    }
+
+    /// Whether these make a door between them, open or shut.
+    pub fn is_half_of(self, other: BlockId) -> bool {
+        self.is_door() && self.family() == other.family() && self.is_door_top() != other.is_door_top()
     }
 
     pub fn is_chest(self) -> bool {
@@ -1018,6 +1247,60 @@ impl BlockId {
 
     pub fn is_bridge(self) -> bool {
         self.family() == blocks::ROPE_BRIDGE
+    }
+
+    // --- electric parts -------------------------------------------------------
+
+    /// Wire on these faces of its cell, as bits by [`FACE_DIRS`].
+    pub fn wire(faces: u8) -> BlockId {
+        if faces & 63 == 0 { blocks::AIR } else { blocks::WIRE.with_variant((faces & 63) - 1) }
+    }
+
+    /// Which face a fitting is fixed to.
+    fn fixed_to(self) -> Option<u8> {
+        if let Shape::Fitting(face, _) = self.def().shape { Some(face) } else { None }
+    }
+
+    /// Brightness of an electric lamp, 0..=8.
+    pub fn lamp_step(self) -> Option<u8> {
+        (self.family() == blocks::ELECTRIC_LAMP).then(|| self.def().variant / 6)
+    }
+
+    pub fn with_lamp_step(self, step: u8) -> BlockId {
+        self.with_variant(self.def().variant % 6 + step.min(8) * 6)
+    }
+
+    /// Whether a switch, timer or sensor lets current through; `None` for
+    /// everything else.
+    pub fn switched_on(self) -> Option<bool> {
+        matches!(self.family(), blocks::SWITCH | blocks::TIMER | blocks::SENSOR).then(|| self.def().variant / 6 % 2 == 1)
+    }
+
+    pub fn switched(self, on: bool) -> BlockId {
+        match self.switched_on() {
+            Some(now) if now != on => BlockId(self.0.wrapping_add_signed(if on { 6 } else { -6 })),
+            _ => self,
+        }
+    }
+
+    /// The hours a timer keeps.
+    pub fn hours(self) -> Option<Hours> {
+        (self.family() == blocks::TIMER).then(|| Hours::ALL[self.def().variant as usize / 12])
+    }
+
+    /// How far open an automatic door is, 0..=3.
+    pub fn door_step(self) -> Option<u8> {
+        (self.family() == blocks::AUTO_DOOR).then(|| self.def().variant / 2 % 4)
+    }
+
+    pub fn with_door_step(self, step: u8) -> BlockId {
+        self.with_variant(self.def().variant & 9 | step.min(3) * 2)
+    }
+
+    /// Its gauge showing this much, 0..=1.
+    pub fn with_charge(self, full: f32) -> BlockId {
+        let step = if full <= 0.01 { 0 } else { (full * 4.0).ceil() as u8 };
+        self.with_variant(self.def().variant % 4 + step.min(4) * 4)
     }
 
     // --- lights that burn down -----------------------------------------------
@@ -1116,7 +1399,7 @@ impl BlockId {
 
     /// Does something when used.
     pub fn usable(self) -> bool {
-        self.is_door() || self.family() == blocks::GATE || self.is_bellows() || self.tapped().is_some()
+        self.is_door() || matches!(self.family(), blocks::GATE | blocks::SWITCH | blocks::TIMER) || self.is_bellows() || self.tapped().is_some()
     }
 
     /// What's left once somebody has taken the resin out of it.
@@ -1124,12 +1407,16 @@ impl BlockId {
         (self == blocks::RESIN_LOG).then_some(blocks::RESIN_LOG_DRY)
     }
 
-    /// What a door or gate becomes when used.
+    /// What a door, gate, switch or timer becomes when used.
     pub fn toggled(self) -> Option<BlockId> {
         let v = self.def().variant;
         match self.family() {
             blocks::DOOR => Some(self.with_variant(v ^ 4)),
             blocks::GATE => Some(self.with_variant(v ^ 2)),
+            blocks::AUTO_DOOR => Some(self.with_door_step(if v / 2 % 4 == 0 { 3 } else { 0 })),
+            blocks::SWITCH => Some(self.with_variant((v + 6) % 12)),
+            // On to the next hours.
+            blocks::TIMER => Some(self.with_variant((v + 12) % 36)),
             _ => None,
         }
     }
@@ -1138,7 +1425,7 @@ impl BlockId {
     pub fn other_half(self) -> Option<(IVec3, BlockId)> {
         self.is_door().then(|| {
             let v = self.def().variant;
-            (if v < 8 { IVec3::Y } else { IVec3::NEG_Y }, self.with_variant(v ^ 8))
+            (if v & 8 == 0 { IVec3::Y } else { IVec3::NEG_Y }, self.with_variant(v ^ 8))
         })
     }
 
@@ -1153,16 +1440,25 @@ impl BlockId {
 
     /// Its boxes depend on what's beside it.
     pub fn joins(self) -> bool {
-        matches!(self.def().shape, Shape::Fence | Shape::Bridge(_))
+        matches!(self.def().shape, Shape::Fence | Shape::Bridge(_) | Shape::Wire(_) | Shape::Fitting(..) | Shape::Pipe)
     }
 
-    /// The boxes it is drawn as, given its neighbours (by offset).
+    /// The boxes it is drawn as, given its neighbours (by offset, up to one
+    /// off every way).
     pub fn boxes_at(self, near: impl Fn(IVec3) -> BlockId) -> Boxes {
         match self.def().shape {
             Shape::Fence => fence(near, false),
             Shape::Bridge(axis) => bridge(axis, near, false),
+            Shape::Wire(mask) => crate::wire::boxes(mask, near),
+            Shape::Fitting(face, own) => crate::wire::fitting(face, own, near),
+            Shape::Pipe => pipe(near),
             s => Boxes::of(s.boxes()),
         }
+    }
+
+    /// Whether a pipe runs on into this.
+    pub fn takes_pipe(self) -> bool {
+        matches!(self, blocks::PIPE | blocks::PUMP)
     }
 
     /// The boxes that stop you, given its neighbours (by offset).
@@ -1175,6 +1471,12 @@ impl BlockId {
             Shape::Cube => Boxes::of(&[FULL]),
             Shape::Fence => fence(near, true),
             Shape::Bridge(axis) => bridge(axis, near, true),
+            Shape::Pipe => pipe(near),
+            // Nobody squeezes through one that's still on the move.
+            _ if self.family() == blocks::AUTO_DOOR => match self.door_step() {
+                Some(3) => Boxes::EMPTY,
+                _ => Boxes::of(&LEAF_BOXES[d.variant as usize % 2][0]),
+            },
             _ if self.family() == blocks::GATE => match d.variant {
                 0 => Boxes::of(&[([6, 0, 0], [10, FENCE_TOP, 16])]),
                 1 => Boxes::of(&[([0, 0, 6], [16, FENCE_TOP, 10])]),
@@ -1203,9 +1505,9 @@ impl BlockId {
             _ if self == blocks::VINE => Some(IVec3::Y),
             _ if self == blocks::CACTUS => Some(IVec3::NEG_Y),
             Shape::Torch | Shape::Cross | Shape::Pad => Some(IVec3::NEG_Y),
-            Shape::WallTorch(d) => Some(FACE_DIRS[d as usize]),
+            Shape::WallTorch(d) | Shape::Fitting(d, _) => Some(FACE_DIRS[d as usize]),
             _ if self.family() == blocks::LADDER => Some(side_dir(self.def().variant)),
-            _ if self.is_door() && self.def().variant < 8 => Some(IVec3::NEG_Y),
+            _ if self.is_door() && !self.is_door_top() => Some(IVec3::NEG_Y),
             _ => None,
         }
     }
@@ -1222,7 +1524,10 @@ impl BlockId {
             // Fronts turn to whoever puts them down; stairs climb away.
             blocks::CHEST | blocks::FURNACE | blocks::DOOR | blocks::JACK_LANTERN => Some(self.with_variant(opposite(look))),
             blocks::BELLOWS => Some(self.with_variant(look)),
-            blocks::GATE | blocks::ROPE_BRIDGE => Some(self.with_variant(look / 2)),
+            blocks::GATE | blocks::ROPE_BRIDGE | blocks::AUTO_DOOR => Some(self.with_variant(look / 2)),
+            blocks::SMALL_BATTERY => Some(self.with_variant(opposite(look))),
+            blocks::WIRE => Some(BlockId::wire(1 << face_of(-normal)?)),
+            _ if self.fixed_to().is_some() => Some(self.with_variant(face_of(-normal)?)),
             _ if self.is_stairs() => Some(self.with_variant(look)),
             _ => Some(self),
         }
@@ -1231,8 +1536,15 @@ impl BlockId {
     /// Whether this block can stay given what's next to it; `at` looks up
     /// neighbouring blocks by offset.
     pub fn is_supported(self, at: impl Fn(IVec3) -> BlockId) -> bool {
+        if let Shape::Wire(mask) = self.def().shape {
+            return self.held_wire(at) == mask;
+        }
         let Some(d) = self.support() else { return true };
         let b = at(d);
+        if self.fixed_to().is_some() {
+            // Insulators go on posts too.
+            return b.holds_fittings() || self.family() == blocks::INSULATOR && d == IVec3::NEG_Y && b == blocks::FENCE;
+        }
         if self == blocks::VINE {
             // From above, or clinging to a wall.
             return b == self || b.is_full() || (0..4).any(|s| at(side_dir(s)).is_full());
@@ -1249,6 +1561,17 @@ impl BlockId {
             _ if self.def().shape == Shape::Cross => b.is_soil(),
             _ => b.is_opaque(),
         }
+    }
+
+    /// Has faces to fix wire and small parts to.
+    pub fn holds_fittings(self) -> bool {
+        self.is_full()
+    }
+
+    /// The faces of a wire that still have something behind them.
+    pub fn held_wire(self, at: impl Fn(IVec3) -> BlockId) -> u8 {
+        let Shape::Wire(mask) = self.def().shape else { return 0 };
+        (0..6).filter(|f| mask & 1 << f != 0 && at(FACE_DIRS[*f]).holds_fittings()).fold(0, |m, f| m | 1 << f)
     }
 
     // --- water ---------------------------------------------------------------
@@ -1288,7 +1611,7 @@ impl BlockId {
     /// Keeps water out. Leaves and thatch let it straight through.
     #[inline(always)]
     pub fn holds_water(self) -> bool {
-        self.is_full() && !self.is_leaves() && self != blocks::THATCH || self.0 as usize >= LISTED.len()
+        self.is_full() && !self.is_leaves() && self != blocks::THATCH || self.heap_index().is_some()
     }
 
     // --- the table -------------------------------------------------------------
@@ -1317,6 +1640,22 @@ fn fence(near: impl Fn(IVec3) -> BlockId, body: bool) -> Boxes {
         } else {
             out.push(turned(([10, 6, 7], [16, 9, 9]), side));
             out.push(turned(([10, 12, 7], [16, 15, 9]), side));
+        }
+    }
+    out
+}
+
+/// Which of [`FACE_DIRS`] this is.
+pub fn face_of(d: IVec3) -> Option<u8> {
+    FACE_DIRS.iter().position(|f| *f == d).map(|f| f as u8)
+}
+
+/// A pipe reaches out to those beside it.
+fn pipe(near: impl Fn(IVec3) -> BlockId) -> Boxes {
+    let mut out = Boxes::of(&PIPE_BOXES);
+    for (f, d) in FACE_DIRS.iter().enumerate() {
+        if near(*d).takes_pipe() {
+            out.push(mounted(([5, 0, 5], [11, 5, 11]), f));
         }
     }
     out
@@ -1470,6 +1809,47 @@ mod tests {
         assert!(TORCH.is_supported(|d| if d == IVec3::NEG_Y { STONE } else { AIR }));
         assert!(!TORCH.is_supported(|d| if d == IVec3::NEG_Y { GLASS } else { STONE }));
         assert!(STONE.is_supported(|_| AIR));
+    }
+
+    #[test]
+    fn electric_parts_have_all_their_forms() {
+        assert_eq!((BlockId::by_name("wire"), BlockId::by_name("wire_62")), (Some(WIRE), Some(BlockId::wire(63))));
+        assert_eq!((BlockId::wire(0), BlockId::wire(5).def().shape), (AIR, Shape::Wire(5)));
+        for (d, dir) in FACE_DIRS.iter().enumerate() {
+            for b in [WIRE, INSULATOR, ELECTRIC_LAMP, SWITCH, TIMER, SENSOR] {
+                let there = b.placed_variant(-*dir, 0).unwrap();
+                assert!(there.is_supported(|o| if o == *dir { STONE } else { AIR }), "{} on {dir}", there.def().name);
+                assert!(!there.is_supported(|_| AIR));
+                // It touches what it's fixed to.
+                let (lo, hi) = there.def().shape.bounds();
+                assert!(if d % 2 == 0 { hi[d / 2] == 1.0 } else { lo[d / 2] == 0.0 }, "{} on {dir}", there.def().name);
+            }
+        }
+        for v in 0..36 {
+            let b = TIMER.with_variant(v);
+            for on in [true, false] {
+                let t = b.switched(on);
+                assert_eq!((t.switched_on(), t.hours(), t.support()), (Some(on), b.hours(), b.support()));
+            }
+            assert_ne!(b.toggled().unwrap().hours(), b.hours());
+        }
+        assert_eq!(SWITCH.toggled().unwrap().switched_on(), Some(true));
+        let lamp = ELECTRIC_LAMP.with_variant(4);
+        let light = |s| lamp.with_lamp_step(s).def().emission[0];
+        assert!((0..8).all(|s| light(s) < light(s + 1)) && light(0) == 0 && light(8) == 15);
+        let b = SMALL_BATTERY.with_variant(2);
+        assert_eq!([0.0, 0.1, 0.5, 1.0].map(|c| b.with_charge(c).def().variant), [2, 6, 10, 18]);
+        assert!(INSULATOR.with_variant(3).is_supported(|d| if d == IVec3::NEG_Y { FENCE } else { AIR }));
+    }
+
+    #[test]
+    fn automatic_doors_part_in_the_middle() {
+        let d = AUTO_DOOR.placed_variant(IVec3::Y, 2).unwrap();
+        let open = d.toggled().unwrap();
+        assert_eq!((d.door_step(), open.door_step(), open.toggled()), (Some(0), Some(3), Some(d)));
+        assert!(!d.body_at(|_| AIR).is_empty() && !d.with_door_step(2).body_at(|_| AIR).is_empty() && open.body_at(|_| AIR).is_empty());
+        let (up, top) = d.other_half().unwrap();
+        assert_eq!((up, top.is_door_top(), top.is_half_of(open), d.is_half_of(open), top.is_half_of(DOOR)), (IVec3::Y, true, true, false, false));
     }
 
     #[test]

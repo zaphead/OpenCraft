@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::animals::Beast;
 use crate::furnace::Furnace;
+use crate::power::{Power, SavedPower};
 use crate::rides::{Ride, SavedRide};
 use crate::water::{Shores, Waters};
 use crate::weather::Sky;
@@ -28,7 +29,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 4;
+const SIM_VERSION: u8 = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -74,6 +75,7 @@ pub(crate) struct Sim {
     pub emptied: FxHashSet<IVec3>,
     /// Lights that burn down, and the seconds each has left.
     pub fires: FxHashMap<IVec3, u32>,
+    pub power: Power,
 }
 
 /// Saved form, written next to `level.json`. Blocks and items follow the
@@ -109,6 +111,8 @@ struct Later {
     rides: Vec<SavedRide>,
     /// Version 4: chests in fallen towers that have been opened.
     emptied: Vec<IVec3>,
+    /// Version 5: everything electric.
+    power: SavedPower,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,7 +144,13 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         bail!("it's of version {version}, which this version of the game doesn't know");
     }
     let (saved, mut rest) = postcard::take_from_bytes(body)?;
-    let later = Later { fires: next(&mut rest, version >= 2)?, owners: next(&mut rest, version >= 3)?, rides: next(&mut rest, version >= 3)?, emptied: next(&mut rest, version >= 4)? };
+    let later = Later {
+        fires: next(&mut rest, version >= 2)?,
+        owners: next(&mut rest, version >= 3)?,
+        rides: next(&mut rest, version >= 3)?,
+        emptied: next(&mut rest, version >= 4)?,
+        power: next(&mut rest, version >= 5)?,
+    };
     if !rest.is_empty() {
         bail!("there's more in it than there should be");
     }
@@ -174,6 +184,7 @@ impl Server {
             looted: s.looted,
             emptied: later.emptied.into_iter().collect(),
             fires: later.fires.into_iter().collect(),
+            power: Power::load(later.power).context("this world has electric parts this version of the game doesn't know")?,
             ..Default::default()
         };
         self.chests = s.chests.into_iter().map(|(p, c)| (p, c.into_iter().map(slot).collect())).collect();
@@ -214,6 +225,7 @@ impl Server {
             owners: self.bags.values().map(|b| b.owner.clone()).collect(),
             rides: self.rides.values().map(Ride::save).collect(),
             emptied: sim.emptied.iter().copied().collect(),
+            power: sim.power.save(),
         };
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
         // A struct is its fields one after another, so this can be read back
@@ -240,6 +252,7 @@ impl Server {
             self.disturb_water(&edits);
             self.note_edits(&edits);
             self.note_air(&edits);
+            self.note_power(&edits);
         }
         self.tick_weather();
         self.tick_water();
@@ -248,6 +261,7 @@ impl Server {
         self.tick_growth();
         self.tick_furnaces();
         self.tick_fires();
+        self.tick_power();
     }
 
     /// Keeps the records of what's built, and queues what an edit disturbs.
@@ -255,9 +269,9 @@ impl Server {
         let mut halves = Vec::new();
         for e in edits {
             // Half a door is no door.
-            if let Some((off, other)) = e.old.other_half()
+            if let Some((off, _)) = e.old.other_half()
                 && !e.new.is_door()
-                && self.world.block(e.pos + off).is_some_and(|b| b.is_door() && (b.def().variant ^ other.def().variant) & 8 == 0)
+                && self.world.block(e.pos + off).is_some_and(|b| b.is_half_of(e.old))
             {
                 halves.push((e.pos + off, AIR));
             }

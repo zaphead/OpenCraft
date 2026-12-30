@@ -69,7 +69,7 @@ pub struct AppOptions {
     pub debug_overlay: bool,
     /// Commands to run once in the first world opened.
     pub exec: Vec<String>,
-    pub exec_late: Option<(f32, String)>,
+    pub exec_late: Vec<(f32, String)>,
 }
 
 struct Gfx {
@@ -137,7 +137,7 @@ pub struct App {
 struct Capture {
     path: PathBuf,
     ready_since: Option<Instant>,
-    late_done: bool,
+    late_done: usize,
     requested: bool,
     /// Per-frame timings (ms) while waiting to capture: interval, update,
     /// scene build, render submit.
@@ -160,7 +160,7 @@ impl App {
     pub fn new(mut opts: AppOptions) -> Self {
         let launch = std::mem::replace(&mut opts.launch, Launch::Title);
         let settings = opts.settings.clone();
-        let capture = opts.screenshot.clone().map(|path| Capture { path, ready_since: None, late_done: false, requested: false, frames: Vec::new() });
+        let capture = opts.screenshot.clone().map(|path| Capture { path, ready_since: None, late_done: 0, requested: false, frames: Vec::new() });
         Self {
             launch: Some(launch),
             settings,
@@ -754,18 +754,17 @@ impl App {
         };
         // Walking forward keeps streaming in new chunks: count from the first
         // time the world was idle.
-        let moving = (self.opts.hold_forward || c.late_done) && c.ready_since.is_some();
+        let moving = (self.opts.hold_forward || c.late_done > 0) && c.ready_since.is_some();
         if !ready && !moving {
             c.ready_since = None;
             return;
         }
         let since = *c.ready_since.get_or_insert(now);
-        if !c.late_done
-            && let (Some((lead, cmd)), Some(s)) = (&self.opts.exec_late, &mut self.session)
+        while let (Some((lead, cmd)), Some(s)) = (self.opts.exec_late.get(c.late_done), &mut self.session)
             && (now - since).as_secs_f32() >= self.opts.screenshot_delay - lead
         {
             s.game.run_command(cmd);
-            c.late_done = true;
+            c.late_done += 1;
         }
         if (now - since).as_secs_f32() >= self.opts.screenshot_delay
             && let Some(gfx) = &mut self.gfx

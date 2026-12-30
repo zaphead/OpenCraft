@@ -3,10 +3,10 @@
 
 use glam::{DVec3, IVec3};
 
-use crate::block::side_dir;
+use crate::block::{face_of, side_dir};
 use crate::physics::{Aabb, PlayerState};
 use crate::world::BlockAccess;
-use crate::{BlockId, blocks};
+use crate::{BlockId, blocks, wire};
 
 /// How many cells of a bridge, rope or ladder you can add to the end of
 /// without going there.
@@ -21,6 +21,9 @@ pub fn plan(world: &impl BlockAccess, held: BlockId, hit: IVec3, normal: IVec3, 
     let held = held.family();
     let there = world.block(hit)?;
     let free = |p: IVec3| world.block(p).is_some_and(|b| b.def().replaceable);
+    if wire::faces(held) != 0 {
+        return fixed(world, held, hit, normal, there).map(|c| vec![c]);
+    }
     // Two slabs make a block.
     if held.is_slab() {
         let onto = (normal == IVec3::Y && there == held).then_some(hit);
@@ -69,6 +72,30 @@ pub fn plan(world: &impl BlockAccess, held: BlockId, hit: IVec3, normal: IVec3, 
     Some(cells)
 }
 
+/// Where wire or a small electric part goes: on the face pointed at. Wire
+/// can lie on several faces of a cell, and other parts go in the middle of a
+/// line of it.
+fn fixed(world: &impl BlockAccess, held: BlockId, hit: IVec3, normal: IVec3, there: BlockId) -> Option<(IVec3, BlockId)> {
+    let (pos, face) = match wire::faces(there) {
+        _ if there.def().replaceable => (hit, 3),
+        0 => (hit + normal, face_of(-normal)?),
+        lies if held != blocks::WIRE && there.family() == blocks::WIRE => {
+            (hit, face_of(-normal).filter(|f| lies & 1 << f != 0).unwrap_or(lies.trailing_zeros() as u8))
+        }
+        _ => return None,
+    };
+    let old = world.block(pos)?;
+    let lies = if old.family() == blocks::WIRE { wire::faces(old) } else { 0 };
+    let block = if held == blocks::WIRE { BlockId::wire(lies | 1 << face) } else { held.with_variant(face) };
+    let fits = old.def().replaceable || lies != 0 && if held == blocks::WIRE { block != old } else { lies == 1 << face };
+    (fits && supported(world, pos, block)).then_some((pos, block))
+}
+
+/// Whether using `held` on what's at `p` starts or ends a hung wire.
+pub fn hangs_from(held: BlockId, there: BlockId) -> bool {
+    held == blocks::WIRE && there.family() == blocks::INSULATOR
+}
+
 fn supported(world: &impl BlockAccess, p: IVec3, b: BlockId) -> bool {
     b.is_supported(|d| world.block(p + d).unwrap_or(blocks::AIR))
 }
@@ -95,10 +122,10 @@ pub fn tilled(world: &impl BlockAccess, p: IVec3) -> Option<BlockId> {
 
 /// The cells that go when the block at `p` is broken: both halves of a door.
 pub fn broken_with(world: &impl BlockAccess, p: IVec3) -> Option<IVec3> {
-    let (off, other) = world.block(p)?.other_half()?;
-    let there = world.block(p + off)?;
+    let b = world.block(p)?;
+    let (off, _) = b.other_half()?;
     // It may be open where this one was shut, for a moment.
-    (there.is_door() && (there.def().variant ^ other.def().variant) & 8 == 0).then_some(p + off)
+    world.block(p + off)?.is_half_of(b).then_some(p + off)
 }
 
 #[cfg(test)]
@@ -151,6 +178,27 @@ mod tests {
         // No room for one under a ceiling.
         w.0.insert(IVec3::new(-7, 1, 0), STONE);
         assert!(plan(&w, DOOR, IVec3::new(-7, -1, 0), IVec3::Y, EAST).is_none());
+    }
+
+    #[test]
+    fn wire_is_laid_face_by_face_and_parts_go_in_its_middle() {
+        let mut w = Cliff::default();
+        let (floor, wall) = (IVec3::new(-3, -1, 0), IVec3::new(-2, 0, 0));
+        w.0.insert(wall, STONE);
+        let at = floor + IVec3::Y;
+        let one = |w: &Cliff, held, hit, normal| plan(w, held, hit, normal, EAST).map(|c| c[0]);
+        assert_eq!(one(&w, WIRE, floor, IVec3::Y), Some((at, BlockId::wire(1 << 3))));
+        w.0.insert(at, BlockId::wire(1 << 3));
+        assert_eq!(one(&w, WIRE, floor, IVec3::Y), None, "it's there already");
+        // A lamp takes its place, whether you point at it or past it.
+        for (hit, normal) in [(floor, IVec3::Y), (at, IVec3::Y), (at, IVec3::X)] {
+            assert_eq!(one(&w, ELECTRIC_LAMP, hit, normal), Some((at, ELECTRIC_LAMP.with_variant(3))));
+        }
+        // Up the wall in the same cell: then there's no room for anything else.
+        assert_eq!(one(&w, WIRE, wall, IVec3::NEG_X), Some((at, BlockId::wire(1 << 3 | 1))));
+        w.0.insert(at, BlockId::wire(1 << 3 | 1));
+        assert_eq!(one(&w, ELECTRIC_LAMP, at, IVec3::Y), None);
+        assert_eq!(one(&w, WIRE, IVec3::new(4, 4, 4), IVec3::Y), None, "nothing to fix it to");
     }
 
     #[test]

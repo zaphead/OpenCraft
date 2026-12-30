@@ -31,7 +31,7 @@ pub(crate) fn config(dir: &std::path::Path) -> ServerConfig {
     }
 }
 
-fn server(dir: &std::path::Path) -> Server {
+pub(crate) fn server(dir: &std::path::Path) -> Server {
     crate::open(config(dir), crossbeam_channel::unbounded().1).unwrap()
 }
 
@@ -40,7 +40,7 @@ pub(crate) fn item(name: &str) -> ItemId {
 }
 
 impl Game {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let s = server(dir.path());
         Self::join(s, Some(dir))
@@ -157,7 +157,7 @@ impl Game {
         }
     }
 
-    fn lying(&self, name: &str) -> u32 {
+    pub(crate) fn lying(&self, name: &str) -> u32 {
         self.s.items.map.values().filter(|e| e.stack.item == item(name)).map(|e| e.stack.count as u32).sum()
     }
 }
@@ -904,7 +904,7 @@ fn lights_and_the_field_guide_are_saved() {
 }
 
 /// Brings another player in beside the first.
-fn friend(g: &mut Game, name: &str) -> ClientEndpoint {
+pub(crate) fn friend(g: &mut Game, name: &str) -> ClientEndpoint {
     let (c, end) = local_pair();
     g.s.handshaking.push((crate::Arrival { conn: end, guest: None }, std::time::Instant::now()));
     c.send(ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: name.into(), view: ViewDistance { horizontal: 2, vertical: 2 } });
@@ -915,7 +915,7 @@ fn friend(g: &mut Game, name: &str) -> ClientEndpoint {
     c
 }
 
-fn heard(c: &ClientEndpoint) -> Vec<ServerMsg> {
+pub(crate) fn heard(c: &ClientEndpoint) -> Vec<ServerMsg> {
     std::iter::from_fn(|| c.try_recv().ok().flatten()).collect()
 }
 

@@ -604,6 +604,279 @@ fn dark(x: u32, y: u32) -> Rgba {
     pal(&[0x1D1A19, 0x282423], patches(x, y, 569))
 }
 
+// --- electric ----------------------------------------------------------------------
+
+const CASING: [u32; 4] = [0x565B63, 0x616770, 0x6C727B, 0x787E87];
+
+/// Bare copper, laid on a block or run between insulators.
+fn wire(x: u32, y: u32) -> Rgba {
+    pal(&[0x9E6245, 0xAE7051, 0xBD7F60], patches(x, y, 801))
+}
+
+fn wire_coil(x: u32, y: u32) -> Rgba {
+    let rows = [
+        "", "", "     kkkkkk", "   kkabbabkk", "  kabkkkkbabk", "  kbk    kkbk", " kabk     kabk", " kbbk     kbck", " kbck     kbck", " kbbk    kkbck", "  kbbkkkkbbck", "  kkcbbbbcckk", "    kkkkkkkbak", "           kbak", "            kk", "",
+    ];
+    picture(&rows, &[(b'k', 0x4C2A1C), (b'a', 0xF0B48C), (b'b', 0xD4895C), (b'c', 0xA8623E)], x, y)
+}
+
+/// Glazed rings: white, with a cool shade between them.
+fn insulator(x: u32, y: u32) -> Rgba {
+    let out = x.min(y).min(15 - x).min(15 - y);
+    if (3..5).contains(&out) { hex(0x9AA6AE) } else { pal(&[0xD3DADB, 0xDFE5E4, 0xEAEEEC], patches(x, y, 805)) }
+}
+
+/// Machines' cases: dull iron, darker at the edges, with a rivet at each
+/// corner.
+fn casing(x: u32, y: u32) -> Rgba {
+    let (dx, dy) = (x.min(15 - x), y.min(15 - y));
+    match (dx, dy) {
+        (2, 2) => hex(0x989EA6),
+        (0, _) | (_, 0) => hex(0x474B52),
+        (1, _) | (_, 1) => hex(0x7F858E),
+        _ => pal(&CASING, patches(x, y, 811) * 0.8),
+    }
+}
+
+/// How far a pixel is from the middle.
+fn from_middle(x: u32, y: u32) -> f32 {
+    (x as f32 - 7.5).hypot(y as f32 - 7.5)
+}
+
+/// A lamp's glass, in a plate that shows round it.
+fn lamp(x: u32, y: u32, glass: [u32; 3]) -> Rgba {
+    let out = x.min(y).min(15 - x).min(15 - y);
+    match out {
+        0 | 4 => hex(0x6C727B),
+        _ => pal(&glass, 0.95 - from_middle(x, y) * 0.17),
+    }
+}
+
+fn electric_lamp(x: u32, y: u32) -> Rgba {
+    lamp(x, y, [0xF3E6C4, 0xFBF2DA, 0xFFFBEF])
+}
+
+fn electric_lamp_dim(x: u32, y: u32) -> Rgba {
+    lamp(x, y, [0xC9B78F, 0xD9C8A0, 0xE9DAB5])
+}
+
+fn electric_lamp_out(x: u32, y: u32) -> Rgba {
+    lamp(x, y, [0x8B9193, 0x9CA2A3, 0xB0B5B4])
+}
+
+/// The plate that switches and the like are built on.
+fn plate(x: u32, y: u32) -> Rgba {
+    let out = x.min(y).min(15 - x).min(15 - y);
+    if out == 4 || out == 0 { hex(0xA7A294) } else { pal(&[0xC4BFB0, 0xCEC9BB, 0xD7D3C6], patches(x, y, 815)) }
+}
+
+fn switch_at(x: u32, y: u32, on: bool) -> Rgba {
+    let light = (7..9).contains(&x) && y == if on { 10 } else { 5 };
+    match (x, y) {
+        _ if light => hex(if on { 0x6FA85A } else { 0xA8503F }),
+        (7 | 8, 6..=9) => hex(0x57534A),
+        (7 | 8, _) => hex(0x3C3A35),
+        _ => plate(x, y),
+    }
+}
+
+fn switch(x: u32, y: u32) -> Rgba {
+    switch_at(x, y, false)
+}
+
+fn switch_on(x: u32, y: u32) -> Rgba {
+    switch_at(x, y, true)
+}
+
+/// A dial with a picture of its hours, in a ring that's green while it's on.
+fn timer(x: u32, y: u32, face: [&str; 6], on: bool) -> Rgba {
+    if !(5..11).contains(&x) || !(5..11).contains(&y) {
+        let ring = x.min(y).min(15 - x).min(15 - y) == 4;
+        return if ring { hex(if on { 0x6FA85A } else { 0x8B8779 }) } else { plate(x, y) };
+    }
+    hex(match face[y as usize - 5].as_bytes()[x as usize - 5] {
+        b'n' => 0x27304E,
+        b'm' => 0xE6E3CF,
+        b'd' => 0x8FB9D6,
+        b's' => 0xF2CE62,
+        b'e' => 0x8A5A74,
+        _ => 0x3E4B33,
+    })
+}
+
+const NIGHT: [&str; 6] = ["nnnnnm", "nnmmnn", "nmmnnn", "nmmnnn", "nnmmnn", "mnnnnn"];
+const DAY: [&str; 6] = ["dddddd", "ddssdd", "dssssd", "dssssd", "ddssdd", "dddddd"];
+const EVENING: [&str; 6] = ["eeeeee", "eeeeee", "eesseE", "essss.", "......", "......"];
+
+fn timer_night(x: u32, y: u32) -> Rgba {
+    timer(x, y, NIGHT, false)
+}
+
+fn timer_night_on(x: u32, y: u32) -> Rgba {
+    timer(x, y, NIGHT, true)
+}
+
+fn timer_day(x: u32, y: u32) -> Rgba {
+    timer(x, y, DAY, false)
+}
+
+fn timer_day_on(x: u32, y: u32) -> Rgba {
+    timer(x, y, DAY, true)
+}
+
+fn timer_evening(x: u32, y: u32) -> Rgba {
+    timer(x, y, EVENING, false)
+}
+
+fn timer_evening_on(x: u32, y: u32) -> Rgba {
+    timer(x, y, EVENING, true)
+}
+
+/// A dark eye.
+fn sensor_at(x: u32, y: u32, on: bool) -> Rgba {
+    match from_middle(x, y) {
+        d if d < 1.2 => hex(if on { 0x8FCB74 } else { 0xA8503F }),
+        d if d < 3.6 => pal(&[0x24262C, 0x30333A, 0x3D414A], 0.9 - d * 0.2),
+        _ => plate(x, y),
+    }
+}
+
+fn sensor(x: u32, y: u32) -> Rgba {
+    sensor_at(x, y, false)
+}
+
+fn sensor_on(x: u32, y: u32) -> Rgba {
+    sensor_at(x, y, true)
+}
+
+/// Two iron leaves that meet in the middle, with a window in each.
+fn auto_door(x: u32, y: u32, upper: bool) -> Rgba {
+    let u = if x < 8 { x } else { 15 - x };
+    if upper && (4..12).contains(&y) && (3..7).contains(&u) {
+        let rim = y == 4 || y == 11 || u == 3 || u == 6;
+        return if rim { hex(0x474B52) } else { pal(&[0x9CC3CF, 0xB4D6DE, 0xCBE6EA], (x + y) as f32 % 5.0 / 5.0) };
+    }
+    let (end, stripe) = if upper { (y == 0, false) } else { (y == 15, y == 4 || y == 5) };
+    match u {
+        7 => hex(0x3E4249),
+        _ if u == 0 || end => hex(0x565B63),
+        _ if stripe => hex(if (x + y) % 4 < 2 { 0xC9A24A } else { 0x4A4740 }),
+        _ => pal(&[0x868C94, 0x91979F, 0x9CA2A9], patches(x, y, 821)),
+    }
+}
+
+fn auto_door_lower(x: u32, y: u32) -> Rgba {
+    auto_door(x, y, false)
+}
+
+fn auto_door_upper(x: u32, y: u32) -> Rgba {
+    auto_door(x, y, true)
+}
+
+fn auto_door_icon(x: u32, y: u32) -> Rgba {
+    if !(3..13).contains(&x) {
+        return CLEAR;
+    }
+    let (u, v) = ((x - 3) * 16 / 10, y * 2);
+    if x == 3 || x == 12 || y == 0 || y == 15 { hex(0x3E4249) } else { auto_door(u, v % 16, v < 16) }
+}
+
+/// A wooden case with a lid, and two copper posts on top.
+fn battery_side(x: u32, y: u32) -> Rgba {
+    if y < 3 {
+        return if y == 2 { hex(0x33363C) } else { casing(x, 8) };
+    }
+    let c = planks(x, y);
+    if x == 0 || x == 15 || y == 15 { shade([c[0], c[1], c[2]], 0.62) } else { shade([c[0], c[1], c[2]], 0.86) }
+}
+
+fn battery_top(x: u32, y: u32) -> Rgba {
+    let post = |cx: f32| (x as f32 - cx).hypot(y as f32 - 7.5);
+    match post(4.0).min(post(11.0)) {
+        d if d < 1.3 => hex(0xE0A077),
+        d if d < 2.4 => hex(0xA8623E),
+        _ => casing(x, y),
+    }
+}
+
+/// How much is in it: four lights, one above the other.
+fn battery(x: u32, y: u32, full: u32) -> Rgba {
+    if !(6..10).contains(&x) || !(4..14).contains(&y) {
+        return battery_side(x, y);
+    }
+    if x == 6 || x == 9 || y == 13 || y == 4 {
+        return hex(0x33363C);
+    }
+    let bar = (12 - y) / 2;
+    hex(if bar < full { if full == 1 { 0xD08A45 } else { 0x86C06B } } else { 0x4A4E55 })
+}
+
+fn battery_0(x: u32, y: u32) -> Rgba {
+    battery(x, y, 0)
+}
+
+fn battery_1(x: u32, y: u32) -> Rgba {
+    battery(x, y, 1)
+}
+
+fn battery_2(x: u32, y: u32) -> Rgba {
+    battery(x, y, 2)
+}
+
+fn battery_3(x: u32, y: u32) -> Rgba {
+    battery(x, y, 3)
+}
+
+fn battery_4(x: u32, y: u32) -> Rgba {
+    battery(x, y, 4)
+}
+
+/// Copper windings round the hole for the axle.
+fn generator(x: u32, y: u32) -> Rgba {
+    match from_middle(x, y) {
+        d if d < 1.6 => hex(0x2A2C31),
+        d if d < 2.6 => hex(0x878D95),
+        d if d < 5.4 => {
+            let turn = ((y as f32 - 7.5).atan2(x as f32 - 7.5) * 16.0 / std::f32::consts::TAU).floor() as i32;
+            hex(if turn.rem_euclid(2) == 0 { 0xC47650 } else { 0x9A5637 })
+        }
+        d if d < 6.2 => hex(0x3E4249),
+        _ => casing(x, y),
+    }
+}
+
+/// Slots to let the heat out.
+fn generator_top(x: u32, y: u32) -> Rgba {
+    if (4..12).contains(&x) && (4..12).contains(&y) && y % 2 == 0 { hex(0x3A3E45) } else { casing(x, y) }
+}
+
+/// A window with water behind it.
+fn pump(x: u32, y: u32) -> Rgba {
+    match from_middle(x, y) {
+        d if d < 3.2 && y == 7 => hex(0xBFE0EA),
+        d if d < 3.2 => pal(&[0x3F7396, 0x4C86AA, 0x5C98BA], patches(x, y, 825)),
+        d if d < 4.4 => hex(0xB8764F),
+        _ => casing(x, y),
+    }
+}
+
+/// Where a pipe goes on.
+fn pump_top(x: u32, y: u32) -> Rgba {
+    match from_middle(x, y) {
+        d if d < 2.4 => hex(0x25303A),
+        d if d < 3.8 => hex(0xB8764F),
+        _ => casing(x, y),
+    }
+}
+
+/// Copper that has seen some weather.
+fn pipe(x: u32, y: u32) -> Rgba {
+    if value_noise(x, y, 4, 831) > 0.72 {
+        return pal(&[0x6E8F7C, 0x7E9F8A], rnd(x, y, 832));
+    }
+    pal(&[0x96583A, 0xA76646, 0xB87552], patches(x, y, 833))
+}
+
 pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("iron_ore", iron_ore),
     ("copper_ore", copper_ore),
@@ -678,4 +951,35 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("beak", beak),
     ("comb", comb),
     ("dark", dark),
+    ("wire", wire),
+    ("wire_coil", wire_coil),
+    ("insulator", insulator),
+    ("electric_lamp", electric_lamp),
+    ("electric_lamp_dim", electric_lamp_dim),
+    ("electric_lamp_out", electric_lamp_out),
+    ("switch", switch),
+    ("switch_on", switch_on),
+    ("timer_night", timer_night),
+    ("timer_night_on", timer_night_on),
+    ("timer_day", timer_day),
+    ("timer_day_on", timer_day_on),
+    ("timer_evening", timer_evening),
+    ("timer_evening_on", timer_evening_on),
+    ("sensor", sensor),
+    ("sensor_on", sensor_on),
+    ("auto_door_lower", auto_door_lower),
+    ("auto_door_upper", auto_door_upper),
+    ("battery_side", battery_side),
+    ("battery_top", battery_top),
+    ("battery_0", battery_0),
+    ("battery_1", battery_1),
+    ("battery_2", battery_2),
+    ("battery_3", battery_3),
+    ("battery_4", battery_4),
+    ("generator", generator),
+    ("generator_top", generator_top),
+    ("pump", pump),
+    ("pump_top", pump_top),
+    ("pipe", pipe),
+    ("auto_door", auto_door_icon),
 ];

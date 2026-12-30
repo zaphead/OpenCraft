@@ -1,5 +1,5 @@
-//! Blocks that move: those falling from one place to another, and the old
-//! mill's wheel.
+//! Blocks that move: those falling from one place to another, and water
+//! wheels.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
@@ -7,7 +7,7 @@ use std::time::Instant;
 use glam::{DVec3, IVec3, Quat, Vec3};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::block::RenderLayer;
-use oc_core::{BlockId, ChunkPos, blocks};
+use oc_core::{BlockId, ChunkPos, blocks, wheel};
 use oc_core::rubble::{self, crumbled};
 use oc_protocol::{Fall, Piece};
 use rustc_hash::FxHashMap;
@@ -17,8 +17,10 @@ use crate::render::{BOX_BLOCK, BOX_PART, BoxInstance, ModelBatch, ModelInstance}
 
 /// Wheels further off than this aren't drawn.
 const RANGE: f64 = 140.0;
-/// How fast they turn, in turns a second.
-const SPEED: f32 = 0.07;
+/// How fast falling water has a wheel's rim go, in blocks a second, and how
+/// quickly a wheel takes up a new speed.
+const FALLS: f32 = 1.4;
+const WEIGHT: f32 = 0.8;
 /// How long a landed block waits for the world to catch up.
 const LINGER: f32 = 0.3;
 
@@ -27,9 +29,14 @@ pub struct Moving {
     falls: Vec<(Fall, Instant)>,
     rubble: Vec<Tumbling>,
     /// The wheels of each loaded chunk, found while meshing.
-    wheels: FxHashMap<ChunkPos, Vec<IVec3>>,
-    /// How far round they are, in turns.
-    phase: f32,
+    wheels: FxHashMap<ChunkPos, Vec<Wheel>>,
+}
+
+struct Wheel {
+    at: IVec3,
+    /// How far round it is, and how fast it goes, in radians.
+    turn: f32,
+    speed: f32,
 }
 
 /// A piece of loose ground on its way down.
@@ -74,10 +81,10 @@ impl Moving {
     }
 
     pub fn set_wheels(&mut self, pos: ChunkPos, list: Vec<IVec3>) {
-        if list.is_empty() {
-            self.wheels.remove(&pos);
-        } else {
-            self.wheels.insert(pos, list);
+        let mut old = self.wheels.remove(&pos).unwrap_or_default();
+        if !list.is_empty() {
+            let kept = |at| old.iter().position(|w| w.at == at).map(|i| old.swap_remove(i)).unwrap_or(Wheel { at, turn: 0.0, speed: 0.0 });
+            self.wheels.insert(pos, list.into_iter().map(kept).collect());
         }
     }
 
@@ -91,7 +98,10 @@ impl Moving {
             let over = at.elapsed().as_secs_f32() - secs(f);
             over < 0.0 || over < LINGER && world.block(f.to).is_some_and(|b| !b.def().solid)
         });
-        self.phase = (self.phase + SPEED * dt).fract();
+        for w in self.wheels.values_mut().flatten().filter(|w| (w.at.as_dvec3() + 0.5).distance_squared(eye) < RANGE * RANGE) {
+            w.speed += (wheel_speed(world, w.at) - w.speed) * (1.0 - (-dt * WEIGHT).exp());
+            w.turn = (w.turn + w.speed * dt).rem_euclid(TAU);
+        }
     }
 
     fn update_rubble(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, particles: &mut Particles, art: &ItemArt) {
@@ -159,11 +169,11 @@ impl Moving {
             let light = light_at(world, p + DVec3::new(0.5, 1.1, 0.5)).max(light_at(world, p + DVec3::splat(0.5)));
             push_block(out, art, f.block, (p - eye).as_vec3(), light);
         }
-        for p in self.wheels.values().flatten() {
-            let mid = p.as_dvec3() + 0.5;
+        for w in self.wheels.values().flatten() {
+            let mid = w.at.as_dvec3() + 0.5;
             if mid.distance_squared(eye) < RANGE * RANGE {
                 let d = Draw { at: (mid - eye).as_vec3(), light: light_at(world, mid) };
-                d.wheel(out, art, wheel_size(world, *p), wheel_axis(world, *p), self.phase * TAU);
+                d.wheel(out, art, wheel::radius(world, w.at), wheel::axis(world, w.at).as_vec3(), w.turn);
             }
         }
     }
@@ -173,31 +183,20 @@ fn secs(f: &Fall) -> f32 {
     f.ticks as f32 / 20.0
 }
 
-/// Wheels always stand upright.
-fn wheel_axis(world: &VoxelWorld, p: IVec3) -> Vec3 {
-    let axle = |p: IVec3| world.block(p).is_some_and(|b| b.is_log());
-    let along = |d: IVec3| axle(p + d) || axle(p - d);
-    if along(IVec3::X) && !along(IVec3::Z) { Vec3::X } else { Vec3::Z }
-}
-
-/// A wheel fills the room it has: its radius in blocks.
-fn wheel_size(world: &VoxelWorld, p: IVec3) -> f32 {
-    let across = if wheel_axis(world, p) == Vec3::X { IVec3::Z } else { IVec3::X };
-    let blocked = |r: i32| {
-        (-r..=r).any(|a| {
-            (-r..=r).any(|y| {
-                let edge = a.abs().max(y.abs()) == r && a.abs() + y.abs() < 2 * r;
-                edge && world.block(p + across * a + IVec3::Y * y).is_some_and(|b| b.def().solid)
-            })
-        })
+/// How fast the water turns a wheel, in radians a second. Its lower edge goes
+/// along with the stream.
+fn wheel_speed(world: &VoxelWorld, p: IVec3) -> f32 {
+    let (deep, fast) = wheel::stream(world, &world.water, p);
+    let rim = match wheel::falls(world, p).next() {
+        // It's pushed down on whichever side that is.
+        Some((side, _)) if deep * fast.abs() < 0.2 => FALLS * if side < 0 { 1.0 } else { -1.0 },
+        _ if deep * fast.abs() < wheel::LEAST => 0.0,
+        _ => fast,
     };
-    if blocked(1) {
-        0.48
-    } else if blocked(2) {
-        1.42
-    } else {
-        2.42
-    }
+    // As one with its axle along x is drawn, its lower edge goes towards +z;
+    // of one along z, towards -x.
+    let way = if wheel::axis(world, p).x != 0 { 1.0 } else { -1.0 };
+    rim * way / wheel::radius(world, p)
 }
 
 struct Draw {

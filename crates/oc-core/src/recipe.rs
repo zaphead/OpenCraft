@@ -68,6 +68,19 @@ static RECIPES: &[RecipeDef] = &[
     shapeless(&["wool"], "cloth", 2),
     shaped(&["CCC", "R R"], &[('C', "cloth"), ('R', "rope")], "parachute", 1),
     shaped(&["CCC", "CIC", "RBR"], &[('C', "cloth"), ('I', "iron"), ('R', "rope"), ('B', "chest")], "balloon", 1),
+    // Electric.
+    shapeless(&["copper"], "wire", 4),
+    shapeless(&["glass", "stick"], "insulator", 4),
+    shaped(&["PSP", "SLS", "PSP"], &[('P', "#planks"), ('S', "stick"), ('L', "#log")], "water_wheel", 1),
+    shaped(&["IWI", "WCW", "IWI"], &[('I', "iron"), ('W', "wire"), ('C', "copper")], "generator", 1),
+    shaped(&["WIW", "CSC", "CIC"], &[('W', "wire"), ('I', "iron"), ('C', "copper"), ('S', "sulfur")], "small_battery", 1),
+    shapeless(&["glass", "wire", "copper"], "electric_lamp", 2),
+    shapeless(&["stick", "wire", "copper"], "switch", 1),
+    shapeless(&["switch", "iron", "glass"], "timer", 1),
+    shapeless(&["switch", "copper", "glass"], "sensor", 1),
+    shapeless(&["door", "iron", "iron", "wire", "wire"], "auto_door", 1),
+    shaped(&["III"], &[('I', "copper")], "pipe", 6),
+    shaped(&["IPI", "WCW", "IPI"], &[('I', "iron"), ('P', "pipe"), ('W', "wire"), ('C', "copper")], "pump", 1),
     // Building.
     shaped(&["SS", "SS"], &[('S', "stone")], "stone_bricks", 4),
     shaped(&["SS", "SS"], &[('S', "red_rock")], "red_bricks", 4),
@@ -107,6 +120,7 @@ fn choices(name: &'static str) -> &'static [&'static str] {
     match name {
         "#planks" => &["planks", "pale_planks", "hardwood_planks"],
         "#coal" => &["coal", "charcoal"],
+        "#log" => &["log", "pale_log", "hardwood_log"],
         _ => &[],
     }
 }

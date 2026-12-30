@@ -86,6 +86,10 @@ fn page(item: ItemId, way: usize) -> Page {
         p.lines.push((38.0, 17.0, gui::ACCENT, facts.join(", ")));
     }
     let mut y = 40.0;
+    for l in lore::electric(item).iter().flat_map(|e| wrap_text(e, cols(0.0))) {
+        p.lines.push((0.0, y, gui::ACCENT, l));
+        y += LINE;
+    }
     for l in wrap_text(&lore::about(item), cols(0.0)) {
         p.lines.push((0.0, y, gui::TEXT, l));
         y += LINE;
@@ -388,6 +392,7 @@ pub fn blurb(st: &ItemStack) -> Vec<(gui::Color, String)> {
     if let Some(m) = lore::burns(st.item) {
         lines.push((gui::ACCENT, format!("Burns {m} minutes")));
     }
+    lines.extend(lore::electric(st.item).iter().flat_map(|e| wrap_text(e, 34)).map(|l| (gui::ACCENT, l)));
     lines
 }
 

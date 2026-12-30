@@ -324,6 +324,26 @@ impl Inventory {
         }
     }
 
+    /// Takes so many of something, from what's held first. False, and
+    /// nothing taken, if there aren't enough.
+    pub fn take(&mut self, item: ItemId, mut n: u32) -> bool {
+        if self.count(item) < n {
+            return false;
+        }
+        let first = self.selected as usize;
+        for i in std::iter::once(first).chain(0..self.slots.len()) {
+            if let Some(s) = self.slots[i].as_mut().filter(|s| s.item == item) {
+                let some = n.min(s.count as u32);
+                s.count -= some as u8;
+                n -= some;
+                if s.count == 0 {
+                    self.slots[i] = None;
+                }
+            }
+        }
+        true
+    }
+
     /// Places one block from the held slot (survival consumes it).
     pub fn consume_held(&mut self, mode: GameMode) {
         if mode != GameMode::Survival {

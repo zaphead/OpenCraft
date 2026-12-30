@@ -161,7 +161,9 @@ pub fn extrude(rgba: &[u8], depth: &[f32; 256]) -> Vec<ItemVoxel> {
 /// of bridge without its handrails.
 fn shown_boxes(b: BlockId) -> Boxes {
     match b.def().shape {
-        Shape::Fence => b.boxes_at(|d| if d.x != 0 { b } else { blocks::AIR }),
+        Shape::Fence | Shape::Pipe => b.boxes_at(|d| if d.x != 0 { b } else { blocks::AIR }),
+        // Standing on the ground, though their first form is on a wall.
+        Shape::Fitting(..) => Boxes::of(b.placed_variant(IVec3::Y, 0).unwrap_or(b).def().shape.boxes()),
         s => Boxes::of(s.boxes()),
     }
 }
@@ -319,14 +321,29 @@ impl ItemArt {
     }
 
     /// A machine part or plant from the same angle as the cubes: the three
-    /// near faces of each of its boxes, back to front.
+    /// near faces of each of its boxes, back to front. Small things that are
+    /// fixed to walls are brought closer.
     fn part_icon(&self, ui: &mut UiBatch, x: f32, y: f32, size: f32, b: BlockId, alpha: u8) {
         let [top, _, side] = self.faces(b);
-        let at = |p: [u8; 3]| {
-            let [a, h, c] = p.map(|v| v as f32 / 16.0);
-            [x + size * (0.5 + (a - c) * 0.5), y + size * (0.5 + (a + c) * 0.25 - h * 0.5)]
-        };
         let mut boxes = shown_boxes(b).to_vec();
+        let spot = |p: [u8; 3]| {
+            let [a, h, c] = p.map(|v| v as f32 / 16.0);
+            [0.5 + (a - c) * 0.5, 0.5 + (a + c) * 0.25 - h * 0.5]
+        };
+        let (zoom, mid) = if matches!(b.def().shape, Shape::Fitting(..)) {
+            let (mut lo, mut hi) = ([1.0f32; 2], [0.0f32; 2]);
+            for p in boxes.iter().flat_map(|(l, h)| (0..8).map(|i| std::array::from_fn(|a| if i >> a & 1 == 0 { l[a] } else { h[a] }))) {
+                let q = spot(p);
+                (lo, hi) = ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]);
+            }
+            (0.95 / (hi[0] - lo[0]).max(hi[1] - lo[1]), [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
+        } else {
+            (1.0, [0.5; 2])
+        };
+        let at = |p: [u8; 3]| {
+            let q = spot(p);
+            [x + size * (0.5 + (q[0] - mid[0]) * zoom), y + size * (0.5 + (q[1] - mid[1]) * zoom)]
+        };
         boxes.sort_by_key(|(lo, hi)| (0..3).map(|i| lo[i] as i32 + hi[i] as i32).sum::<i32>());
         for (l, h) in boxes {
             // Each face shows its own part of the texture.

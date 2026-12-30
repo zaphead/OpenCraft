@@ -42,6 +42,8 @@ impl BlockId {
             LOG | PALE_LOG | RESIN_LOG | PLANKS | PALE_PLANKS | PLANK_SLAB | PALE_SLAB | PLANK_STAIRS | PALE_STAIRS | CRAFTING_TABLE => m(0.6, 4, 4, 40.0),
             HARDWOOD_LOG | HARDWOOD_PLANKS | HARDWOOD_SLAB | HARDWOOD_STAIRS => m(0.8, 8, 8, 80.0),
             CHEST => m(0.3, 4, 4, 20.0),
+            // Pipes hold themselves up a good way.
+            PIPE => m(0.3, 16, 16, 20.0),
             // Hung from its two ends.
             ROPE_BRIDGE => m(0.1, 48, 48, 12.0),
             // No strength at all.

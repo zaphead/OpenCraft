@@ -13,10 +13,11 @@ use glam::{DVec3, IVec2, IVec3};
 use oc_core::entity::Animal;
 use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
+use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -66,8 +67,13 @@ pub enum ClientMsg {
     /// and a ride is set down.
     PlaceBlock { seq: u32, hit: IVec3, normal: IVec3, look: u8 },
     Inventory { seq: u32, action: InvAction },
-    /// Works a door, gate or bellows, or tills the ground with a hoe.
+    /// Works a door, gate, switch or bellows, or tills the ground with a hoe.
     Use { seq: u32, pos: IVec3 },
+    /// Hangs wire from one insulator to another, or takes down what hangs
+    /// there.
+    Hang { seq: u32, from: IVec3, to: IVec3 },
+    /// Pointing at something electric, or no longer.
+    Watch(Option<IVec3>),
     /// Hits an animal with whatever is held, or takes a ride apart.
     Strike { id: EntityId },
     /// Offers an animal what's held: food, or the shears. Climbs into a ride.
@@ -169,6 +175,10 @@ pub enum ServerMsg {
     Weather(Weather),
     /// The furnace you have open.
     Furnace(FurnaceState),
+    /// Wires hung between insulators, and those taken down.
+    Spans { hung: Vec<(IVec3, IVec3)>, cut: Vec<(IVec3, IVec3)> },
+    /// How whatever you point at is doing.
+    Power(Box<Reading>),
     Vitals(Vitals),
     /// You died.
     Died { reason: String },
@@ -504,6 +514,7 @@ mod tests {
 
     #[test]
     fn every_message_roundtrips_through_wire_codec() {
+        use oc_core::power::{GridReading, Hours, PartReading};
         let client = vec![
             ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "p".into(), view: ViewDistance::default() },
             ClientMsg::Input(InputCmd { seq: 9, yaw: 1.5, pitch: -0.2, forward: 1, strafe: -1, buttons: 5, speed_level: 4 }),
@@ -514,6 +525,8 @@ mod tests {
             ClientMsg::Strike { id: 8 },
             ClientMsg::Tend { id: 9 },
             ClientMsg::GetOut,
+            ClientMsg::Hang { seq: 5, from: IVec3::ONE, to: IVec3::X * 9 },
+            ClientMsg::Watch(Some(IVec3::NEG_ONE)),
             ClientMsg::AbortDig,
             ClientMsg::Inventory {
                 seq: 3,
@@ -561,6 +574,12 @@ mod tests {
             ServerMsg::RideMoves { tick: 900, moves: vec![(5, RidePose { pos: DVec3::ONE, yaw: 0.25 })] },
             ServerMsg::Riding(RideReport { fuel: 40.0, landed: true }),
             ServerMsg::Lost(vec![DVec3::ONE]),
+            ServerMsg::Spans { hung: vec![(IVec3::ONE, IVec3::X)], cut: vec![(IVec3::ZERO, IVec3::Z)] },
+            ServerMsg::Power(Box::new(Reading {
+                pos: IVec3::ONE,
+                part: PartReading::Timer(true, Hours::Evening),
+                grid: Some(GridReading { supply: 60.0, demand: 100.0, level: 0.6, ..Default::default() }),
+            })),
             ServerMsg::EntityRemove { id: 7, collector: Some(1) },
             ServerMsg::DigProgress { player: 2, pos: IVec3::ONE, stage: Some(4) },
             ServerMsg::BlockBroken { pos: IVec3::ONE, block: BlockId(2) },

@@ -158,6 +158,7 @@ impl Server {
     pub(crate) fn pop_unsupported(&mut self, pos: IVec3, drop: bool) {
         for d in oc_core::FACE_DIRS {
             let n = pos + d;
+            self.drop_loose_wire(n, drop);
             let Some(b) = self.world.block(n) else { continue };
             if b.support() != Some(-d) || self.supported(n, b) {
                 continue;
@@ -218,9 +219,13 @@ impl Server {
             self.reject_edit(ci, seq, hit);
             return;
         };
+        let was = self.world.block(cells[0].0).unwrap_or(blocks::AIR);
         if self.set_blocks(&cells) != cells.len() {
             self.reject_edit(ci, seq, cells[0].0);
             return;
+        }
+        if cells[0].1.family() != blocks::WIRE {
+            self.wire_replaced(ci, was);
         }
         for (p, b) in cells {
             self.world.claim(p);
@@ -366,7 +371,8 @@ impl Server {
         }
     }
 
-    /// Doors, gates, bellows, trunks with resin, the hoe, and flint and steel.
+    /// Doors, gates, switches, bellows, trunks with resin, the hoe, and flint
+    /// and steel.
     pub(crate) fn handle_use(&mut self, ci: usize, seq: u32, pos: IVec3) {
         self.note_seq(ci, seq);
         let mode = self.clients[ci].state.mode;
@@ -385,7 +391,7 @@ impl Server {
         } else if let Some(turned) = b.toggled() {
             let mut cells = vec![(pos, turned)];
             if let Some((off, _)) = b.other_half()
-                && let Some(o) = self.world.block(pos + off).filter(|o| o.is_door()).and_then(|o| o.toggled())
+                && let Some(o) = self.world.block(pos + off).filter(|o| o.is_half_of(b)).and_then(|o| o.toggled())
             {
                 cells.push((pos + off, o));
             }

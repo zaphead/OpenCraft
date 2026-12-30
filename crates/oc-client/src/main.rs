@@ -33,6 +33,7 @@ mod server_window;
 mod settings;
 mod vitals_hud;
 mod waters;
+mod wires;
 mod workers;
 
 use std::path::{Path, PathBuf};
@@ -166,7 +167,7 @@ pub struct Args {
     /// Run a command this many seconds before the screenshot, as
     /// "seconds:command" (for captures of things in motion).
     #[arg(long, hide = true)]
-    pub exec_late: Option<String>,
+    pub exec_late: Vec<String>,
     /// Take a new version without being asked, if there is one (for tests).
     #[arg(long, hide = true)]
     pub update_now: bool,
@@ -347,7 +348,7 @@ fn play(args: &Args) -> Result<()> {
         update_now: args.update_now,
         debug_overlay: args.debug_overlay,
         exec: args.exec.clone(),
-        exec_late: args.exec_late.as_deref().and_then(|s| s.split_once(':')).and_then(|(t, c)| Some((t.parse().ok()?, c.to_string()))),
+        exec_late: args.exec_late.iter().filter_map(|s| s.split_once(':')).filter_map(|(t, c)| Some((t.parse().ok()?, c.to_string()))).collect(),
     };
 
     let mut events = EventLoop::builder();

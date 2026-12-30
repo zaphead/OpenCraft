@@ -288,8 +288,24 @@ What is in the game today:
   it's for, where it comes from, how it's made and what it makes. Click
   anything on a page to read about it in turn.
 - **Farming**: till dirt with a hoe near water, and grow wheat, carrots or
-  potatoes. Damp soil grows them two and a half times as fast. Saplings grow
-  into trees.
+  potatoes. Damp soil grows them two and a half times as fast. Crops need
+  light: the sun by day, or a good lamp within a few blocks at any hour.
+  Saplings grow into trees.
+- **Electricity**: a generator joined to a water wheel, by a straight line of
+  logs or right beside it, makes up to 100 W, by how much water runs past.
+  Wheels closer than 4 blocks share their water. The old mill at home lacks
+  only its generator. Wire is laid on any face and turns corners, or is hung
+  between insulators up to 32 blocks apart: use wire on one, then the other.
+  Whatever is joined by wire is one grid.
+- **Power falls short evenly**: everything on a grid runs at what it's given
+  over what it needs. At 60% lamps are dimmer, and pumps and doors slower, all
+  by the same amount. Point at any part of it to read how it's doing. A small
+  battery (600 Wh, 200 W) takes what's left over and gives it back. A grid
+  stands still, batteries and all, while nobody is within 64 blocks of it.
+- **What runs on it**: lamps (10 W), automatic doors (10 W while they move)
+  and pumps (50 W), which send water down pipes, uphill too, but never make
+  any. Switches, timers (night, day or evening) and sensors go anywhere along
+  a wire. All the figures are in one table, `oc-core/src/power.rs`.
 - **Animals**: cows, sheep, pigs and chickens live in herds, foxes in the
   woods, goats on the heights and giant snails among the toadstools. Feed two of a kind
   what they like and they have young. Shears take a sheep's wool, which makes
@@ -319,9 +335,8 @@ What is in the game today:
 - **Living**: health, food and air, and no enemies. If you die, a bag with
   your things waits where you fell, and the compass shows where.
 
-Not there yet: machines and electricity, and so anything to make from copper,
-sulfur, resin or emberstone, a way to move where you wake without a command,
-and sound. The mill's wheel turns but drives nothing.
+Not there yet: anything to make from resin or emberstone, a way to move where
+you wake without a command, and sound.
 
 ## Gameplay
 
@@ -391,7 +406,8 @@ crates/
   oc-protocol  client/server messages, in-process transport, wire encoding
   oc-server    authoritative server: chunk jobs, streaming, edits,
                region-file persistence, autosave, animals, crops, weather,
-               furnaces, water (water.rs), loose ground (rubble.rs)
+               furnaces, water (water.rs), loose ground (rubble.rs),
+               electricity (power.rs)
   oc-net       joining over the network: encryption, keys, invites, pacing
   oc-update    finds, checks and installs new versions; makes release files
   oc-client    the `opencraft` binary: window, renderer, mesher, prediction,

@@ -96,6 +96,8 @@ pub struct BlockTable {
     flames: [u16; 2],
     /// What the steps of a slope of turf show, by the turf.
     runs: [(BlockId, u16); 3],
+    /// The wire that runs up to small electric parts.
+    wire: u16,
 }
 
 impl BlockTable {
@@ -109,6 +111,7 @@ impl BlockTable {
             fine: Vec::new(),
             flames: [texture_layer("flame_0"), texture_layer("low_flame_0")],
             runs: Default::default(),
+            wire: texture_layer("wire"),
         };
         // Turf whose sides show earth, and what they show down a slope.
         t.runs = [(blocks::GRASS, "grass_run"), (blocks::LEAF_LITTER, "leaf_litter"), (blocks::SPORE_TURF, "spore_turf")]
@@ -400,7 +403,12 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                     let tex = table.flames[(b.burn() == Some(Burn::Low)) as usize];
                     flame([x, y, z], def.shape.boxes()[1], tex, (lean0, lean1), l, out);
                 }
-                for &(lo, hi) in b.boxes_at(near).iter() {
+                for (part, &(lo, hi)) in b.boxes_at(near).iter().enumerate() {
+                    // A lamp's plate doesn't glow, nor does the wire to it.
+                    let (tex, emissive) = match def.shape {
+                        Shape::Fitting(_, own) => (if part < own.len() { tex } else { [table.wire; 6] }, def.emits() && (1..own.len()).contains(&part)),
+                        _ => (tex, def.emits()),
+                    };
                     for face in 0..6 {
                         let (axis, ua, va) = FACE_AXES[face];
                         let positive = face % 2 == 0;
@@ -427,8 +435,7 @@ fn special_blocks(pos: ChunkPos, vol: &Volume, table: &BlockTable, out: &mut Mes
                         let h = (hi[va] - lo[va]) as u32;
                         debug_assert!(w <= 16 && h <= 16, "{} has too long a part", def.name);
                         let w0 = origin[0] | origin[1] << 10 | origin[2] << 20 | lean0;
-                        let emissive = def.emits() as u32;
-                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | emissive << 25 | flags | lean1;
+                        let w1 = (w - 1) | (h - 1) << 4 | (tex[face] as u32) << 8 | 1 << 21 | (face as u32) << 22 | (emissive as u32) << 25 | flags | lean1;
                         let lw = l as u32 | (l as u32) << 16;
                         out.groups[GROUP_CUTOUT].push([w0, w1, lw, lw]);
                     }

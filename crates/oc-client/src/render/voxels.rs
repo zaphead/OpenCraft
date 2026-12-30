@@ -119,6 +119,9 @@ impl Cast {
             // Small plants would only make noise, and a light would stand in
             // its own. A torch is a mere stick even when it's out.
             (Shape::Torch | Shape::WallTorch(_), _) => Cast::Nothing,
+            // Wire and what's fixed along it lies flat, and joins up in more
+            // ways than there are numbers for.
+            (Shape::Wire(_) | Shape::Fitting(..), _) => Cast::Nothing,
             (s, _) if s.is_flat() || d.emission != [0; 3] => Cast::Nothing,
             _ => Cast::Boxes,
         }
@@ -593,7 +596,8 @@ mod tests {
         let mut shapes = Shapes::default();
         for b in BlockId::all() {
             let d = b.def();
-            let small = !matches!(d.shape, Shape::Cube | Shape::Torch | Shape::WallTorch(_)) && !d.shape.is_flat() && d.emission == [0; 3];
+            let thin = matches!(d.shape, Shape::Torch | Shape::WallTorch(_) | Shape::Wire(_) | Shape::Fitting(..));
+            let small = d.shape != Shape::Cube && !thin && !d.shape.is_flat() && d.emission == [0; 3];
             assert_eq!(Cast::of(b) == Cast::Boxes, small, "{}", d.name);
             if small {
                 let boxes: Vec<u32> = b.boxes_at(|_| AIR).iter().filter_map(|s| pack(*s, 0)).collect();

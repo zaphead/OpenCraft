@@ -284,12 +284,12 @@ fn nonsense(r: &mut impl FnMut() -> u64, seq: u32, me: IVec3) -> ClientMsg {
         3 => SlotRef::Chest(r() as u8 % 30),
         _ => SlotRef::Inv(r() as u8 % 36),
     };
-    let item = ItemId(if r().is_multiple_of(6) { r() as u16 } else { r() as u16 % 160 });
+    let item = ItemId(if r().is_multiple_of(6) { r() as u16 } else { r() as u16 % ItemId::all().count() as u16 });
     let yes = r().is_multiple_of(2);
     let button = if yes { Button::Left } else { Button::Right };
     let inv = |action| ClientMsg::Inventory { seq, action };
     let float = |r: &mut dyn FnMut() -> u64| f32::from_bits(r() as u32);
-    match r() % 22 {
+    match r() % 24 {
         0 | 1 => ClientMsg::Input(InputCmd {
             seq,
             yaw: float(r),
@@ -316,6 +316,8 @@ fn nonsense(r: &mut impl FnMut() -> u64, seq: u32, me: IVec3) -> ClientMsg {
         18 => inv(InvAction::Open(if yes { Window::Chest(near(r)) } else { Window::Furnace(near(r)) })),
         19 => inv(if yes { InvAction::Close } else { InvAction::Eat }),
         20 => ClientMsg::SetViewDistance(ViewDistance { horizontal: r() as u8, vertical: r() as u8 }),
+        21 => ClientMsg::Hang { seq, from: near(r), to: near(r) },
+        22 => ClientMsg::Watch(yes.then(|| near(r))),
         _ => match r() % 60 {
             0 | 2 | 3 => ClientMsg::Command(COMMANDS[r() as usize % COMMANDS.len()].into()),
             1 => ClientMsg::Chat("\u{1F600}\0\n".repeat(r() as usize % 300)),

@@ -32,7 +32,7 @@ pub fn heap(base: BlockId, h: Heights) -> BlockId {
         80 => base,
         _ => {
             let kind = HEAP_BASES.iter().position(|b| *b == base).expect("only loose ground heaps up");
-            BlockId((BlockId::COUNT - HEAP_BASES.len() * HEAP_KINDS + kind * HEAP_KINDS) as u16 + code - 1)
+            BlockId::heap(kind * HEAP_KINDS + code as usize - 1)
         }
     }
 }
@@ -40,8 +40,7 @@ pub fn heap(base: BlockId, h: Heights) -> BlockId {
 impl BlockId {
     /// The pieces in a cell, if it's a heap.
     pub fn heap_heights(self) -> Option<Heights> {
-        let i = (self.0 as usize).checked_sub(BlockId::COUNT - HEAP_BASES.len() * HEAP_KINDS)?;
-        let code = i % HEAP_KINDS + 1;
+        let code = self.heap_index()? % HEAP_KINDS + 1;
         Some([code % 3, code / 3 % 3, code / 9 % 3, code / 27].map(|n| n as u8))
     }
 

@@ -67,8 +67,11 @@ able to carry one person and a small load.
 | --- | --- |
 | Which ages? | Wood, stone, iron, steel. The feel is before modern industry. |
 | Machines | Small and few, for one person's workshop, not a factory. |
-| Copper and electricity | Copper is there to be dug. Electricity comes next. No lodestone. |
-| Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. The glass lamp is gone until there is electricity to light it. |
+| Copper and electricity | Copper makes wire, and wire makes grids. No lodestone. |
+| How does power work? | One rule for everything: a grid runs at supply over demand, never above 100%, and every device on it runs at that level. Nothing goes first and nothing trips. All figures are in one table. Batteries fill with what is spare and make up what is missing. |
+| Grids nobody is near | They stand still as a whole, so nothing runs flat or fills up behind your back. |
+| Wiring | Laid on faces by hand, or hung between insulators. What looks joined is joined. |
+| Light | It has to be kept up. A torch lasts about a night's length (10 minutes), a lantern four times that. They dim, go out and stay where they are, and flint and steel lights them again with one click. Only lights people put up burn down, and only while somebody is near. Electric lamps never burn out, but need power. Crops need the sun or a good light. |
 | Enemies | None. |
 | Getting about | Rope bridges. A parachute to go down, and rising air to lift it. A balloon to go up. Nothing that flies wherever you like. |
 | Falling to the stony world | Kills. A parachute lands you alive. A bag with your things always waits where you died, and the compass shows it. |
@@ -89,4 +92,5 @@ able to carry one person and a small load.
 
 ## Later
 
-Machines, electricity, and one day outer space.
+A cannon, a lift, power from sun, wind and emberstone, a hover skiff, and one
+day outer space.

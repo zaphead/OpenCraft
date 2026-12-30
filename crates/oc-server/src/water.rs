@@ -103,6 +103,8 @@ struct Node {
     /// Eighths over the bed that the blocks show, and the cells of its fall.
     shown: i32,
     shown_fall: (i32, i32),
+    /// Blocks a second that have been coming down lately.
+    pours: f32,
     /// What clients were told.
     sent: (f32, [i8; 2]),
     /// Worked out anew each tick.
@@ -301,6 +303,7 @@ impl Waters {
             fall,
             shown,
             shown_fall: falling.zip(lowest).map_or((0, 0), |(t, l)| (l, t + 1)),
+            pours: 0.0,
             sent: exact.map_or((bed as f32 + depth, [0; 2]), |s| (s.top, s.flow)),
             change: 0.0,
             leaving: 0.0,
@@ -502,25 +505,65 @@ impl Waters {
         true
     }
 
+    /// Lets water run out at a cell in the gap `g`, down to whatever is
+    /// below.
+    fn let_out(&mut self, w: &impl BlockAccess, at: IVec3, g: Gap, some: f32) {
+        let id = self.node(w, at.x, at.z, g);
+        let n = &mut self.nodes[id as usize];
+        if g.2 || at.y as f32 - n.level() > FALLS {
+            // From up here it comes down as a fall.
+            let y = at.y as f32;
+            let f = n.fall.get_or_insert(Fall { top: y + 0.5, front: y, top_speed: 0.0, front_speed: 0.0, held: 0.0, starved: 0 });
+            f.held += some;
+            if f.top <= y + 0.5 {
+                (f.top, f.top_speed, f.starved) = (y + 0.5, 0.0, 0);
+            }
+            self.wake(w, id);
+        } else {
+            self.pour(w, at, some);
+        }
+    }
+
+    /// Whether water could run out at a cell, with room for some more.
+    pub fn takes(&self, w: &impl BlockAccess, p: IVec3) -> bool {
+        let Some(g) = gap(w, p.x, p.y, p.z) else { return false };
+        g.2 || g.1 as f32 - self.level_at(w, p).unwrap_or(g.0 as f32) > 0.05
+    }
+
+    /// Lets out a little at a cell, as a pipe does. False if it can't.
+    pub fn trickle(&mut self, w: &impl BlockAccess, p: IVec3, some: f32) -> bool {
+        let fits = self.takes(w, p);
+        if let Some(g) = gap(w, p.x, p.y, p.z).filter(|_| fits) {
+            self.let_out(w, p, g, some);
+        }
+        fits
+    }
+
+    /// Takes up to so much of the water that covers a cell, and says how
+    /// much that was.
+    pub fn draw(&mut self, w: &impl BlockAccess, p: IVec3, most: f32) -> f32 {
+        let Some(g) = gap(w, p.x, p.y, p.z).filter(|g| !g.2) else { return 0.0 };
+        let id = self.node(w, p.x, p.z, g);
+        let n = &mut self.nodes[id as usize];
+        let took = most.min(n.depth).min((n.level() - p.y as f32).max(0.0));
+        if took > 0.0 {
+            n.depth -= took;
+            self.wake(w, id);
+        }
+        took
+    }
+
+    /// Blocks a second coming down a column, lately.
+    pub fn falling(&self, x: i32, z: i32) -> f32 {
+        self.columns.get(&IVec2::new(x, z)).into_iter().flatten().map(|i| self.nodes[*i as usize].pours).sum()
+    }
+
     fn pour_buckets(&mut self, w: &impl BlockAccess) {
         for (p, mut left) in std::mem::take(&mut self.pouring) {
             // A block put where it was going leaves it to come out above.
             let Some((at, g)) = [p, p + IVec3::Y].into_iter().find_map(|q| Some((q, gap(w, q.x, q.y, q.z)?))) else { continue };
             let some = left.min(BUCKET / POURS);
-            let id = self.node(w, at.x, at.z, g);
-            let n = &mut self.nodes[id as usize];
-            if g.2 || at.y as f32 - n.level() > FALLS {
-                // From up here it comes down as a fall.
-                let y = at.y as f32;
-                let f = n.fall.get_or_insert(Fall { top: y + 0.5, front: y, top_speed: 0.0, front_speed: 0.0, held: 0.0, starved: 0 });
-                f.held += some;
-                if f.top <= y + 0.5 {
-                    (f.top, f.top_speed, f.starved) = (y + 0.5, 0.0, 0);
-                }
-                self.wake(w, id);
-            } else {
-                self.pour(w, at, some);
-            }
+            self.let_out(w, at, g, some);
             left -= some;
             if left > 1e-4 {
                 self.pouring.push((p, left));
@@ -918,8 +961,10 @@ impl Waters {
             let n = &mut self.nodes[id];
             if !n.awake {
                 (n.change, n.leaving, n.arriving, n.poured, n.lip, n.run) = (0.0, 0.0, 0.0, 0.0, f32::MIN, [0.0; 2]);
+                n.pours = 0.0;
                 continue;
             }
+            n.pours += (n.poured / DT - n.pours) * 0.03;
             let moved = n.change.abs() > 2e-5 || n.leaving > 2e-5 || n.poured > 0.0;
             if !n.held {
                 n.depth += n.change;

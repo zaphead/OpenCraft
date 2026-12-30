@@ -16,6 +16,9 @@ mod interact;
 mod jobs;
 mod land;
 mod old_look;
+mod power;
+#[cfg(test)]
+mod power_tests;
 #[cfg(test)]
 mod land_tests;
 #[cfg(test)]
@@ -153,6 +156,8 @@ fn makes_sense(msg: &ClientMsg) -> bool {
         ClientMsg::StartDig { pos } | ClientMsg::BreakBlock { pos, .. } | ClientMsg::Use { pos, .. } => near(pos),
         ClientMsg::PlaceBlock { hit, normal, .. } => near(hit) && near(normal) && normal.abs().element_sum() == 1,
         ClientMsg::Inventory { action: InvAction::Open(Window::CraftingTable(p) | Window::Chest(p) | Window::Furnace(p)), .. } => near(p),
+        ClientMsg::Hang { from, to, .. } => near(from) && near(to),
+        ClientMsg::Watch(Some(p)) => near(p),
         _ => true,
     }
 }
@@ -305,6 +310,8 @@ struct Client {
     taps: u8,
     /// Buttons pressed in inputs that were dropped.
     missed: u8,
+    /// Something electric they're pointing at.
+    watch: Option<IVec3>,
 }
 
 impl Client {
@@ -633,12 +640,14 @@ impl Server {
             last_cmd: InputCmd::default(),
             taps: 0,
             missed: 0,
+            watch: None,
             found: saved.iter().flat_map(|p| &p.found).filter_map(|n| ItemId::saved(n)).collect(),
         };
         client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
         client.state.wind = (self.sim.sky.now.wind * 255.0) as u8;
         client.send(ServerMsg::Weather(self.sim.sky.now));
         client.send(ServerMsg::Found(client.found.iter().copied().collect()));
+        client.send(ServerMsg::Spans { hung: self.sim.power.spans(), cut: Vec::new() });
         tracing::info!(player = id, %name, "player joined");
         self.clients.push(client);
         self.tell_lost(self.clients.len() - 1);
@@ -689,6 +698,8 @@ impl Server {
             ClientMsg::PlaceBlock { seq, hit, normal, look } => self.handle_place(ci, seq, hit, normal, look),
             ClientMsg::Inventory { seq, action } => self.handle_inventory(ci, seq, action),
             ClientMsg::Use { seq, pos } => self.handle_use(ci, seq, pos),
+            ClientMsg::Hang { seq, from, to } => self.handle_hang(ci, seq, from, to),
+            ClientMsg::Watch(p) => self.watch(ci, p),
             ClientMsg::Strike { id } if self.rides.contains_key(&id) => self.strike_ride(ci, id),
             ClientMsg::Strike { id } => self.strike_animal(ci, id),
             ClientMsg::Tend { id } if self.rides.contains_key(&id) => self.board(ci, id),

@@ -17,6 +17,8 @@ const SECOND: u64 = TICK_RATE as u64;
 /// Between one stage of a crop and the next, on damp soil and on dry.
 const CROP: u64 = 110 * SECOND;
 const DRY_CROP: u64 = 275 * SECOND;
+/// How often a crop that's ready for its next stage looks for light.
+const IN_THE_DARK: u64 = 10 * SECOND;
 const SAPLING_GROWS: u64 = 300 * SECOND;
 const GRASS_SPREADS: u64 = 70 * SECOND;
 /// Tilled soil with nothing in it goes back to dirt.
@@ -138,6 +140,9 @@ impl Server {
             };
             self.sim.growing.remove(&p);
             match b {
+                _ if b.crop_stage().is_some_and(|s| s < 3) && !self.lit_for_crops(p) => {
+                    self.sim.growing.insert(p, now + IN_THE_DARK);
+                }
                 _ if b.crop_stage().is_some_and(|s| s < 3) => {
                     self.set_blocks(&[(p, b.with_variant(b.def().variant + 1))]);
                     let wait = self.crop_time(p - IVec3::Y);
@@ -226,7 +231,6 @@ impl Server {
         }
     }
 
-    /// Drops whatever a block yields.
     /// Takes the resin out of a trunk at `p`, on the side somebody is at.
     pub(crate) fn tap_resin(&mut self, ci: usize, p: IVec3, b: BlockId) {
         let Some(tapped) = b.tapped() else { return };
@@ -239,9 +243,10 @@ impl Server {
         }
     }
 
+    /// Drops whatever a block yields.
     pub(crate) fn drop_from(&mut self, p: IVec3, b: BlockId, tool: Option<oc_core::item::ToolSpec>) {
         // One door, not one for each half.
-        if b.is_door() && b.def().variant >= 8 {
+        if b.is_door_top() {
             return;
         }
         let list = item::drops(b, tool, || self.items.random() as f32);

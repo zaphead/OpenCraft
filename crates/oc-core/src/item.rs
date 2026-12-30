@@ -214,7 +214,19 @@ static ITEMS: &[ItemDef] = &[
     block("furnace", "Furnace"),
     block("bellows", "Bellows"),
     block("chest", "Chest"),
-    block("water_wheel", "Old Water Wheel"),
+    block("water_wheel", "Water Wheel"),
+    // Electric.
+    ItemDef { texture: "wire_coil", ..block("wire", "Wire") },
+    block("insulator", "Insulator"),
+    block("generator", "Generator"),
+    block("small_battery", "Small Battery"),
+    block("electric_lamp", "Electric Lamp"),
+    block("switch", "Switch"),
+    block("timer", "Timer"),
+    block("sensor", "Sensor"),
+    ItemDef { texture: "auto_door", ..block("auto_door", "Automatic Door") },
+    block("pump", "Pump"),
+    block("pipe", "Pipe"),
     block("tilled_soil", "Tilled Soil"),
     // Materials.
     material("stick", "Stick"),
@@ -421,6 +433,8 @@ pub fn drops(block: BlockId, tool: Option<ToolSpec>, mut roll: impl FnMut() -> f
                 out[0] = some("flint", 1);
             }
         }
+        // A piece for each face it was on.
+        _ if block.family() == blocks::WIRE && !out.is_empty() => out[0].count = crate::wire::faces(block).count_ones() as u8,
         // Cut down with the resin still in it.
         blocks::RESIN_LOG => out.push(some("resin", 1 + (roll() * 2.0) as u8)),
         blocks::WHEAT_3 => {
