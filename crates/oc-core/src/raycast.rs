@@ -45,7 +45,8 @@ pub fn raycast(
         let id = world.block(cell)?;
         if hit(id) {
             let shape = id.def().shape;
-            if shape == crate::block::Shape::Cube {
+            let near = |d: IVec3| world.block(cell + d).unwrap_or(crate::blocks::AIR);
+            if shape == crate::block::Shape::Cube || id.clad(near).is_some() {
                 return Some(RayHit { block: cell, id, normal, distance: t });
             }
             // Thin shapes: only their box counts.

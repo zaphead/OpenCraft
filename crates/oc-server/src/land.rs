@@ -392,7 +392,7 @@ pub fn whole_column(generator: &Generator, storage: &WorldStorage, col: ColumnPo
     let heights = (!storage.has_column(col)).then(|| {
         crate::jobs::scan_heights(generator, col, |pos| match made.get(&pos) {
             Some(b) => b.clone(),
-            None => crate::jobs::load_or_generate(generator, storage, pos).blocks,
+            None => storage.load_chunk(pos).map_or_else(|| generator.generate(pos), |c| c.blocks),
         })
     });
     let nature = (col.1 == 1 && storage.load_nature(col).is_none()).then(|| generator.islands().nature(col.0));

@@ -260,6 +260,8 @@ pub enum Idle {
     /// The sun is down.
     Dark,
     NoFuel,
+    /// The water that turns it is ice.
+    Frozen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

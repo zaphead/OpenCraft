@@ -126,11 +126,10 @@ impl BlockTable {
                 _ if d.shape != Shape::Cube && d.layer != RenderLayer::Invisible => KIND_MODEL,
                 RenderLayer::Invisible | RenderLayer::Translucent => KIND_INVISIBLE,
                 RenderLayer::Opaque => KIND_OPAQUE,
-                RenderLayer::Cutout => 2,
+                RenderLayer::Cutout => KIND_CUTOUT,
             });
             t.cull_same.push(d.cull_same);
-            let green = matches!(id, blocks::GRASS | blocks::LEAVES | blocks::HARDWOOD_LEAVES | blocks::FRUIT_LEAVES | blocks::NEEDLES);
-            let tint = if green { KEY_TINT } else { 0 };
+            let tint = if id.is_tinted() { KEY_TINT } else { 0 };
             let ground = matches!(
                 id,
                 blocks::GRASS | blocks::DIRT | blocks::SAND | blocks::GRAVEL | blocks::SNOW | blocks::STONE | blocks::DRY_ROCK | blocks::CRACKED_EARTH
@@ -181,10 +180,13 @@ struct Volume {
     kind: Vec<u8>,
     /// Shade corners and blend light between cells.
     soft: bool,
+    /// Branches hidden in leaves, which stand in for them at first.
+    clad: Vec<(usize, BlockId)>,
 }
 
 const KIND_INVISIBLE: u8 = 0;
 const KIND_OPAQUE: u8 = 1;
+const KIND_CUTOUT: u8 = 2;
 /// Small shapes: never hide neighbours, meshed separately as fine quads.
 const KIND_MODEL: u8 = 4;
 
@@ -242,8 +244,31 @@ impl Volume {
             }
         }
         let opaque = blocks.iter().map(|b| b.is_opaque()).collect();
-        let kind = blocks.iter().map(|b| table.kind[b.0 as usize]).collect();
-        Self { blocks, light, opaque, kind, soft: true }
+        let mut kind: Vec<u8> = blocks.iter().map(|b| table.kind[b.0 as usize]).collect();
+        let mut clad = Vec::new();
+        if input.blocks[13].as_ref().is_some_and(|c| c.palette().iter().any(|b| b.grows_from().is_some())) {
+            for (y, z, x) in (0..N).flat_map(|y| (0..N).flat_map(move |z| (0..N).map(move |x| (y, z, x)))) {
+                let i = pidx(x, y, z);
+                if kind[i] == KIND_MODEL
+                    && let Some(leaf) = blocks[i].clad(|d| blocks[pidx(x + d.x, y + d.y, z + d.z)])
+                {
+                    clad.push((i, leaf));
+                }
+            }
+            for (i, leaf) in &mut clad {
+                std::mem::swap(&mut blocks[*i], leaf);
+                kind[*i] = KIND_CUTOUT;
+            }
+        }
+        Self { blocks, light, opaque, kind, soft: true, clad }
+    }
+
+    /// Puts the branches back.
+    fn bare(&mut self) {
+        for (i, branch) in std::mem::take(&mut self.clad) {
+            self.blocks[i] = branch;
+            self.kind[i] = KIND_MODEL;
+        }
     }
 }
 
@@ -272,8 +297,9 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
         }
     }
 
-    let vol = Volume::build(input, table);
+    let mut vol = Volume::build(input, table);
     mesh_faces(&vol, table, &mut out);
+    vol.bare();
     if has_special {
         special_blocks(input.pos, &vol, table, &mut out);
     }
@@ -284,7 +310,7 @@ pub fn mesh_chunk(input: &MeshInput, table: &BlockTable) -> MeshData {
 /// for many blocks. `cell` gives what's at a place from -1 to 32 and its light;
 /// `soft` shades their corners.
 pub fn mesh_cells(cell: impl Fn(i32, i32, i32) -> (BlockId, Light), table: &BlockTable, soft: bool) -> MeshData {
-    let mut vol = Volume { blocks: Vec::new(), light: Vec::new(), opaque: Vec::new(), kind: Vec::new(), soft };
+    let mut vol = Volume { blocks: Vec::new(), light: Vec::new(), opaque: Vec::new(), kind: Vec::new(), soft, clad: Vec::new() };
     vol.blocks.reserve(PADDED_VOLUME);
     vol.light.reserve(PADDED_VOLUME);
     for y in -1..=N {
@@ -449,6 +475,10 @@ fn small_box(vol: &Volume, cell: [i32; 3], (lo, hi): oc_core::block::SubBox, tex
             let d = oc_core::FACE_DIRS[face];
             let next = near(d);
             let runs_on = d.y == 0 && next == b && b.joins();
+            // Snow beside snow, and ice beside ice.
+            if d.y == 0 && b.fills() > 0 && next.fills() >= hi[1] {
+                continue;
+            }
             if runs_on || vol.opaque[pidx(cell[0] + d.x, cell[1] + d.y, cell[2] + d.z)] {
                 continue;
             }

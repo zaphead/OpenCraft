@@ -12,7 +12,6 @@ use rustc_hash::FxHashMap;
 use super::{Ground, Islands, Isle, TREE_CELL};
 use crate::giants::{GIANT_CELL, GIANT_MAX, GIANT_REACH};
 use crate::noise::{hash2, unit};
-use crate::trees::{TREE_REACH, grow};
 
 /// Cells along each side of a sketch: a chunk's worth and one more all round,
 /// so that whoever draws it knows what its sides touch.
@@ -90,18 +89,18 @@ impl Islands {
     /// there's anything in it.
     pub fn sketch_span(&self, land: Layer, lo: DVec2, hi: DVec2) -> Option<(i32, i32)> {
         if land == Layer::Stony {
-            return Some(crate::stony::SPAN);
+            return Some(self.below.span());
         }
         let isles = self.isles_in(lo, hi);
-        let low = isles.iter().map(|i| i.base - i.depth() as i32 - if i.torn.is_some() && i.home { 170 } else { 60 }).min()?;
-        let high = isles.iter().map(|i| i.base + 100 + GIANT_MAX).max()?;
+        let low = isles.iter().map(|i| i.foot()).min()?;
+        let high = isles.iter().map(|i| i.base + (100.0 * i.size()) as i32 + GIANT_MAX).max()?;
         Some((low, high))
     }
 
     /// Draws a square of the world `CHUNK_SIZE` cells of `cell` blocks wide.
     pub fn sketch(&self, land: Layer, at: IVec2, cell: i32) -> Option<Sketch> {
         match land {
-            Layer::Stony => Some(self.stony.sketch(at, cell)),
+            Layer::Stony => Some(self.below.sketch(at, cell)),
             Layer::Islands => self.sketch_islands(at, cell),
         }
     }
@@ -210,10 +209,10 @@ impl Islands {
             g.raise(-reach, reach.with_y(GIANT_MAX), |d, b, _| blocks.push((g.root + d - corner, b)));
             coarsen(&blocks, cell, hash2(self.seed ^ 0x5CE7C, x, z), &mut cells, &mut out);
         }
-        for (x, z) in around(TREE_CELL, TREE_REACH) {
+        for (x, z) in around(TREE_CELL, self.tree_reach()) {
             let Some(t) = self.tree_at(isles, x, z) else { continue };
             blocks.clear();
-            grow(&t, |d, b, _| blocks.push((t.root + d - corner, b)));
+            self.raise(&t, |d, b, _| blocks.push((t.root + d - corner, b)));
             coarsen(&blocks, cell, t.shape, &mut cells, &mut out);
         }
         out
@@ -250,7 +249,7 @@ impl Islands {
 
 /// Turns the blocks of one tree into cells: the fullest ones, as many as hold
 /// about as much as it does, so woods look as dense from any distance.
-fn coarsen(blocks: &[(IVec3, BlockId)], cell: i32, luck: u64, cells: &mut FxHashMap<IVec3, (i32, BlockId)>, out: &mut Vec<(IVec3, BlockId)>) {
+pub(crate) fn coarsen(blocks: &[(IVec3, BlockId)], cell: i32, luck: u64, cells: &mut FxHashMap<IVec3, (i32, BlockId)>, out: &mut Vec<(IVec3, BlockId)>) {
     let seen = |b: BlockId| b.def().shape == Shape::Cube;
     if cell == 1 {
         out.extend(blocks.iter().filter(|(_, b)| seen(*b)));

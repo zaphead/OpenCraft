@@ -22,20 +22,25 @@ use crate::noise::{Simplex, hash2, lerp, smoothstep, splitmix64, unit};
 use crate::trees::{TREE_MAX_EXTRA, TREE_REACH, Tree, TreeKind, grow};
 use crate::caves::Caves;
 use crate::lodes::{self, Lode};
+use crate::growth::Growth;
 use crate::stony::Stony;
-use crate::{builders, hash3};
+use crate::surface::Below;
+use crate::{boughs, builders, hash3};
 
 mod deep;
 mod nature;
 pub mod old;
 mod shape;
 pub mod sketch;
+mod groups;
 mod torn;
+
+pub(crate) use shape::{Gaps, NO_GAPS, pile};
 
 pub use nature::{Nature, columns_within};
 
 use deep::Hall;
-use shape::{Form, Gaps, NO_GAPS, Side, Zone};
+use shape::{Form, Side, Zone};
 
 pub use oc_core::Terrain;
 
@@ -93,7 +98,7 @@ struct River {
     phase: f64,
     half_width: f64,
     /// The way it found for itself, on a torn island.
-    way: Option<Arc<torn::Way>>,
+    way: Option<Arc<crate::way::Way>>,
     /// Where its bed ends and its fall begins, and its surface there.
     lip: f64,
     mouth: f64,
@@ -111,19 +116,19 @@ struct Lake {
 
 /// Water at one column.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Water {
+pub(crate) struct Water {
     /// Height of its surface.
-    top: f64,
-    river: bool,
+    pub top: f64,
+    pub river: bool,
 }
 
 impl Water {
     /// The topmost cell with water in it.
-    fn cell(self) -> i32 {
+    pub fn cell(self) -> i32 {
         self.top.ceil() as i32 - 1
     }
 
-    fn block(self, y: i32) -> BlockId {
+    pub fn block(self, y: i32) -> BlockId {
         BlockId::water(((self.top - y as f64) * 8.0).round() as i32)
     }
 }
@@ -166,6 +171,7 @@ pub struct Isle {
 }
 
 /// The islands belonging to one cell.
+#[derive(Debug)]
 struct Group {
     isles: Vec<Arc<Isle>>,
     drafts: Vec<Updraft>,
@@ -287,7 +293,9 @@ pub struct Islands {
     under: Simplex,
     veins: Simplex,
     forest: Simplex,
-    stony: Stony,
+    below: Below,
+    growth: Growth,
+    seats: groups::Seats,
     pub layout: Layout,
     /// Columns of chunks that hold land from before the generator changed.
     /// Nothing is put there.
@@ -411,8 +419,26 @@ impl Isle {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// How many times bigger than at home everything on it is.
+    fn size(&self) -> f64 {
+        self.torn.as_ref().map_or(1.0, |t| t.size)
+    }
+
+    /// The least height anything of it reaches down to, about.
+    fn foot(&self) -> i32 {
+        let least = self.torn.as_ref().and_then(|t| t.shards.iter().map(|s| s.tip as i32).min());
+        let rock = self.base - self.depth() as i32 - (60.0 * self.size()) as i32;
+        least.map_or(rock, |l| l.min(rock) - 4)
+    }
+
     /// How far down its rock goes at the middle.
     fn depth(&self) -> f64 {
+        let k = self.size();
+        if k > 1.0 {
+            // As wide as they get, they'd reach the ground.
+            let r = self.radius / k;
+            return r * lerp(1.0, 0.52, smoothstep(10.0, 160.0, r)) * k.powf(0.6) + 3.0;
+        }
         self.radius * lerp(1.0, 0.52, smoothstep(10.0, 160.0, self.radius)) * self.kind.hang().0 + 3.0
     }
 }
@@ -463,7 +489,9 @@ impl Islands {
             under: s(5),
             veins: s(6),
             forest: s(7),
-            stony: Stony::new(seed),
+            below: Below::new(seed, terrain),
+            growth: Growth::new(seed),
+            seats: Default::default(),
             layout: Layout {
                 mill: nowhere,
                 lighthouse: nowhere,
@@ -486,7 +514,12 @@ impl Islands {
 
     /// The world below them all.
     pub fn stony(&self) -> &Stony {
-        &self.stony
+        self.below.stony().expect("an old world")
+    }
+
+    /// What lies below the islands.
+    pub fn below(&self) -> &Below {
+        &self.below
     }
 
     // -- where the islands are ---------------------------------------------------
@@ -724,15 +757,6 @@ impl Islands {
         if let Some(g) = self.groups.lock().get(&(cx, cz)) {
             return Arc::clone(g);
         }
-        if self.terrain == Terrain::Torn {
-            // Only home's, for now.
-            let mut g = if (cx, cz) == (0, 0) { self.torn_group() } else { Group { isles: Vec::new(), drafts: Vec::new() } };
-            g.isles.retain(|i| self.is_free(i.center, i.reach()));
-            g.drafts.retain(|d| self.is_free(d.center, DRAFT_RADIUS + 1.0));
-            let g = Arc::new(g);
-            self.groups.lock().insert((cx, cz), Arc::clone(&g));
-            return g;
-        }
         let mut great = self.great(cx, cz);
         let strings: Vec<Isle> = [true, false].into_iter().flat_map(|x| self.string_from(cx, cz, x)).collect();
         // Strings from the cells before this one end here too.
@@ -836,6 +860,10 @@ impl Islands {
 
     /// Every island that may reach into a square, by its corners.
     pub fn isles_in(&self, lo: DVec2, hi: DVec2) -> Vec<Arc<Isle>> {
+        if self.terrain == Terrain::Torn {
+            let near = |i: &&Arc<Isle>| i.center.distance(i.center.clamp(lo, hi)) < i.radius * 1.36 + 8.0;
+            return self.seats_in(lo, hi).iter().flat_map(|s| self.group_of(s).isles.iter().filter(near).cloned()).collect();
+        }
         let half = CELL as f64 / 2.0;
         let cell = |v: f64| ((v + half) / CELL as f64).floor() as i32;
         let mut out = Vec::new();
@@ -861,6 +889,10 @@ impl Islands {
 
     /// The columns of rising air that may reach into a square.
     pub fn drafts_in(&self, lo: DVec2, hi: DVec2) -> Vec<Updraft> {
+        if self.terrain == Terrain::Torn {
+            let near = |d: &&Updraft| d.center.distance(d.center.clamp(lo, hi)) < DRAFT_RADIUS + 1.0;
+            return self.seats_in(lo, hi).iter().flat_map(|s| self.group_of(s).drafts.iter().filter(near).copied()).collect();
+        }
         let half = CELL as f64 / 2.0;
         let cell = |v: f64| ((v + half) / CELL as f64).floor() as i32;
         let mut out = Vec::new();
@@ -877,9 +909,15 @@ impl Islands {
         self.taken.is_empty() || !columns_within(center, reach).any(|c| self.taken.contains(&c))
     }
 
+    /// The island you start on, unless older land is in its place.
+    fn home(&self) -> Option<Arc<Isle>> {
+        let of = |g: &Group| g.isles.iter().find(|i| i.home).cloned();
+        if self.terrain == Terrain::Torn { of(self.group_of(self.home_seat())) } else { of(&self.group(0, 0)) }
+    }
+
     /// Whether the island you start on is this generator's own.
     pub fn has_home(&self) -> bool {
-        self.taken.is_empty() || self.group(0, 0).isles.iter().any(|i| i.home)
+        self.taken.is_empty() || self.home().is_some()
     }
 
     // -- the ground ----------------------------------------------------------------
@@ -1099,7 +1137,7 @@ impl Islands {
 
     pub fn column_max_y(&self, col: ColumnPos) -> i32 {
         if col.1 == 0 {
-            return self.stony.max_y(col.0);
+            return self.below.max_y(col.0);
         }
         let c = self.column(col.0);
         if c.high == i32::MIN {
@@ -1109,7 +1147,8 @@ impl Islands {
         let o = col.0 * CHUNK_SIZE + CHUNK_SIZE / 2;
         let tall = [self.layout.mill, self.layout.lighthouse].iter().any(|r| (o.x - r.x).abs() < 40 && (o.y - r.z).abs() < 40);
         let giants = if c.isles.iter().all(|i| matches!(i.kind, Kind::Meadow | Kind::Plains) && i.sides.iter().all(|s| s.kind == Kind::Meadow)) { 0 } else { GIANT_MAX - TREE_MAX_EXTRA };
-        c.high + 8 + TREE_MAX_EXTRA + giants + if tall { 20 } else { 0 }
+        let trees = if self.terrain == Terrain::Torn { boughs::HIGH } else { TREE_MAX_EXTRA };
+        c.high + 8 + trees + giants + if tall { 20 } else { 0 }
     }
 
     /// The underside of each cell of a column: see `Heights::bottom`.
@@ -1226,7 +1265,7 @@ impl Islands {
             g.raise(lo, lo + CHUNK_SIZE - 1, |d, b, wood| put(g.root + d, b, wood));
         }
         for t in self.trees(&col, o) {
-            grow(&t, |d, b, wood| put(t.root + d, b, wood));
+            self.raise(&t, |d, b, wood| put(t.root + d, b, wood));
         }
         self.boulders(&mut blocks, o, &col);
         self.stamp(&mut blocks, o);
@@ -1553,11 +1592,22 @@ impl Islands {
         smoothstep(0.08, 0.5, self.forest.fbm2(x as f64 / 120.0, z as f64 / 120.0, 3) + bias)
     }
 
+    /// Every block of a tree (see [`grow`]).
+    fn raise(&self, t: &Tree, put: impl FnMut(IVec3, BlockId, bool)) {
+        if self.terrain == Terrain::Torn { boughs::raise(t, put) } else { grow(t, put) }
+    }
+
+    /// How far to the side trees reach.
+    fn tree_reach(&self) -> i32 {
+        if self.terrain == Terrain::Torn { boughs::REACH } else { TREE_REACH }
+    }
+
     fn trees(&self, col: &Column, o: IVec3) -> Vec<Tree> {
+        let reach = self.tree_reach();
         let cell = |v: i32| v.div_euclid(TREE_CELL);
         let mut out = Vec::new();
-        for cz in cell(o.z - TREE_REACH)..=cell(o.z + CHUNK_SIZE - 1 + TREE_REACH) {
-            for cx in cell(o.x - TREE_REACH)..=cell(o.x + CHUNK_SIZE - 1 + TREE_REACH) {
+        for cz in cell(o.z - reach)..=cell(o.z + CHUNK_SIZE - 1 + reach) {
+            for cx in cell(o.x - reach)..=cell(o.x + CHUNK_SIZE - 1 + reach) {
                 out.extend(self.tree_at(&col.isles, cx, cz));
             }
         }
@@ -1601,8 +1651,12 @@ impl Islands {
         let pick = (k >> 20) % 10;
         // One meadow in three is all pale trunks and blossom.
         let pink = !isle.home && g.kind == Kind::Meadow && isle.id.is_multiple_of(3);
+        // Half of those near water are willows, and a few trees are dead.
+        let by_water = || [(6, 0), (-6, 0), (0, 6), (0, -6)].iter().any(|(dx, dz)| self.ground(isles, x + dx, z + dz).is_some_and(|g| g.water.is_some()));
         let kind = match g.kind {
             _ if orchard => TreeKind::Fruit,
+            _ if isle.torn.is_some() && (k >> 40).is_multiple_of(60) => TreeKind::Snag,
+            _ if isle.torn.is_some() && (k >> 32).is_multiple_of(2) && by_water() => TreeKind::Willow,
             Kind::Amberwood => if pick == 0 { TreeKind::Pale } else { TreeKind::Amber },
             Kind::Frostpeaks => TreeKind::SnowFir,
             Kind::Cloud => TreeKind::Blossom,
@@ -1707,7 +1761,7 @@ impl Islands {
 
     /// Beside home's river, on open ground, facing nothing in particular.
     pub(crate) fn find_spawn(&self, solid_top: impl Fn(i32, i32, i32) -> (i32, BlockId)) -> DVec3 {
-        let home = self.group(0, 0).isles[0].clone();
+        let Some(home) = self.home() else { return DVec3::new(0.5, ISLAND_Y as f64 + 40.0, 0.5) };
         if let Some(torn) = &home.torn {
             return self.torn_spawn(&home, torn, solid_top).unwrap_or(DVec3::new(0.5, ISLAND_Y as f64 + 100.0, 0.5));
         }
@@ -1791,7 +1845,7 @@ impl Islands {
     /// The middle of each lake and river pool near home, by whether it has
     /// springs; for tests and measuring.
     pub fn home_lakes(&self) -> Vec<(IVec3, bool)> {
-        self.group(0, 0).isles.iter().filter(|i| i.home).flat_map(|i| &i.lakes).map(|l| (whole(l.center, l.level), l.spring)).collect()
+        self.home().iter().flat_map(|i| &i.lakes).map(|l| (whole(l.center, l.level), l.spring)).collect()
     }
 }
 

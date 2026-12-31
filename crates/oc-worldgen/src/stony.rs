@@ -17,7 +17,7 @@ use crate::hash3;
 use crate::islands::sketch::{SKETCH_SIDE, Sketch, top_cell};
 use crate::islands::{CELL, make_room, place};
 use crate::lodes::{self, Lode};
-use crate::noise::{Simplex, hash2, lerp, smoothstep, splitmix64, unit};
+use crate::noise::{Simplex, along, hash2, lerp, smoothstep, splitmix64, unit};
 
 /// Everything uneven lies between these heights.
 pub const SPAN: (i32, i32) = (-140, 170);
@@ -153,7 +153,7 @@ impl Column {
 /// A piece of an island that fell, lying in the crater it made, and what's
 /// left of a tower beside it.
 #[derive(Clone, Copy, Debug)]
-struct Crash {
+pub(crate) struct Crash {
     middle: DVec3,
     radius: f64,
     /// Straight up from what was its ground, before it fell.
@@ -165,17 +165,33 @@ struct Crash {
 
 impl Crash {
     /// How far from its middle anything of it reaches.
-    const REACH: f64 = 64.0;
+    pub const REACH: f64 = 64.0;
 
-    fn top(&self) -> i32 {
+    /// What came down in a crater `wide` across, given how high the ground is.
+    pub fn new(at: DVec2, wide: f64, id: u64, ground: impl Fn(DVec2) -> i32) -> Self {
+        let u = |k: u64| unit(splitmix64(id ^ splitmix64(k)));
+        let dir = DVec2::from_angle(u(1) * std::f64::consts::TAU);
+        let tilt = 0.3 + 0.2 * u(2);
+        let foot = at - dir * wide * 0.62;
+        let tower = whole(foot);
+        Self {
+            middle: at.extend(ground(at) as f64 + 15.0).xzy(),
+            radius: wide * 0.4,
+            up: DVec3::new(dir.x * tilt.sin(), tilt.cos(), dir.y * tilt.sin()),
+            tower: IVec3::new(tower.x, ground(foot), tower.y),
+            id,
+        }
+    }
+
+    pub fn top(&self) -> i32 {
         (self.middle.y + self.radius * 0.8).max(self.tower.y as f64 + 14.0) as i32 + 4
     }
 
-    fn chest(&self) -> IVec3 {
+    pub fn chest(&self) -> IVec3 {
         self.tower + IVec3::new(2, 1, 2)
     }
 
-    fn block(&self, noise: &Simplex, p: IVec3) -> Option<BlockId> {
+    pub fn block(&self, noise: &Simplex, p: IVec3) -> Option<BlockId> {
         self.tower_block(p).or_else(|| self.island_block(noise, p))
     }
 
@@ -227,14 +243,6 @@ impl Crash {
 
 fn whole(p: DVec2) -> IVec2 {
     p.floor().as_ivec2()
-}
-
-/// Straight lines from point to point.
-fn along(points: &[(f64, f64)], t: f64) -> f64 {
-    points.windows(2).find(|w| t <= w[1].0).map_or(points[points.len() - 1].1, |w| {
-        let ((a, x), (b, y)) = (w[0], w[1]);
-        lerp(x, y, ((t - a) / (b - a)).clamp(0.0, 1.0))
-    })
 }
 
 pub struct Stony {
@@ -536,22 +544,11 @@ impl Stony {
         let c = (near / CELL as f64).round().as_ivec2();
         let cells = (0..9).map(|i| c + IVec2::new(i % 3 - 1, i / 3 - 1));
         let s = cells.map(|c| self.site(c.x, c.y)).find(|s| s.area == Area::Crater && s.at.distance(near) < Crash::REACH + reach)?;
-        let u = |k: u64| unit(splitmix64(s.id ^ splitmix64(k)));
         let ground = |p: DVec2| {
             let c = whole(p);
             self.height(c.x, c.y)
         };
-        let dir = DVec2::from_angle(u(1) * std::f64::consts::TAU);
-        let radius = Self::crater(&s) * 0.4;
-        let tilt = 0.3 + 0.2 * u(2);
-        let tower = whole(s.at - dir * Self::crater(&s) * 0.62);
-        Some(Crash {
-            middle: s.at.extend(ground(s.at) as f64 + 15.0).xzy(),
-            radius,
-            up: DVec3::new(dir.x * tilt.sin(), tilt.cos(), dir.y * tilt.sin()),
-            tower: IVec3::new(tower.x, ground(s.at - dir * Self::crater(&s) * 0.62), tower.y),
-            id: s.id,
-        })
+        Some(Crash::new(s.at, Self::crater(&s), s.id, ground))
     }
 
     /// The chest in the fallen tower near a place, if there is one.

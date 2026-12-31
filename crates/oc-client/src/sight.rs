@@ -512,10 +512,10 @@ impl Surveyor {
         let at = IVec2::new(p.x, p.z);
         if p.y < UPPER_LAYER_Y {
             let known = surveys.iter().filter(|s| s.beacon.y < UPPER_LAYER_Y).find_map(|s| top_of(s, at));
-            let low = p.y < oc_worldgen::stony::SPAN.1;
+            let low = p.y < self.islands.below().span().1;
             return match known {
                 Some((top, _)) => p.y <= top as i32,
-                None => low && p.y <= self.islands.stony().height(p.x, p.z),
+                None => low && p.y <= self.islands.below().height(p.x, p.z),
             }
             .then_some(None);
         }

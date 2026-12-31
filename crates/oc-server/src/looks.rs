@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::IVec3;
 use oc_core::blocks::AIR;
-use oc_core::{BlockStorage, ChunkPos, codec};
+use oc_core::{BlockId, BlockStorage, CHUNK_VOLUME, ChunkPos, codec, season};
 use oc_protocol::{Connection, ServerMsg};
 use oc_worldgen::Generator;
 use oc_worldgen::islands::old::{OLD_SIZE, coarse, layer_of};
@@ -111,6 +111,18 @@ fn draw(storage: &WorldStorage, generator: &Generator, at: IVec3, eight: Eight) 
     codec::encode_blocks(&coarse(&whole).unwrap_or(BlockStorage::Uniform(AIR))).into()
 }
 
+/// Whoever draws it from afar puts the season on it themselves.
+fn out_of_season(blocks: &Arc<BlockStorage>) -> Arc<BlockStorage> {
+    let plain = |b: BlockId| if season::snow_in(b).is_some() { AIR } else { season::undressed(b) };
+    if blocks.palette().iter().all(|b| plain(*b) == *b) {
+        return Arc::clone(blocks);
+    }
+    let mut cells = vec![AIR; CHUNK_VOLUME];
+    blocks.fill_dense(&mut cells);
+    cells.iter_mut().for_each(|b| *b = plain(*b));
+    Arc::new(BlockStorage::from_dense(&cells))
+}
+
 impl Server {
     /// Has what changed drawn anew, and hands it to everybody.
     pub(crate) fn tick_looks(&mut self) {
@@ -124,7 +136,7 @@ impl Server {
         let due: Vec<IVec3> = looks.changed.iter().filter(|(_, t)| self.tick >= **t + AFTER).map(|(at, _)| *at).take(room).collect();
         for at in due {
             looks.changed.remove(&at);
-            let eight = chunks_of(at).map(|c| self.world.chunks.get(&c).and_then(|s| s.ready()).map(|c| Arc::clone(&c.blocks)));
+            let eight = chunks_of(at).map(|c| self.world.chunks.get(&c).and_then(|s| s.ready()).map(|c| if self.world.seasons { out_of_season(&c.blocks) } else { Arc::clone(&c.blocks) }));
             looks.drawing += looks.ask.send((at, eight)).is_ok() as usize;
         }
         while let Ok((at, data)) = looks.news.try_recv() {

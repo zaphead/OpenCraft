@@ -133,7 +133,7 @@ impl Cast {
 
     /// Whether part of the block may stand in the one above.
     fn is_tall(b: BlockId) -> bool {
-        Self::of(b) == Cast::Boxes && b.boxes_at(|_| blocks::AIR).iter().any(|(_, hi)| hi[1] > 16)
+        Self::of(b) == Cast::Boxes && b.shadow_at(|_| blocks::AIR).iter().any(|(_, hi)| hi[1] > 16)
     }
 }
 
@@ -495,7 +495,11 @@ fn occupancy(world: &VoxelWorld, pos: ChunkPos, casts: &[Cast]) -> Occupancy {
                         Cast::Leaves => o.vox[i as usize] = if leaf_stops(origin + IVec3::new(x, y, z)) { SOLID } else { CLEAR },
                         Cast::Boxes => {
                             let p = origin + IVec3::new(x, y, z);
-                            let shape = b.boxes_at(|d| near(p + d));
+                            if b.clad(|d| near(p + d)).is_some() {
+                                o.vox[i as usize] = if leaf_stops(p) { SOLID } else { CLEAR };
+                                continue;
+                            }
+                            let shape = b.shadow_at(|d| near(p + d));
                             boxes.entry(i).or_default().extend(shape.iter().filter_map(|s| pack(*s, 0)));
                             if o.tall && y + 1 < CHUNK_SIZE {
                                 let over: Vec<u32> = shape.iter().filter_map(|s| pack(*s, 1)).collect();
@@ -516,7 +520,7 @@ fn occupancy(world: &VoxelWorld, pos: ChunkPos, casts: &[Cast]) -> Occupancy {
                 let b = c.blocks.get(local_index(x, CHUNK_SIZE - 1, z));
                 if cast(b) == Cast::Boxes {
                     let p = origin + IVec3::new(x, -1, z);
-                    let over = b.boxes_at(|d| near(p + d));
+                    let over = b.shadow_at(|d| near(p + d));
                     boxes.entry(index(x, 0, z)).or_default().extend(over.iter().filter_map(|s| pack(*s, 1)));
                 }
             }
@@ -600,12 +604,12 @@ mod tests {
             let small = d.shape != Shape::Cube && !thin && !d.shape.is_flat() && d.emission == [0; 3];
             assert_eq!(Cast::of(b) == Cast::Boxes, small, "{}", d.name);
             if small {
-                let boxes: Vec<u32> = b.boxes_at(|_| AIR).iter().filter_map(|s| pack(*s, 0)).collect();
+                let boxes: Vec<u32> = b.shadow_at(|_| AIR).iter().filter_map(|s| pack(*s, 0)).collect();
                 assert_ne!(shapes.id(&boxes), CLEAR, "{}", d.name);
             }
         }
-        // Blocks of the same shape share a number; there's plenty of room.
-        assert!(shapes.ids.len() < 140, "{}", shapes.ids.len());
+        // Blocks of the same shape share a number; there's room for 250 or so.
+        assert!(shapes.ids.len() < 160, "{}", shapes.ids.len());
         assert_eq!((Cast::of(TORCH), Cast::of(TALL_GRASS)), (Cast::Nothing, Cast::Nothing));
         assert_eq!(Cast::of(COBBLESTONE_STAIRS), Cast::Boxes);
     }

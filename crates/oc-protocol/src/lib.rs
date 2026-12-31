@@ -18,7 +18,7 @@ use oc_core::power::Reading;
 use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, Slot, Terrain, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -216,6 +216,8 @@ pub enum ServerMsg {
     Falling(Vec<Fall>),
     /// Loose ground breaks up and tumbles.
     Rubble(Vec<Piece>),
+    /// A tree goes over. It's gone from where it stood already.
+    Topple(Box<Topple>),
     /// What you may do here has changed.
     Role(Role),
     /// How far you'll be shown, which may be less than you asked for.
@@ -352,8 +354,11 @@ impl BodyPose {
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Weather {
+    /// Rain, or snow when it's cold.
     pub rain: f32,
     pub wind: f32,
+    /// How overcast it is besides.
+    pub cloud: f32,
 }
 
 /// What a furnace is up to.
@@ -377,6 +382,23 @@ pub struct Fall {
     pub block: BlockId,
     /// How long it takes, in ticks.
     pub ticks: u16,
+}
+
+/// A tree on its way down (see [`oc_core::felling`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Topple {
+    /// The edge of its stump, and which of the four sides it goes to.
+    pub hinge: DVec3,
+    pub side: u8,
+    /// How far it comes down onto that first.
+    pub gap: f32,
+    /// How far over it goes, in radians, in how many seconds, and how many
+    /// blocks it drops after that.
+    pub end: f32,
+    pub swing: f32,
+    pub drop: f32,
+    /// All of it, as it stood.
+    pub blocks: Vec<(IVec3, BlockId)>,
 }
 
 /// Half-size piece of loose ground on its way to rest (see
@@ -453,19 +475,36 @@ pub struct WorldTime {
     /// Ticks in a full day/night cycle.
     pub day_length: u64,
     pub tick_rate: u32,
+    /// The land goes through the seasons, and the days get longer and shorter.
+    pub seasons: bool,
+    /// How many times faster than usual it passes.
+    pub speed: u32,
 }
 
 impl WorldTime {
+    /// Ticks since the world began, some time after this was sent.
+    pub fn after(&self, extra_seconds: f64) -> f64 {
+        self.ticks as f64 + extra_seconds * (self.tick_rate * self.speed.max(1)) as f64
+    }
+
+    /// How far into the year it is, in days, if there is one.
+    pub fn day_of_year(&self, extra_seconds: f64) -> Option<f64> {
+        self.seasons.then(|| oc_core::season::day_of_year(self.after(extra_seconds)))
+    }
+
     /// Fraction of the day in [0, 1): 0 = sunrise, 0.25 = noon, 0.5 = sunset.
     pub fn day_fraction(&self, extra_seconds: f64) -> f64 {
-        let t = self.ticks as f64 + extra_seconds * self.tick_rate as f64;
+        let t = self.after(extra_seconds);
+        if self.seasons {
+            return oc_core::season::sun(t);
+        }
         (t / self.day_length.max(1) as f64).fract()
     }
 
     /// Where the moon is in its cycle, in [0, 1): 0 = full, 0.5 = new. It
     /// moves on at sunrise, so a night never changes phase partway through.
     pub fn moon_phase(&self, extra_seconds: f64) -> f64 {
-        let t = self.ticks as f64 + extra_seconds * self.tick_rate as f64;
+        let t = self.after(extra_seconds);
         let day = (t / self.day_length.max(1) as f64).floor();
         (day / LUNAR_CYCLE_DAYS as f64).fract()
     }
@@ -643,7 +682,7 @@ mod tests {
                 yaw: 1.0,
                 pitch: -0.5,
                 view: ViewDistance::default(),
-                time: WorldTime { ticks: 5, day_length: 24000, tick_rate: 20 },
+                time: WorldTime { ticks: 5, day_length: 24000, tick_rate: 20, seasons: true, speed: 1 },
                 role: Role::Trusted,
                 old: Some(Box::new(OldLand {
                     columns: vec![IVec2::new(-3, 9)],
@@ -688,9 +727,9 @@ mod tests {
             ServerMsg::EntityRemove { id: 7, collector: Some(1) },
             ServerMsg::DigProgress { player: 2, pos: IVec3::ONE, stage: Some(4) },
             ServerMsg::BlockBroken { pos: IVec3::ONE, block: BlockId(2) },
-            ServerMsg::Time(WorldTime { ticks: 1, day_length: 2, tick_rate: 20 }),
+            ServerMsg::Time(WorldTime { ticks: 1, day_length: 2, tick_rate: 20, seasons: false, speed: 3 }),
             ServerMsg::EntityHurt { id: 9, died: true },
-            ServerMsg::Weather(Weather { rain: 0.5, wind: 0.25 }),
+            ServerMsg::Weather(Weather { rain: 0.5, wind: 0.25, cloud: 0.75 }),
             ServerMsg::Furnace(FurnaceState { fire: 0.5, done: 0.1, hot: true, wants_heat: false }),
             ServerMsg::EntitySpawn { id: 9, kind: EntityKind::Animal { kind: Animal::Cow, young: true, shorn: false }, pos: DVec3::ONE, vel: DVec3::ZERO },
             ServerMsg::Vitals(Vitals { health: 12.5, ..Vitals::FULL }),

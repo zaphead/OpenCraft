@@ -151,6 +151,7 @@ fn part(name: &str, part: PartReading, block: BlockId) -> Vec<Bit> {
                 Idle::Alone => (icon::WARN, "Nothing turning it"),
                 Idle::Still => (icon::WARN, "Not turning"),
                 Idle::Dry => (icon::DROP, "Not enough water"),
+                Idle::Frozen => (icon::DROP, "Frozen"),
                 Idle::NoRoom => (icon::WIND, "Blades blocked"),
                 Idle::NoSky => (icon::WIND, "Needs open sky"),
                 Idle::Dark => (icon::MOON, "No sunlight"),

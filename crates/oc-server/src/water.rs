@@ -794,11 +794,11 @@ impl Waters {
 
     /// Sets going again what was moving when a chunk was saved.
     pub fn resume(&mut self, w: &impl BlockAccess, blocks: &BlockStorage, origin: IVec3) {
-        if !blocks.palette().iter().any(|b| b.is_water()) {
+        if !blocks.palette().iter().any(|b| b.thawed().is_water()) {
             return;
         }
         for i in 0..CHUNK_VOLUME {
-            let b = blocks.get(i);
+            let b = blocks.get(i).thawed();
             if !b.is_water() {
                 continue;
             }
@@ -1074,10 +1074,13 @@ type Lakes = Vec<(IVec2, f32)>;
 pub(crate) struct Shores(FxHashMap<IVec2, Lakes>);
 
 impl Server {
-    /// Lends the solver the world's surfaces while it works.
+    /// Lends the solver the world's surfaces while it works. It knows nothing
+    /// of ice: that's water that stands still.
     pub(crate) fn with_water<R>(&mut self, f: impl FnOnce(&mut Waters, &ServerWorld) -> R) -> R {
+        self.world.thawed = true;
         std::mem::swap(&mut self.world.water, &mut self.sim.water.surfaces);
         let r = f(&mut self.sim.water, &self.world);
+        self.world.thawed = false;
         std::mem::swap(&mut self.world.water, &mut self.sim.water.surfaces);
         r
     }
@@ -1086,6 +1089,7 @@ impl Server {
     pub(crate) fn disturb_water(&mut self, edits: &[crate::sim::Edit]) {
         let mut columns: FxHashMap<(i32, i32), Vec<Swap>> = FxHashMap::default();
         for e in edits {
+            let e = &crate::sim::Edit { pos: e.pos, old: e.old.thawed(), new: e.new.thawed() };
             // A door swinging in the dry is nothing to water.
             let same = e.old.holds_water() == e.new.holds_water() && !e.old.is_water() && !e.new.is_water();
             if !same {
@@ -1132,7 +1136,7 @@ impl Server {
         let wet: FxHashSet<ChunkPos> = arrived
             .iter()
             .filter(|(p, _)| p.origin().y >= UPPER_LAYER_Y)
-            .filter(|(p, _)| self.world.chunks.get(p).and_then(|c| c.ready()).is_some_and(|c| c.blocks.palette().iter().any(|b| b.is_water())))
+            .filter(|(p, _)| self.world.chunks.get(p).and_then(|c| c.ready()).is_some_and(|c| c.blocks.palette().iter().any(|b| b.thawed().is_water())))
             .map(|(p, _)| *p)
             .collect();
         for c in wet.iter().map(|p| IVec2::new(p.0.x, p.0.z)) {
@@ -1159,6 +1163,9 @@ impl Server {
 
     pub(crate) fn tick_water(&mut self) {
         self.meet_water();
+        if self.frozen_over() {
+            return;
+        }
         let rain = self.sim.sky.now.rain;
         let turn = (self.tick % 64) as i32;
         let shores = std::mem::take(&mut self.sim.shores);

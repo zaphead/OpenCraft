@@ -212,7 +212,7 @@ fn tinted(c: vec3<f32>, in: VsOut) -> vec3<f32> {
     let fine = cell_noise(p / 8.0 + vec2<f32>(17.0));
     let k = broad * 0.7 + fine * 0.3;
     let t = mix(vec3<f32>(0.90, 0.97, 0.98), vec3<f32>(1.16, 1.06, 0.92), smoothstep(0.25, 0.75, k));
-    return c * mix(vec3<f32>(1.0), t, green);
+    return c * mix(vec3<f32>(1.0), t * g.season.rgb, green);
 }
 
 // Far water is a solid block, coloured as `shade_water` would have it from

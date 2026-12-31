@@ -141,7 +141,8 @@ fn shade_water(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, upright: b
 fn shade_fall(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, st: vec2<f32>, over: f32, lands: bool) -> vec4<f32> {
     let dist = max(length(rel), 1e-3);
     let v = rel / dist;
-    let t = g.fog.z;
+    let ice = g.season.w > 1.5;
+    let t = select(g.fog.z, 0.0, ice);
     // It speeds up as it falls, and stretches with it.
     let fast = sqrt(st.y + 0.3);
     let way = fast * 2.2 - t * 6.0;
@@ -170,6 +171,10 @@ fn shade_fall(frag: vec3<f32>, rel: vec3<f32>, n: vec3<f32>, l: Lit, st: vec2<f3
     let foam = max(foot * 0.85, flecks);
     c = mix(c, vec3<f32>(0.85, 0.92, 0.95) * l.body * 0.8, foam);
     a = max(a, foam);
+    if ice {
+        c = mix(c, vec3<f32>(0.62, 0.78, 0.90) * l.body * (0.6 + 0.5 * streak), 0.75);
+        a = max(a, 0.8);
+    }
     let far = haze_share(rel);
     if g.fog.w > 0.5 {
         return vec4<f32>(apply_fog(c, rel), max(a, far));

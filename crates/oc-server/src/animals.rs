@@ -406,6 +406,20 @@ impl Server {
         }
     }
 
+    /// Something falls on an animal.
+    pub(crate) fn harm_animal(&mut self, id: EntityId, harm: f32) {
+        let Some(b) = self.animals.get_mut(&id) else { return };
+        b.health -= harm;
+        b.fright = 5 * SECOND;
+        if b.health <= 0.0 {
+            self.animal_dies(id);
+            return;
+        }
+        for c in self.clients.iter_mut().filter(|c| c.known_entities.contains(&id)) {
+            c.send(ServerMsg::EntityHurt { id, died: false });
+        }
+    }
+
     /// Feeds or shears an animal with what's in hand.
     pub(crate) fn tend_animal(&mut self, ci: usize, id: EntityId) {
         if !self.can_touch(ci, id) {

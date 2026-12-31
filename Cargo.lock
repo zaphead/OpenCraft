@@ -2317,6 +2317,7 @@ dependencies = [
  "glam",
  "oc-core",
  "parking_lot",
+ "rayon",
  "rustc-hash 2.1.5",
  "serde",
 ]

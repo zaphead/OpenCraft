@@ -44,6 +44,14 @@ pub fn unit(h: u64) -> f64 {
     (h >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
 }
 
+/// Straight lines from point to point.
+pub fn along(points: &[(f64, f64)], t: f64) -> f64 {
+    points.windows(2).find(|w| t <= w[1].0).map_or(points[points.len() - 1].1, |w| {
+        let ((a, x), (b, y)) = (w[0], w[1]);
+        lerp(x, y, ((t - a) / (b - a)).clamp(0.0, 1.0))
+    })
+}
+
 #[derive(Clone)]
 pub struct Simplex {
     perm: [u8; 512],

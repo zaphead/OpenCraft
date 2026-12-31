@@ -3,16 +3,18 @@
 use std::sync::Arc;
 
 use glam::{DVec3, IVec2, IVec3};
+use oc_core::blocks::AIR;
 use oc_core::world::BlockAccess;
 use oc_core::water::Surfaces;
 use oc_core::world::Heights;
 use oc_core::{
-    BlockId, BlockStorage, CHUNK_MASK, CHUNK_SIZE, ChunkPos, ColumnPos, UPPER_LAYER_Y, codec, column_index,
-    local_index,
+    BlockId, BlockStorage, CHUNK_MASK, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, UPPER_LAYER_Y, codec, column_index,
+    local_index, local_xyz, season,
     split_block,
 };
 use oc_worldgen::Generator;
 use oc_worldgen::biome::Kind;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::jobs::{JobResult, Jobs, LoadedChunk, MAX_COLUMN_SCAN, load_or_generate};
@@ -113,13 +115,43 @@ pub struct ServerWorld {
     /// Chunks with blocks changed since anybody last asked.
     pub changed: FxHashSet<ChunkPos>,
     pub land: Land,
+    /// The land goes through the seasons.
+    pub seasons: bool,
+    /// Plants with snow on them for now.
+    pub under: FxHashMap<IVec3, BlockId>,
+    /// Snow somebody built with. It stays as long as they like.
+    pub placed: FxHashSet<IVec3>,
+    /// Chunks that have just come in, for snow to be laid on.
+    pub fresh: Vec<ChunkPos>,
+    /// Ice looks like the water it was, for as long as that is worked on.
+    pub thawed: bool,
+}
+
+/// How a chunk is written down: as it is in summer, without the snow that
+/// fell on it.
+fn neutral(c: &mut ServerChunk, pos: ChunkPos, under: &FxHashMap<IVec3, BlockId>, placed: &FxHashSet<IVec3>) -> Arc<[u8]> {
+    let seasonal = |b: &BlockId| season::undressed(*b) != *b || season::snow_in(*b).is_some();
+    if !c.blocks.palette().iter().any(seasonal) {
+        return c.encoded();
+    }
+    let mut cells = vec![AIR; CHUNK_VOLUME];
+    c.blocks.fill_dense(&mut cells);
+    for (i, b) in cells.iter_mut().enumerate().filter(|(_, b)| seasonal(b)) {
+        *b = season::undressed(*b);
+        let p = pos.origin() + IVec3::from(local_xyz(i));
+        if season::snow_in(*b).is_some() && !placed.contains(&p) {
+            *b = under.get(&p).copied().unwrap_or(AIR);
+        }
+    }
+    codec::encode_blocks(&BlockStorage::from_dense(&cells)).into()
 }
 
 impl BlockAccess for ServerWorld {
     #[inline]
     fn block(&self, p: IVec3) -> Option<BlockId> {
         let (c, i) = split_block(p);
-        self.chunks.get(&c).and_then(|s| s.ready()).map(|ch| ch.blocks.get(i))
+        let b = self.chunks.get(&c).and_then(|s| s.ready()).map(|ch| ch.blocks.get(i));
+        if self.thawed { b.map(BlockId::thawed) } else { b }
     }
 
     fn surfaces(&self) -> Option<&Surfaces> {
@@ -144,11 +176,21 @@ impl ServerWorld {
             arrived: Vec::new(),
             changed: FxHashSet::default(),
             land,
+            seasons: false,
+            under: FxHashMap::default(),
+            placed: FxHashSet::default(),
+            fresh: Vec::new(),
+            thawed: false,
         }
     }
 
     pub fn generator(&self) -> Arc<Generator> {
         Arc::clone(&self.generator)
+    }
+
+    /// Tells the workers what time it is.
+    pub fn set_clock(&self, now: u64) {
+        self.jobs.clock().store(now, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn jobs_in_flight(&self) -> usize {
@@ -339,6 +381,9 @@ impl ServerWorld {
             Some(Slot::Ready(_)) => {}
             _ => {
                 self.arrived.push((c.pos, c.touched));
+                if self.seasons {
+                    self.fresh.push(c.pos);
+                }
                 let kept = self.land.keeps(c.pos.column());
                 self.chunks.insert(c.pos, Slot::Ready(ServerChunk::from_loaded(c, kept)));
             }
@@ -348,8 +393,11 @@ impl ServerWorld {
     /// Loads a chunk on the calling thread if needed (rare: heightmap scans).
     fn ensure_chunk_sync(&mut self, pos: ChunkPos) -> &mut ServerChunk {
         if !matches!(self.chunks.get(&pos), Some(Slot::Ready(_))) {
-            let c = load_or_generate(&self.generator, &self.storage, pos);
+            let c = load_or_generate(&self.generator, &self.storage, self.jobs.clock(), pos);
             self.arrived.push((pos, c.touched));
+            if self.seasons {
+                self.fresh.push(pos);
+            }
             let kept = self.land.keeps(pos.column());
             self.chunks.insert(pos, Slot::Ready(ServerChunk::from_loaded(c, kept)));
         }
@@ -400,6 +448,28 @@ impl ServerWorld {
         Ok(EditOutcome { old, height })
     }
 
+    /// Changes a block as the seasons do. Snow never counts for the top of a
+    /// column, so that light stays as it is; but where some has slid, or was
+    /// built with, that's put right as it goes.
+    pub fn quiet_set(&mut self, p: IVec3, b: BlockId) -> Option<(ColumnPos, u16, i32, i32)> {
+        let (cpos, i) = split_block(p);
+        let chunk = self.chunks.get_mut(&cpos).and_then(|s| s.ready_mut())?;
+        Arc::make_mut(&mut chunk.blocks).set(i, b);
+        chunk.encoded = None;
+        let col = cpos.column();
+        let ci = column_index(p.x & CHUNK_MASK, p.z & CHUNK_MASK);
+        let (top, bottom) = self.columns.get(&col)?.ready()?.heights.span(ci);
+        if b.opacity() > 0 || p.y != top {
+            return None;
+        }
+        let new = self.scan_down(p.x, p.y - 1, p.z);
+        let column = self.columns.get_mut(&col).and_then(|s| s.ready_mut())?;
+        column.heights.top[ci] = new;
+        column.encoded = None;
+        column.dirty = true;
+        Some((col, ci as u16, new, bottom))
+    }
+
     /// Highest light-blocking block at or below `y`.
     fn scan_down(&mut self, x: i32, y: i32, z: i32) -> i32 {
         let (lx, lz) = (x & CHUNK_MASK, z & CHUNK_MASK);
@@ -446,7 +516,8 @@ impl ServerWorld {
         for p in &victims {
             if let Some(Slot::Ready(mut c)) = self.chunks.remove(p)
                 && c.persistent && c.dirty {
-                    self.storage.save_chunk(*p, c.encoded(), c.touched);
+                    let data = if self.seasons { neutral(&mut c, *p, &self.under, &self.placed) } else { c.encoded() };
+                    self.storage.save_chunk(*p, data, c.touched);
                 }
         }
         let live_columns: FxHashSet<ColumnPos> = self.chunks.keys().map(|p| p.column()).collect();
@@ -467,14 +538,20 @@ impl ServerWorld {
 
     /// Queues every unsaved change for writing.
     pub fn save_all(&mut self) -> (usize, usize) {
-        let mut nc = 0;
-        for (p, s) in self.chunks.iter_mut() {
-            if let Slot::Ready(c) = s
-                && c.persistent && c.dirty {
-                    self.storage.save_chunk(*p, c.encoded(), c.touched);
-                    c.dirty = false;
-                    nc += 1;
-                }
+        // Side by side, as writing down a whole view of winter takes a while.
+        let (seasons, under, placed) = (self.seasons, &self.under, &self.placed);
+        let dirty: Vec<(ChunkPos, &mut ServerChunk)> =
+            self.chunks.iter_mut().filter_map(|(p, s)| if let Slot::Ready(c) = s { (c.persistent && c.dirty).then_some((*p, c)) } else { None }).collect();
+        let written: Vec<(ChunkPos, Arc<[u8]>, bool)> = dirty
+            .into_par_iter()
+            .map(|(p, c)| {
+                c.dirty = false;
+                (p, if seasons { neutral(c, p, under, placed) } else { c.encoded() }, c.touched)
+            })
+            .collect();
+        let nc = written.len();
+        for (p, data, touched) in written {
+            self.storage.save_chunk(p, data, touched);
         }
         let mut ncol = 0;
         for (p, s) in self.columns.iter_mut() {

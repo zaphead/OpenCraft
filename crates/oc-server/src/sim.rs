@@ -30,7 +30,7 @@ const SIM_FILE: &str = "world.bin";
 /// Begins the file, with a byte for its version. Worlds of format 3 have
 /// neither: they start right away with what is now version 1.
 const SIM_MAGIC: &[u8] = b"OCW\0";
-const SIM_VERSION: u8 = 13;
+const SIM_VERSION: u8 = 14;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Edit {
@@ -78,6 +78,10 @@ pub(crate) struct Sim {
     pub fires: FxHashMap<IVec3, u32>,
     pub power: Power,
     pub beacons: FxHashSet<IVec3>,
+    /// Trees on their way down, and leaves of those that are.
+    pub toppling: Vec<crate::felling::Toppling>,
+    pub fallen: FxHashSet<IVec3>,
+    pub seasons: crate::seasons::Seasons,
 }
 
 /// Saved form, written next to `level.json`. Blocks and items follow the
@@ -127,6 +131,11 @@ struct Later {
     holds: Vec<(IVec3, ItemStack)>,
     /// Version 11: whether each ride is locked, in the same order.
     locked: Vec<bool>,
+    /// Version 14: snow that isn't as it fell: where, how many eighths, and
+    /// since when.
+    moved: Vec<((i32, i32), (i32, u64))>,
+    /// And snow that people built with.
+    placed: Vec<IVec3>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -168,6 +177,8 @@ fn read(bytes: &[u8]) -> Result<(Saved, Later)> {
         beacons: next(&mut rest, version >= 6)?,
         holds: next(&mut rest, version >= 8)?,
         locked: next(&mut rest, version >= 11)?,
+        moved: next(&mut rest, version >= 14)?,
+        placed: next(&mut rest, version >= 14)?,
     };
     if version < 8 {
         later.power.in_watts();
@@ -219,8 +230,10 @@ impl Server {
             fires: later.fires.into_iter().collect(),
             power: Power::load(later.power, later.holds.into_iter().filter_map(|(p, s)| Some((p, renamed(&map, s)?)))).context("this world has electric parts this version of the game doesn't support")?,
             beacons: later.beacons.into_iter().collect(),
+            seasons: crate::seasons::Seasons::new(later.moved),
             ..Default::default()
         };
+        self.world.placed = later.placed.into_iter().collect();
         self.chests = s.chests.into_iter().map(|(p, c)| (p, c.into_iter().map(slot).collect())).collect();
         let owners = later.owners.into_iter().chain(std::iter::repeat(None));
         for ((pos, chest, items), owner) in s.bags.into_iter().zip(owners) {
@@ -267,6 +280,8 @@ impl Server {
             beacons: sim.beacons.iter().copied().collect(),
             holds: sim.power.holds(),
             locked: self.rides.values().map(|r| r.locked).collect(),
+            moved: sim.seasons.moved.iter().map(|(p, n)| (*p, *n)).collect(),
+            placed: self.world.placed.iter().copied().collect(),
         };
         let head = [SIM_MAGIC, &[SIM_VERSION]].concat();
         // A struct is its fields one after another, so this can be read back
@@ -292,13 +307,17 @@ impl Server {
             }
             self.disturb_water(&edits);
             self.note_edits(&edits);
+            self.note_wood(&edits);
+            self.note_snow(&edits);
             self.note_air(&edits);
             self.note_power(&edits);
         }
         self.tick_weather();
+        self.tick_seasons();
         self.tick_water();
         self.tick_ground();
         self.tick_support();
+        self.tick_felling();
         self.tick_growth();
         self.tick_furnaces();
         self.tick_fires();
@@ -332,13 +351,17 @@ impl Server {
             // Ground that may now slide: what it held up or down, and what
             // stood against it. Faces turned another way stay as they were,
             // or one slip would run along a whole shore.
+            // Snow coming and going moves nothing but other snow.
+            let snow = |b: BlockId| b.is_air() || oc_core::season::snow_in(b).is_some();
+            let (only, world) = (snow(e.old) && snow(e.new), &self.world);
+            let may = |p: IVec3| !only || world.block(p).is_some_and(|b| b.family() == SNOW);
             if e.old.def().solid || e.new.def().solid {
-                for dy in -1..=1 {
+                for dy in (-1..=1).filter(|dy| may(e.pos + IVec3::Y * *dy)) {
                     sim.loose.push_back((e.pos + IVec3::Y * dy, None));
                 }
                 if !e.new.is_full() {
                     for d in SIDES {
-                        for dy in 0..=5 {
+                        for dy in (0..=5).filter(|dy| may(e.pos + d + IVec3::Y * *dy)) {
                             sim.loose.push_back((e.pos + d + IVec3::Y * dy, Some(-d)));
                         }
                     }

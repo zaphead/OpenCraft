@@ -7,14 +7,19 @@
 //! caves sample a world-aligned lattice so they line up exactly across chunks.
 
 pub mod biome;
+pub mod boughs;
 mod builders;
 mod caves;
 mod giants;
+pub mod growth;
 pub mod islands;
 mod lodes;
 pub mod noise;
+mod relief;
 pub mod stony;
+pub mod surface;
 pub mod trees;
+mod way;
 
 use glam::{DVec3, IVec2, IVec3};
 use caves::Caves;
@@ -64,7 +69,7 @@ impl Generator {
     }
 
     pub fn generate(&self, pos: ChunkPos) -> BlockStorage {
-        if pos.origin().y >= UPPER_LAYER_Y { self.islands.generate(pos, &self.caves) } else { self.islands.stony().generate(pos, &self.caves) }
+        if pos.origin().y >= UPPER_LAYER_Y { self.islands.generate(pos, &self.caves) } else { self.islands.below().generate(pos, &self.caves) }
     }
 
     /// Where a new player wakes: on grass, beside the home island's river.

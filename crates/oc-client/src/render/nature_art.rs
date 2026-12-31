@@ -303,6 +303,19 @@ fn log_top(x: u32, y: u32) -> Rgba {
     rings(x, y, log_side, &OAK)
 }
 
+/// Bark on a trunk that lies on its side.
+fn log_flat(x: u32, y: u32) -> Rgba {
+    log_side(y, x)
+}
+
+fn pale_flat(x: u32, y: u32) -> Rgba {
+    pale_side(y, x)
+}
+
+fn hardwood_flat(x: u32, y: u32) -> Rgba {
+    hardwood_side(y, x)
+}
+
 fn hardwood_side(x: u32, y: u32) -> Rgba {
     bark(x, y, &HARD_BARK, 381)
 }
@@ -668,6 +681,9 @@ pub(super) const GENERATORS: &[(&str, Painter)] = &[
     ("grass_run", grass_run),
     ("log_side", log_side),
     ("log_top", log_top),
+    ("log_flat", log_flat),
+    ("pale_flat", pale_flat),
+    ("hardwood_flat", hardwood_flat),
     ("leaves", leaves),
     ("moss", moss),
     ("mossy_stone", mossy_stone),

@@ -7,8 +7,9 @@ use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
 use oc_core::cannon::{Aim, NOTCHES};
 use oc_core::entity::Animal;
+use oc_core::season::{self, Season};
 use oc_core::{GameMode, ItemId, ItemStack, RideKind, Terrain};
-use oc_protocol::{ChatKind, Role, ServerMsg, Weather};
+use oc_protocol::{ChatKind, Role, ServerMsg};
 use oc_worldgen::biome::Kind;
 use oc_worldgen::islands::Isle;
 use oc_worldgen::stony::Area;
@@ -84,8 +85,8 @@ impl Server {
                 stand(&nearest(great(2600.0), &|i| !i.home && i.kind.is_some_and(|k| k.word() == kind))?)
             }
             // The nearest part of the stony world of one sort.
-            area if Area::named(area).is_some() => islands.stony().find(Area::named(area)?, here),
-            "stony" => Some(DVec3::new(me.x, islands.stony().height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),
+            area if Area::named(area).is_some() => islands.below().find(Area::named(area)?, here),
+            "stony" => Some(DVec3::new(me.x, islands.below().height(me.x as i32, me.z as i32) as f64 + 2.0, me.z)),
             _ => None,
         }
     }
@@ -260,24 +261,44 @@ impl Server {
             "time" => {
                 let day_start = self.meta.time_ticks - self.meta.time_ticks % DAY_LENGTH_TICKS;
                 let msg = if p.is(&["query"]) {
+                    let (season, day) = season::season(self.meta.time_ticks);
+                    let when = if self.world.seasons { format!("{} {day} of {}, {:.0}°F, day", season.name(), season.days(), self.temperature()) } else { "Day".into() };
                     return Ok(Some(format!(
-                        "Day {}, time {} / {}",
+                        "{when} {}, time {} / {}",
                         self.meta.time_ticks / DAY_LENGTH_TICKS + 1,
                         self.meta.time_ticks % DAY_LENGTH_TICKS,
                         DAY_LENGTH_TICKS
                     )));
+                } else if p.is(&["speed"]) {
+                    let n = p.int("times").unwrap_or(1).max(1) as u32;
+                    self.sim.seasons.speed = n;
+                    match n {
+                        1 => "Time passes as usual".to_string(),
+                        _ => format!("Time passes {n} times faster. /time speed 1 sets it back."),
+                    }
+                } else if let Some(s) = p.literals.get(1).and_then(|l| Season::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(l))) {
+                    if !self.world.seasons {
+                        return Err("This world has no seasons: it's from before there were any.".into());
+                    }
+                    // On to the next time it begins, on its first morning.
+                    let year = season::YEAR * DAY_LENGTH_TICKS;
+                    let first = self.meta.time_ticks / year * year + s.begins() * DAY_LENGTH_TICKS;
+                    let next = if first <= self.meta.time_ticks { first + year } else { first };
+                    self.meta.time_ticks = next + DAY_LENGTH_TICKS / 20;
+                    format!("It's the first day of {}", s.name().to_lowercase())
                 } else if p.is(&["add"]) {
                     let t = p.int("ticks").unwrap_or(0) as u64;
                     self.meta.time_ticks += t;
                     format!("Added {t} ticks")
                 } else {
                     // 0 is sunrise, a quarter day is noon.
+                    let sun = |at: f64| if self.world.seasons { season::when(day_start, at) } else { (at * DAY_LENGTH_TICKS as f64) as u64 };
                     let target = match p.literals.get(1).copied() {
-                        Some("day") => DAY_LENGTH_TICKS / 24,
-                        Some("noon") => DAY_LENGTH_TICKS / 4,
-                        Some("sunset") => DAY_LENGTH_TICKS / 2,
-                        Some("night") => DAY_LENGTH_TICKS * 7 / 12,
-                        Some("midnight") => DAY_LENGTH_TICKS * 3 / 4,
+                        Some("day") => sun(1.0 / 24.0),
+                        Some("noon") => sun(0.25),
+                        Some("sunset") => sun(0.5),
+                        Some("night") => sun(7.0 / 12.0),
+                        Some("midnight") => sun(0.75),
                         _ => p.int("ticks").unwrap_or(0) as u64 % DAY_LENGTH_TICKS,
                     };
                     self.meta.time_ticks = day_start + target;
@@ -351,6 +372,9 @@ impl Server {
                     return Err("that area isn't loaded".into());
                 }
                 changes.iter().for_each(|(p, _)| self.world.claim(*p));
+                if block == oc_core::blocks::SNOW {
+                    self.world.placed.extend(changes.iter().map(|(p, _)| *p));
+                }
                 // Torches on the faces of what was cleared fall, as they would
                 // if the blocks were broken by hand (in or next to the area).
                 if !block.is_opaque() {
@@ -364,8 +388,8 @@ impl Server {
                 let t = self.meta.time_ticks;
                 let kind = p.literals.first().copied().unwrap_or("clear");
                 match kind {
-                    "rain" => self.sim.sky.force(t, Weather { rain: 0.6, wind: 0.3 }),
-                    "storm" => self.sim.sky.force(t, Weather { rain: 1.0, wind: 1.0 }),
+                    "rain" => self.sim.sky.force(t, (0.6, 0.3)),
+                    "storm" => self.sim.sky.force(t, (1.0, 1.0)),
                     _ => self.sim.sky.clear(t),
                 }
                 Ok(Some(match kind {

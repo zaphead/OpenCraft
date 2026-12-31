@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::{DVec2, DVec3, IVec2, IVec3, Vec3};
-use oc_core::blocks::AIR;
-use oc_core::{CHUNK_SIZE, Light, Terrain, codec};
+use oc_core::blocks::*;
+use oc_core::season::{self, Winter};
+use oc_core::{BlockId, CHUNK_SIZE, Light, Terrain, codec};
 use oc_worldgen::islands::old::{OLD_SIZE, OldLook, layer_of};
 use oc_worldgen::islands::sketch::{Layer, SKETCH_SIDE};
 use oc_protocol::OldLand;
@@ -24,10 +25,10 @@ use rustc_hash::FxHashMap;
 use crate::mesher::{self, BlockTable, MeshData};
 
 /// How far off land is made. The haze has taken it by then.
-pub const RANGE: f32 = 1560.0;
+pub const RANGE: f32 = 3000.0;
 /// Blocks to a side of a cell, and how far off that size is used up to; the
 /// same as `SIZES` in common.wgsl.
-pub const SIZES: [(i32, f32); 4] = [(1, 220.0), (2, 480.0), (4, 960.0), (8, RANGE)];
+pub const SIZES: [(i32, f32); 5] = [(1, 220.0), (2, 480.0), (4, 960.0), (8, 1560.0), (16, RANGE)];
 /// How much further and nearer than that it may still show while dissolving,
 /// as a share of the distance.
 pub const BLUR: f32 = 0.07;
@@ -55,6 +56,9 @@ const OLD_MOST: usize = 12_000;
 const PLAIN: i32 = 4;
 /// Sky light down the sides of an island and under it, as in oc-core's light.
 const UNDER_LIGHT: Light = 11;
+
+/// Least time between one look of the seasons and the next.
+const SEASON_LASTS: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Water falling a long way.
 #[derive(Clone, Copy, Debug)]
@@ -162,6 +166,8 @@ enum Task {
     Old { at: IVec3, data: Arc<[u8]>, left: u32 },
     /// What changed land looks like.
     Now { at: IVec3, data: Arc<[u8]> },
+    /// The season it is, as the world's time.
+    Season(u64),
 }
 
 pub enum FarNews {
@@ -178,6 +184,10 @@ pub struct FarWatch {
     /// The turn being asked for, so that work on an older one can stop.
     turn: Arc<AtomicU64>,
     land: Option<Arc<FarLand>>,
+    /// The look it was last given, and when.
+    dressed: Option<(u64, Instant)>,
+    /// The world's time when last told.
+    now: u64,
 }
 
 impl FarWatch {
@@ -200,6 +210,10 @@ impl FarWatch {
                             Task::Go(ask) => (here, anew) = (Some(ask), true),
                             Task::Old { at, data, left } => anew |= maker.learn(at, &data, left),
                             Task::Now { at, data } => anew |= maker.see(at, &data),
+                            Task::Season(now) => {
+                                maker.dress(now);
+                                anew = true;
+                            }
                         }
                     }
                     if let Some(ask) = here.filter(|_| anew)
@@ -210,12 +224,21 @@ impl FarWatch {
                 }
             })
             .expect("far land thread");
-        Self { ask, news, asked: None, turn, land: None }
+        Self { ask, news, asked: None, turn, land: None, dressed: None, now: 0 }
     }
 
     /// `loaded`: radius and half height of the chunks loaded around you.
-    /// Gives some of what's new to `take`.
-    pub fn update(&mut self, eye: DVec3, loaded: (f32, f32), mut take: impl FnMut(FarNews)) {
+    /// `now`: the world's time, if it has seasons. Gives some of what's new to
+    /// `take`.
+    pub fn update(&mut self, eye: DVec3, loaded: (f32, f32), now: Option<u64>, mut take: impl FnMut(FarNews)) {
+        // When somebody sets the clock, it doesn't wait.
+        let jumped = now.is_some_and(|n| n.abs_diff(std::mem::replace(&mut self.now, n)) > season::DAY / 2);
+        if let Some(now) = now
+            && self.dressed.is_none_or(|(look, at)| look != season::look_from_afar(now) && (jumped || at.elapsed() > SEASON_LASTS))
+        {
+            self.dressed = Some((season::look_from_afar(now), Instant::now()));
+            let _ = self.ask.send(Task::Season(now));
+        }
         if self.asked.is_none_or(|a| a.eye.distance(eye) > STEP || a.loaded != loaded) {
             let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
             let ask = Ask { turn, eye, loaded };
@@ -276,6 +299,35 @@ struct Maker {
     latest: Arc<AtomicU64>,
     land_at: Option<DVec2>,
     version: u64,
+    seed: u64,
+    dress: Option<Dress>,
+}
+
+/// What the season does to land seen from afar.
+struct Dress {
+    now: u64,
+    day: f64,
+    winter: Winter,
+    snowy: bool,
+}
+
+impl Dress {
+    fn on(&self, b: BlockId, p: IVec3, cell: i32) -> BlockId {
+        match season::dressed(b, p, self.day) {
+            // Thin enough to see the sky through, and brown.
+            b if b.is_bare() => if cell > 2 && (p.x / cell * 5 + p.y / cell * 3 + p.z / cell * 7).rem_euclid(9) < 3 { LOG } else { AIR },
+            b if b.is_water() && season::frozen(p.x, p.z, self.day) => ICE,
+            b => b,
+        }
+    }
+
+    /// The same for one with nothing over it.
+    fn on_top(&self, b: BlockId, p: IVec3) -> BlockId {
+        if !self.snowy || b.is_leaves() && b != NEEDLES || b == ICE || !b.def().solid || b.is_log() || self.winter.lies(self.now, 0.4, (p.x, p.z)) < 2 {
+            return b;
+        }
+        if b == NEEDLES { SNOWY_NEEDLES } else { SNOW }
+    }
 }
 
 impl Maker {
@@ -287,7 +339,17 @@ impl Maker {
             .expect("far land pool");
         let islands = Islands::around(seed, terrain, old.columns.iter().copied().collect());
         let (looks, fresh, stale) = Default::default();
-        Self { islands, old, looks, fresh, stale, table, pool, made: FxHashMap::default(), tell, latest, land_at: None, version: 0 }
+        Self { islands, old, looks, fresh, stale, table, pool, made: FxHashMap::default(), tell, latest, land_at: None, version: 0, seed, dress: None }
+    }
+
+    /// Has everything drawn anew for another season.
+    fn dress(&mut self, now: u64) {
+        let winter = Winter::at(self.seed, now);
+        let snowy = winter.depth(now, 1.0) > 0.5;
+        self.dress = Some(Dress { now, day: season::day_of_year(now as f64), winter, snowy });
+        for (p, chunks) in std::mem::take(&mut self.made) {
+            self.stale.entry(p).or_default().extend(chunks);
+        }
     }
 
     /// Takes in a part of the old land. True once there's enough of it, or
@@ -359,17 +421,17 @@ impl Maker {
         }
         let t = Instant::now();
         let missing = self.missing(&ask);
-        let (islands, looks, table, tell, latest) = (&self.islands, &self.looks, &self.table, &self.tell, &self.latest);
+        let (islands, looks, table, tell, latest, dress) = (&self.islands, &self.looks, &self.table, &self.tell, &self.latest, self.dress.as_ref());
         // In small groups, so the nearest do come first.
         let mut count = (0, 0);
-        for some in missing.chunks(THREADS * 4) {
+        for some in missing.chunks(THREADS * 8) {
             if latest.load(Ordering::Relaxed) != ask.turn {
                 break;
             }
             let made: Vec<(Pile, Vec<FarChunk>)> = self.pool.install(|| {
                 some.par_iter()
                     .map(|&pile| {
-                        let chunks = build(islands, &looks[pile.layer as usize], table, pile);
+                        let chunks = build(islands, &looks[pile.layer as usize], table, dress.filter(|_| pile.layer == Layer::Islands), pile);
                         let names = chunks.iter().map(|(c, _)| *c).collect();
                         for (c, mesh) in chunks {
                             let _ = tell.send(FarNews::Made(c, mesh));
@@ -417,23 +479,21 @@ impl Maker {
 
     /// Nearest first.
     fn missing(&self, ask: &Ask) -> Vec<Pile> {
-        let mut out: Vec<(f32, Pile)> = Vec::new();
+        let mut all: Vec<Pile> = Vec::new();
         for (cell, _) in SIZES {
             let size = (cell * CHUNK_SIZE) as f64;
             let here = (DVec2::new(ask.eye.x, ask.eye.z) / size).floor().as_ivec2();
             let n = ((shown_between(cell).1 as f64 + STEP) / size).ceil() as i32;
             for (z, x) in (-n..=n).flat_map(|z| (-n..=n).map(move |x| (z, x))) {
                 for layer in [Layer::Islands, Layer::Stony] {
-                    let pile = Pile { layer, cell, at: here + IVec2::new(x, z) };
-                    if !self.made.contains_key(&pile)
-                        && let Some(d) = self.needed(&pile, ask, 0.0)
-                    {
-                        out.push((d, pile));
-                    }
+                    all.push(Pile { layer, cell, at: here + IVec2::new(x, z) });
                 }
             }
         }
-        out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        all.retain(|p| !self.made.contains_key(p));
+        // Finding out what there is somewhere new takes a while.
+        let mut out: Vec<(f32, Pile)> = self.pool.install(|| all.into_par_iter().filter_map(|p| self.needed(&p, ask, 0.0).map(|d| (d, p))).collect());
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out.into_iter().map(|(_, p)| p).collect()
     }
 
@@ -442,13 +502,20 @@ impl Maker {
         let origin = DVec3::new(at.x.round(), ISLAND_Y as f64, at.y.round());
         let mut out = FarLand { version: self.version, origin, ..Default::default() };
         let range = RANGE as f64;
-        for isle in self.islands.isles_in(at - range, at + range) {
-            if isle.center.distance(at) - isle.radius > range {
-                continue;
-            }
-            out.falls.extend(
-                self.islands.falls(&isle).map(|(c, w)| FarFall { top: (c - origin).as_vec3(), half_width: w as f32 }),
-            );
+        // Laying out whole groups of islands takes a while, so it's shared out.
+        const PARTS: i32 = 8;
+        let part = DVec2::splat(range * 2.0 / PARTS as f64);
+        let islands = &self.islands;
+        let isles: Vec<_> = self.pool.install(|| {
+            (0..PARTS * PARTS).into_par_iter().for_each(|i| {
+                let lo = at - range + IVec2::new(i % PARTS, i / PARTS).as_dvec2() * part;
+                islands.isles_in(lo, lo + part);
+            });
+            let near = islands.isles_in(at - range, at + range).into_par_iter().filter(|i| i.center.distance(at) - i.radius <= range);
+            near.map(|i| (islands.falls(&i).collect::<Vec<_>>(), i)).collect()
+        });
+        for (falls, isle) in isles {
+            out.falls.extend(falls.into_iter().map(|(c, w)| FarFall { top: (c - origin).as_vec3(), half_width: w as f32 }));
             let middle = DVec3::new(isle.center.x, isle.base as f64, isle.center.y);
             out.isles.push(FarIsle { middle, radius: isle.radius, kind: isle.kind });
         }
@@ -464,7 +531,7 @@ impl Maker {
             .collect();
         out.steam = self
             .islands
-            .stony()
+            .below()
             .steam_in(at - STEAM_RANGE, at + STEAM_RANGE)
             .iter()
             .map(|p| FarDraft { foot: (*p - origin).as_vec3(), tall: 26.0 + (p.x * 7.3 + p.z * 3.1).rem_euclid(18.0) as f32 })
@@ -474,15 +541,20 @@ impl Maker {
 }
 
 /// Draws a pile and meshes what there is of it.
-fn build(islands: &Islands, look: &OldLook, table: &BlockTable, pile: Pile) -> Vec<(FarChunk, Box<MeshData>)> {
+fn build(islands: &Islands, look: &OldLook, table: &BlockTable, dress: Option<&Dress>, pile: Pile) -> Vec<(FarChunk, Box<MeshData>)> {
     let sketch = islands.sketch(pile.layer, pile.at, pile.cell);
     let sketch = look.draw_over(sketch, pile.at, pile.cell, pile.layer == Layer::Stony);
     let Some(sketch) = sketch else { return Vec::new() };
     let (low, high) = (sketch.low, sketch.low + sketch.layers());
+    let at = |x: i32, y: i32, z: i32| IVec3::new(pile.at.x * CHUNK_SIZE + x, y, pile.at.y * CHUNK_SIZE + z) * pile.cell;
+    let there = |x: i32, y: i32, z: i32| {
+        let b = sketch.at(x, y, z);
+        dress.filter(|_| !b.is_air()).map_or(b, |d| d.on(b, at(x, y, z), pile.cell))
+    };
     // Open to the sky above the top of each column; below that, a softer
     // light from all round.
     let tops: Vec<i32> = (0..SKETCH_SIDE * SKETCH_SIDE)
-        .map(|i| (low..high).rev().find(|y| sketch.at(i % SKETCH_SIDE - 1, *y, i / SKETCH_SIDE - 1) != AIR).unwrap_or(i32::MIN))
+        .map(|i| (low..high).rev().find(|y| there(i % SKETCH_SIDE - 1, *y, i / SKETCH_SIDE - 1) != AIR).unwrap_or(i32::MIN))
         .collect();
     let stony = pile.layer == Layer::Stony;
     (low.div_euclid(CHUNK_SIZE)..=(high - 1).div_euclid(CHUNK_SIZE))
@@ -491,8 +563,10 @@ fn build(islands: &Islands, look: &OldLook, table: &BlockTable, pile: Pile) -> V
             let cell = |x: i32, y: i32, z: i32| {
                 let y = base + y;
                 // The stony ground goes on down.
-                let b = sketch.at(x, if stony { y.max(low) } else { y }, z);
-                let open = y > tops[((z + 1) * SKETCH_SIDE + x + 1) as usize];
+                let b = there(x, if stony { y.max(low) } else { y }, z);
+                let top = tops[((z + 1) * SKETCH_SIDE + x + 1) as usize];
+                let b = dress.filter(|_| y == top).map_or(b, |d| d.on_top(b, at(x, y, z)));
+                let open = y > top;
                 (b, if open { 15 } else { UNDER_LIGHT } << 12)
             };
             let mesh = mesher::mesh_cells(cell, table, pile.cell < PLAIN);
@@ -530,8 +604,12 @@ mod tests {
     }
 
     fn maker(seed: u64) -> (Maker, Receiver<FarNews>) {
+        maker_of(seed, Terrain::Cells)
+    }
+
+    fn maker_of(seed: u64, terrain: Terrain) -> (Maker, Receiver<FarNews>) {
         let (tell, news) = unbounded();
-        (Maker::new(seed, Terrain::Cells, OldLand::default(), BlockTable::new(|_| 0).for_far(), tell, Arc::default()), news)
+        (Maker::new(seed, terrain, OldLand::default(), BlockTable::new(|_| 0).for_far(), tell, Arc::default()), news)
     }
 
     #[test]
@@ -632,9 +710,9 @@ mod tests {
     #[test]
     #[ignore = "timing; run with --release -- --ignored --nocapture"]
     fn far_land_speed() {
-        let (mut m, news) = maker(7);
+        let (mut m, news) = maker_of(7, Terrain::Torn);
         let mut there = There::default();
-        for x in [0.0, 24.0, 48.0, 800.0] {
+        for x in [0.0, 24.0, 48.0, 800.0, 9000.0] {
             let (t, before) = (Instant::now(), there.clone());
             walk(&mut m, &news, &mut there, &[DVec3::new(x, 1060.0, 0.0)]);
             let mut made = there.clone();

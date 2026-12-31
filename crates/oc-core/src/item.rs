@@ -389,8 +389,11 @@ impl ItemId {
         self.block().filter(|_| self.def().kind == ItemKind::Block)
     }
 
-    /// The item for a block (none for air and water).
+    /// The item for a block (none for air and water, a stick for a branch).
     pub fn for_block(b: BlockId) -> Option<ItemId> {
+        if b.grows_from().is_some() {
+            return ItemId::by_name("stick");
+        }
         tables().block_item.get(b.0 as usize).copied().flatten()
     }
 
@@ -484,7 +487,7 @@ pub fn drops(block: BlockId, tool: Option<ToolSpec>, mut roll: impl FnMut() -> f
             _ => {}
         },
         _ if block.is_leaves() && tool.is_none_or(|t| t.kind != ToolKind::Shears) => {
-            let sapling = match block {
+            let sapling = match block.family() {
                 blocks::HARDWOOD_LEAVES => "hardwood_sapling",
                 blocks::FRUIT_LEAVES => "fruit_sapling",
                 blocks::BLOSSOM_LEAVES => "pale_sapling",

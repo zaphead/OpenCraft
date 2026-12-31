@@ -7,7 +7,7 @@ use oc_core::cannon::{BAG, holds, takes_charge};
 use oc_core::physics::buttons;
 use oc_core::power::{Idle, PartReading};
 use oc_core::{BlockId, GameMode, ItemStack, RideKind};
-use oc_protocol::{Load, RideReport, ServerMsg, Weather};
+use oc_protocol::{Load, RideReport, ServerMsg};
 
 use crate::cannon_tests::{aim, load, until};
 use crate::lift_tests::{hang, lift, ride, stand};
@@ -163,7 +163,7 @@ fn panels_follow_the_sun_and_the_weather() {
     let p = c + at(2, 0, 0);
     g.build([(p, SOLAR_PANEL), (c + at(1, 0, 0), wire()), (c, SMALL_BATTERY)]);
     let day = 24_000;
-    let mut look = |time: u64, weather: Option<Weather>, roof: BlockId| {
+    let mut look = |time: u64, weather: Option<(f32, f32)>, roof: BlockId| {
         g.s.meta.time_ticks = day * 3 + time;
         g.s.sim.sky.clear(0);
         if let Some(w) = weather {
@@ -177,7 +177,7 @@ fn panels_follow_the_sun_and_the_weather() {
     assert!(makes > 399.0 && most == 400.0, "{makes}");
     // It fills the battery, as fast as that goes.
     assert_eq!(look(NOON, None, AIR).grid.unwrap().charging, 200.0);
-    let PartReading::Source { makes, .. } = look(NOON, Some(Weather { rain: 1.0, wind: 1.0 }), AIR).part else { panic!() };
+    let PartReading::Source { makes, .. } = look(NOON, Some((1.0, 1.0)), AIR).part else { panic!() };
     assert!((makes - 100.0).abs() < 2.0, "{makes}");
     let PartReading::Source { makes, .. } = look(2000, None, GLASS).part else { panic!() };
     assert!((makes - 200.0).abs() < 8.0, "a third of the way to noon, through glass: {makes}");
@@ -200,7 +200,7 @@ fn a_windmill_turns_a_generator_and_a_storm_turns_it_harder() {
     // It tells the same of itself.
     assert!((makes(&g, hub) - want).abs() < 1.0);
     let t = g.s.meta.time_ticks;
-    g.s.sim.sky.force(t, Weather { rain: 1.0, wind: 1.0 });
+    g.s.sim.sky.force(t, (1.0, 1.0));
     g.tick(20 * 25);
     assert!(makes(&g, end) > 295.0, "{}", makes(&g, end));
     // Two that stand in each other's wind share it.

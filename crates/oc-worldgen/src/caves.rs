@@ -153,8 +153,9 @@ impl Caves {
             return if l.at(Field::Pocket, lp) > 0.5 { Hole::Open } else { Hole::Rock };
         }
         let (a, b) = (l.at(Field::TunnelA, lp), l.at(Field::TunnelB, lp));
-        let mut width = 0.011 + 0.006 * smoothstep(0.0, 60.0, deep);
-        if !matches!(s.kind, Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands) {
+        let torn = matches!(s.kind, Kind::Plains | Kind::Hills | Kind::Sands);
+        let mut width = if torn { 0.016 + 0.01 * smoothstep(0.0, 50.0, deep) } else { 0.011 + 0.006 * smoothstep(0.0, 60.0, deep) };
+        if !torn && s.kind != Kind::Meadow {
             // Passages between bigger things.
             width *= 1.0 - 0.45 * s.own;
         }
@@ -162,7 +163,8 @@ impl Caves {
             return Hole::Open;
         }
         let open = match s.kind {
-            Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands => deep > 22.0 && l.at(Field::Chamber, lp) > 0.56,
+            Kind::Meadow => deep > 22.0 && l.at(Field::Chamber, lp) > 0.56,
+            Kind::Plains | Kind::Hills | Kind::Sands => deep > 16.0 && l.at(Field::Chamber, lp) > 0.5,
             // Low, wide warrens that wind up and down, propped by pillars.
             Kind::Wildwood => deep > 9.0 && l.at(Field::Sheet, lp).abs() < 0.13 * s.own && a > -0.22,
             // Galleries one above another, each with a level floor.

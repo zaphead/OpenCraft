@@ -97,6 +97,7 @@ struct Globals {
     weather: [f32; 4],
     loaded: [f32; 4],
     far_origin: [f32; 4],
+    season: [f32; 4],
 }
 
 /// Most boxes that cast traced shadows (see `occluded` in common.wgsl).
@@ -283,6 +284,9 @@ pub struct SkyParams {
     /// How hard it rains and blows, 0..1.
     pub rain: f32,
     pub wind: f32,
+    /// What the green of the land is tinted by, and whether it snows (1) and
+    /// falls stand frozen (2).
+    pub season: [f32; 4],
 }
 
 /// The outlined block: its position and the box (in block-local units).
@@ -1124,6 +1128,7 @@ impl Renderer {
             weather: [sky.wind, sky.rain, self.water_layers[1] as f32, self.water_layers[0] as f32],
             loaded: [frame.loaded.0, frame.loaded.1, sky.overcast, if self.far_meshes.is_empty() { 0.0 } else { 1.0 }],
             far_origin: frame.far.map_or(Vec3::ZERO, |f| (f.origin - cam.pos).as_vec3()).extend(0.0).to_array(),
+            season: sky.season,
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         if !cfg.auto_exposure || self.exposure_reset {

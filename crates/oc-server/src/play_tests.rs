@@ -96,6 +96,9 @@ impl Game {
             if crate::works::needs_support(b) {
                 self.s.sim.built.insert(p);
             }
+            if b == SNOW {
+                self.s.world.placed.insert(p);
+            }
         }
     }
 
@@ -151,7 +154,7 @@ impl Game {
     }
 
     /// Lets world time run on without living through it.
-    fn skip(&mut self, secs: u64) {
+    pub(crate) fn skip(&mut self, secs: u64) {
         for _ in 0..secs / 5 {
             self.s.meta.time_ticks += 95;
             self.s.sim.sky.clear(0);
@@ -709,7 +712,7 @@ fn weather_comes_and_goes_and_the_miller_left_a_chest() {
     let mut g = Game::new();
     g.mode(GameMode::Creative);
     let t = g.s.meta.time_ticks;
-    g.s.sim.sky.force(t, Weather { rain: 1.0, wind: 1.0 });
+    g.s.sim.sky.force(t, (1.0, 1.0));
     let msgs = g.tick(3);
     assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Weather(w) if w.rain > 0.9 && w.wind > 0.9)));
     assert!(g.s.clients[0].state.wind > 230);

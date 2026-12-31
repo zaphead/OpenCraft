@@ -62,6 +62,8 @@ pub struct FaceTextures {
     pub side: &'static str,
     /// A side that looks different, and how.
     pub front: Option<(u8, &'static str)>,
+    /// Both sides along x (0) or z (1), and how they look.
+    pub ends: Option<(u8, &'static str)>,
 }
 
 const fn all(name: &'static str) -> FaceTextures {
@@ -69,7 +71,7 @@ const fn all(name: &'static str) -> FaceTextures {
 }
 
 const fn faces(top: &'static str, bottom: &'static str, side: &'static str) -> FaceTextures {
-    FaceTextures { top, bottom, side, front: None }
+    FaceTextures { top, bottom, side, front: None, ends: None }
 }
 
 impl FaceTextures {
@@ -79,10 +81,11 @@ impl FaceTextures {
 
     /// Texture for a face direction index (see [`crate::FACE_DIRS`]).
     pub const fn for_face(&self, face: usize) -> &'static str {
-        match (face, self.front) {
-            (2, _) => self.top,
-            (3, _) => self.bottom,
-            (_, Some((s, name))) if SIDES[s as usize] == face => name,
+        match (face, self.front, self.ends) {
+            (2, ..) => self.top,
+            (3, ..) => self.bottom,
+            (_, Some((s, name)), _) if SIDES[s as usize] == face => name,
+            (_, _, Some((a, name))) if face / 4 == a as usize => name,
             _ => self.side,
         }
     }
@@ -175,6 +178,27 @@ pub enum Shape {
     Fitting(u8, &'static [SubBox]),
     /// Runs on into pipes and pumps on any side.
     Pipe,
+    /// A branch: which of [`branch_dir`]s it grows from, and how thick it is,
+    /// 0..=2. Those that grow from it take its place in the middle.
+    Branch(u8, u8),
+}
+
+/// The ways a branch can grow from what's next to it, sideways, up, down and
+/// across corners.
+pub const BRANCH_WAYS: u8 = 26;
+
+pub const fn branch_dir(i: u8) -> IVec3 {
+    let i = if i < 13 { i } else { i + 1 } as i32;
+    IVec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1)
+}
+
+/// Which of them this is.
+pub fn branch_way(d: IVec3) -> Option<u8> {
+    if d.abs().max_element() != 1 {
+        return None;
+    }
+    let i = (d.x + 1 + (d.y + 1) * 3 + (d.z + 1) * 9) as u8;
+    Some(if i < 13 { i } else { i - 1 })
 }
 
 /// How far a wall torch leans out from its wall for each step up from its
@@ -206,11 +230,13 @@ pub fn bounds_of(boxes: &[SubBox]) -> (Vec3, Vec3) {
 #[derive(Clone, Copy, Debug)]
 pub struct Boxes {
     len: u8,
-    boxes: [SubBox; 16],
+    boxes: [SubBox; MOST_BOXES],
 }
 
+const MOST_BOXES: usize = 28;
+
 impl Boxes {
-    const EMPTY: Self = Self { len: 0, boxes: [([0; 3], [0; 3]); 16] };
+    const EMPTY: Self = Self { len: 0, boxes: [([0; 3], [0; 3]); MOST_BOXES] };
 
     pub fn of(list: &[SubBox]) -> Self {
         let mut b = Self::EMPTY;
@@ -262,6 +288,7 @@ impl Shape {
             Shape::Wire(mask) => std::slice::from_ref(&WIRE_BOXES[mask.trailing_zeros() as usize % 6]),
             Shape::Fitting(_, b) => b,
             Shape::Pipe => &PIPE_BOXES,
+            Shape::Branch(_, thick) => std::slice::from_ref(&KNOTS[thick as usize % 3]),
         }
     }
 
@@ -272,14 +299,20 @@ impl Shape {
 
     /// Drawn as solid pieces of its texture.
     pub fn is_model(self) -> bool {
-        matches!(self, Shape::Model(_) | Shape::Fence | Shape::Bridge(_) | Shape::Wire(_) | Shape::Fitting(..) | Shape::Pipe)
+        matches!(self, Shape::Model(_) | Shape::Fence | Shape::Bridge(_) | Shape::Wire(_) | Shape::Fitting(..) | Shape::Pipe | Shape::Branch(..))
     }
 
     /// The parts of it that can be pointed at, one by one.
     pub fn targets(self) -> impl Iterator<Item = (Vec3, Vec3)> {
         let mask = if let Shape::Wire(m) = self { m } else { 0 };
-        let whole = (mask == 0).then(|| self.bounds());
-        whole.into_iter().chain((0..6).filter(move |f| mask & 1 << f != 0).map(|f| bounds_of(std::slice::from_ref(&WIRE_BOXES[f]))))
+        // A branch from where it grows to its middle, and on as far again.
+        let limbs = if let Shape::Branch(from, thick) = self {
+            [1, -1].map(|on| Some(bounds_of(&[KNOTS[thick as usize % 3], reach(branch_dir(from) * on, 1 + thick)])))
+        } else {
+            [None; 2]
+        };
+        let whole = (mask == 0 && limbs[0].is_none()).then(|| self.bounds());
+        limbs.into_iter().flatten().chain(whole).chain((0..6).filter(move |f| mask & 1 << f != 0).map(|f| bounds_of(std::slice::from_ref(&WIRE_BOXES[f]))))
     }
 
     /// Box used for targeting and the selection outline, in block units.
@@ -291,7 +324,7 @@ impl Shape {
             let half = out.abs() * 3.0 / 16.0 + (Vec3::ONE - out.abs()) * Vec3::new(2.0, 5.0, 2.0) / 16.0;
             return (middle - half, middle + half);
         }
-        if let Shape::Wire(_) = self {
+        if let Shape::Wire(_) | Shape::Branch(..) = self {
             return self.targets().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or_default();
         }
         bounds_of(self.boxes())
@@ -467,6 +500,18 @@ const fn crystal(texture: &'static str, emission: [u8; 3]) -> BlockDef {
     cube(all(texture)).mined(1.2, PICK, false).glows(emission)
 }
 
+/// A trunk on its side, along x (0) or z (1).
+const fn lying(top: &'static str, side: &'static str, flat: &'static str, axis: u8) -> BlockDef {
+    let along = if axis == 0 { flat } else { side };
+    cube(FaceTextures { ends: Some((axis, top)), ..faces(along, along, flat) }).variant(axis + 1)
+}
+
+/// Branches break by themselves once what they grow from is gone.
+const fn branch(bark: &'static str, v: u8) -> BlockDef {
+    let (from, thick) = (v % BRANCH_WAYS, v / BRANCH_WAYS);
+    BlockDef { shape: Shape::Branch(from, thick), ..shaped(bark, &KNOTS) }.mined(0.35, AXE, false).drops(Drops::Item("stick"))
+}
+
 impl BlockDef {
     const fn mined(self, hardness: f32, tool: Option<ToolKind>, needs_tool: bool) -> Self {
         Self { hardness, tool, needs_tool, ..self }
@@ -541,7 +586,7 @@ const GAUGES: [&str; 5] = ["battery_0", "battery_1", "battery_2", "battery_3", "
 
 /// Electric parts have too many forms to list one by one. Each is a run of
 /// ids after those of the heaps: its name, how many, and which is which.
-const RUNS: [(&str, usize); 13] = [
+const RUNS: [(&str, usize); 21] = [
     // By the faces it's on.
     ("wire", 63),
     // By face, and then by brightness, whether they're on, and hours.
@@ -563,7 +608,43 @@ const RUNS: [(&str, usize); 13] = [
     ("tool_charger", 4 * 5),
     // With nothing on it, and at work, and done.
     ("skiff_dock", 3),
+    // By what they grow from, and how thick.
+    ("branch", BRANCH_WAYS as usize * 3),
+    ("pale_branch", BRANCH_WAYS as usize * 3),
+    ("hardwood_branch", BRANCH_WAYS as usize * 3),
+    // What the seasons make of things (see [`crate::season`]). Leaves by which
+    // of `LEAF_KINDS` they are, and what colour they've turned.
+    ("turned_leaves", LEAF_KINDS.len() * 3),
+    ("green_leaves", LEAF_KINDS.len()),
+    // Where they'll be again in spring.
+    ("bare_leaves", LEAF_KINDS.len()),
+    // One to three eighths deep; from there on it's heaps.
+    ("snow_cover", 3),
+    // By what water it was.
+    ("frozen", (blocks::FLOW_7.0 - blocks::WATER.0) as usize + 1),
 ];
+/// Leaves that come and go with the seasons.
+pub(crate) const LEAF_KINDS: [BlockId; 7] = [
+    blocks::LEAVES,
+    blocks::HARDWOOD_LEAVES,
+    blocks::FRUIT_LEAVES,
+    blocks::BLOSSOM_LEAVES,
+    blocks::AMBER_LEAVES,
+    blocks::SCARLET_LEAVES,
+    blocks::GOLDEN_LEAVES,
+];
+const TURNED: [&str; 3] = ["amber_leaves", "scarlet_leaves", "golden_leaves"];
+static COVERS: [[SubBox; 1]; 3] = [[([0, 0, 0], [16, 2, 16])], [([0, 0, 0], [16, 4, 16])], [([0, 0, 0], [16, 6, 16])]];
+/// Ice as high as the water was, and a fall caught as it fell.
+static FROZEN_BOXES: [[SubBox; 1]; 8] = {
+    let mut out = [[([2, 0, 2], [14, 16, 14])]; 8];
+    let mut i = 1;
+    while i < 8 {
+        out[i] = [([0, 0, 0], [16, i as u8 * 2, 16])];
+        i += 1;
+    }
+    out
+};
 const BIG_GAUGES: [&str; 5] = ["big_battery_0", "big_battery_1", "big_battery_2", "big_battery_3", "big_battery_4"];
 const DOCKS: [&str; 3] = ["skiff_dock", "skiff_dock_busy", "skiff_dock_full"];
 const CHARGERS: [&str; 3] = ["tool_charger", "tool_charger_busy", "tool_charger_full"];
@@ -596,6 +677,20 @@ const fn run_form(run: usize, v: u8) -> BlockDef {
         12 => {
             let b = BlockDef { textures: faces(DOCKS[v as usize], "skiff_dock_side", "skiff_dock_side"), ..shaped("skiff_dock_side", &DOCK_BOXES) };
             b.mined(2.0, PICK, false).glows([[0; 3], [9, 6, 3], [4, 9, 4]][v as usize])
+        }
+        13 => branch("log_side", v),
+        14 => branch("pale_side", v),
+        15 => branch("hardwood_side", v),
+        16 => leaves(TURNED[v as usize % 3]),
+        17 => leaves("leaves"),
+        // As dark under them as ever, so that no light has to be worked out
+        // again as they fall.
+        18 => intangible(RenderLayer::Invisible, 1, all("log_side")),
+        19 => BlockDef { replaceable: true, ..shaped("snow", &COVERS[v as usize]) }.no_body().mined(0.1, SHOVEL, false).drops(Drops::Nothing),
+        // Ice, but it stops light no more than the water did.
+        20 => {
+            let ice = if v == 0 { BlockDef { layer: RenderLayer::Cutout, opacity: 0, cull_same: true, ..cube(all("ice")) } } else { shaped("ice", &FROZEN_BOXES[v as usize - 1]) };
+            ice.mined(0.6, PICK, false).drops(Drops::Item("ice"))
         }
         _ => {
             let b = cube(faces("electric_furnace_top", "electric_furnace_top", "electric_furnace_side").front(v % 4, if v < 4 { "electric_furnace" } else { "electric_furnace_lit" }));
@@ -681,6 +776,14 @@ mod runs {
     pub const EMBERSTONE_GENERATOR: BlockId = run_id(10);
     pub const TOOL_CHARGER: BlockId = run_id(11);
     pub const SKIFF_DOCK: BlockId = run_id(12);
+    pub const BRANCH: BlockId = run_id(13);
+    pub const PALE_BRANCH: BlockId = run_id(14);
+    pub const HARDWOOD_BRANCH: BlockId = run_id(15);
+    pub const TURNED_LEAVES: BlockId = run_id(16);
+    pub const GREEN_LEAVES: BlockId = run_id(17);
+    pub const BARE_LEAVES: BlockId = run_id(18);
+    pub const SNOW_COVER: BlockId = run_id(19);
+    pub const FROZEN: BlockId = run_id(20);
 }
 
 /// Defines the table and a constant per block, numbered in order.
@@ -752,8 +855,14 @@ registry! {
     GLOWCAP = "glowcap", cube(all("glowcap")).mined(0.6, AXE, false).glows([4, 11, 9]);
     /// Trees.
     LOG = "log", cube(faces("log_top", "log_top", "log_side")).mined(2.0, AXE, false);
+    LOG_X = "log_x", lying("log_top", "log_side", "log_flat", 0).mined(2.0, AXE, false);
+    LOG_Z = "log_z", lying("log_top", "log_side", "log_flat", 1).mined(2.0, AXE, false);
     PALE_LOG = "pale_log", cube(faces("pale_top", "pale_top", "pale_side")).mined(2.0, AXE, false);
+    PALE_LOG_X = "pale_log_x", lying("pale_top", "pale_side", "pale_flat", 0).mined(2.0, AXE, false);
+    PALE_LOG_Z = "pale_log_z", lying("pale_top", "pale_side", "pale_flat", 1).mined(2.0, AXE, false);
     HARDWOOD_LOG = "hardwood_log", cube(faces("hardwood_top", "hardwood_top", "hardwood_side")).mined(3.0, AXE, false);
+    HARDWOOD_LOG_X = "hardwood_log_x", lying("hardwood_top", "hardwood_side", "hardwood_flat", 0).mined(3.0, AXE, false);
+    HARDWOOD_LOG_Z = "hardwood_log_z", lying("hardwood_top", "hardwood_side", "hardwood_flat", 1).mined(3.0, AXE, false);
     /// An amber tree's trunk where resin gathers, and one that's been emptied.
     RESIN_LOG = "resin_log", cube(faces("log_top", "log_top", "resin_log")).mined(2.0, AXE, false).drops(Drops::Item("log"));
     RESIN_LOG_DRY = "resin_log_dry", cube(faces("log_top", "log_top", "resin_log_dry")).mined(2.0, AXE, false).drops(Drops::Item("log")).variant(1);
@@ -1303,6 +1412,14 @@ impl BlockId {
         if let Some(i) = self.heap_index() {
             return HEAP_BASES[i / HEAP_KINDS];
         }
+        if self.0 >= blocks::TURNED_LEAVES.0 {
+            // The season's doing: underneath it's something else.
+            return match self.leaf_kind() {
+                Some(k) => LEAF_KINDS[k],
+                None if self.is_snow_cover() => blocks::SNOW,
+                None => blocks::ICE,
+            };
+        }
         BlockId(self.0 - self.def().variant as u16)
     }
 
@@ -1508,14 +1625,109 @@ impl BlockId {
         matches!(self, blocks::TILLED_SOIL | blocks::WET_SOIL)
     }
 
-    /// Any kind of tree trunk.
+    /// Any kind of tree trunk, standing or lying.
     pub fn is_log(self) -> bool {
-        matches!(self, blocks::LOG | blocks::PALE_LOG | blocks::HARDWOOD_LOG | blocks::RESIN_LOG | blocks::RESIN_LOG_DRY)
+        matches!(self.family(), blocks::LOG | blocks::PALE_LOG | blocks::HARDWOOD_LOG | blocks::RESIN_LOG)
+    }
+
+    /// Part of a trunk that stands.
+    pub fn is_trunk(self) -> bool {
+        self.is_log() && self.def().textures.ends.is_none()
+    }
+
+    /// A trunk's wood lying along x (0) or z (1).
+    pub fn laid(self, axis: u8) -> BlockId {
+        match self.family() {
+            blocks::RESIN_LOG => blocks::LOG.with_variant(axis + 1),
+            _ if self.is_log() => self.with_variant(axis + 1),
+            _ => self,
+        }
+    }
+
+    /// The branches of a trunk like this one.
+    pub fn branches(self) -> BlockId {
+        match self.family() {
+            blocks::PALE_LOG => blocks::PALE_BRANCH,
+            blocks::HARDWOOD_LOG => blocks::HARDWOOD_BRANCH,
+            _ => blocks::BRANCH,
+        }
+    }
+
+    /// One of these, grown from what's in direction `from`.
+    pub fn grown(self, from: IVec3, thick: u8) -> Option<BlockId> {
+        Some(self.with_variant(branch_way(from)? + thick.min(2) * BRANCH_WAYS))
+    }
+
+    /// Which way what a branch grows from is, if this is one.
+    pub fn grows_from(self) -> Option<IVec3> {
+        if let Shape::Branch(from, _) = self.def().shape { Some(branch_dir(from)) } else { None }
+    }
+
+    /// The leaves a branch is hidden in: it looks and feels like one of them.
+    pub fn clad(self, near: impl Fn(IVec3) -> BlockId) -> Option<BlockId> {
+        self.grows_from()?;
+        let mut leaves = FACE_DIRS.iter().map(|d| near(*d)).filter(|b| b.is_leaves());
+        let first = leaves.next()?;
+        (leaves.count() >= 2).then_some(first)
     }
 
     /// Any kind of leaves.
+    #[inline]
     pub fn is_leaves(self) -> bool {
-        (blocks::LEAVES.0..=blocks::SNOWY_NEEDLES.0).contains(&self.0)
+        (blocks::LEAVES.0..=blocks::SNOWY_NEEDLES.0).contains(&self.0) || (blocks::TURNED_LEAVES.0..blocks::BARE_LEAVES.0).contains(&self.0)
+    }
+
+    /// Where there were leaves, and will be again.
+    #[inline]
+    pub fn is_bare(self) -> bool {
+        (blocks::BARE_LEAVES.0..blocks::SNOW_COVER.0).contains(&self.0)
+    }
+
+    pub fn is_foliage(self) -> bool {
+        self.is_leaves() || self.is_bare()
+    }
+
+    /// Leaves in their fall colours.
+    pub fn is_turned(self) -> bool {
+        (blocks::TURNED_LEAVES.0..blocks::GREEN_LEAVES.0).contains(&self.0)
+    }
+
+    /// Which of the leaves that change with the seasons these are.
+    pub(crate) fn leaf_kind(self) -> Option<usize> {
+        let of = |first: BlockId| (self.0 - first.0) as usize;
+        match self {
+            _ if (blocks::LEAVES.0..=blocks::GOLDEN_LEAVES.0).contains(&self.0) => LEAF_KINDS.iter().position(|b| *b == self),
+            _ if self.is_turned() => Some(of(blocks::TURNED_LEAVES) / 3),
+            _ if (blocks::GREEN_LEAVES.0..blocks::BARE_LEAVES.0).contains(&self.0) => Some(of(blocks::GREEN_LEAVES)),
+            _ if self.is_bare() => Some(of(blocks::BARE_LEAVES)),
+            _ => None,
+        }
+    }
+
+    /// Turns with the grass.
+    pub fn is_tinted(self) -> bool {
+        matches!(self, blocks::GRASS | blocks::LEAVES | blocks::HARDWOOD_LEAVES | blocks::FRUIT_LEAVES) || (blocks::GREEN_LEAVES.0..blocks::BARE_LEAVES.0).contains(&self.0)
+    }
+
+    /// A thin layer of snow.
+    #[inline]
+    pub fn is_snow_cover(self) -> bool {
+        (blocks::SNOW_COVER.0..blocks::FROZEN.0).contains(&self.0)
+    }
+
+    /// Water that has frozen for the winter.
+    #[inline]
+    pub fn is_frozen(self) -> bool {
+        self.0 >= blocks::FROZEN.0 && self.is_valid()
+    }
+
+    /// Water, or the ice it becomes; anything else stays as it is.
+    pub fn iced(self) -> BlockId {
+        if self.is_water() { BlockId(blocks::FROZEN.0 + self.0 - blocks::WATER.0) } else { self }
+    }
+
+    pub fn thawed(self) -> BlockId {
+        if self.is_frozen() { BlockId(blocks::WATER.0 + self.0 - blocks::FROZEN.0) } else { self }
     }
 
     /// Ground that plants take root in.
@@ -1591,7 +1803,7 @@ impl BlockId {
 
     /// Its boxes depend on what's beside it.
     pub fn joins(self) -> bool {
-        matches!(self.def().shape, Shape::Fence | Shape::Bridge(_) | Shape::Wire(_) | Shape::Fitting(..) | Shape::Pipe)
+        matches!(self.def().shape, Shape::Fence | Shape::Bridge(_) | Shape::Wire(_) | Shape::Fitting(..) | Shape::Pipe | Shape::Branch(..))
     }
 
     /// The boxes it is drawn as, given its neighbours (by offset, up to one
@@ -1603,8 +1815,22 @@ impl BlockId {
             Shape::Wire(mask) => crate::wire::boxes(mask, near),
             Shape::Fitting(face, own) => crate::wire::fitting(face, own, near),
             Shape::Pipe => pipe(near),
+            Shape::Branch(from, thick) => limb(branch_dir(from), thick, near),
             s => Boxes::of(s.boxes()),
         }
+    }
+
+    /// The boxes light meets. A branch casts the shadow of a straight one, as
+    /// there's no end to the ways they join.
+    pub fn shadow_at(self, near: impl Fn(IVec3) -> BlockId) -> Boxes {
+        let Shape::Branch(from, _) = self.def().shape else { return self.boxes_at(near) };
+        let d = branch_dir(from);
+        // The same whichever end it grows from.
+        let d = if branch_way(d) > branch_way(-d) { -d } else { d };
+        let mut out = Boxes::EMPTY;
+        arm(&mut out, d, 2);
+        arm(&mut out, -d, 2);
+        out
     }
 
     /// Which of its boxes turns while it's at work, if one does.
@@ -1632,6 +1858,12 @@ impl BlockId {
             Shape::Fence => fence(near, true),
             Shape::Bridge(axis) => bridge(axis, near, true),
             Shape::Pipe => pipe(near),
+            Shape::Branch(_, thick) => match self.clad(&near) {
+                Some(_) => Boxes::of(&[FULL]),
+                // You brush twigs aside.
+                None if thick == 0 => Boxes::EMPTY,
+                None => self.boxes_at(near),
+            },
             // Nobody squeezes through one that's still on the move.
             _ if self.family() == blocks::AUTO_DOOR => match self.door_step() {
                 Some(3) => Boxes::EMPTY,
@@ -1643,6 +1875,18 @@ impl BlockId {
                 _ => Boxes::EMPTY,
             },
             s => Boxes::of(s.boxes()),
+        }
+    }
+
+    /// How much of its cell it fills all the way across, from the bottom up,
+    /// in sixteenths.
+    pub fn fills(self) -> u8 {
+        match self.heap_heights() {
+            Some(h) => h.into_iter().min().unwrap_or(0) * 8,
+            None if self.is_snow_cover() || self.is_frozen() && self.thawed() != blocks::WATERFALL => {
+                self.def().shape.boxes().first().map_or(0, |b| b.1[1])
+            }
+            None => if self.is_opaque() { 16 } else { 0 },
         }
     }
 
@@ -1664,8 +1908,10 @@ impl BlockId {
         match self.def().shape {
             _ if self == blocks::VINE => Some(IVec3::Y),
             _ if self == blocks::CACTUS => Some(IVec3::NEG_Y),
+            _ if self.is_snow_cover() => Some(IVec3::NEG_Y),
             Shape::Torch | Shape::Cross | Shape::Pad => Some(IVec3::NEG_Y),
             Shape::WallTorch(d) | Shape::Fitting(d, _) => Some(FACE_DIRS[d as usize]),
+            Shape::Branch(from, _) => Some(branch_dir(from)),
             _ if self.is_door() && !self.is_door_top() => Some(IVec3::NEG_Y),
             _ => None,
         }
@@ -1689,6 +1935,8 @@ impl BlockId {
             blocks::WIRE => Some(BlockId::wire(1 << face_of(-normal)?)),
             _ if self.fixed_to().is_some() => Some(self.with_variant(face_of(-normal)?)),
             _ if self.is_stairs() => Some(self.with_variant(look)),
+            // Against a wall, a log lies the way it points out of it.
+            blocks::LOG | blocks::PALE_LOG | blocks::HARDWOOD_LOG => Some(wall.map_or(self, |s| self.laid(s / 2))),
             _ => Some(self),
         }
     }
@@ -1704,6 +1952,9 @@ impl BlockId {
         if self.fixed_to().is_some() {
             // Insulators go on posts too.
             return b.holds_fittings() || self.family() == blocks::INSULATOR && d == IVec3::NEG_Y && b == blocks::FENCE;
+        }
+        if self.grows_from().is_some() {
+            return b.is_log() || b.grows_from().is_some_and(|back| back != -d);
         }
         if self == blocks::VINE {
             // From above, or clinging to a wall.
@@ -1771,7 +2022,7 @@ impl BlockId {
     /// Keeps water out. Leaves and thatch let it straight through.
     #[inline(always)]
     pub fn holds_water(self) -> bool {
-        self.is_full() && !self.is_leaves() && self != blocks::THATCH || self.heap_index().is_some()
+        self.is_full() && !self.is_leaves() && self != blocks::THATCH || self.heap_index().is_some() || self.is_frozen()
     }
 
     // --- the table -------------------------------------------------------------
@@ -1808,6 +2059,55 @@ fn fence(near: impl Fn(IVec3) -> BlockId, body: bool) -> Boxes {
 /// Which of [`FACE_DIRS`] this is.
 pub fn face_of(d: IVec3) -> Option<u8> {
     FACE_DIRS.iter().position(|f| *f == d).map(|f| f as u8)
+}
+
+/// The middle of a branch, by how thick it is.
+static KNOTS: [SubBox; 3] = [([7, 7, 7], [9, 9, 9]), ([6, 6, 6], [10, 10, 10]), ([5, 5, 5], [11, 11, 11])];
+
+/// The end of a branch half as thick as `half`, `d` out from the middle.
+fn reach(d: IVec3, half: u8) -> SubBox {
+    let at = |a: usize, s: i32| (8 + d[a] * 8 + s * half as i32).clamp(0, 16) as u8;
+    (std::array::from_fn(|a| at(a, -1)), std::array::from_fn(|a| at(a, 1)))
+}
+
+/// From the middle of a cell out to its side, edge or corner: straight, or in
+/// small steps.
+fn arm(out: &mut Boxes, d: IVec3, half: u8) {
+    let h = half as i32;
+    let on = |a: usize| d[a] != 0;
+    let steps = if d.abs().element_sum() == 1 { 1 } else { 4 };
+    // It climbs in steps along whichever way is level.
+    let climbs = if on(1) { 1 } else { 2 };
+    for k in 1..=steps {
+        let (was, is) = ((k - 1) * 8 / steps, k * 8 / steps);
+        let span = |a: usize| {
+            let (from, to) = (8 + d[a] * if steps > 1 && a == climbs { is } else { was }, 8 + d[a] * is);
+            ((from.min(to) - h).max(0) as u8, (from.max(to) + h).min(16) as u8)
+        };
+        let s = [span(0), span(1), span(2)];
+        out.add((s.map(|s| s.0), s.map(|s| s.1)));
+    }
+}
+
+/// A branch, and the beginnings of those that grow from it.
+fn limb(d: IVec3, thick: u8, near: impl Fn(IVec3) -> BlockId) -> Boxes {
+    let mut out = Boxes::of(&[KNOTS[thick as usize % 3]]);
+    arm(&mut out, d, 1 + thick);
+    let mut tip = true;
+    for i in 0..BRANCH_WAYS {
+        let to = branch_dir(i);
+        if to != d
+            && let Shape::Branch(from, t) = near(to).def().shape
+            && branch_dir(from) == -to
+        {
+            arm(&mut out, to, 1 + t.min(thick));
+            tip = false;
+        }
+    }
+    if tip {
+        arm(&mut out, -d, thick.max(1));
+    }
+    out
 }
 
 /// A pipe reaches out to those beside it.
@@ -1921,7 +2221,7 @@ mod tests {
             assert_eq!(BlockId::by_name(id.def().name), Some(id));
             let f = id.family();
             assert_eq!(f.def().variant, 0, "{}", id.def().name);
-            if id.heap_heights().is_none() {
+            if id.heap_heights().is_none() && id.0 < TURNED_LEAVES.0 {
                 assert_eq!(f.def().hardness, id.def().hardness, "{}", id.def().name);
             }
         }

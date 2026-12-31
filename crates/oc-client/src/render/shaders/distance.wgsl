@@ -153,15 +153,29 @@ fn vs_rain(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let id = f32(ii);
     let h = vec3<f32>(hash3(vec3<f32>(id, 1.0, 3.0)), hash3(vec3<f32>(id, 5.0, 7.0)), hash3(vec3<f32>(id, 11.0, 13.0)));
     let cam = vec3<f32>(g.cam_floor.xyz & vec3<i32>(31)) + g.cam_frac.xyz;
-    let fall = vec3<f32>(g.fog.z * 5.0, -g.fog.z * (24.0 + h.x * 6.0), 0.0);
+    let snow = (u32(g.season.w) & 1u) == 1u;
+    var fall = vec3<f32>(g.fog.z * 5.0, -g.fog.z * (24.0 + h.x * 6.0), 0.0);
+    if snow {
+        // Flakes sway on their way down, and the wind takes them along.
+        let sway = vec2<f32>(sin(g.fog.z * (0.7 + h.y) + h.z * 40.0), cos(g.fog.z * (0.6 + h.z) + h.x * 40.0)) * 0.5;
+        fall = vec3<f32>(g.fog.z * 0.8 + sway.x, -g.fog.z * (1.9 + h.x * 1.1), sway.y);
+        fall.x += g.weather.x * g.fog.z * 6.0;
+    }
     let p = (fract((h * RAIN_BOX - cam + fall) / RAIN_BOX) - 0.5) * RAIN_BOX;
     let c = QUAD[vi];
     let along = normalize(vec3<f32>(5.0, -26.0, 0.0));
     let across = normalize(cross(along, normalize(p + vec3<f32>(0.001))));
-    let rel = p + along * (c.y - 0.5) * 0.9 + across * (c.x - 0.5) * 0.016;
+    var rel = p + along * (c.y - 0.5) * 0.9 + across * (c.x - 0.5) * 0.016;
+    if snow {
+        let size = 0.045 + 0.035 * h.y;
+        rel = p + (g.cam_right.xyz * (c.x - 0.5) + g.cam_up.xyz * (c.y - 0.5)) * size;
+    }
     var out: RainOut;
     out.clip = g.view_proj * vec4<f32>(rel, 1.0);
     out.alpha = 0.32 * (1.0 - smoothstep(8.0, 16.0, length(p))) * smoothstep(0.8, 3.5, length(p));
+    if snow {
+        out.alpha = 0.9 * (1.0 - smoothstep(10.0, 16.0, length(p))) * smoothstep(1.2, 3.5, length(p));
+    }
     // Not under a roof.
     var open = true;
     if textureDimensions(heights).x > 1u {
@@ -176,5 +190,8 @@ fn vs_rain(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
 
 @fragment
 fn fs_rain(in: RainOut) -> @location(0) vec4<f32> {
+    if (u32(g.season.w) & 1u) == 1u {
+        return vec4<f32>(open_light() * 0.9 + vec3<f32>(0.002), in.alpha);
+    }
     return vec4<f32>((g.ambient.rgb * 1.6 + vec3<f32>(0.002)), in.alpha);
 }

@@ -123,7 +123,7 @@ fn build() -> Vec<CommandDef> {
         CommandDef {
             name: "time",
             aliases: &[],
-            help: "Show or change the time of day",
+            help: "Show or change the time of day and the season, or how fast it passes",
             role: Role::Trusted,
             root: Node::lit("time")
                 .then(
@@ -133,9 +133,14 @@ fn build() -> Vec<CommandDef> {
                         .then(Node::lit("sunset").exec())
                         .then(Node::lit("night").exec())
                         .then(Node::lit("midnight").exec())
+                        .then(Node::lit("spring").exec())
+                        .then(Node::lit("summer").exec())
+                        .then(Node::lit("fall").exec())
+                        .then(Node::lit("winter").exec())
                         .then(ticks().exec()),
                 )
                 .then(Node::lit("add").then(ticks().exec()))
+                .then(Node::lit("speed").then(Node::arg("times", Int { min: 1, max: 1000 }).exec()))
                 .then(Node::lit("query").exec()),
         },
         CommandDef {

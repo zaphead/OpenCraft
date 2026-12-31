@@ -229,6 +229,10 @@ fn wanted(world: &VoxelWorld, at: IVec2, chunks: &[ChunkPos]) -> Wanted {
     }
     // Better known surfaces take the place of what the blocks say.
     for s in world.water.column(at.x, at.y) {
+        // What's frozen is a block like any other.
+        if block((s.top - 0.01).floor() as i32).is_some_and(|b| b.is_frozen()) {
+            continue;
+        }
         out.sheets.retain(|(bed, top, _)| s.bed as f32 > *top || s.top.max(s.bed as f32 + 1.0) <= *bed as f32);
         let [x, z] = s.speed();
         out.sheets.push((s.bed, s.top, Vec2::new(x, z)));

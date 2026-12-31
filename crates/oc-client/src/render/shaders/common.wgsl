@@ -60,6 +60,9 @@ struct Globals {
     loaded: vec4<f32>,
     // Where distant falls and rising air are placed from, relative to the camera
     far_origin: vec4<f32>,
+    // rgb: what greenery is tinted by; w: 1 if rain is snow, plus 2 if falls
+    // are frozen
+    season: vec4<f32>,
 };
 
 // An oriented box that casts traced shadows (the player's body), as three
@@ -155,7 +158,8 @@ fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let up = max(dir.y, 0.0);
     var c = mix(horizon, g.sky_zenith.rgb * g.sky_zenith.w, pow(up, 0.55));
     if dir.y < 0.0 {
-        c = horizon * (1.0 - min(-dir.y * 2.0, 0.35));
+        // Looking down through a lot of air, it's blue as well.
+        c = mix(horizon, g.sky_zenith.rgb * g.sky_zenith.w * 1.25, min(-dir.y * 1.1, 0.42));
     }
     return c;
 }
@@ -197,7 +201,7 @@ fn haze_share(rel: vec3<f32>) -> f32 {
     let d = length(rel);
     let up = smoothstep(0.12, 0.62, rel.y / max(d, 1e-3)) * g.params.z;
     // Where there's little of it, it still has to hide where the land ends.
-    let edge = smoothstep(FAR_RANGE * 0.8, FAR_RANGE * 0.98, d) * min(up * 4.0, 1.0);
+    let edge = smoothstep(FAR_RANGE * 0.72, FAR_RANGE * 0.98, d);
     return max(smoothstep(g.fog.x, g.fog.y, d * (1.0 - 0.8 * up)), edge);
 }
 
@@ -688,11 +692,11 @@ fn ign(p: vec2<f32>) -> f32 {
 // cells to the next (see far.rs)
 // ---------------------------------------------------------------------------
 
-// How far off cells of 1, 2 and 4 blocks give way to the next size, and over
+// How far off cells of 1, 2, 4 and 8 blocks give way to the next size, and over
 // what share of that distance (`SIZES` and `BLUR` in far.rs).
-const SIZES = vec3<f32>(220.0, 480.0, 960.0);
+const SIZES = vec4<f32>(220.0, 480.0, 960.0, 1560.0);
 // How far off land is made, as in far.rs.
-const FAR_RANGE = 1560.0;
+const FAR_RANGE = 3000.0;
 const BLUR: f32 = 0.07;
 // Over how many blocks, across and up, the loaded chunks give way.
 const EDGE = vec2<f32>(56.0, 28.0);
@@ -718,9 +722,11 @@ fn dissolved(frag: vec2<f32>, rel: vec3<f32>, note: f32) -> bool {
     }
     let cell = floor(-note);
     let d = length(rel) / (1.0 + BLUR * (n * 2.0 - 1.0));
-    let nearest = select(select(SIZES.z, SIZES.y, cell < 7.0), SIZES.x, cell < 3.0);
-    let furthest = select(select(SIZES.z, SIZES.y, cell < 3.0), SIZES.x, cell < 1.5);
-    return edge < -0.05 || n < 2.0 * fract(-note) || (cell > 1.5 && d < nearest - cell) || (cell < 7.0 && d > furthest + 2.0 * cell);
+    // Which of the sizes it is: 0 for cells of 1 block, 4 for those of 16.
+    let i = firstLeadingBit(u32(cell));
+    let nearest = SIZES[max(i, 1u) - 1u];
+    let furthest = SIZES[min(i, 3u)];
+    return edge < -0.05 || n < 2.0 * fract(-note) || (cell > 1.5 && d < nearest - cell) || (cell < 15.0 && d > furthest + 2.0 * cell);
 }
 
 // Reconstructs a camera-relative position from a pixel and its depth.

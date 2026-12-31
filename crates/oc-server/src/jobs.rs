@@ -4,10 +4,10 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
-use oc_core::{BlockStorage, CHUNK_AREA, CHUNK_SIZE, ChunkPos, ColumnPos, codec, column_index, local_index};
+use oc_core::{BlockStorage, CHUNK_AREA, CHUNK_SIZE, CHUNK_VOLUME, ChunkPos, ColumnPos, UPPER_LAYER_Y, codec, column_index, local_index, local_xyz, season};
 use oc_core::world::Heights;
 use oc_worldgen::Generator;
 
@@ -47,25 +47,47 @@ pub struct Jobs {
     closing: Arc<AtomicBool>,
     /// A result received by `wait` and not yet handed out.
     stash: Option<JobResult>,
+    clock: Clock,
+}
+
+/// The world's time for the workers, or [`NO_SEASONS`].
+pub type Clock = Arc<AtomicU64>;
+pub const NO_SEASONS: u64 = u64::MAX;
+
+/// Puts leaves and water in season.
+fn dress(blocks: &mut BlockStorage, pos: ChunkPos, clock: &Clock) {
+    let now = clock.load(Ordering::Relaxed);
+    if now == NO_SEASONS || pos.origin().y < UPPER_LAYER_Y || !blocks.palette().iter().any(|b| b.is_foliage() || b.is_water()) {
+        return;
+    }
+    let day = season::day_of_year(now as f64);
+    let mut cells = vec![oc_core::blocks::AIR; CHUNK_VOLUME];
+    blocks.fill_dense(&mut cells);
+    for (i, b) in cells.iter_mut().enumerate().filter(|(_, b)| !b.is_air()) {
+        let p = pos.origin() + glam::IVec3::from(local_xyz(i));
+        *b = if b.is_water() && season::frozen(p.x, p.z, day) { b.iced() } else { season::dressed(*b, p, day) };
+    }
+    *blocks = BlockStorage::from_dense(&cells);
 }
 
 /// Loads a chunk from disk, or generates it.
-pub fn load_or_generate(generator: &Generator, storage: &WorldStorage, pos: ChunkPos) -> LoadedChunk {
-    let (blocks, from_disk, touched) = match storage.load_chunk(pos) {
+pub fn load_or_generate(generator: &Generator, storage: &WorldStorage, clock: &Clock, pos: ChunkPos) -> LoadedChunk {
+    let (mut blocks, from_disk, touched) = match storage.load_chunk(pos) {
         Some(c) => (c.blocks, true, c.touched),
         None => (generator.generate(pos), false, false),
     };
+    dress(&mut blocks, pos, clock);
     let encoded = codec::encode_blocks(&blocks).into();
     LoadedChunk { pos, blocks, encoded, from_disk, touched }
 }
 
-fn init_column(generator: &Generator, storage: &WorldStorage, col: ColumnPos) -> JobResult {
+fn init_column(generator: &Generator, storage: &WorldStorage, clock: &Clock, col: ColumnPos) -> JobResult {
     if let Some(heights) = storage.load_column(col) {
         return JobResult::Column { pos: col, heights, from_disk: true, chunks: Vec::new() };
     }
     let mut chunks = Vec::new();
     let heights = scan_heights(generator, col, |pos| {
-        chunks.push(load_or_generate(generator, storage, pos));
+        chunks.push(load_or_generate(generator, storage, clock, pos));
         chunks.last().unwrap().blocks.clone()
     });
     JobResult::Column { pos: col, heights, from_disk: false, chunks }
@@ -126,7 +148,11 @@ impl Jobs {
             .build()
             .expect("building chunk worker pool");
         let (tx, rx) = crossbeam_channel::unbounded();
-        Self { pool, tx, rx, generator, storage, in_flight: 0, closing: Arc::default(), stash: None }
+        Self { pool, tx, rx, generator, storage, in_flight: 0, closing: Arc::default(), stash: None, clock: Arc::new(AtomicU64::new(NO_SEASONS)) }
+    }
+
+    pub fn clock(&self) -> &Clock {
+        &self.clock
     }
 
     pub fn in_flight(&self) -> usize {
@@ -136,14 +162,14 @@ impl Jobs {
     pub fn load_chunk(&mut self, pos: ChunkPos) {
         self.in_flight += 1;
         let (g, s, tx) = (Arc::clone(&self.generator), Arc::clone(&self.storage), self.tx.clone());
-        let closing = Arc::clone(&self.closing);
+        let (closing, clock) = (Arc::clone(&self.closing), Arc::clone(&self.clock));
         self.pool.spawn(move || {
             if closing.load(Ordering::Relaxed) {
                 drop(s);
                 let _ = tx.send(JobResult::ChunkFailed(pos));
                 return;
             }
-            let r = std::panic::catch_unwind(AssertUnwindSafe(|| load_or_generate(&g, &s, pos)));
+            let r = std::panic::catch_unwind(AssertUnwindSafe(|| load_or_generate(&g, &s, &clock, pos)));
             drop(s);
             let _ = tx.send(match r {
                 Ok(c) => JobResult::Chunk(c),
@@ -155,14 +181,14 @@ impl Jobs {
     pub fn init_column(&mut self, col: ColumnPos) {
         self.in_flight += 1;
         let (g, s, tx) = (Arc::clone(&self.generator), Arc::clone(&self.storage), self.tx.clone());
-        let closing = Arc::clone(&self.closing);
+        let (closing, clock) = (Arc::clone(&self.closing), Arc::clone(&self.clock));
         self.pool.spawn(move || {
             if closing.load(Ordering::Relaxed) {
                 drop(s);
                 let _ = tx.send(JobResult::ColumnFailed(col));
                 return;
             }
-            let r = std::panic::catch_unwind(AssertUnwindSafe(|| init_column(&g, &s, col)));
+            let r = std::panic::catch_unwind(AssertUnwindSafe(|| init_column(&g, &s, &clock, col)));
             drop(s);
             let _ = tx.send(r.unwrap_or(JobResult::ColumnFailed(col)));
         });

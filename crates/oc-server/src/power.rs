@@ -544,7 +544,7 @@ impl Server {
     /// sun, which shines on all of them alike.
     fn look_at_sources(&mut self) {
         let day = self.time().day_fraction(0.0) as f32;
-        let rain = self.sim.sky.now.rain;
+        let rain = self.sim.sky.now.rain.max(self.sim.sky.now.cloud * 0.8);
         let panels: Vec<IVec3> = self.sim.power.parts.iter().filter(|(_, p)| p.block == SOLAR_PANEL).map(|(p, _)| *p).collect();
         for p in panels {
             let covered = match self.world.block(p) {
@@ -595,6 +595,9 @@ impl Server {
         let drive = if b == WINDMILL {
             mill::strength(&self.world, w, self.sim.sky.now.wind, |p| self.under_sky(p))
         } else {
+            if self.frozen_over() && w.y >= UPPER_LAYER_Y {
+                return (0.0, b.rating().map_or(0.0, |r| r.watts), Some(Idle::Frozen));
+            }
             let water = wheel::water_past(&self.world, &self.world.water, w, |x, z| self.sim.water.falling(x, z));
             Some(wheel::strength(water)).filter(|s| *s > 0.0).ok_or(Idle::Dry)
         };
@@ -755,7 +758,7 @@ impl Server {
         if let Some(part) = self.sim.power.parts.get_mut(&p) {
             part.busy = works;
         }
-        let Some(from) = from.filter(|_| works && level > 0.0) else { return };
+        let Some(from) = from.filter(|_| works && level > 0.0 && !self.frozen_over()) else { return };
         self.with_water(|water, w| {
             let got = water.draw(w, from, PUMPS * level / TICK_RATE as f32);
             if got <= 0.0 {

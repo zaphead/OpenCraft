@@ -9,8 +9,9 @@ use glam::{Affine3A, DVec3, IVec3, Quat, Vec3};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::block::{RenderLayer, ToolKind};
 use oc_core::{BlockId, ChunkPos, ColumnPos, ItemId, blocks, column_index, mill, wheel};
+use oc_core::felling;
 use oc_core::rubble::{self, crumbled};
-use oc_protocol::{Fall, Piece};
+use oc_protocol::{Fall, Piece, Topple};
 use rustc_hash::FxHashMap;
 
 use crate::fx::{ItemArt, Particles, light_at, part_tex};
@@ -47,9 +48,24 @@ const LINGER: f32 = 0.3;
 pub struct Moving {
     falls: Vec<(Fall, Instant)>,
     rubble: Vec<Tumbling>,
+    trees: Vec<Tree>,
     /// The wheels, mills, doors and tools that are charging in each loaded
     /// chunk, found while meshing.
     wheels: FxHashMap<ChunkPos, Vec<Wheel>>,
+}
+
+/// A tree on its way down.
+struct Tree {
+    hinge: DVec3,
+    way: DVec3,
+    gap: f64,
+    end: f64,
+    swing: f64,
+    drop: f64,
+    age: f64,
+    /// Each box of it: its middle from the hinge, half its size, and how it's
+    /// textured. Those deep in the crown are left out.
+    parts: Vec<(Vec3, Vec3, [u32; 4])>,
 }
 
 struct Wheel {
@@ -129,6 +145,28 @@ impl Moving {
         self.falls.extend(falls.into_iter().map(|f| (f, now)));
     }
 
+    pub fn topple(&mut self, t: Topple, art: &ItemArt) {
+        let all: FxHashMap<IVec3, BlockId> = t.blocks.iter().copied().collect();
+        let at = |p: IVec3| all.get(&p).copied().unwrap_or(blocks::AIR);
+        let mut parts = Vec::new();
+        for &(p, b) in t.blocks.iter().filter(|(_, b)| !b.is_bare()) {
+            let clad = b.clad(|d| at(p + d));
+            let shown = clad.unwrap_or(b);
+            if shown.is_leaves() && oc_core::FACE_DIRS.iter().all(|d| at(p + *d).is_leaves()) {
+                continue;
+            }
+            let from = (p.as_dvec3() - t.hinge).as_vec3();
+            for &(lo, hi) in shown.boxes_at(|d| at(p + d)).iter() {
+                let v = |c: [u8; 3]| Vec3::from(c.map(|c| c as f32 / 16.0));
+                let half = (v(hi) - v(lo)) * 0.5;
+                let [size, low] = part_tex((lo, hi));
+                parts.push((from + v(lo) + half, half, [BOX_PART, texture(art, shown), size, low]));
+            }
+        }
+        let way = oc_core::block::side_dir(t.side).as_dvec3();
+        self.trees.push(Tree { hinge: t.hinge, way, gap: t.gap as f64, end: t.end as f64, swing: t.swing as f64, drop: t.drop as f64, age: 0.0, parts });
+    }
+
     pub fn tumble(&mut self, pieces: Vec<Piece>) {
         self.rubble.extend(pieces.into_iter().map(|piece| {
             let (delay, secs) = (piece.delay as f64 / 20.0, rubble::path_secs(&piece.path));
@@ -156,6 +194,11 @@ impl Moving {
 
     pub fn update(&mut self, dt: f32, world: &VoxelWorld, eye: DVec3, storm: f32, rides: &Rides, particles: &mut Particles, art: &ItemArt) {
         self.update_rubble(dt, world, eye, particles, art);
+        // The world has it lying there a moment after it lands.
+        self.trees.retain_mut(|t| {
+            t.age += dt as f64;
+            t.age < t.secs() + OVERLAP
+        });
         self.falls.retain(|(f, at)| {
             let over = at.elapsed().as_secs_f32() - secs(f);
             over < 0.0 || over < LINGER && world.block(f.to).is_some_and(|b| !b.def().solid)
@@ -213,6 +256,25 @@ impl Moving {
         });
     }
 
+    fn draw_trees(&self, out: &mut ModelBatch, world: &VoxelWorld, eye: DVec3) {
+        for t in &self.trees {
+            let (angle, down) = t.pose();
+            let sunk = DVec3::Y * felling::sunk(t.age, t.gap);
+            let lean = |v: Vec3| felling::leant(v.as_dvec3(), t.way, angle).as_vec3();
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(lean);
+            // Its crown is all in much the same light.
+            let mut lights: FxHashMap<IVec3, u32> = FxHashMap::default();
+            for (at, half, tex) in &t.parts {
+                let mid = t.hinge + felling::leant(at.as_dvec3() - sunk, t.way, angle) - DVec3::Y * down;
+                if mid.distance_squared(eye) > RANGE * RANGE {
+                    continue;
+                }
+                let light = *lights.entry((mid * 0.5).floor().as_ivec3()).or_insert_with(|| light_at(world, mid).max(light_at(world, mid + DVec3::Y)));
+                out.boxes.push(BoxInstance::new((mid - eye).as_vec3(), [axes[0] * half.x, axes[1] * half.y, axes[2] * half.z], light, *tex));
+            }
+        }
+    }
+
     fn draw_rubble(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, eye: DVec3) {
         for r in &self.rubble {
             let t = (r.age - r.delay).max(0.0);
@@ -238,6 +300,7 @@ impl Moving {
 
     pub fn draw(&self, out: &mut ModelBatch, art: &ItemArt, world: &VoxelWorld, rides: &Rides, eye: DVec3) {
         self.draw_rubble(out, art, world, eye);
+        self.draw_trees(out, world, eye);
         for (f, at) in &self.falls {
             let t = (at.elapsed().as_secs_f32() / secs(f)).min(1.0) as f64;
             let (from, to) = (f.from.as_dvec3(), f.to.as_dvec3());
@@ -277,6 +340,17 @@ impl Moving {
                 }
             }
         }
+    }
+}
+
+impl Tree {
+    fn secs(&self) -> f64 {
+        self.swing + felling::drop_secs(self.drop)
+    }
+
+    /// How far over it is, and how far down it has dropped.
+    fn pose(&self) -> (f64, f64) {
+        (felling::angle(self.age / self.swing, self.end), felling::dropped((self.age - self.swing).max(0.0)).min(self.drop))
     }
 }
 

@@ -58,13 +58,19 @@ impl Islands {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for i in 0..40u64 {
-            if out.len() > (isle.radius / 80.0) as usize {
+        // Torn islands have more of them, and some start down in a crack.
+        let torn = isle.torn.is_some();
+        let (tries, most) = if torn { (120, (isle.radius / 45.0) as usize) } else { (40, (isle.radius / 80.0) as usize) };
+        for i in 0..tries {
+            if out.len() > most {
                 break;
             }
             let h = splitmix64(isle.id ^ splitmix64(0xCAFE + i));
             let start = isle.center + polar(unit(h) * TAU, isle.radius * (0.2 + 0.5 * unit(splitmix64(h))));
             let Some(ground) = self.ground_of(isle, 0, start).filter(|g| g.gaps == NO_GAPS) else { continue };
+            if torn && i < tries / 2 && ground.top > isle.base - 14 {
+                continue;
+            }
             let mut p = DVec3::new(start.x, ground.top as f64 + 1.6, start.y);
             let mut heading = unit(splitmix64(h ^ 1)) * TAU;
             let bottom = isle.hall.map_or(p.y - isle.depth() * 0.6, |h| h.center.y + 2.6);

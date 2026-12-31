@@ -207,7 +207,7 @@ fn font() -> &'static Font {
                 for (k, name) in block[0].split_whitespace().skip(1).enumerate() {
                     let rows: Vec<&str> = block[1..].iter().map(|r| r.split_whitespace().nth(k).unwrap_or("")).collect();
                     let bits = std::array::from_fn(|y| rows[y].bytes().enumerate().fold(0, |b, (x, c)| b | ((c == b'#') as u8) << x));
-                    let at = if letters { name.as_bytes()[0] as usize } else { next };
+                    let at = if letters { cell(name.chars().next().unwrap_or(' ')) } else { next };
                     next += !letters as usize;
                     cells[at] = (bits, rows[0].len() as u8);
                 }
@@ -220,6 +220,7 @@ fn font() -> &'static Font {
 fn cell(c: char) -> usize {
     match c as u32 {
         c @ 32..127 => c as usize,
+        0xB0 => 127, // a degree sign
         c if (icon::FIRST..icon::FIRST + 64).contains(&c) => (c - icon::FIRST) as usize + 128,
         _ => '?' as usize,
     }

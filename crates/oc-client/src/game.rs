@@ -24,7 +24,7 @@ use oc_protocol::{
     ClientEndpoint, ClientMsg, Connection, EntityId, EntityKind, FurnaceState, PROTOCOL_VERSION, PlayerId, RidePose, RideReport, Role, ServerMsg, Weather, WorldTime,
 };
 use oc_server::ServerStats;
-use oc_worldgen::stony::Stony;
+use oc_worldgen::surface::Below;
 use rustc_hash::{FxHashMap, FxHashSet};
 use winit::keyboard::KeyCode;
 
@@ -252,7 +252,7 @@ pub struct Game {
     book: FieldGuide,
     ambience: crate::ambience::Ambience,
     /// The lie of the stony world, to know what part of it you're in.
-    stony: Option<Stony>,
+    below: Option<Below>,
     /// Height still to be made up after stepping onto a ledge, so the view
     /// glides up instead of jumping.
     step_lag: f64,
@@ -386,7 +386,7 @@ impl Game {
             moving: Moving::default(),
             book: Default::default(),
             ambience: Default::default(),
-            stony: None,
+            below: None,
             step_lag: 0.0,
             rides: Rides::default(),
             in_the_way: None,
@@ -426,7 +426,7 @@ impl Game {
             screen: None,
             held_changed: None,
             queued_commands: Vec::new(),
-            time: WorldTime { ticks: 0, day_length: 24_000, tick_rate: 20 },
+            time: WorldTime { ticks: 0, day_length: 24_000, tick_rate: 20, seasons: false, speed: 1 },
             time_at: Instant::now(),
             started: Instant::now(),
             console: Console::default(),
@@ -844,6 +844,7 @@ impl Game {
         let ease = 1.0 - (-dt * 0.5).exp();
         self.weather.rain += (self.weather_told.rain - self.weather.rain) * ease;
         self.weather.wind += (self.weather_told.wind - self.weather.wind) * ease;
+        self.weather.cloud += (self.weather_told.cloud - self.weather.cloud) * ease;
         for c in &changes.chunks {
             self.waters.relight(IVec2::new(c.0.x, c.0.z));
         }
@@ -857,7 +858,8 @@ impl Game {
         }
         self.step_lag *= (-dt as f64 * 13.0).exp();
         if let Some(far) = &mut self.far {
-            far.update(self.state.pos, reach_of(self.view), |news| match news {
+            let now = self.time.seasons.then(|| self.time.after(self.time_at.elapsed().as_secs_f64()) as u64);
+            far.update(self.state.pos, reach_of(self.view), now, |news| match news {
                 FarNews::Made(c, mesh) => renderer.upload_far(c, &mesh),
                 FarNews::Gone(c) => renderer.remove_far(c),
                 FarNews::Land(_) => {}
@@ -866,7 +868,7 @@ impl Game {
         let land = self.far.as_ref().and_then(|f| f.land()).map(|l| &**l);
         let turn = self.time.day_fraction(self.time_at.elapsed().as_secs_f64()) as f32 * std::f32::consts::TAU;
         let night = 1.0 - smoothstep(-0.15, 0.15, turn.sin());
-        self.ambience.update(dt, self.state.pos + DVec3::Y * 1.6, land, self.stony.as_ref(), night, self.weather.rain, &self.world, &mut self.particles, &self.art);
+        self.ambience.update(dt, self.state.pos + DVec3::Y * 1.6, land, self.below.as_ref(), night, self.weather.rain, self.year().is_some_and(oc_core::season::cold), &self.world, &mut self.particles, &self.art);
         self.flames.burn(dt, self.state.pos, &mut self.particles, &self.art);
         self.particles.update(dt, &self.world);
 
@@ -1320,7 +1322,11 @@ impl Game {
             self.started.elapsed().as_secs_f32(),
             self.settings.brightness,
         );
-        place_sky(&mut sky, cam.pos.y, self.weather);
+        if let Some(day) = self.year() {
+            let [r, g, b] = oc_core::season::grass(day);
+            sky.season = [r, g, b, oc_core::season::snows(self.seed, self.time.after(self.time_at.elapsed().as_secs_f64())) as u8 as f32 + 2.0 * oc_core::season::still(day) as u8 as f32];
+        }
+        place_sky(&mut sky, cam.pos.y, self.weather, self.terrain == Terrain::Torn);
         if !underwater {
             let crate::ambience::Air { tint, clear, dull, open } = self.ambience.air();
             sky.horizon *= tint;
@@ -1346,9 +1352,11 @@ impl Game {
                 None
             } else {
                 self.target.map(|t| {
-                    let boxes = t.id.boxes_at(|d| self.world.block(t.block + d).unwrap_or(AIR));
+                    let near = |d| self.world.block(t.block + d).unwrap_or(AIR);
+                    let boxes = t.id.boxes_at(near);
                     let (min, max) = match t.id.def().shape {
                         s @ oc_core::block::Shape::WallTorch(_) => s.bounds(),
+                        _ if t.id.clad(near).is_some() => (Vec3::ZERO, Vec3::ONE),
                         _ => oc_core::block::bounds_of(&boxes),
                     };
                     Selection { origin: t.block.as_dvec3(), min, max }
@@ -1391,7 +1399,7 @@ impl Game {
             match msg {
                 ServerMsg::Welcome { player, seed, terrain, state, yaw, pitch, view, time, role, old } => {
                     self.role = role;
-                    self.stony = Some(Stony::new(seed));
+                    self.below = Some(Below::new(seed, terrain));
                     (self.seed, self.terrain) = (seed, terrain);
                     self.old_columns = old.as_ref().map(|o| o.columns.clone()).unwrap_or_default();
                     self.far = Some(FarWatch::new(seed, terrain, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
@@ -1424,6 +1432,7 @@ impl Game {
                     }
                 }
                 ServerMsg::UnloadChunk { pos } => self.unload_chunk(pos, renderer),
+
                 ServerMsg::BlockUpdates(updates) => {
                     for (p, b) in updates {
                         self.server_block(p, b, changes);
@@ -1523,6 +1532,7 @@ impl Game {
                     self.you.died = Some((Instant::now(), reason));
                 }
                 ServerMsg::Falling(falls) => self.moving.fall(falls),
+                ServerMsg::Topple(t) => self.moving.topple(*t, &self.art),
                 ServerMsg::Rubble(pieces) => self.moving.tumble(pieces),
                 ServerMsg::Creak(cells) => {
                     for p in cells.into_iter().take(12) {
@@ -1554,6 +1564,11 @@ impl Game {
                 }
             }
         }
+    }
+
+    /// How far into the year it is, in a world that has one.
+    fn year(&self) -> Option<f64> {
+        self.time.day_of_year(self.time_at.elapsed().as_secs_f64())
     }
 
     fn set_time(&mut self, t: WorldTime) {
@@ -2482,6 +2497,7 @@ impl Game {
         let light = self.world.light(b + IVec3::Y).unwrap_or(0);
         let ss = &self.server_stats;
         let r = &self.last_render;
+        let season = self.time.seasons.then(|| oc_core::season::season(self.time.after(self.time_at.elapsed().as_secs_f64()) as u64));
         let mut lines = vec![
             format!("OpenCraft {}", oc_update::VERSION),
             format!("{frames:.0} fps  frame {avg:.2} ms avg / {max:.2} ms max  ({})", gpu.present_mode),
@@ -2493,6 +2509,7 @@ impl Game {
                 self.pitch.to_degrees(),
                 self.rig.mode.label()
             ),
+            season.map_or(String::new(), |(s, day)| format!("{} {day} of {}   {:.0}°F", s.name(), s.days(), oc_core::season::temperature(self.seed, self.time.after(self.time_at.elapsed().as_secs_f64())))),
             format!(
                 "Light sky {} block {:?}   {}{}{}",
                 oc_core::light_sky(light),
@@ -2693,27 +2710,32 @@ pub fn sky_params(day: f32, moon_phase: f32, view: ViewDistance, underwater: boo
         let end = view.horizontal as f32 * 32.0 - 12.0;
         (end * 0.6, end)
     };
-    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, fog_low: 0.0, time: secs, underwater, brightness, moon_phase, moonlight, golden: 0.0, overcast: 0.0, rain: 0.0, wind: 0.0 }
+    SkyParams { sun_dir, daylight, zenith, horizon, fog_start, fog_end, fog_low: 0.0, time: secs, underwater, brightness, moon_phase, moonlight, golden: 0.0, overcast: 0.0, rain: 0.0, wind: 0.0, season: [1.0, 1.0, 1.0, 0.0] }
 }
 
 /// Adjusts the sky for where you are: clear, hazy distances between the
-/// islands, dust over the stony ground, and the weather.
-fn place_sky(sky: &mut SkyParams, cam_y: f64, weather: Weather) {
-    let up = smoothstep(300.0, 800.0, cam_y as f32);
+/// islands, dust over the stony ground, and the weather. `green`: the ground
+/// is like the islands, with their air and their weather.
+fn place_sky(sky: &mut SkyParams, cam_y: f64, weather: Weather, green: bool) {
+    let high = smoothstep(300.0, 800.0, cam_y as f32);
+    let up = if green { 1.0 } else { high };
     if !sky.underwater {
         // Far land stands in for whatever isn't loaded, so the haze can
         // stretch over all of it.
-        (sky.fog_start, sky.fog_end) = (90.0 + 60.0 * up, 800.0 + 600.0 * up);
-        // Dust lies on the ground: the islands show overhead.
-        sky.fog_low = 1.0 - up;
+        (sky.fog_start, sky.fog_end) = (90.0 + 210.0 * up, 800.0 + 3000.0 * up);
+        // Haze lies on the ground: the islands show overhead.
+        sky.fog_low = 1.0 - high;
     }
     sky.golden = up;
     let bright = |c: Vec3| c.dot(Vec3::new(0.3, 0.5, 0.2));
     sky.horizon = sky.horizon.lerp(Vec3::new(1.14, 1.0, 0.78) * bright(sky.horizon), 0.12 * up + 0.55 * (1.0 - up));
-    let cloud = (weather.rain * 1.7).max(weather.wind * 0.6).min(1.0) * up;
+    let cloud = (weather.rain * 1.7).max(weather.wind * 0.6).max(weather.cloud).min(1.0) * up;
     let grey = |c: Vec3, k: f32| c.lerp(Vec3::new(0.86, 0.95, 1.0) * bright(c) * k, cloud * 0.92);
-    sky.zenith = grey(sky.zenith, 0.45);
-    sky.horizon = grey(sky.horizon, 0.42);
+    // Clouds with snow in them are pale, those with rain dark.
+    let snowy = sky.season[3] as u32 & 1 == 1;
+    let (above, around) = if snowy { (1.25, 0.86) } else { (0.45, 0.42) };
+    sky.zenith = grey(sky.zenith, above);
+    sky.horizon = grey(sky.horizon, around);
     sky.overcast = cloud;
     // No rain gets down to the stony ground.
     sky.rain = weather.rain * up;
@@ -3427,7 +3449,7 @@ mod tests {
         h.run_until("terrain", 40.0, |g| g.is_idle());
         // A beacon on the stony ground, and home right over it, with a hole
         // dug through and a beam across that.
-        let ground = Stony::new(1234).height(8, 8);
+        let ground = Below::new(1234, Terrain::Cells).height(8, 8);
         h.game.run_command(&format!("tp 8 {} 8", ground + 3));
         h.run_until("the ground below", 40.0, |g| g.is_idle() && g.state.pos.y < 400.0);
         let beacon = IVec3::new(8, ground + 2, 8);
@@ -3496,7 +3518,7 @@ mod tests {
         let mut h = Harness::new();
         h.run_until("terrain", 40.0, |g| g.is_idle());
         // Down on the stony world, east of home.
-        let ground = Stony::new(1234).height(420, 0);
+        let ground = Below::new(1234, Terrain::Cells).height(420, 0);
         let settle = |h: &mut Harness| {
             h.game.run_command(&format!("tp 420 {} 0", ground + 2));
             h.run_until("the ground below", 40.0, |g| g.is_idle() && g.state.pos.x > 400.0 && g.state.pos.y < 400.0);

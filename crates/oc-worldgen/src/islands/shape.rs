@@ -37,12 +37,12 @@ pub(super) struct Zone {
 
 /// Air between the pieces of rock in a column, both ends included; nothing
 /// where the first is above the second.
-pub(super) type Gaps = [(i32, i32); 3];
-pub(super) const NO_GAPS: Gaps = [(1, 0); 3];
+pub(crate) type Gaps = [(i32, i32); 3];
+pub(crate) const NO_GAPS: Gaps = [(1, 0); 3];
 
 /// The rock of a column from `hi` down to `lo`, under which all is solid:
 /// its top, and the gaps in it. Slivers are left out.
-pub(super) fn pile(hi: i32, lo: i32, solid: impl Fn(i32) -> bool) -> (i32, Gaps) {
+pub(crate) fn pile(hi: i32, lo: i32, solid: impl Fn(i32) -> bool) -> (i32, Gaps) {
     let (mut gaps, mut n) = (NO_GAPS, 0);
     let mut top: Option<i32> = None;
     // Top of the piece being gone through, or of the gap.

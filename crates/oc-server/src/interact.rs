@@ -5,6 +5,7 @@
 //! the client receives a snapshot it can reconcile its predictions against.
 
 use glam::{DVec3, IVec3};
+use oc_core::block::{BRANCH_WAYS, branch_dir};
 use oc_core::inventory::{CHEST, FURNACE};
 use oc_core::item::{self, ItemId};
 use oc_core::world::BlockAccess;
@@ -161,9 +162,11 @@ impl Server {
     /// Breaks blocks (torches) that hung on the block at `pos`, which just
     /// stopped supporting them.
     pub(crate) fn pop_unsupported(&mut self, pos: IVec3, drop: bool) {
-        for d in oc_core::FACE_DIRS {
+        for d in (0..BRANCH_WAYS).map(branch_dir) {
             let n = pos + d;
-            self.drop_loose_wire(n, drop);
+            if d.abs().element_sum() == 1 {
+                self.drop_loose_wire(n, drop);
+            }
             let Some(b) = self.world.block(n) else { continue };
             if b.support() != Some(-d) || self.supported(n, b) {
                 continue;
@@ -184,7 +187,9 @@ impl Server {
     }
 
     fn supported(&self, pos: IVec3, block: BlockId) -> bool {
-        block.is_supported(|d| self.world.block(pos + d).unwrap_or(blocks::AIR))
+        // What a branch grows from may not be loaded.
+        let unknown = if block.grows_from().is_some() { blocks::LOG } else { blocks::AIR };
+        block.is_supported(|d| self.world.block(pos + d).unwrap_or(unknown))
     }
 
     fn broadcast_broken(&mut self, ci: usize, pos: IVec3, block: BlockId) {
@@ -237,6 +242,9 @@ impl Server {
             if crate::works::needs_support(b) {
                 self.sim.built.insert(p);
             }
+            if b == blocks::SNOW {
+                self.world.placed.insert(p);
+            }
             if b.burn().is_some() {
                 self.note_light(ci, p, b);
             }
@@ -250,7 +258,7 @@ impl Server {
     fn use_bucket(&mut self, ci: usize, seq: u32, full: bool, hit: IVec3, normal: IVec3) {
         self.note_seq(ci, seq);
         let mode = self.clients[ci].state.mode;
-        let able = mode != GameMode::Spectator && normal.abs().element_sum() <= 1 && self.in_reach(ci, hit, REACH);
+        let able = mode != GameMode::Spectator && !self.world.block(hit).is_some_and(|b| b.is_frozen()) && normal.abs().element_sum() <= 1 && self.in_reach(ci, hit, REACH);
         // Grass and the like is washed out of the way.
         let passes = self.world.block(hit).is_some_and(|b| !b.holds_water());
         let at = if passes { hit } else { hit + normal };
@@ -356,7 +364,7 @@ impl Server {
                 return;
             }
             &[(2, "bread", 3), (6, "wheat_seeds", 6), (10, "rope", 8), (13, "iron", 2), (16, "carrot", 4), (22, "torch", 6)]
-        } else if self.world.generator().islands().stony().is_old_chest(pos) {
+        } else if self.world.generator().islands().below().is_old_chest(pos) {
             if !self.sim.emptied.insert(pos) {
                 return;
             }

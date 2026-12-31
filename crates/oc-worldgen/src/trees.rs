@@ -1,4 +1,5 @@
-//! Trees, as they stand in new islands and as saplings grow into them.
+//! Which trees there are, and how those of older worlds look. See
+//! [`crate::boughs`] for how they grow now.
 
 use glam::IVec3;
 use oc_core::BlockId;
@@ -34,6 +35,10 @@ pub enum TreeKind {
     SnowFir,
     /// In autumn colours.
     Amber,
+    /// By the water, with strands of leaves hanging from it.
+    Willow,
+    /// Long dead, and bare.
+    Snag,
 }
 
 impl Tree {
@@ -44,7 +49,7 @@ impl Tree {
                 TreeKind::Pale | TreeKind::Hardwood => 8,
                 TreeKind::Fruit => 3,
                 TreeKind::Blossom => 4,
-                TreeKind::Oak | TreeKind::Amber => 5,
+                TreeKind::Oak | TreeKind::Amber | TreeKind::Willow | TreeKind::Snag => 5,
                 TreeKind::Fir | TreeKind::SnowFir => 8,
             };
         Self { root, height, kind, shape }
@@ -80,7 +85,7 @@ pub fn grow(t: &Tree, mut put: impl FnMut(IVec3, BlockId, bool)) {
     // Wood, leaves, the crown's half width and half height, and how far its
     // middle is above the top of the trunk.
     let (log, leaf, wide, tall, up) = match t.kind {
-        TreeKind::Oak => (LOG, LEAVES, 2.8, 2.3, 0.0),
+        TreeKind::Oak | TreeKind::Willow | TreeKind::Snag => (LOG, LEAVES, 2.8, 2.3, 0.0),
         TreeKind::GreatOak => (LOG, LEAVES, 4.7, 3.1, 0.6),
         TreeKind::Pale => (PALE_LOG, LEAVES, 2.2, 3.9, -1.6),
         TreeKind::Blossom => (PALE_LOG, BLOSSOM_LEAVES, 3.7, 1.9, 0.5),

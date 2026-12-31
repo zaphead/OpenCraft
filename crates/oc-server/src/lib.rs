@@ -10,6 +10,9 @@ mod bodies;
 mod cannon;
 mod commands;
 mod entities;
+mod felling;
+#[cfg(test)]
+mod felling_tests;
 mod fires;
 mod furnace;
 mod growth;
@@ -28,6 +31,9 @@ mod cannon_tests;
 mod power_tests;
 #[cfg(test)]
 mod big_power_tests;
+mod seasons;
+#[cfg(test)]
+mod seasons_tests;
 #[cfg(test)]
 mod skiff_tests;
 #[cfg(test)]
@@ -244,6 +250,10 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
         looks,
     };
     server.load_sim()?;
+    server.world.seasons = server.meta.terrain == Terrain::Torn;
+    if server.world.seasons {
+        server.world.set_clock(server.meta.time_ticks);
+    }
     Ok(server)
 }
 
@@ -460,6 +470,7 @@ impl Server {
 
     fn stream_between_ticks(&mut self) {
         self.world.apply_job_results();
+        self.dress_arrivals();
         for ci in 0..self.clients.len() {
             if !self.clients[ci].disconnected {
                 self.stream_chunks(ci);
@@ -468,12 +479,12 @@ impl Server {
     }
 
     fn time(&self) -> WorldTime {
-        WorldTime { ticks: self.meta.time_ticks, day_length: DAY_LENGTH_TICKS, tick_rate: TICK_RATE }
+        WorldTime { ticks: self.meta.time_ticks, day_length: DAY_LENGTH_TICKS, tick_rate: TICK_RATE, seasons: self.world.seasons, speed: self.sim.seasons.speed }
     }
 
     fn tick_once(&mut self) {
         self.tick += 1;
-        self.meta.time_ticks += 1;
+        self.meta.time_ticks += self.sim.seasons.speed as u64;
 
         while let Ok(conn) = self.incoming.try_recv() {
             self.handshaking.push((conn, Instant::now()));
@@ -498,6 +509,7 @@ impl Server {
         }
 
         self.world.apply_job_results();
+        self.dress_arrivals();
         for ci in 0..self.clients.len() {
             self.stream_chunks(ci);
         }
@@ -975,6 +987,7 @@ impl Server {
     }
 
     fn save(&mut self, flush: bool) {
+        self.lay_all_down();
         self.land_all();
         let (chunks, columns) = self.world.save_all();
         for c in &self.clients {

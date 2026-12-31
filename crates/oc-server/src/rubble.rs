@@ -6,7 +6,8 @@
 use glam::IVec3;
 use oc_core::rubble::{self, Heights, WHOLE, cell, crumbled, foot, heap};
 use oc_core::world::BlockAccess;
-use oc_core::BlockId;
+use oc_core::blocks::SNOW;
+use oc_core::{BlockId, season};
 use oc_protocol::{Piece, ServerMsg};
 use rustc_hash::FxHashSet;
 
@@ -146,7 +147,13 @@ impl Server {
             return;
         }
         let base = crumbled(b);
-        let repose = base.repose();
+        let rests = base.repose();
+        // Snow clings to where it lies, or one slip would take it off every
+        // slope there is. Where it waits to slide, all of it goes.
+        let year = self.sim.seasons.winter.as_ref().filter(|_| self.world.seasons && base == SNOW).map(|w| w.year);
+        let waits = year.is_some_and(|y| season::waits_to_slide(p.x, p.z, y));
+        let clings = year.is_some() && !waits;
+        let repose = rests + clings as i32;
         let mut own = Breaking { at: p, left: heights.unwrap_or(WHOLE) };
         let before = out.len();
         for round in 0..8 {
@@ -163,18 +170,18 @@ impl Server {
                     for up in 0..n {
                         let mut without = Breaking { at: p, left: own.left };
                         without.left[q] = 0;
-                        let Some(path) = self.tumble(low + IVec3::Y * up, repose, &without) else { break };
+                        let Some(path) = self.tumble(low + IVec3::Y * up, rests, &without) else { break };
                         own.left[q] -= 1;
                         self.let_go(b, base, path, out, before);
                     }
                     continue;
                 }
                 let h = low + IVec3::Y * (n - 1);
-                if self.filled(h + IVec3::Y, Some(&own)) != Some(false) || self.founded(h, repose) || self.tumbles(h, repose, Some(&own)).is_none() {
+                if self.filled(h + IVec3::Y, Some(&own)) != Some(false) || !waits && self.founded(h, repose) || self.tumbles(h, repose, Some(&own)).is_none() {
                     continue;
                 }
                 own.left[q] -= 1;
-                match self.tumble(h, repose, &own) {
+                match self.tumble(h, rests, &own) {
                     Some(path) => self.let_go(b, base, path, out, before),
                     None => own.left[q] += 1,
                 }

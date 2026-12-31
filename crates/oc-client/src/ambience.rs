@@ -8,7 +8,8 @@ use glam::{DVec2, DVec3, Vec3};
 use oc_core::blocks::*;
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_worldgen::islands::Kind;
-use oc_worldgen::stony::{Area, Stony};
+use oc_worldgen::stony::Area;
+use oc_worldgen::surface::Below;
 
 use crate::far::FarLand;
 use crate::fx::{Drift, ItemArt, Particles, light_at};
@@ -26,8 +27,8 @@ struct Butterfly {
     turn: f32,
 }
 
-/// Below this you're in the air of the stony world.
-const STONY_AIR: f64 = 240.0;
+/// Below this you're in the air of the ground under the islands.
+const LOW_AIR: f64 = 240.0;
 
 /// What the air is like where you are.
 #[derive(Clone, Copy)]
@@ -99,14 +100,19 @@ impl Ambience {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn update(&mut self, dt: f32, eye: DVec3, land: Option<&FarLand>, below: Option<&Stony>, night: f32, rain: f32, world: &VoxelWorld, particles: &mut Particles, art: &ItemArt) {
-        let kind = land.and_then(|l| kind_around(l, eye));
+    pub fn update(&mut self, dt: f32, eye: DVec3, land: Option<&FarLand>, below: Option<&Below>, night: f32, rain: f32, cold: bool, world: &VoxelWorld, particles: &mut Particles, art: &ItemArt) {
+        let green = below.is_some_and(|b| b.stony().is_none());
+        // Down on green ground it's as on a green island.
+        let meadow = (green && eye.y < LOW_AIR).then_some(Kind::Meadow);
+        let kind = land.and_then(|l| kind_around(l, eye)).or(meadow);
         let (tint, clear) = air(kind);
         let mut to = Air { tint, clear, dull: 0.0, open: 1.0 };
-        let low = below.filter(|_| eye.y < STONY_AIR).map(|s| s.shares(DVec2::new(eye.x, eye.z)));
-        if let Some(shares) = &low {
+        // What there's little of doesn't show.
+        let shares = below.filter(|_| eye.y < LOW_AIR).map(|b| b.shares(DVec2::new(eye.x, eye.z)));
+        let low = shares.filter(|s| s.iter().any(|s| *s > 0.3));
+        if let Some(shares) = &shares {
             // It changes as the ground does, and the fog lies low.
-            let deep = ((STONY_AIR - eye.y) / 130.0).min(1.0) as f32;
+            let deep = ((LOW_AIR - eye.y) / 130.0).min(1.0) as f32;
             to = Air { tint: Vec3::ONE, clear: 1.0, dull: 0.0, open: 1.0 };
             for (area, share) in Area::ALL.into_iter().zip(shares) {
                 let (a, share) = (low_air(area), *share as f32 * deep);
@@ -121,7 +127,7 @@ impl Ambience {
         self.air.clear += (to.clear - self.air.clear) * ease;
         self.air.dull += (to.dull - self.air.dull) * ease;
         self.air.open += (to.open - self.air.open) * ease;
-        self.butterflies(dt, eye, kind, night < 0.3 && rain < 0.1, world, particles);
+        self.butterflies(dt, eye, kind, night < 0.3 && rain < 0.1 && !cold, world, particles);
 
         // Leaves let go of the trees near you.
         for _ in 0..8 {
@@ -131,6 +137,7 @@ impl Ambience {
             // Autumn ones and blossom often, the rest hardly ever.
             let often = match leaf {
                 AMBER_LEAVES | SCARLET_LEAVES | GOLDEN_LEAVES => 34.0,
+                b if b.is_turned() => 34.0,
                 BLOSSOM_LEAVES => 22.0,
                 NEEDLES | SNOWY_NEEDLES => 0.0,
                 _ => 1.5,
@@ -157,7 +164,7 @@ impl Ambience {
             Kind::Crystal => (Drift::Glint, 5.0, art.faces(DAWN_QUARTZ)[0]),
             Kind::Mesa => (Drift::Sand, 7.0 * day, art.faces(RED_SAND)[0]),
             Kind::Cloud => (Drift::Wisp, 7.0, art.extra("spray")),
-            Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Wildwood | Kind::Amberwood if night > 0.6 && rain < 0.1 => (Drift::Firefly, 11.0, art.extra("spark")),
+            Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Wildwood | Kind::Amberwood if night > 0.6 && rain < 0.1 && !cold => (Drift::Firefly, 11.0, art.extra("spark")),
             _ => return,
             },
         };
@@ -268,7 +275,7 @@ mod tests {
         let land = FarLand { isles: vec![isle], ..Default::default() };
         let (mut a, mut p) = (Ambience::default(), Particles::default());
         for _ in 0..(secs * 60.0) as usize {
-            a.update(1.0 / 60.0, DVec3::new(0.5, 1.6, 0.5), Some(&land), None, night, 0.0, world, &mut p, &ItemArt::default());
+            a.update(1.0 / 60.0, DVec3::new(0.5, 1.6, 0.5), Some(&land), None, night, 0.0, false, world, &mut p, &ItemArt::default());
             p.update(1.0 / 60.0, world);
         }
         (p.len(), a.butterflies.len())
