@@ -16,27 +16,9 @@ before any other world grows. Numbers are starting points to playtest.
 
 ## The islands
 
-- Home is big but not the biggest. The rest go on without end, a mix of small
-  and large, and every one has a neighbour that a bridge can reach.
-- Islands float anywhere from 230 blocks below home to 340 above it. Height
-  goes with kind: toadstools in the depths, forest low, meadow, autumn wood,
-  mesa and crystal in the middle, snow and cloud on top.
-- Eight kinds: meadow, four other natural ones (Wildwood, Amberwood, Red Mesa,
-  Frostpeaks) and three whimsical ones (Toadstool Isle, Crystal Spires, Cloud
-  Isle). Few but good. Every kind lies next to home in every world.
-- It should look like a game, not like a landscape: sheer, odd and a bit too
-  big, next to ground flat enough to build on. Smooth noise only makes the
-  gentle ground. Anything dramatic is a figure of its own (a table, a pillar, a
-  horn, a mushroom hill, a chasm), so that it looks meant.
-- No island is all one thing. Country spills over from each neighbour, and the
-  islets between two are a mixture of both.
-- Caves are as different from each other as the islands are, and lead somewhere:
-  thin tunnels join things up, and the ways in go down to a great hall.
-- The rock, ores and floatstone inside are shared. What a kind adds is mostly
-  to build and decorate with, so that materials stay few and later worlds have
-  room for their own.
-- Rising air lifts a parachute beside every big step up that isn't too far
-  across, and islets climb there too, so no island is out of reach.
+What makes their land worth exploring, and the rules every biome has to meet,
+are in [biomes.md](biomes.md).
+
 - Nothing hunts you. What can go wrong is natural: falls, collapses, the dark,
   hunger and weather.
 - Falling off kills you, and what you carry waits a thousand blocks below.
