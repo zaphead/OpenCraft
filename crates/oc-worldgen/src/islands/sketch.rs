@@ -93,7 +93,7 @@ impl Islands {
             return Some(crate::stony::SPAN);
         }
         let isles = self.isles_in(lo, hi);
-        let low = isles.iter().map(|i| i.base - i.depth() as i32 - 40).min()?;
+        let low = isles.iter().map(|i| i.base - i.depth() as i32 - if i.torn.is_some() && i.home { 170 } else { 60 }).min()?;
         let high = isles.iter().map(|i| i.base + 100 + GIANT_MAX).max()?;
         Some((low, high))
     }

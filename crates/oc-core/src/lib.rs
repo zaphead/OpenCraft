@@ -39,3 +39,4 @@ pub use ride::{RideKind, Seat};
 pub use coords::*;
 pub use storage::{BlockStorage, Light, LightStorage, light_rgb, light_sky, pack_light};
 pub use view::ViewDistance;
+pub use world::Terrain;

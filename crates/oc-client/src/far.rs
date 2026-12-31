@@ -13,7 +13,7 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::{DVec2, DVec3, IVec2, IVec3, Vec3};
 use oc_core::blocks::AIR;
-use oc_core::{CHUNK_SIZE, Light, codec};
+use oc_core::{CHUNK_SIZE, Light, Terrain, codec};
 use oc_worldgen::islands::old::{OLD_SIZE, OldLook, layer_of};
 use oc_worldgen::islands::sketch::{Layer, SKETCH_SIDE};
 use oc_protocol::OldLand;
@@ -182,7 +182,7 @@ pub struct FarWatch {
 
 impl FarWatch {
     /// `old`: land that this version's generator has no part in.
-    pub fn new(seed: u64, old: OldLand, table: &BlockTable) -> Self {
+    pub fn new(seed: u64, terrain: Terrain, old: OldLand, table: &BlockTable) -> Self {
         let (ask, asks) = unbounded::<Task>();
         let (tell, news) = unbounded();
         let turn = Arc::new(AtomicU64::new(0));
@@ -190,7 +190,7 @@ impl FarWatch {
         std::thread::Builder::new()
             .name("far-land".into())
             .spawn(move || {
-                let mut maker = Maker::new(seed, old, table, tell, latest);
+                let mut maker = Maker::new(seed, terrain, old, table, tell, latest);
                 let mut here = None;
                 while let Ok(task) = asks.recv() {
                     // Only where you are now matters.
@@ -279,13 +279,13 @@ struct Maker {
 }
 
 impl Maker {
-    fn new(seed: u64, old: OldLand, table: BlockTable, tell: Sender<FarNews>, latest: Arc<AtomicU64>) -> Self {
+    fn new(seed: u64, terrain: Terrain, old: OldLand, table: BlockTable, tell: Sender<FarNews>, latest: Arc<AtomicU64>) -> Self {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(THREADS)
             .thread_name(|i| format!("far-land-{i}"))
             .build()
             .expect("far land pool");
-        let islands = Islands::around(seed, old.columns.iter().copied().collect());
+        let islands = Islands::around(seed, terrain, old.columns.iter().copied().collect());
         let (looks, fresh, stale) = Default::default();
         Self { islands, old, looks, fresh, stale, table, pool, made: FxHashMap::default(), tell, latest, land_at: None, version: 0 }
     }
@@ -531,7 +531,7 @@ mod tests {
 
     fn maker(seed: u64) -> (Maker, Receiver<FarNews>) {
         let (tell, news) = unbounded();
-        (Maker::new(seed, OldLand::default(), BlockTable::new(|_| 0).for_far(), tell, Arc::default()), news)
+        (Maker::new(seed, Terrain::Cells, OldLand::default(), BlockTable::new(|_| 0).for_far(), tell, Arc::default()), news)
     }
 
     #[test]

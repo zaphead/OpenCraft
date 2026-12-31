@@ -126,12 +126,15 @@ impl Islands {
             for lx in 0..CHUNK_SIZE {
                 let Some(g) = col.at(lx, lz).filter(|g| col.isles[g.isle as usize].radius > 45.0 && g.top - g.bottom > 12) else { continue };
                 let (x, z) = (o.x + lx, o.z + lz);
-                let roof = roof(&g, col.cliff(lx, lz, g.top));
+                let isle = &col.isles[g.isle as usize];
+                // A pool's bed is no cliff to come out in.
+                let holds = isle.torn.is_some() && self.dry(isle, middle(x, z), 2.0) < 0.9;
+                let roof = if holds { 10 } else { roof(&g, col.cliff(lx, lz, g.top)) };
                 let crack = (g.kind == Kind::Crystal).then(|| self.plates(middle(x, z), PLATE, 0x91A7E)).filter(|(a, b, ..)| (a ^ b) % 5 < 2).map(|p| p.2);
                 let shaft = caves.shaft(g.kind, g.own, x, z, crack, o.y);
                 // Cloud is thin, and never far from daylight.
                 let sill = if g.kind == Kind::Cloud { 3 } else { 6 };
-                for ly in (g.bottom + sill + 1 - o.y).max(0)..(g.top + 1 - o.y).min(CHUNK_SIZE) {
+                for ly in (g.rock + sill + 1 - o.y).max(0)..(g.top + 1 - o.y).min(CHUNK_SIZE) {
                     let y = o.y + ly;
                     let i = local_index(lx, ly, lz);
                     let depth = g.surface(y) - y;
@@ -179,7 +182,8 @@ impl Islands {
             let floor = isle.hall.map_or(i32::MIN, |h| h.floor());
             for (c, r) in isle.mouths.iter().flatten() {
                 self.each(blocks, o, col, *c - *r, *c + *r, |p, g, b| {
-                    let dry = g.top - p.y > 10 || g.water.is_none() && !g.bank && !g.ice;
+                    let beside_water = || isle.torn.is_some() && self.dry(isle, middle(p.x, p.z), 2.0) < 0.9;
+                    let dry = g.top - p.y > 10 || g.water.is_none() && !g.bank && !g.ice && !beside_water();
                     (dry && p.y >= floor && !b.is_water() && (p.as_dvec3() + 0.5 - *c).length_squared() < r * r).then_some(AIR)
                 });
             }
@@ -303,7 +307,7 @@ impl Islands {
         }
         let (wide, fine) = (drift(26.0, 60.0), drift(8.0, 80.0));
         let (ground, plant) = match kind {
-            Kind::Meadow => (if wide > 0.3 { GRAVEL } else if wide < -0.45 { CLAY } else { under }, None),
+            Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands => (if wide > 0.3 { GRAVEL } else if wide < -0.45 { CLAY } else { under }, None),
             Kind::Wildwood => {
                 let ground = if wide > 0.45 { GRASS } else if wide > -0.35 { MOSSY_STONE } else { under };
                 let plant = match roll {

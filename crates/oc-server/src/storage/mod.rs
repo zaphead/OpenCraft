@@ -37,7 +37,7 @@ use oc_core::blocks::AIR;
 use oc_core::world::Heights;
 use oc_worldgen::islands::Nature;
 use oc_core::block::Numbering;
-use oc_core::{BlockStorage, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, codec};
+use oc_core::{BlockStorage, ChunkPos, ColumnPos, GameMode, Inventory, ItemId, ItemStack, Terrain, codec};
 use parking_lot::Mutex;
 use region::{Data, RegionFile};
 use rustc_hash::FxHashMap;
@@ -48,7 +48,7 @@ const COLUMN_REGION_BITS: i32 = 4;
 const CHUNK_SLOTS: usize = 1 << (3 * CHUNK_REGION_BITS);
 const COLUMN_SLOTS: usize = 1 << (2 * COLUMN_REGION_BITS);
 const MAX_OPEN_REGIONS: usize = 128;
-pub const LEVEL_FORMAT: u32 = 4;
+pub const LEVEL_FORMAT: u32 = 5;
 /// The oldest format that can still be brought up to date.
 pub const OLDEST_FORMAT: u32 = 3;
 
@@ -132,6 +132,9 @@ pub struct LevelMeta {
     pub format: u32,
     pub seed: u64,
     pub generator_version: u32,
+    /// Worlds from before there was a choice don't say.
+    #[serde(default)]
+    pub terrain: Terrain,
     pub time_ticks: u64,
     pub spawn: [f64; 3],
     /// The world's own numbering of blocks: see `Numbering`.
@@ -170,6 +173,11 @@ fn convert(meta: &mut LevelMeta) {
         // Chunks and `world.bin` can be told apart from the older kind, and
         // `land.json` is made from what was saved when it isn't there.
         meta.format = 4;
+    }
+    if meta.format == 4 {
+        // Only so that older versions don't open worlds whose land they
+        // couldn't make.
+        meta.format = 5;
     }
     debug_assert_eq!(meta.format, LEVEL_FORMAT);
 }
@@ -753,6 +761,7 @@ mod tests {
             format: LEVEL_FORMAT,
             seed: 1,
             generator_version: 1,
+            terrain: Terrain::default(),
             time_ticks: 0,
             spawn: [0.0; 3],
             block_names: oc_core::block::registry_names(),

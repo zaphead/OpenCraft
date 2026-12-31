@@ -7,7 +7,7 @@ use glam::{DVec2, DVec3, IVec3};
 use oc_protocol::commands::{self, Parsed};
 use oc_core::cannon::{Aim, NOTCHES};
 use oc_core::entity::Animal;
-use oc_core::{GameMode, ItemId, ItemStack, RideKind};
+use oc_core::{GameMode, ItemId, ItemStack, RideKind, Terrain};
 use oc_protocol::{ChatKind, Role, ServerMsg, Weather};
 use oc_worldgen::biome::Kind;
 use oc_worldgen::islands::Isle;
@@ -68,7 +68,10 @@ impl Server {
         let nearest = |list: Vec<Great>, fits: &dyn Fn(&Great) -> bool| {
             list.into_iter().filter(|i| fits(i)).min_by(|a, b| a.middle.distance(here).total_cmp(&b.middle.distance(here)))
         };
+        // Nobody ever lived on the torn islands.
+        let built = self.meta.terrain == Terrain::Cells;
         match place {
+            "mill" | "lighthouse" | "orchard" if !built => None,
             "home" => Some(DVec3::from_array(self.meta.spawn)),
             "mill" => Some(beside(l.mill, 14, 6)),
             "lighthouse" => Some(beside(l.lighthouse, 19, 1)),

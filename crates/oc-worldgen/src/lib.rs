@@ -18,7 +18,7 @@ pub mod trees;
 
 use glam::{DVec3, IVec2, IVec3};
 use caves::Caves;
-use islands::Islands;
+use islands::{Islands, Terrain};
 use noise::{hash2, splitmix64};
 use oc_core::blocks::*;
 use oc_core::{BlockId, BlockStorage, ChunkPos, ColumnPos, UPPER_LAYER_Y};
@@ -40,13 +40,13 @@ pub struct Generator {
 
 impl Generator {
     pub fn new(seed: u64) -> Self {
-        Self::around(seed, FxHashSet::default())
+        Self::around(seed, Terrain::Cells, FxHashSet::default())
     }
 
     /// As `new`, but with no islands over some columns of chunks: ones that
     /// hold land an earlier generator made.
-    pub fn around(seed: u64, taken: FxHashSet<IVec2>) -> Self {
-        Self { seed, caves: Caves::new(seed), islands: Islands::around(seed, taken) }
+    pub fn around(seed: u64, terrain: Terrain, taken: FxHashSet<IVec2>) -> Self {
+        Self { seed, caves: Caves::new(seed), islands: Islands::around(seed, terrain, taken) }
     }
 
     /// Where everything is.

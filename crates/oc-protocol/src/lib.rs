@@ -15,10 +15,10 @@ use oc_core::entity::Animal;
 use oc_core::water::Surface;
 use oc_core::physics::{InputCmd, PlayerState};
 use oc_core::power::Reading;
-use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, Slot, ViewDistance};
+use oc_core::{BlockId, ChunkPos, ColumnPos, InvAction, Inventory, ItemId, ItemStack, RideKind, Seat, Slot, Terrain, ViewDistance};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 pub type PlayerId = u32;
 pub type EntityId = u64;
@@ -124,6 +124,7 @@ pub enum ServerMsg {
     Welcome {
         player: PlayerId,
         seed: u64,
+        terrain: Terrain,
         state: PlayerState,
         yaw: f32,
         pitch: f32,
@@ -637,6 +638,7 @@ mod tests {
             ServerMsg::Welcome {
                 player: 1,
                 seed: 42,
+                terrain: Terrain::Torn,
                 state: PlayerState { pos: DVec3::new(0.5, 64.0, -3.25), ..Default::default() },
                 yaw: 1.0,
                 pitch: -0.5,

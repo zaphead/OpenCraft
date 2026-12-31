@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::{DVec2, DVec3, IVec2, IVec3, Vec3};
 use oc_core::cannon::{Aim, FLOOR, Path, STEPS, aims_at, pivot};
 use oc_core::world::{BlockAccess, VoxelWorld};
-use oc_core::{BlockId, CHUNK_SIZE, ChunkPos, UPPER_LAYER_Y, ViewDistance, blocks, codec};
+use oc_core::{BlockId, CHUNK_SIZE, ChunkPos, Terrain, UPPER_LAYER_Y, ViewDistance, blocks, codec};
 use oc_protocol::Survey;
 use oc_worldgen::islands::Islands;
 use oc_worldgen::islands::old::OldLook;
@@ -163,13 +163,13 @@ fn stops(b: BlockId) -> bool {
 
 impl Sight {
     /// `taken` is land the seed says nothing of.
-    pub fn new(seed: u64, taken: Vec<IVec2>, art: &ItemArt) -> Self {
+    pub fn new(seed: u64, terrain: Terrain, taken: Vec<IVec2>, art: &ItemArt) -> Self {
         let (tell, words) = unbounded::<Word>();
         let (say, news) = unbounded();
         std::thread::Builder::new()
             .name("sight".into())
             .spawn(move || {
-                let mut surveyor = Surveyor::new(seed, taken);
+                let mut surveyor = Surveyor::new(seed, terrain, taken);
                 let (mut follow, mut squares) = (None, (0, VecDeque::new()));
                 let mut reach: Option<(Foot, Arc<Vec<Survey>>, usize)> = None;
                 loop {
@@ -460,8 +460,8 @@ struct Surveyor {
 }
 
 impl Surveyor {
-    fn new(seed: u64, taken: Vec<IVec2>) -> Self {
-        let islands = Islands::around(seed, taken.into_iter().collect::<FxHashSet<_>>());
+    fn new(seed: u64, terrain: Terrain, taken: Vec<IVec2>) -> Self {
+        let islands = Islands::around(seed, terrain, taken.into_iter().collect::<FxHashSet<_>>());
         Self { islands, look: OldLook::default(), columns: FxHashMap::default() }
     }
 
@@ -559,7 +559,7 @@ mod tests {
     use oc_protocol::{NOTHING, SURVEY};
 
     fn surveyor() -> Surveyor {
-        Surveyor::new(1234, Vec::new())
+        Surveyor::new(1234, Terrain::Cells, Vec::new())
     }
 
     #[test]

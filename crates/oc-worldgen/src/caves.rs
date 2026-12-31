@@ -48,7 +48,7 @@ const FIELDS: usize = 7;
 fn fields(kind: Kind) -> &'static [Field] {
     use Field::*;
     match kind {
-        Kind::Meadow => &[TunnelA, TunnelB, Chamber],
+        Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands => &[TunnelA, TunnelB, Chamber],
         Kind::Wildwood => &[TunnelA, TunnelB, Sheet],
         Kind::Frostpeaks => &[TunnelA, TunnelB, TubeA, TubeB],
         Kind::Cloud => &[Pocket],
@@ -154,7 +154,7 @@ impl Caves {
         }
         let (a, b) = (l.at(Field::TunnelA, lp), l.at(Field::TunnelB, lp));
         let mut width = 0.011 + 0.006 * smoothstep(0.0, 60.0, deep);
-        if s.kind != Kind::Meadow {
+        if !matches!(s.kind, Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands) {
             // Passages between bigger things.
             width *= 1.0 - 0.45 * s.own;
         }
@@ -162,7 +162,7 @@ impl Caves {
             return Hole::Open;
         }
         let open = match s.kind {
-            Kind::Meadow => deep > 22.0 && l.at(Field::Chamber, lp) > 0.56,
+            Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands => deep > 22.0 && l.at(Field::Chamber, lp) > 0.56,
             // Low, wide warrens that wind up and down, propped by pillars.
             Kind::Wildwood => deep > 9.0 && l.at(Field::Sheet, lp).abs() < 0.13 * s.own && a > -0.22,
             // Galleries one above another, each with a level floor.

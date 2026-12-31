@@ -42,7 +42,7 @@ pub(super) const NO_GAPS: Gaps = [(1, 0); 3];
 
 /// The rock of a column from `hi` down to `lo`, under which all is solid:
 /// its top, and the gaps in it. Slivers are left out.
-fn pile(hi: i32, lo: i32, solid: impl Fn(i32) -> bool) -> (i32, Gaps) {
+pub(super) fn pile(hi: i32, lo: i32, solid: impl Fn(i32) -> bool) -> (i32, Gaps) {
     let (mut gaps, mut n) = (NO_GAPS, 0);
     let mut top: Option<i32> = None;
     // Top of the piece being gone through, or of the gap.
@@ -100,7 +100,7 @@ impl Form {
             return if roll < 0.35 { Bay } else { Whole };
         }
         let of = match kind {
-            Kind::Meadow => [Whole, Whole, Bay],
+            Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands => [Whole, Whole, Bay],
             Kind::Wildwood => [Split, Whole, Bay],
             Kind::Amberwood => [Whole, Bay, Bay],
             Kind::Mesa => [Split, Ring, Whole],
@@ -116,6 +116,9 @@ impl Form {
 impl Islands {
     /// How far out an island reaches in a direction.
     pub(super) fn rim(&self, isle: &Isle, angle: f64) -> f64 {
+        if let Some(torn) = &isle.torn {
+            return self.torn_rim(isle, torn, angle);
+        }
         let (s, c) = angle.sin_cos();
         let o = (isle.id % 1009) as f64 * 1.7;
         let broad = self.shape.noise2(c * 0.9 + o, s * 0.9 - o);
@@ -170,6 +173,9 @@ impl Islands {
     /// The country at a point. Towards a neighbour it gives way to theirs,
     /// first in patches and then altogether.
     pub(super) fn zone(&self, isle: &Isle, p: DVec2) -> Zone {
+        if let Some(torn) = &isle.torn {
+            return self.torn_zone(torn, p);
+        }
         let u = (p - isle.center) / isle.radius;
         let ragged = self.shape.noise2(p.x / 85.0 + 31.0, p.y / 85.0) * 0.2 + self.shape.noise2(p.x / 17.0, p.y / 17.0 + 31.0) * 0.05;
         let grain = (unit(hash2(self.seed ^ 0x20E, p.x.floor() as i32, p.y.floor() as i32)) - 0.5) * (9.0 / isle.radius).min(0.3);
@@ -215,6 +221,9 @@ impl Islands {
     /// The smooth part of the land, before water is cut into it, with the
     /// country there and how freely figures may rise from it.
     pub(super) fn raw_land(&self, isle: &Isle, p: DVec2) -> (f64, Zone, f64) {
+        if let Some(torn) = &isle.torn {
+            return self.torn_land(isle, torn, p);
+        }
         let q = p - isle.center;
         let edge = self.rim(isle, q.y.atan2(q.x)) - self.coves(isle, p) - q.length();
         let fine = self.detail.fbm2(p.x / 42.0, p.y / 42.0, 2) * 0.8;
@@ -307,7 +316,8 @@ impl Islands {
                 peak * inland
             }
             Kind::Toadstool => hills(58.0, 21.0).max(0.0).sqrt() * 6.0 * shore,
-            Kind::Crystal => 0.0,
+            // The torn islands' country is shaped in `torn`.
+            Kind::Crystal | Kind::Plains | Kind::Hills | Kind::Sands => 0.0,
             Kind::Cloud => -4.0 * shore,
         }
     }
@@ -334,6 +344,7 @@ impl Islands {
         }
         let islet = isle.radius < 50.0;
         match land.zone.kind {
+            Kind::Plains | Kind::Hills | Kind::Sands => (floor, NO_GAPS),
             Kind::Meadow => {
                 let bluff = self.bluffs(p) * (1.0 - self.bluffs(p) * 0.35);
                 self.crags(p, h, bluff * 21.0 * wild * smoothstep(2.0, 12.0, edge))
@@ -518,20 +529,36 @@ impl Islands {
     /// first of it may be.
     pub(super) fn dry(&self, isle: &Isle, p: DVec2, clear: f64) -> f64 {
         let mut dry = 1.0;
+        // Cliffs come right down to the water on torn ones.
+        let (lake, river) = if isle.torn.is_some() { (4.0, 6.0) } else { (22.0, 34.0) };
         for l in &isle.lakes {
-            dry *= smoothstep(0.0, 22.0, l.center.distance(p) - l.radius - clear);
+            let mut d = l.center.distance(p);
+            if isle.torn.is_some() {
+                if d > l.radius + 14.0 {
+                    continue;
+                }
+                // As uneven as the pool itself, and in places right up to it.
+                d = self.off_pool(p - l.center, l.radius) + self.shape.noise2(p.x / 11.0 + 80.0, p.y / 11.0) * 4.0;
+            }
+            dry *= smoothstep(0.0, lake, d - l.radius - clear);
         }
-        let q = p - isle.center;
-        if let Some((i, d)) = isle.nearest_river(q) {
-            let r = q.length();
-            let d = (d - isle.half_width(i, r)).min(r - POOL_RADIUS);
-            dry *= smoothstep(0.0, 34.0, d - clear);
+        let q = p - isle.source;
+        if let Some((i, d, r)) = isle.nearest_river(q) {
+            let mut from_pool = q.length() - POOL_RADIUS;
+            if isle.torn.is_some() && from_pool < 14.0 {
+                from_pool = self.off_pool(q, POOL_RADIUS) - POOL_RADIUS;
+            }
+            let d = (d - isle.half_width(i, r)).min(from_pool);
+            dry *= smoothstep(0.0, river, d - clear);
         }
         dry
     }
 
     /// An island's column at a point, or nothing where there is only sky.
     pub(super) fn ground_of(&self, isle: &Isle, index: u16, p: DVec2) -> Option<Ground> {
+        if let Some(torn) = &isle.torn {
+            return self.torn_ground(isle, torn, index, p);
+        }
         let q = p - isle.center;
         let r = q.length();
         if r > isle.radius * 1.36 + 6.0 {
@@ -547,13 +574,13 @@ impl Islands {
         if edge <= 0.0 {
             return None;
         }
-        let river = isle.nearest_river(q).filter(|(i, d)| *d < isle.half_width(*i, r) + 3.5);
-        if river.is_some_and(|(i, _)| r > isle.rivers[i].lip) {
+        let river = isle.nearest_river(q).filter(|(i, d, _)| *d < isle.half_width(*i, r) + 3.5);
+        if river.is_some_and(|(i, ..)| r > isle.rivers[i].lip) {
             return None;
         }
         let land = self.land(isle, p);
         let ground = |top: i32, bottom: i32, gaps: Gaps| Ground {
-            top, bottom, gaps, water: land.water, bank: land.bank, ice: land.ice, isle: index, edge, kind: land.zone.kind, own: land.wild,
+            top, bottom, rock: bottom, gaps, water: land.water, bank: land.bank, ice: land.ice, isle: index, edge, kind: land.zone.kind, own: land.wild,
         };
         if let Some(along) = brink.bridge {
             let top = land.height.floor() as i32;
@@ -580,7 +607,7 @@ impl Islands {
         let points = self.under.noise2(p.x / 26.0 + 90.0, p.y / 26.0).max(0.0).powi(2) * 34.0 * size;
         let plain = deep + (rough + points) * bowl(r);
         let own = match zone.kind {
-            Kind::Meadow | Kind::Amberwood => plain,
+            Kind::Meadow | Kind::Amberwood | Kind::Plains | Kind::Hills | Kind::Sands => plain,
             // Roots reach down through the rock and out below.
             Kind::Wildwood => plain + self.under.noise2(p.x / 7.5, p.y / 7.5 + 20.0).max(0.0).powi(3) * 52.0 * size * bowl(r).sqrt(),
             // Beds of rock, each smaller than the one above.

@@ -59,7 +59,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{DVec3, IVec3};
 use oc_core::physics::{self, InputCmd, PlayerState};
-use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, InvAction, Inventory, ItemId, ViewDistance, Window};
+use oc_core::{BlockId, ChunkPos, ColumnPos, GameMode, InvAction, Inventory, ItemId, Terrain, ViewDistance, Window};
 use oc_protocol::{
     ChatKind, ClientEndpoint, ClientMsg, Connection, EntityId, OldIsle, OldLand, PROTOCOL_VERSION, PlayerId, Role, ServerEndpoint, ServerMsg, Vitals,
     WorldTime, local_pair,
@@ -93,6 +93,8 @@ pub struct ServerConfig {
     pub world_dir: PathBuf,
     /// Used only when creating a new world.
     pub seed: Option<u64>,
+    /// What the land is like; used only when creating a new world.
+    pub terrain: Terrain,
     pub worker_threads: usize,
     pub autosave_interval: Duration,
     /// Mode for new players; used only when creating a new world.
@@ -187,6 +189,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
         format: LEVEL_FORMAT,
         seed,
         generator_version,
+        terrain: config.terrain,
         time_ticks: DAY_LENGTH_TICKS / 20,
         spawn: [f64::NAN; 3],
         block_names: oc_core::block::registry_names(),
@@ -195,7 +198,7 @@ fn open_with(config: ServerConfig, incoming: Receiver<Arrival>, generator_versio
         items: Vec::new(),
     })
     .with_context(|| format!("opening world at {}", config.world_dir.display()))?;
-    let (mut land, generator) = Land::open(&storage, meta.seed ^ twist, meta.generator_version, generator_version)?;
+    let (mut land, generator) = Land::open(&storage, meta.seed ^ twist, meta.terrain, meta.generator_version, generator_version)?;
     let generator = Arc::new(generator);
     if meta.generator_version != generator_version {
         land.save(&storage);
@@ -679,7 +682,7 @@ impl Server {
             surveys: None,
             found: saved.iter().flat_map(|p| &p.found).filter_map(|n| ItemId::saved(n)).collect(),
         };
-        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
+        client.send(ServerMsg::Welcome { player: id, seed: self.meta.seed, terrain: self.meta.terrain, state, yaw, pitch, view, time: self.time(), role, old: self.old_land() });
         client.state.wind = (self.sim.sky.now.wind * 255.0) as u8;
         client.send(ServerMsg::Weather(self.sim.sky.now));
         client.send(ServerMsg::Found(client.found.iter().copied().collect()));
@@ -1010,6 +1013,7 @@ mod tests {
         ServerConfig {
             world_dir: dir.to_path_buf(),
             seed: Some(12345),
+            terrain: Terrain::Cells,
             worker_threads: 4,
             autosave_interval: Duration::from_secs(3600),
             game_mode: GameMode::Creative,

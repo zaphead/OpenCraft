@@ -25,6 +25,12 @@ pub enum Kind {
     Crystal,
     /// Cloud firm enough to walk on, above everything else.
     Cloud,
+    /// Open grass, easy to build on.
+    Plains,
+    /// Crags, overhangs and ledges, with hollows between.
+    Hills,
+    /// Sand, on whatever shape the land happens to have.
+    Sands,
 }
 
 /// The kinds found on every other cell, like the squares of a chessboard:
@@ -33,6 +39,7 @@ const FIRST: [Kind; 4] = [Kind::Meadow, Kind::Amberwood, Kind::Toadstool, Kind::
 const SECOND: [Kind; 4] = [Kind::Wildwood, Kind::Mesa, Kind::Frostpeaks, Kind::Cloud];
 
 impl Kind {
+    /// Those that have cells of their own.
     pub const ALL: [Kind; 8] =
         [Kind::Meadow, Kind::Wildwood, Kind::Amberwood, Kind::Mesa, Kind::Frostpeaks, Kind::Toadstool, Kind::Crystal, Kind::Cloud];
 
@@ -75,6 +82,9 @@ impl Kind {
             Kind::Toadstool => "Toadstool Isle",
             Kind::Crystal => "Crystal Spires",
             Kind::Cloud => "Cloud Isle",
+            Kind::Plains => "Plains",
+            Kind::Hills => "Hills",
+            Kind::Sands => "Sands",
         }
     }
 
@@ -89,12 +99,15 @@ impl Kind {
             Kind::Toadstool => "toadstool",
             Kind::Crystal => "crystal",
             Kind::Cloud => "cloud",
+            Kind::Plains => "plains",
+            Kind::Hills => "hills",
+            Kind::Sands => "sands",
         }
     }
 
     /// The kind that a word stands for.
     pub fn named(word: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|k| k.word() == word)
+        Kind::ALL.into_iter().chain([Kind::Plains, Kind::Hills, Kind::Sands]).find(|k| k.word() == word)
     }
 
     /// How far above or below home its great islands float, at the least
@@ -109,6 +122,8 @@ impl Kind {
             Kind::Toadstool => (-230.0, -110.0),
             Kind::Crystal => (60.0, 220.0),
             Kind::Cloud => (220.0, 340.0),
+            // These float where their group puts them.
+            Kind::Plains | Kind::Hills | Kind::Sands => (0.0, 0.0),
         }
     }
 
@@ -124,6 +139,7 @@ impl Kind {
             Kind::Toadstool => (0.2, 0.14, 0.0),
             Kind::Crystal => (0.08, 0.2, 0.06),
             Kind::Cloud => (0.08, 0.16, 0.1),
+            Kind::Plains | Kind::Hills | Kind::Sands => (0.0, 0.0, 0.0),
         }
     }
 
@@ -159,7 +175,9 @@ impl Kind {
             Kind::Frostpeaks => 0.08,
             Kind::Crystal => -0.15,
             Kind::Cloud => -0.05,
-            Kind::Mesa | Kind::Toadstool => -1.0,
+            Kind::Plains => -0.12,
+            Kind::Hills => 0.12,
+            Kind::Mesa | Kind::Toadstool | Kind::Sands => -1.0,
         }
     }
 
@@ -170,6 +188,7 @@ impl Kind {
             Kind::Frostpeaks => Some((STONE, SNOW)),
             Kind::Crystal => Some((MARBLE, MARBLE)),
             Kind::Cloud => None,
+            Kind::Sands => Some((DRY_ROCK, DRY_ROCK)),
             _ => Some((STONE, MOSSY_STONE)),
         }
     }

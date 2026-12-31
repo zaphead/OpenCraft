@@ -110,11 +110,12 @@ impl Beast {
 fn natives(kind: Kind) -> &'static [Animal] {
     use Animal::*;
     match kind {
-        Kind::Meadow => &[Cow, Sheep, Pig, Chicken],
+        Kind::Meadow | Kind::Plains => &[Cow, Sheep, Pig, Chicken],
         Kind::Wildwood => &[Fox, Fox, Pig, Chicken],
         Kind::Amberwood => &[Fox, Fox, Sheep, Cow],
-        Kind::Mesa => &[Goat],
+        Kind::Mesa | Kind::Sands => &[Goat],
         Kind::Frostpeaks => &[Goat, Goat, Sheep],
+        Kind::Hills => &[Goat, Sheep, Fox],
         Kind::Toadstool => &[Snail],
         Kind::Crystal => &[Sheep, Goat],
         Kind::Cloud => &[Sheep],

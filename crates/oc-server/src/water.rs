@@ -1534,8 +1534,19 @@ mod tests {
 
     #[test]
     fn rivers_run_as_they_were_made() {
-        for seed in [7, 42] {
-            let g = Generator::new(seed);
+        rivers_keep_running(oc_core::Terrain::Cells, 20, 0.12, &[7, 42]);
+    }
+
+    #[test]
+    fn streams_on_torn_islands_run_as_they_were_made() {
+        rivers_keep_running(oc_core::Terrain::Torn, 200, 0.16, &[1, 3, 5, 7, 42, 99, 1234, 2024]);
+    }
+
+    /// Springs are looked for so far from the middle of home, and the water may
+    /// settle so far from where it was made, on average.
+    fn rivers_keep_running(terrain: oc_core::Terrain, far: i32, off_by: f32, seeds: &[u64]) {
+        for &seed in seeds {
+            let g = Generator::around(seed, terrain, Default::default());
             let mut land = Land { g, chunks: Default::default(), changed: Default::default(), middle: IVec2::ZERO, reach: 7 };
             let mut water = Waters::default();
             let mut first: FxHashMap<IVec2, (i32, f32)> = Default::default();
@@ -1550,9 +1561,9 @@ mod tests {
                 }
             }
             // The pool's springs lie under water that isn't river.
-            for (x, z) in (-20..20).flat_map(|z| (-20..20).map(move |x| (x, z))) {
+            for (x, z) in (-far..far).flat_map(|z| (-far..far).map(move |x| (x, z))) {
                 if let Some((rate, head, ease)) = land.g.islands().spring(x, z) {
-                    let y = (900..1100).rev().find(|y| land.block(IVec3::new(x, *y, z)) == Some(SPRING));
+                    let y = (700..1050).rev().find(|y| land.block(IVec3::new(x, *y, z)) == Some(SPRING));
                     water.springs.insert(IVec3::new(x, y.expect("a spring"), z), Spring { rate, head, ease });
                 }
             }
@@ -1568,7 +1579,7 @@ mod tests {
                     let (lo, hi) = off.iter().fold((9.0f32, -9.0f32), |a, v| (a.0.min(*v), a.1.max(*v)));
                     println!("seed {seed}, {} s: {mean:.3} ({lo:.3} to {hi:.3}), {} moving, {n} block changes, {:.2} ms a tick, springs {}", tick / 20 + 1, water.moving(), t.elapsed().as_secs_f64() * 1000.0 / (tick + 1) as f64, water.springs.len());
                     let changes = std::mem::take(&mut n);
-                    assert!(mean.abs() < 0.12 && lo > -0.5 && hi < 0.6, "seed {seed}: off by {mean} ({lo} to {hi})");
+                    assert!(mean.abs() < off_by && lo > -0.5 && hi < 0.6, "seed {seed}: off by {mean} ({lo} to {hi})");
                     if tick > 2900 {
                         assert!(changes < 600, "seed {seed}: still {changes} block changes in 30 s");
                     }

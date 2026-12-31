@@ -28,6 +28,7 @@ impl World {
         let config = ServerConfig {
             world_dir: dir.path().join("Home"),
             seed: Some(7),
+            terrain: oc_core::Terrain::Cells,
             worker_threads: 2,
             autosave_interval: Duration::from_secs(3600),
             game_mode: GameMode::Creative,

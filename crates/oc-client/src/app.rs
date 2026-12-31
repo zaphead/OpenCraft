@@ -345,6 +345,7 @@ impl App {
         let server = oc_server::start(oc_server::ServerConfig {
             world_dir: req.dir.clone(),
             seed: req.seed,
+            terrain: oc_core::Terrain::Torn,
             worker_threads: self.opts.gen_threads,
             autosave_interval: Duration::from_secs(30),
             game_mode: req.mode,

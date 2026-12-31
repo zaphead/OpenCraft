@@ -66,11 +66,15 @@ impl Islands {
             // air stands beside it.
             let beside = || {
                 let off = |i: &Isle| {
+                    if let Some(torn) = &i.torn {
+                        return -self.shore(i, torn, p);
+                    }
                     let q = p - i.center;
                     q.length() - self.rim(i, q.y.atan2(q.x))
                 };
                 let near = col.isles.iter().enumerate().map(|(n, i)| (n, off(i))).min_by(|a, b| a.1.total_cmp(&b.1));
-                near.filter(|(_, off)| *off < OVERHANG).map(|(n, _)| n)
+                let windy = || col.drafts.iter().any(|d| p.distance(d.center) < super::DRAFT_RADIUS);
+                near.filter(|(_, off)| *off < OVERHANG || windy()).map(|(n, _)| n)
             };
             let isle = match col.ground.is_empty() {
                 false => col.at(l.x, l.y).map(|g| g.isle as usize),
@@ -103,15 +107,20 @@ impl Islands {
 mod tests {
     use super::*;
     use crate::Generator;
+    use crate::islands::Terrain;
     use oc_core::blocks::AIR;
     use oc_core::{BlockStorage, CHUNK_VOLUME};
     use rustc_hash::FxHashSet;
 
     #[test]
     fn nothing_lies_outside_a_columns_span_or_an_islands_reach() {
-        let g = Generator::new(7);
+        nothing_lies_outside(&Generator::new(7), 600.0);
+        nothing_lies_outside(&Generator::around(7, Terrain::Torn, FxHashSet::default()), 120.0);
+    }
+
+    fn nothing_lies_outside(g: &Generator, far: f64) {
         let w = g.islands();
-        for isle in w.isles_in(DVec2::splat(-120.0), DVec2::splat(600.0)) {
+        for isle in w.isles_in(DVec2::splat(-120.0), DVec2::splat(far)) {
             let mine: FxHashSet<IVec2> = columns_within(isle.center, isle.reach()).collect();
             // A few on either side of its limit are enough.
             for c in columns_within(isle.center, isle.reach() + 40.0).filter(|c| (c.x + c.y * 3) % 5 == 0) {
@@ -130,7 +139,7 @@ mod tests {
         let plain = Generator::new(7);
         let home = plain.islands().isles_in(DVec2::ZERO, DVec2::ZERO).into_iter().find(|i| i.home).unwrap();
         let taken: FxHashSet<IVec2> = columns_within(home.center, home.reach()).collect();
-        let g = Generator::around(7, taken.clone());
+        let g = Generator::around(7, Terrain::Cells, taken.clone());
         assert!(!g.islands().has_home() && plain.islands().has_home());
         for c in &taken {
             assert!(g.islands().span(*c).is_none(), "something at {c}");
@@ -145,7 +154,11 @@ mod tests {
 
     #[test]
     fn every_block_among_the_islands_has_an_owner() {
-        let g = Generator::new(7);
+        everything_has_an_owner(&Generator::new(7));
+        everything_has_an_owner(&Generator::around(7, Terrain::Torn, FxHashSet::default()));
+    }
+
+    fn everything_has_an_owner(g: &Generator) {
         for c in columns_within(DVec2::ZERO, 330.0).filter(|c| (c.x * 5 + c.y) % 7 == 0) {
             let n = g.islands().nature(c);
             let Some((lo, hi)) = g.islands().span(c) else { continue };

@@ -16,8 +16,8 @@ use oc_core::physics::{self, InputCmd, PlayerState, buttons};
 use oc_core::raycast::{RayHit, raycast};
 use oc_core::world::{BlockAccess, VoxelWorld};
 use oc_core::{
-    BlockId, Burn, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, RideKind, ToolKind, ViewDistance, Window, codec, item, light,
-    place, split_block,
+    BlockId, Burn, ChunkPos, ColumnPos, FACE_DIRS, GameMode, InvAction, Inventory, ItemId, RideKind, Terrain, ToolKind, ViewDistance, Window, codec, item,
+    light, place, split_block,
 };
 use oc_protocol::commands::SuggestContext;
 use oc_protocol::{
@@ -273,6 +273,7 @@ pub struct Game {
     /// of the world. And how you work the cannon you're at.
     sight: Option<Sight>,
     seed: u64,
+    terrain: Terrain,
     old_columns: Vec<glam::IVec2>,
     old_looks: Vec<(IVec3, Arc<[u8]>)>,
     gunner: Option<Gunner>,
@@ -391,6 +392,7 @@ impl Game {
             in_the_way: None,
             sight: None,
             seed: 0,
+            terrain: Terrain::default(),
             old_columns: Vec::new(),
             old_looks: Vec::new(),
             gunner: None,
@@ -1188,7 +1190,7 @@ impl Game {
 
     fn open_sight(&mut self) -> &mut Sight {
         self.sight.get_or_insert_with(|| {
-            let mut sight = Sight::new(self.seed, self.old_columns.clone(), &self.art);
+            let mut sight = Sight::new(self.seed, self.terrain, self.old_columns.clone(), &self.art);
             for (at, data) in &self.old_looks {
                 sight.learn(*at, Arc::clone(data));
             }
@@ -1387,12 +1389,12 @@ impl Game {
                 }
             };
             match msg {
-                ServerMsg::Welcome { player, seed, state, yaw, pitch, view, time, role, old } => {
+                ServerMsg::Welcome { player, seed, terrain, state, yaw, pitch, view, time, role, old } => {
                     self.role = role;
                     self.stony = Some(Stony::new(seed));
-                    self.seed = seed;
+                    (self.seed, self.terrain) = (seed, terrain);
                     self.old_columns = old.as_ref().map(|o| o.columns.clone()).unwrap_or_default();
-                    self.far = Some(FarWatch::new(seed, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
+                    self.far = Some(FarWatch::new(seed, terrain, old.map(|o| *o).unwrap_or_default(), self.workers.table()));
                     self.my_id = player;
                     self.joined = true;
                     self.state = state;
@@ -2797,6 +2799,7 @@ mod tests {
             let server = oc_server::start(oc_server::ServerConfig {
                 world_dir: dir.path().join("world"),
                 seed: Some(1234),
+                terrain: Terrain::Cells,
                 worker_threads: 2,
                 autosave_interval: Duration::from_secs(600),
                 game_mode: mode,

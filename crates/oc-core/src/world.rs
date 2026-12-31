@@ -364,3 +364,14 @@ fn range_with(b: i32) -> impl Iterator<Item = i32> {
     let (lo, hi) = if b < 0 { (b, 0) } else { (0, b) };
     lo..=hi
 }
+
+/// Which rules a world's islands are made by. It's settled when the world is
+/// new, and never changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Terrain {
+    /// Eight kinds of island, one to a cell, strung together.
+    #[default]
+    Cells,
+    /// Torn out of the surface, in groups.
+    Torn,
+}

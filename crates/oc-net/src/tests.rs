@@ -27,6 +27,7 @@ fn share(dir: tempfile::TempDir) -> Shared {
     let server = oc_server::start_shared(ServerConfig {
         world_dir: world.clone(),
         seed: Some(12345),
+        terrain: oc_core::Terrain::Cells,
         worker_threads: 3,
         autosave_interval: Duration::from_secs(3600),
         game_mode: GameMode::Survival,

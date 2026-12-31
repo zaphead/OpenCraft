@@ -66,7 +66,7 @@ fn air(kind: Option<Kind>) -> (Vec3, f32) {
         Some(Kind::Toadstool) => (Vec3::new(0.98, 0.88, 1.12), 0.75),
         Some(Kind::Crystal) => (Vec3::new(1.0, 0.96, 1.07), 1.05),
         Some(Kind::Cloud) => (Vec3::new(1.06, 0.99, 1.02), 1.1),
-        Some(Kind::Meadow) | None => (Vec3::ONE, 1.0),
+        Some(Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Sands) | None => (Vec3::ONE, 1.0),
     }
 }
 
@@ -157,7 +157,7 @@ impl Ambience {
             Kind::Crystal => (Drift::Glint, 5.0, art.faces(DAWN_QUARTZ)[0]),
             Kind::Mesa => (Drift::Sand, 7.0 * day, art.faces(RED_SAND)[0]),
             Kind::Cloud => (Drift::Wisp, 7.0, art.extra("spray")),
-            Kind::Meadow | Kind::Wildwood | Kind::Amberwood if night > 0.6 && rain < 0.1 => (Drift::Firefly, 11.0, art.extra("spark")),
+            Kind::Meadow | Kind::Plains | Kind::Hills | Kind::Wildwood | Kind::Amberwood if night > 0.6 && rain < 0.1 => (Drift::Firefly, 11.0, art.extra("spark")),
             _ => return,
             },
         };
@@ -179,7 +179,7 @@ impl Ambience {
 
     fn butterflies(&mut self, dt: f32, eye: DVec3, kind: Option<Kind>, fair: bool, world: &VoxelWorld, rng: &mut Particles) {
         let wings: &[&str] = match kind {
-            Some(Kind::Meadow) => &["wing_blue", "wing_gold", "feathers"],
+            Some(Kind::Meadow | Kind::Plains) => &["wing_blue", "wing_gold", "feathers"],
             Some(Kind::Amberwood | Kind::Wildwood) => &["wing_gold", "comb"],
             Some(Kind::Cloud | Kind::Crystal) => &["wing_blue", "feathers"],
             _ => &[],

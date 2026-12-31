@@ -30,11 +30,14 @@ mod nature;
 pub mod old;
 mod shape;
 pub mod sketch;
+mod torn;
 
 pub use nature::{Nature, columns_within};
 
 use deep::Hall;
 use shape::{Form, Gaps, NO_GAPS, Side, Zone};
+
+pub use oc_core::Terrain;
 
 /// About how high the islands float.
 pub const ISLAND_Y: i32 = 1000;
@@ -89,6 +92,8 @@ struct River {
     heading: f64,
     phase: f64,
     half_width: f64,
+    /// The way it found for itself, on a torn island.
+    way: Option<Arc<torn::Way>>,
     /// Where its bed ends and its fall begins, and its surface there.
     lip: f64,
     mouth: f64,
@@ -147,6 +152,11 @@ pub struct Isle {
     hall: Option<Hall>,
     /// How far vines hang down its sides, if any do.
     hang: i32,
+    /// Where its rivers rise, and how wide the valleys they've cut are.
+    source: DVec2,
+    valley: f64,
+    /// Set if it's one of those torn out of the surface.
+    torn: Option<torn::Torn>,
     /// Its few veins of iron.
     lodes: Vec<Lode>,
     rivers: Vec<River>,
@@ -196,6 +206,8 @@ pub struct Layout {
 struct Ground {
     top: i32,
     bottom: i32,
+    /// Where the rock ends. What's below it is crystal.
+    rock: i32,
     water: Option<Water>,
     /// Right beside water.
     bank: bool,
@@ -267,6 +279,7 @@ impl Column {
 
 pub struct Islands {
     seed: u64,
+    terrain: Terrain,
     shape: Simplex,
     hills: Simplex,
     ridge: Simplex,
@@ -324,13 +337,16 @@ impl Isle {
 
     /// Water a river carries, in blocks a second.
     fn river_flow(&self, i: usize) -> f64 {
-        2.0 * self.half_width(i, self.rivers[i].lip) * LIP_FLOW
+        // The narrow, crooked mouths of torn islands let a little less out.
+        let share = if self.torn.is_some() { 0.94 } else { 1.0 };
+        2.0 * self.half_width(i, self.rivers[i].lip) * LIP_FLOW * share
     }
 
     /// Depth of a river's bed at a distance out along it, and across it as
     /// a share of its half width.
     fn river_depth(&self, i: usize, r: f64, across: f64) -> f64 {
-        let channel = 1.4 + 2.2 * (1.0 - across * across) + if r < POOL_RADIUS { 2.0 } else { 0.0 };
+        let deep = if self.torn.is_some() { self.half_width(i, r).min(3.4) * 0.65 } else { 2.2 };
+        let channel = 1.4 + deep * (1.0 - across * across) + if r < POOL_RADIUS { 2.0 } else { 0.0 };
         // It shoals towards the edge, where it goes over a level sill.
         let lip = self.rivers[i].lip;
         lerp(channel, LIP_DEPTH + 0.5, smoothstep(lip - 12.0, lip - 3.0, r))
@@ -338,7 +354,7 @@ impl Isle {
 
     /// The columns of the pool's floor that water wells up from.
     fn pool_springs(&self) -> [(i32, i32); 5] {
-        let c = whole(self.center, 0);
+        let c = whole(self.source, 0);
         [(0, 0), (3, 0), (-3, 0), (0, 3), (0, -3)].map(|(x, z)| (c.x + x, c.z + z))
     }
 
@@ -359,7 +375,10 @@ impl Isle {
     }
 
     fn river_point(&self, i: usize, r: f64) -> DVec2 {
-        self.center + polar(self.river_angle(i, r), r)
+        if let Some(way) = &self.rivers[i].way {
+            return self.source + way.at(r).0;
+        }
+        self.source + polar(self.river_angle(i, r), r)
     }
 
     fn river_course(&self, i: usize, r: f64) -> DVec2 {
@@ -367,11 +386,19 @@ impl Isle {
     }
 
     fn half_width(&self, i: usize, r: f64) -> f64 {
+        if let Some(way) = &self.rivers[i].way {
+            return way.at(r).1;
+        }
         self.rivers[i].half_width + r / 200.0
     }
 
-    /// Nearest river at an offset from the middle, and how far off it is.
-    fn nearest_river(&self, q: DVec2) -> Option<(usize, f64)> {
+    /// Nearest river at an offset from its source, how far off it is, and how
+    /// far along it that is.
+    fn nearest_river(&self, q: DVec2) -> Option<(usize, f64, f64)> {
+        if self.torn.is_some() {
+            let near = |i: usize| self.rivers[i].way.as_ref()?.nearest(q).map(|(d, r)| (i, d, r));
+            return (0..self.rivers.len()).filter_map(near).min_by(|a, b| a.1.total_cmp(&b.1));
+        }
         let (r, theta) = (q.length(), q.y.atan2(q.x));
         (0..self.rivers.len())
             .map(|i| {
@@ -379,7 +406,7 @@ impl Isle {
                 let d = d.min(TAU - d);
                 // Arc length, corrected for the meander's slant.
                 let slope = 0.22 * r / 46.0 * (r / 46.0 + self.rivers[i].phase).cos();
-                (i, if d < 1.4 { d * r / (1.0 + slope * slope).sqrt() } else { r })
+                (i, if d < 1.4 { d * r / (1.0 + slope * slope).sqrt() } else { r }, r)
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
@@ -418,14 +445,17 @@ pub(crate) fn place(seed: u64, cx: i32, cz: i32) -> (DVec2, f64) {
 
 impl Islands {
     pub fn new(seed: u64) -> Self {
-        Self::around(seed, FxHashSet::default())
+        Self::around(seed, Terrain::Cells, FxHashSet::default())
     }
 
     /// As `new`, with some columns of chunks left empty.
-    pub fn around(seed: u64, taken: FxHashSet<IVec2>) -> Self {
+    pub fn around(seed: u64, terrain: Terrain, taken: FxHashSet<IVec2>) -> Self {
         let s = |k: u64| Simplex::new(splitmix64(seed ^ splitmix64(k + 100)));
+        // Nobody ever built on the ones that were torn up.
+        let nowhere = IVec3::new(1 << 24, ISLAND_Y, 1 << 24);
         let mut w = Self {
             seed,
+            terrain,
             shape: s(1),
             hills: s(2),
             ridge: s(3),
@@ -435,11 +465,11 @@ impl Islands {
             forest: s(7),
             stony: Stony::new(seed),
             layout: Layout {
-                mill: IVec3::ZERO,
-                lighthouse: IVec3::ZERO,
+                mill: nowhere,
+                lighthouse: nowhere,
                 wheel: (IVec3::X, 6),
                 race: WATER,
-                orchard: IVec3::ZERO,
+                orchard: nowhere,
                 path: Default::default(),
                 lamps: Vec::new(),
                 quiet: Vec::new(),
@@ -448,7 +478,9 @@ impl Islands {
             groups: Default::default(),
             columns: Default::default(),
         };
-        w.lay_out();
+        if terrain == Terrain::Cells {
+            w.lay_out();
+        }
         w
     }
 
@@ -501,6 +533,9 @@ impl Islands {
             kind,
             home,
             great: true,
+            source: center,
+            valley: VALLEY,
+            torn: None,
             hang: if matches!(kind, Kind::Wildwood | Kind::Toadstool) { 16 } else { 0 },
             lodes: Vec::new(),
             rivers: Vec::new(),
@@ -514,6 +549,7 @@ impl Islands {
                 heading: first + i as f64 * 2.0 * FRAC_PI_2 + wobble,
                 phase: u(20 + i as u64) * TAU,
                 half_width: if i == 0 { 3.2 } else { 1.9 },
+                way: None,
                 lip: 0.0,
                 mouth: 0.0,
             });
@@ -534,7 +570,7 @@ impl Islands {
             let r = (9.0 + u(40 + i) * 8.0).min(radius * 0.13);
             let c = center + polar(a, radius * (0.42 + 0.18 * u(50 + i)));
             let whole = self.ground_of(&isle, 0, c).is_some_and(|g| g.edge > r + 14.0);
-            let dry = whole && isle.nearest_river(c - center).is_none_or(|(_, d)| d > r + 26.0);
+            let dry = whole && isle.nearest_river(c - center).is_none_or(|(_, d, _)| d > r + 26.0);
             if dry && isle.lakes.iter().all(|l| (l.center - c).length() > r + l.radius + 20.0) {
                 let level = (self.raw_land(&isle, c).0.floor() as i32 - 2).max(isle.base - 1);
                 let spring = if home { i != 1 } else { u(60 + i) < 0.5 };
@@ -576,6 +612,9 @@ impl Islands {
             sides: Vec::new(),
             hall: None,
             hang: 0,
+            source: center,
+            valley: VALLEY,
+            torn: None,
             lodes: Vec::new(),
             rivers: Vec::new(),
             lakes: Vec::new(),
@@ -684,6 +723,15 @@ impl Islands {
     fn group(&self, cx: i32, cz: i32) -> Arc<Group> {
         if let Some(g) = self.groups.lock().get(&(cx, cz)) {
             return Arc::clone(g);
+        }
+        if self.terrain == Terrain::Torn {
+            // Only home's, for now.
+            let mut g = if (cx, cz) == (0, 0) { self.torn_group() } else { Group { isles: Vec::new(), drafts: Vec::new() } };
+            g.isles.retain(|i| self.is_free(i.center, i.reach()));
+            g.drafts.retain(|d| self.is_free(d.center, DRAFT_RADIUS + 1.0));
+            let g = Arc::new(g);
+            self.groups.lock().insert((cx, cz), Arc::clone(&g));
+            return g;
         }
         let mut great = self.great(cx, cz);
         let strings: Vec<Isle> = [true, false].into_iter().flat_map(|x| self.string_from(cx, cz, x)).collect();
@@ -840,37 +888,56 @@ impl Islands {
     fn land(&self, isle: &Isle, p: DVec2) -> Land {
         let (mut h, zone, free) = self.raw_land(isle, p);
         let (mut water, mut bank, mut ice) = (None, None, false);
-        for &Lake { center: c, radius, level, .. } in &isle.lakes {
-            let d = (p - c).length() + self.detail.noise2(p.x / 9.0, p.y / 9.0) * 1.8;
-            if d < radius + 16.0 {
-                h = lerp(level as f64 + 1.0, h, smoothstep(radius, radius + 16.0, d));
+        let torn = isle.torn.is_some();
+        // Nobody dug the pools on torn islands, nor measured out their banks.
+        let ragged = if torn { self.shape.noise2(p.x / 9.0 + 12.0, p.y / 9.0) } else { 0.0 };
+        for lake in &isle.lakes {
+            let &Lake { center: c, radius, level, .. } = lake;
+            let d = if torn { self.off_pool(p - c, radius) } else { (p - c).length() + self.detail.noise2(p.x / 9.0, p.y / 9.0) * 1.8 };
+            let brim = if torn { 6.0 + ragged * 3.0 } else { 16.0 };
+            if d < radius + brim {
+                h = lerp(level as f64 + 1.0, h, smoothstep(radius, radius + brim, d));
                 if d < radius && isle.kind == Kind::Frostpeaks {
                     h = level as f64 + 0.5;
                     ice = true;
                 } else if d < radius {
                     h = level as f64 - 1.0 - (1.0 - (d / radius).powi(2)) * 7.0;
                     water = Some(Water { top: level as f64 + FILL, river: false });
-                } else if d < radius + 3.0 {
+                } else if d < radius + 3.0 + ragged * 2.0 {
                     bank = Some(level as f64 + FILL);
                 }
             }
         }
-        let q = p - isle.center;
-        let r = q.length();
-        if let Some((i, d)) = isle.nearest_river(q) {
+        let q = p - isle.source;
+        // How far out from the pool the rivers rise in.
+        let out = q.length();
+        if let Some((i, d, r)) = isle.nearest_river(q) {
             let half = isle.half_width(i, r);
+            let (d, pool) = if torn {
+                let rough = self.detail.noise2(p.x / 5.5, p.y / 5.5) * 0.55 + ragged * 0.6;
+                // It goes over the edge at just the width it was measured for.
+                let rough = rough * smoothstep(3.0, 14.0, isle.rivers[i].lip - r);
+                ((d + rough * smoothstep(0.4, 1.4, d)).max(0.0), self.off_pool(q, POOL_RADIUS))
+            } else {
+                (d, out)
+            };
             // The spring in the middle feeds every river.
-            let d = if r < POOL_RADIUS + 14.0 { d.min((r - POOL_RADIUS).max(0.0) + half * (r / POOL_RADIUS).min(1.0)) } else { d };
-            if d < half + VALLEY {
+            let from_pool = (pool - POOL_RADIUS).max(0.0) + half * (pool / POOL_RADIUS).min(1.0);
+            // A stream that bends back past its pool is lower than the pool.
+            let r = if torn && from_pool < d + 3.0 && out < POOL_RADIUS + 14.0 { r.min(POOL_EDGE) } else { r };
+            let d = if out < POOL_RADIUS + 14.0 { d.min(from_pool) } else { d };
+            let valley = isle.valley * (1.0 + ragged * 0.55);
+            if d < half + valley {
                 let top = isle.river_top(i, r);
-                h = lerp(top + 0.3, h, smoothstep(half + 2.0, half + VALLEY, d));
+                h = lerp(top + 0.3, h, smoothstep(half + 2.0, half + valley, d));
                 if d < half {
                     h = top - isle.river_depth(i, r, d / half);
-                    water = Some(Water { top, river: r > POOL_RADIUS });
+                    water = Some(Water { top, river: out > POOL_RADIUS });
                 } else {
                     // Its banks hold it in.
-                    h = h.max(top + 0.01);
-                    if d < half + 1.6 {
+                    let upstream = if torn { isle.river_top(i, r - 3.0) } else { top };
+                    h = h.max(upstream + 0.01);
+                    if d < half + 1.6 + ragged * 1.2 {
                         bank = Some(top);
                     }
                 }
@@ -878,8 +945,20 @@ impl Islands {
         }
         let bank = water.is_none() && bank.is_some_and(|top| h.floor() < top + 1.2);
         let wild = zone.own * free;
-        let wild = if wild > 0.0 { wild * self.dry(isle, p, 3.0) } else { 0.0 };
+        let wild = if wild > 0.0 { wild * self.dry(isle, p, if isle.torn.is_some() { 0.5 } else { 3.0 }) } else { 0.0 };
         Land { height: h, water, bank: bank && isle.kind != Kind::Frostpeaks, ice, zone, wild }
+    }
+
+    /// How far from the middle of a pool a point counts as: more than it is,
+    /// so that the water keeps within its radius, and unevenly.
+    fn off_pool(&self, q: DVec2, radius: f64) -> f64 {
+        // Every pool is drawn out along some line of its own.
+        let own = self.shape.noise2(radius * 9.7, radius * 5.3);
+        let along = DVec2::from_angle(own * TAU);
+        let long = DVec2::new(q.dot(along), q.dot(along.perp()) * (1.35 + own * 0.35));
+        // Its shape is the same wherever it lies.
+        let coves = self.shape.noise2(q.x / (radius * 0.8) + radius, q.y / (radius * 0.8)) + 0.55;
+        long.length() + (coves.max(0.0) * radius * 0.27 + self.detail.noise2(q.x / 4.5, q.y / 4.5 + radius).max(-0.3) * 0.8) * smoothstep(0.1, 0.5, q.length() / radius)
     }
 
     /// The island ground at a column. Where two meet, the nearer middle wins.
@@ -1029,7 +1108,7 @@ impl Islands {
         }
         let o = col.0 * CHUNK_SIZE + CHUNK_SIZE / 2;
         let tall = [self.layout.mill, self.layout.lighthouse].iter().any(|r| (o.x - r.x).abs() < 40 && (o.y - r.z).abs() < 40);
-        let giants = if c.isles.iter().all(|i| i.kind == Kind::Meadow && i.sides.iter().all(|s| s.kind == Kind::Meadow)) { 0 } else { GIANT_MAX - TREE_MAX_EXTRA };
+        let giants = if c.isles.iter().all(|i| matches!(i.kind, Kind::Meadow | Kind::Plains) && i.sides.iter().all(|s| s.kind == Kind::Meadow)) { 0 } else { GIANT_MAX - TREE_MAX_EXTRA };
         c.high + 8 + TREE_MAX_EXTRA + giants + if tall { 20 } else { 0 }
     }
 
@@ -1187,7 +1266,8 @@ impl Islands {
     fn cover(&self, isle: &Isle, kind: Kind, x: i32, z: i32, top: i32) -> BlockId {
         let patch = |scale: f64, off: f64| self.detail.noise2(x as f64 / scale + off, z as f64 / scale - off);
         match kind {
-            Kind::Meadow | Kind::Wildwood => GRASS,
+            Kind::Meadow | Kind::Wildwood | Kind::Plains | Kind::Hills => GRASS,
+            Kind::Sands => SAND,
             Kind::Amberwood if self.wooded(kind, x, z) + patch(7.0, 15.0) * 0.35 > 0.42 => LEAF_LITTER,
             Kind::Amberwood => GRASS,
             // Bare rock where the wind sweeps the tables.
@@ -1210,6 +1290,9 @@ impl Islands {
     fn earth(&self, isle: &Isle, x: i32, y: i32, z: i32, g: Ground, top: i32, sandy: bool, slope: i32) -> BlockId {
         let h = hash3(self.seed ^ 0x11, x, y, z);
         let depth = top - y;
+        if y < g.rock {
+            return self.shard_block(IVec3::new(x, y, z));
+        }
         if depth == 0 && g.water.is_some() {
             // Springs well up out of a patch of mossy rock.
             if isle.spring_at(x, z).is_some() {
@@ -1230,9 +1313,17 @@ impl Islands {
         }
         // Veins of floating rock hold the island up, thickest below.
         if depth > 12.min(isle.radius as i32 / 4) {
-            let v = self.veins.noise3(x as f64 / 34.0, y as f64 / 26.0, z as f64 / 34.0).abs();
             let deep = (y - g.bottom) as f64 / (g.top - g.bottom).max(1) as f64;
-            if v < 0.045 + 0.05 * (1.0 - deep) {
+            let (px, py, pz) = (x as f64, y as f64, z as f64);
+            let floats = if isle.torn.is_some() {
+                // Ragged pockets: seams of an even width look drawn on.
+                let v = self.veins.noise3(px / 19.0, py / 11.0, pz / 19.0);
+                let least = 0.66 - 0.22 * (1.0 - deep);
+                v > least - 0.25 && v + 0.25 * self.veins.noise3(px / 5.0, py / 4.0, pz / 5.0 + 300.0) > least
+            } else {
+                self.veins.noise3(px / 34.0, py / 26.0, pz / 34.0).abs() < 0.045 + 0.05 * (1.0 - deep)
+            };
+            if floats {
                 return FLOATSTONE;
             }
         }
@@ -1241,6 +1332,7 @@ impl Islands {
         }
         // Each kind of island has a skin of its own over the same rock.
         match g.kind {
+            Kind::Sands if g.water.is_none() && depth < 5 && slope < 6 => return if depth < 3 { SAND } else { DRY_ROCK },
             Kind::Mesa if g.water.is_none() => {
                 let sand = self.cover(isle, g.kind, x, z, top) == RED_SAND && slope < 3;
                 return match depth {
@@ -1394,7 +1486,7 @@ impl Islands {
                 }
                 return;
             }
-            RED_SAND => {
+            RED_SAND | SAND if below == RED_SAND || g.kind == Kind::Sands && !g.bank => {
                 // Never two cactuses side by side.
                 if roll < 0.02 && (x + z).rem_euclid(3) == 0 && at(60.0, 800.0) > -0.3 {
                     stack(CACTUS, 1 + (k >> 9) as i32 % 4);
@@ -1438,9 +1530,14 @@ impl Islands {
         let kinds = [BUTTERCUP, POPPY, DAISY, CORNFLOWER];
         let kind = kinds[((at(58.0, 150.0) * 2.2 + 2.0).clamp(0.0, 3.99)) as usize];
         let shade = self.wooded(g.kind, x, z);
-        let bright = if g.kind == Kind::Meadow { 1.0 } else { 0.35 };
+        let bright = if matches!(g.kind, Kind::Meadow | Kind::Plains) { 1.0 } else { 0.35 };
         let flowers = (0.03 + 0.34 * smoothstep(0.18, 0.62, drift) * (1.0 - shade)) * bright;
-        let grass = 0.16 + 0.34 * smoothstep(-0.3, 0.5, at(34.0, 0.0));
+        let (flowers, grass) = if isle.torn.is_some() {
+            // Mostly plain lawn, with a tuft here and there and a few drifts.
+            (flowers * 0.35, 0.006 + 0.09 * smoothstep(0.45, 0.8, at(29.0, 0.0)))
+        } else {
+            (flowers, 0.16 + 0.34 * smoothstep(-0.3, 0.5, at(34.0, 0.0)))
+        };
         if g.kind == Kind::Wildwood && roll > 0.988 {
             blocks[i] = TOADSTOOL;
         } else if roll < flowers {
@@ -1481,7 +1578,7 @@ impl Islands {
         let wood = self.wooded(g.kind, x, z);
         let density = match g.kind {
             _ if orchard => 0.85,
-            Kind::Mesa | Kind::Toadstool => return None,
+            Kind::Mesa | Kind::Toadstool | Kind::Sands => return None,
             Kind::Crystal => 0.02 + 0.3 * wood,
             Kind::Cloud => 0.015 + 0.3 * wood,
             // None above the tree line.
@@ -1517,6 +1614,8 @@ impl Islands {
                 7 => TreeKind::GreatOak,
                 _ => TreeKind::Hardwood,
             },
+            // Resin comes from these.
+            Kind::Hills if pick == 0 => TreeKind::Amber,
             _ if pink => if grove > -0.1 { TreeKind::Blossom } else { TreeKind::Pale },
             _ if isle.radius < 20.0 => if pick < 7 { TreeKind::Oak } else { TreeKind::Blossom },
             _ if wood < 0.12 => [TreeKind::GreatOak, TreeKind::GreatOak, TreeKind::Blossom, TreeKind::Oak][pick as usize % 4],
@@ -1553,7 +1652,7 @@ impl Islands {
         let isle = &isles[g.isle as usize];
         let pick = (k >> 24) % 8;
         let (kind, chance) = match g.kind {
-            Kind::Meadow | Kind::Frostpeaks => return None,
+            Kind::Meadow | Kind::Frostpeaks | Kind::Plains | Kind::Hills | Kind::Sands => return None,
             Kind::Wildwood => (GiantKind::Elder, 0.55 * self.wooded(g.kind, x, z)),
             Kind::Amberwood => (GiantKind::Maple, 0.3),
             Kind::Mesa => if pick == 0 { (GiantKind::Arch, 0.6) } else { (GiantKind::Hoodoo, 0.3) },
@@ -1609,6 +1708,9 @@ impl Islands {
     /// Beside home's river, on open ground, facing nothing in particular.
     pub(crate) fn find_spawn(&self, solid_top: impl Fn(i32, i32, i32) -> (i32, BlockId)) -> DVec3 {
         let home = self.group(0, 0).isles[0].clone();
+        if let Some(torn) = &home.torn {
+            return self.torn_spawn(&home, torn, solid_top).unwrap_or(DVec3::new(0.5, ISLAND_Y as f64 + 100.0, 0.5));
+        }
         for i in 0..100 {
             let r = 34.0 + i as f64;
             for off in [7.0, -7.0, 10.0, -10.0] {
@@ -1661,9 +1763,8 @@ impl Islands {
                 let Some(w) = g.water.filter(|w| w.river) else { continue };
                 let p = at * CHUNK_SIZE + IVec2::new(lx, lz);
                 let isle = &col.isles[g.isle as usize];
-                let q = middle(p.x, p.y) - isle.center;
-                let Some((i, _)) = isle.nearest_river(q) else { continue };
-                let r = q.length();
+                let q = middle(p.x, p.y) - isle.source;
+                let Some((i, _, r)) = isle.nearest_river(q) else { continue };
                 let mean = isle.river_depth(i, r, 0.6);
                 let v = isle.river_course(i, r) * (isle.river_flow(i) / (2.0 * isle.half_width(i, r) * mean)).min(3.0);
                 out.push((IVec3::new(p.x, w.cell(), p.y), [v.x as f32, v.y as f32]));
@@ -1690,7 +1791,7 @@ impl Islands {
     /// The middle of each lake and river pool near home, by whether it has
     /// springs; for tests and measuring.
     pub fn home_lakes(&self) -> Vec<(IVec3, bool)> {
-        self.great(0, 0).lakes.iter().map(|l| (whole(l.center, l.level), l.spring)).collect()
+        self.group(0, 0).isles.iter().filter(|i| i.home).flat_map(|i| &i.lakes).map(|l| (whole(l.center, l.level), l.spring)).collect()
     }
 }
 
